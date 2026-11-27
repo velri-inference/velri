@@ -190,7 +190,11 @@ static velri_rc compile_program_plan(velri_program *prog, velri_graph *g, const 
         .allow_cpu_fallback = allow_cpu_fb,
         .share_weights_from = share_weights_from,
     };
-    velri_status st = velri_plan_prepare(prog->ctx->vl_ctx, g, &popts, out_plan);
+    uint32_t plan_flags = 0U;
+    if (!share_weights_from && prog->model->desc.weight_type == VELRI_TYPE_W8A8) {
+        plan_flags |= VELRI_PLAN_PACK_CPU_WEIGHTS;
+    }
+    velri_status st = velri_plan_prepare_ex(prog->ctx->vl_ctx, g, &popts, plan_flags, out_plan);
     if (st != VELRI_OK) {
         velri_rt_ctx_set_error(prog->ctx, "program_prepare: %s plan preparation failed (%s)", phase,
                                velri_rc_str(velri_rt_rc_from_vl(st)));

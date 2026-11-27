@@ -90,10 +90,17 @@ def account(operations, pipe, position):
         elif names == ["W8A8", "W8A8", "gated"]:
             m, k = ops[0][1]
             b -= k + 4 + 12 * m  # shared activation, SiLU uses register outputs
+        elif names == ["rms", "quant", "W8A8", "W8A8", "gated"]:
+            m, k = ops[2][1]
+            b -= 4 * k + 2 * (k + 4) + 12 * m  # norm+quant published by group 0, consumed in SMEM
         elif names == ["W8A8", "W8A8", "W8A8", "rope", "rope"]:
             q, k = ops[0][1]
             kv = ops[1][1][0]
             b -= 2 * (k + 4) + 8 * (q + kv) + 4 * ops[3][1][-1]
+        elif names == ["rms", "quant", "W8A8", "W8A8", "W8A8", "rope", "rope"]:
+            q, k = ops[2][1]
+            kv = ops[3][1][0]
+            b -= 4 * k + 3 * (k + 4) + 8 * (q + kv) + 4 * ops[5][1][-1]
         elif all(n == "W8A8" for n in names):
             b -= (len(ops) - 1) * (ops[0][1][1] + 4)
         else:
