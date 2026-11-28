@@ -141,12 +141,6 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     size_t chunk_sz = prog->prefill_chunk_size;
     size_t vocab_sz = prog->vocab_size;
 
-    if (prog->logits_dtype != VELRI_DTYPE_F32) {
-        velri_rt_ctx_set_error(prog->ctx,
-                               "session_create: only F32 logits output is supported currently");
-        fail_rc = VELRI_RC_ERR_UNSUPPORTED;
-        goto fail;
-    }
     if (chunk_sz > SIZE_MAX / sizeof(int32_t) || vocab_sz > SIZE_MAX / sizeof(float)) {
         velri_rt_ctx_set_error(prog->ctx, "session_create: IO buffer size overflow");
         fail_rc = VELRI_RC_ERR_OVERFLOW;

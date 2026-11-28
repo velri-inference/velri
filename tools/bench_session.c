@@ -82,9 +82,21 @@ int main(int argc, char **argv) {
     CHECK(!strcmp(isa, "auto") || !strcmp(isa, "base") || !strcmp(isa, "avx2") || !strcmp(isa, "avx512"),
           "unknown CPU ISA");
     velri_ctx *ctx;
-    char config[128], error[256];
+    char config[128], error[256], workers_buf[32];
     snprintf(config, sizeof(config), "{\"backends\":{\"cpu\":{\"variant\":\"%s\"}}}", isa);
-    velri_ctx_options options = {.cpu_threads = workers, .enable_vulkan = gpu};
+    const char *cpu_only[] = {"cpu"};
+    velri_backend_opt bopts[1];
+    uint32_t num_bopts = 0U;
+    if (workers > 0U) {
+        snprintf(workers_buf, sizeof(workers_buf), "%u", workers);
+        bopts[num_bopts++] = (velri_backend_opt){"cpu", "threads", workers_buf};
+    }
+    velri_ctx_options options = {
+        .backends = gpu ? nullptr : cpu_only,
+        .num_backends = gpu ? 0U : 1U,
+        .backend_options = num_bopts ? bopts : nullptr,
+        .num_backend_options = num_bopts,
+    };
     velri_rc rc = velri_ctx_create_from_json(&options, config, strlen(config), &ctx, error, sizeof(error));
     CHECK_RC(rc, error);
     velri_model_desc desc = {

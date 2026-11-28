@@ -1,10 +1,30 @@
 #include "config/placement_internal.h"
-#include "format/inspect.h"
+#include "config/inspect.h"
 
 #include <stdio.h>
 #include <string.h>
 
-#define ARRAY_COUNT(arr) (sizeof(arr) / sizeof((arr)[0]))
+typedef struct {
+    const char *scope;
+    const char *suffix;
+    bool always_show;
+} layer_scope_meta;
+
+static const layer_scope_meta k_layer_scopes[] = {
+    {VELRI_SCOPE_HL_ATTENTION, "attention", true},
+    {VELRI_SCOPE_HL_KV_CACHE, "kv-cache", true},
+    {VELRI_SCOPE_HL_INDEXER, "attention.indexer", false},
+    {VELRI_SCOPE_HL_INDEXER_KEYS, "attention.indexer.keys", false},
+    {VELRI_SCOPE_HL_DENSE_MLP, "dense-mlp", true},
+    {VELRI_SCOPE_HL_MOE, "moe", false},
+    {VELRI_SCOPE_HL_MOE_ROUTER, "moe.router", false},
+    {VELRI_SCOPE_HL_MOE_SHARED, "moe.shared-experts", false},
+    {VELRI_SCOPE_HL_MOE_ROUTED, "moe.routed-experts", false},
+    {VELRI_SCOPE_HL_GDN, "gdn", false},
+    {VELRI_SCOPE_HL_CONV, "conv", false},
+};
+
+enum { MAX_LAYER_SCOPES = VELRI_CFG_ARRAY_COUNT(k_layer_scopes) };
 
 static bool spec_eq(const velri_device_spec *a, const velri_device_spec *b) {
     return a->kind == b->kind && a->local_index == b->local_index &&
@@ -60,20 +80,23 @@ static void format_devices_and_backends(velri_text_writer *sb, const velri_place
             velri_text_appendf(sb, "  [%u] %s:%u - %s (host=%s, uma=%s)\n", d, caps.backend_name,
                                  caps.local_index, caps.device_name,
                                  caps.is_host_memory ? "yes" : "no", caps.is_uma ? "yes" : "no");
-            if (caps.cpu_workers > 0U) {
-                velri_text_appendf(sb, "  CPU pool: threads=%u, affinity=none "
-                                     "(worker pinning unavailable)\n", caps.cpu_workers);
+            if (caps.worker_count > 0U) {
+                velri_text_appendf(sb, "  Worker pool (%s:%u): threads=%u, variant=%s\n",
+                                   caps.backend_name, caps.local_index, caps.worker_count,
+                                   caps.variant_info[0] ? caps.variant_info : "default");
             }
         }
     }
 
-    const char *aff_str = velri_cfg_enum_name(velri_cfg_affinity_table, velri_cfg_affinity_table_len,
-                                              (int)plan->cfg->cpu_backend.affinity, "auto");
-    velri_text_appendf(
-        sb, "Program JSON (with defaults): cpu(threads=%u, reserve=%u, affinity=%s), "
-            "vulkan(prefill_chunk=%u)\n",
-        plan->cfg->cpu_backend.threads, plan->cfg->cpu_backend.reserve_cores, aff_str,
-        plan->cfg->vulkan_backend.prefill_chunk_size);
+    if (plan->cfg->num_backend_options > 0U) {
+        velri_text_appendf(sb, "Backend options:");
+        for (uint32_t i = 0U; i < plan->cfg->num_backend_options; ++i) {
+            const velri_cfg_backend_option *opt = &plan->cfg->backend_options[i];
+            velri_text_appendf(sb, "%s %s.%s=%s", i ? "," : "", opt->backend_name, opt->key,
+                               opt->value);
+        }
+        velri_text_appendf(sb, "\n");
+    }
 
     if (num_hidden_layers > 0U) {
         for (uint32_t s = 0U; s < plan->cfg->num_selectors; ++s) {
@@ -107,36 +130,34 @@ static void format_resolved_scopes(velri_text_writer *sb, const velri_placement_
 
     velri_text_appendf(sb, "Resolved Placement:\n");
     velri_resolved_placement res;
-    for (size_t i = 0U; i < ARRAY_COUNT(k_root_disp); ++i) {
+    for (size_t i = 0U; i < VELRI_CFG_ARRAY_COUNT(k_root_disp); ++i) {
         if ((!k_root_disp[i].optional || config_has_scope_rule(plan->cfg, k_root_disp[i].scope)) &&
             velri_placement_resolve(plan, k_root_disp[i].scope, -1, &res, nullptr, 0U) == VELRI_OK) {
             format_resolved_line(sb, k_root_disp[i].label, &res);
         }
     }
 
-    uint32_t active[VELRI_CFG_MAX_LAYER_SCOPES];
+    uint32_t active[MAX_LAYER_SCOPES];
     uint32_t num_active = 0U;
-    for (uint32_t i = 0U;
-         i < (uint32_t)velri_cfg_layer_scopes_len && num_active < VELRI_CFG_MAX_LAYER_SCOPES; ++i) {
-        if (velri_cfg_layer_scopes[i].suffix &&
-            (velri_cfg_layer_scopes[i].always_show ||
-             config_has_scope_rule(plan->cfg, velri_cfg_layer_scopes[i].scope))) {
+    for (uint32_t i = 0U; i < (uint32_t)MAX_LAYER_SCOPES; ++i) {
+        if (k_layer_scopes[i].always_show ||
+            config_has_scope_rule(plan->cfg, k_layer_scopes[i].scope)) {
             active[num_active++] = i;
         }
     }
 
     for (uint32_t l = 0U; l < num_hidden_layers; ++l) {
-        velri_resolved_placement base[VELRI_CFG_MAX_LAYER_SCOPES];
+        velri_resolved_placement base[MAX_LAYER_SCOPES];
         for (uint32_t k = 0U; k < num_active; ++k) {
-            velri_placement_resolve(plan, velri_cfg_layer_scopes[active[k]].scope, (int32_t)l,
-                                    &base[k], nullptr, 0U);
+            velri_placement_resolve(plan, k_layer_scopes[active[k]].scope, (int32_t)l, &base[k],
+                                    nullptr, 0U);
         }
         uint32_t end_l = l;
         while (end_l + 1U < num_hidden_layers) {
             bool same = true;
             for (uint32_t k = 0U; k < num_active && same; ++k) {
                 velri_resolved_placement nr;
-                velri_placement_resolve(plan, velri_cfg_layer_scopes[active[k]].scope,
+                velri_placement_resolve(plan, k_layer_scopes[active[k]].scope,
                                         (int32_t)(end_l + 1U), &nr, nullptr, 0U);
                 same = resolved_eq(&base[k], &nr);
             }
@@ -148,7 +169,7 @@ static void format_resolved_scopes(velri_text_writer *sb, const velri_placement_
         char lbl[64];
         for (uint32_t k = 0U; k < num_active; ++k) {
             snprintf(lbl, sizeof(lbl), "layers[%u..%u].%s", l, end_l,
-                     velri_cfg_layer_scopes[active[k]].suffix);
+                     k_layer_scopes[active[k]].suffix);
             format_resolved_line(sb, lbl, &base[k]);
         }
         l = end_l;

@@ -49,6 +49,12 @@ def account(operations, pipe, position):
         elif name == "gated":
             b += 12 * d
             f += 3 * d
+        elif name == "act":
+            b += 8 * d
+            f += 2 * d
+        elif name == "mul":
+            b += 12 * d
+            f += d
         elif name == "rope":
             h, hd, rot = dims
             b += 8 * h * hd + 4 * rot
@@ -56,11 +62,11 @@ def account(operations, pipe, position):
         elif name == "residual":
             b += 12 * d
             f += d
-        elif name == "embedding":
+        elif name in ("embedding", "gather"):
             b += 8 * d + 4
-        elif name == "last":
+        elif name in ("last", "slice-read", "slice-write"):
             b += 8 * d
-        elif name == "attention":
+        elif name in ("attention", "sdpa"):
             h, g, dk, dv, item = dims
             # One new K/V row read as FP32 and stored at the cache's precision.
             append = (4 + item) * g * (dk + dv)
@@ -78,21 +84,41 @@ def account(operations, pipe, position):
         elif name != "empty":
             raise ValueError(f"missing cost model for {name}")
     names = [name for name, _ in ops]
-    if len(ops) > 1 and names[-1] == "residual" and "W8A8" in names:
+    if len(ops) > 1 and names[-1] == "residual" and ("W8A8" in names or "linear" in names):
         b -= 4 * ops[-1][1][0]  # residual reads the projection directly from the accumulator
         names = names[:-1]
         ops = ops[:-1]
     if len(ops) > 1:
         if names == ["rms", "quant"]:
             b -= 4 * ops[0][1][0]  # normalized output is published but consumed in registers
+        elif names == ["residual", "rms"]:
+            b -= 4 * ops[0][1][0]  # residual output is published and consumed in registers
+        elif names == ["residual", "rms", "quant"]:
+            b -= 8 * ops[0][1][0]  # residual + norm published and consumed in registers
+        elif names == ["act", "mul"]:
+            b -= 8 * ops[0][1][0]  # unary activation output never materialized
+        elif names == ["act", "mul", "quant"]:
+            b -= 12 * ops[0][1][0]  # activation + multiply outputs consumed in registers
         elif names == ["quant", "W8A8"]:
             b -= ops[0][1][0] + 4  # group zero still publishes the I8 input and scale
         elif names == ["W8A8", "W8A8", "gated"]:
             m, k = ops[0][1]
             b -= k + 4 + 12 * m  # shared activation, SiLU uses register outputs
+        elif names == ["W8A8", "W8A8", "act", "mul"]:
+            m, k = ops[0][1]
+            b -= k + 4 + 20 * m  # shared activation, act+mul uses register outputs
+        elif names == ["linear", "linear", "act", "mul"]:
+            m, k = ops[0][1]
+            b -= 4 * k + 20 * m  # shared F32 activation, act+mul uses register outputs
         elif names == ["rms", "quant", "W8A8", "W8A8", "gated"]:
             m, k = ops[2][1]
             b -= 4 * k + 2 * (k + 4) + 12 * m  # norm+quant published by group 0, consumed in SMEM
+        elif names == ["rms", "quant", "W8A8", "W8A8", "act", "mul"]:
+            m, k = ops[2][1]
+            b -= 4 * k + 2 * (k + 4) + 20 * m  # norm+quant published by group 0, consumed in SMEM
+        elif names == ["rms", "linear", "linear", "act", "mul"]:
+            m, k = ops[1][1]
+            b -= 8 * k + 20 * m
         elif names == ["W8A8", "W8A8", "W8A8", "rope", "rope"]:
             q, k = ops[0][1]
             kv = ops[1][1][0]
@@ -101,8 +127,38 @@ def account(operations, pipe, position):
             q, k = ops[2][1]
             kv = ops[3][1][0]
             b -= 4 * k + 3 * (k + 4) + 8 * (q + kv) + 4 * ops[5][1][-1]
+        elif names == ["linear", "linear", "linear", "rope", "rope"]:
+            q, k = ops[0][1]
+            kv = ops[1][1][0]
+            b -= 8 * k + 8 * (q + kv) + 4 * ops[3][1][-1]
+        elif names == ["rms", "linear", "linear", "linear", "rope", "rope"]:
+            q, k = ops[1][1]
+            kv = ops[2][1][0]
+            b -= 12 * k + 8 * (q + kv) + 4 * ops[4][1][-1]
+        elif len(names) >= 6 and names[-1] in ("attention", "sdpa") and names[-3:-1] == ["rope", "rope"]:
+            # Fused QKV+RoPE+KV-append+SDPA decode
+            if names[:-1] == ["linear", "linear", "linear", "rope", "rope"]:
+                q, k = ops[0][1]
+                kv = ops[1][1][0]
+                b -= 8 * k + 8 * (q + kv) + 4 * ops[3][1][-1]
+            elif names[:-1] == ["rms", "linear", "linear", "linear", "rope", "rope"]:
+                q, k = ops[1][1]
+                kv = ops[2][1][0]
+                b -= 12 * k + 8 * (q + kv) + 4 * ops[4][1][-1]
+            elif names[:-1] == ["W8A8", "W8A8", "W8A8", "rope", "rope"]:
+                q, k = ops[0][1]
+                kv = ops[1][1][0]
+                b -= 2 * (k + 4) + 8 * (q + kv) + 4 * ops[3][1][-1]
+            elif names[:-1] == ["rms", "quant", "W8A8", "W8A8", "W8A8", "rope", "rope"]:
+                q, k = ops[2][1]
+                kv = ops[3][1][0]
+                b -= 4 * k + 3 * (k + 4) + 8 * (q + kv) + 4 * ops[5][1][-1]
+            else:
+                raise ValueError(f"missing fused cost model for {operations}")
         elif all(n == "W8A8" for n in names):
             b -= (len(ops) - 1) * (ops[0][1][1] + 4)
+        elif all(n == "linear" for n in names):
+            b -= (len(ops) - 1) * (4 * ops[0][1][1])
         else:
             raise ValueError(f"missing fused cost model for {operations}")
     return b, f, i
@@ -120,7 +176,7 @@ def summarize_file(path, table, pipelines):
             # Standalone sliced decode integrates KV append unless preceded by its own append stage.
             prev = records[n-1] if n else None
             if prev is None or "KV_APPEND" not in pipelines[int(prev["pipeline"])]:
-                if row["ops"].startswith("attention:"):
+                if row["ops"].startswith(("attention:", "sdpa:")):
                     pipe += "_INLINE_APPEND"
         key = (pipe, row["ops"])
         b, f, i = account(key[1], pipe, pos)
@@ -160,7 +216,7 @@ def main():
     parser.add_argument("device", choices=REFERENCE)
     parser.add_argument("traces", nargs="+", type=Path, help="one trace per independent process")
     parser.add_argument("--vk-header", type=Path, default=Path(__file__).resolve().parents[2]
-                        / "velri-lib/src/backend/vulkan/vk_internal.h")
+                        / "velri-lib/src/backend/vulkan/backend.h")
     args = parser.parse_args()
     pipeline_names = re.findall(r"^    PIPE_(\w+)(?: = 0)?,", args.vk_header.read_text(), re.M)
     pipelines = dict(enumerate(pipeline_names))

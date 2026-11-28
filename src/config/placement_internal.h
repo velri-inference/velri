@@ -3,32 +3,31 @@
 
 #include "config/placement.h"
 #include "config/placement_scopes.h"
+#include "json/json.h"
 
-typedef struct {
-    const char *name;
-    int value;
-} velri_cfg_enum_entry;
+#define VELRI_CFG_ARRAY_COUNT(arr) (sizeof(arr) / sizeof((arr)[0]))
 
-typedef struct {
-    const char *scope;
-    const char *suffix;
-    bool always_show;
-} velri_cfg_layer_scope_meta;
-
-enum { VELRI_CFG_MAX_LAYER_SCOPES = 16 };
-
-extern const velri_cfg_enum_entry velri_cfg_affinity_table[];
-extern const size_t velri_cfg_affinity_table_len;
-
-extern const velri_cfg_layer_scope_meta velri_cfg_layer_scopes[];
-extern const size_t velri_cfg_layer_scopes_len;
-
+/* Shared helpers in config_parse.c */
 void velri_cfg_set_errf(char *err_msg, size_t err_cap, const char *fmt, ...);
 void velri_cfg_join_label4(char *dst, size_t cap, const char *a, const char *b, const char *c,
                            const char *d);
-bool velri_cfg_selector_matches_layer(const velri_layer_selector *sel, uint32_t layer);
+velri_status velri_cfg_decode_cstr_buf(velri_json_str s, char *dst, size_t dst_cap,
+                                       const char *path, char *err_msg, size_t err_cap);
+velri_status velri_cfg_read_cstr_buf(velri_json_reader *r, char *dst, size_t dst_cap,
+                                     const char *path, char *err_msg, size_t err_cap);
+velri_status velri_cfg_fail_unknown_key(velri_json_str key, const char *prefix, char *err_msg,
+                                        size_t err_cap);
+bool velri_cfg_check_dup(uint32_t *seen, uint32_t bit, const char *obj, const char *key,
+                         char *err_msg, size_t err_cap);
+bool velri_cfg_grow_array(void *old_ptr, void **out_ptr, uint32_t *cap, uint32_t count,
+                          size_t elem_size);
+bool velri_cfg_is_valid_ident(const char *s, size_t len);
+velri_status velri_cfg_parse_sampling(velri_json_reader *r, velri_sampling_config *out,
+                                      char *err_msg, size_t err_cap);
 
-const char *velri_cfg_enum_name(const velri_cfg_enum_entry *table, size_t count, int value,
-                                const char *fallback);
+/* Placement tree & selector rules in placement_rules.c */
+bool velri_cfg_selector_matches_layer(const velri_layer_selector *sel, uint32_t layer);
+velri_status velri_cfg_parse_model_object(velri_json_reader *r, velri_engine_config *cfg,
+                                          char *err_msg, size_t err_cap);
 
 #endif /* VELRI_CONFIG_PLACEMENT_INTERNAL_H */

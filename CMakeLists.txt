@@ -7,6 +7,8 @@ set(CMAKE_C_EXTENSIONS OFF)
 
 include(CTest)
 
+option(VELRI_BUILD_PROFILER "Build optional Linux LD --wrap diagnostic session profiler" OFF)
+
 # The computation library lives in this repository and also builds on its own.
 set(VELRI_LIB_DEFAULT_SOURCE "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/velri-lib/CMakeLists.txt")
@@ -27,7 +29,7 @@ endif()
 
 # Each architecture implements build_graph in a C file named after the model.
 file(GLOB velri_arch_sources LIST_DIRECTORIES false CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/model/arch/*.c")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/models/arch/*.c")
 set(velri_generated_include_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(velri_arch_modules "")
 set(velri_arch_declarations "")
@@ -54,7 +56,7 @@ foreach(source IN LISTS velri_arch_sources)
     endif()
 
     set(module "${velri_generated_include_dir}/arch/${arch}.c")
-    configure_file(src/model/arch_module.c.in "${module}" @ONLY)
+    configure_file(src/models/arch_module.c.in "${module}" @ONLY)
     set_source_files_properties("${module}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
     list(APPEND velri_arch_modules "${module}")
     string(APPEND velri_arch_declarations "extern const velri_arch_ops velri_ops_${arch_id};\n")
@@ -68,17 +70,31 @@ static const velri_arch_ops *const k_arch_table[] = {
 };
 ]=] @ONLY)
 
-# Velri engine: public C23 runtime API, sampler, streaming JSON, cascading placement, model layers & architectures.
+function(velri_apply_warnings target)
+    if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_compile_options(${target} PRIVATE /W4 /fp:precise /std:clatest)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -fno-fast-math)
+    endif()
+    if(UNIX)
+        target_link_libraries(${target} PRIVATE m)
+    endif()
+endfunction()
+
+# Velri engine: streaming JSON, cascading config/placement, pluggable weight formats,
+# model architectures, and public C23 runtime API.
 add_library(velri_engine STATIC
-    src/format/json.c
-    src/format/inspect.c
-    src/config/placement.c
+    src/json/json.c
+    src/config/inspect.c
+    src/config/config_parse.c
+    src/config/placement_rules.c
     src/config/placement_resolve.c
     src/config/placement_inspect.c
-    src/model/layers.c
-    src/model/manifest.c
+    src/formats/format_registry.c
+    src/models/layers.c
+    src/models/manifest.c
     ${velri_arch_modules}
-    src/model/arch_registry.c
+    src/models/arch_registry.c
     src/runtime/sampler.c
     src/runtime/context.c
     src/runtime/model.c
@@ -91,83 +107,50 @@ target_include_directories(velri_engine
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${velri_generated_include_dir}"
 )
 target_link_libraries(velri_engine PRIVATE VelriLib::velri)
-if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-    target_compile_options(velri_engine PRIVATE /W4 /fp:precise /std:clatest)
-else()
-    target_compile_options(velri_engine PRIVATE -Wall -Wextra -Wpedantic -fno-fast-math)
-endif()
-if(UNIX)
-    target_link_libraries(velri_engine PRIVATE m)
-endif()
+velri_apply_warnings(velri_engine)
 
 if(VELRI_BUILD_BENCHMARKS AND VELRI_LIB_SOURCE_DIR)
     add_executable(bench_session tools/bench_session.c)
-    target_include_directories(bench_session PRIVATE tests "${VELRI_LIB_SOURCE_DIR}/src/platform")
+    target_include_directories(bench_session PRIVATE tests/runtime "${VELRI_LIB_SOURCE_DIR}/src/platform")
     target_link_libraries(bench_session PRIVATE velri_engine VelriLib::velri)
+    velri_apply_warnings(bench_session)
 endif()
 
-# GNU ld --wrap keeps diagnostic clocks and Vulkan query commands out of the timed binary.
-if(TARGET bench_session AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(profile_session tools/bench_session.c tools/profile/session_trace.c)
-    target_include_directories(profile_session PRIVATE tests src "${VELRI_LIB_SOURCE_DIR}/src/platform")
-    target_link_libraries(profile_session PRIVATE velri_engine VelriLib::velri)
-    target_link_options(profile_session PRIVATE "LINKER:--wrap=velri_session_step"
-        "LINKER:--wrap=velri_cpu_backend_vtable" "LINKER:--wrap=velri_sampler_sample")
-    if(VELRI_ENABLE_VULKAN)
-        target_sources(profile_session PRIVATE tools/profile/session_trace_vk.c)
-        target_compile_definitions(profile_session PRIVATE TRACE_VULKAN=1)
-        target_include_directories(profile_session PRIVATE "${VELRI_LIB_SOURCE_DIR}/src/backend/vulkan"
-            "${VELRI_LIB_SOURCE_DIR}/src/core" "${VELRI_LIB_SOURCE_DIR}/src/ops" "${VELRI_VULKAN_INCLUDE_DIR}")
-        target_link_options(profile_session PRIVATE "LINKER:--wrap=velri_vk_fuse_decode"
-            "LINKER:--wrap=velri_vk_record_readback")
-    endif()
+if(VELRI_BUILD_PROFILER AND TARGET bench_session AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(tools/profile)
 endif()
 
-# Integration & End-to-End Model Tests
+# Integration, Module, Runtime & Architectural Boundary Tests
 if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_architecture.py")
+        add_test(NAME arch_boundaries
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_architecture.py")
+    endif()
+
     add_executable(test_velri_lib tests/integration/velri_lib.c)
     target_link_libraries(test_velri_lib PRIVATE VelriLib::velri)
+    velri_apply_warnings(test_velri_lib)
     add_test(NAME velri_lib_integration COMMAND test_velri_lib)
 
-    add_executable(test_gpt2_blocks tests/test_gpt2_blocks.c)
+    add_executable(test_gpt2_blocks tests/models/test_gpt2_blocks.c)
     target_include_directories(test_gpt2_blocks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_gpt2_blocks PRIVATE velri_engine VelriLib::velri)
-    if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-        target_compile_options(test_gpt2_blocks PRIVATE /W4 /fp:precise /std:clatest)
-    else()
-        target_compile_options(test_gpt2_blocks PRIVATE -Wall -Wextra -Wpedantic -fno-fast-math)
-    endif()
-    if(UNIX)
-        target_link_libraries(test_gpt2_blocks PRIVATE m)
-    endif()
+    velri_apply_warnings(test_gpt2_blocks)
     add_test(NAME gpt2_blocks COMMAND test_gpt2_blocks)
 
-    add_executable(test_config_placement tests/test_config_placement.c)
+    add_executable(test_config_placement tests/config/test_config_placement.c)
     target_include_directories(test_config_placement PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_config_placement PRIVATE velri_engine VelriLib::velri)
     target_compile_definitions(test_config_placement PRIVATE
         VELRI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
-    if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-        target_compile_options(test_config_placement PRIVATE /W4 /fp:precise /std:clatest)
-    else()
-        target_compile_options(test_config_placement PRIVATE -Wall -Wextra -Wpedantic -fno-fast-math)
-    endif()
-    if(UNIX)
-        target_link_libraries(test_config_placement PRIVATE m)
-    endif()
+    velri_apply_warnings(test_config_placement)
     add_test(NAME config_placement COMMAND test_config_placement)
 
-    add_executable(test_engine_runtime tests/test_engine_runtime.c)
+    add_executable(test_engine_runtime tests/runtime/test_engine_runtime.c)
     target_include_directories(test_engine_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_engine_runtime PRIVATE velri_engine)
-    if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-        target_compile_options(test_engine_runtime PRIVATE /W4 /fp:precise /std:clatest)
-    else()
-        target_compile_options(test_engine_runtime PRIVATE -Wall -Wextra -Wpedantic -fno-fast-math)
-    endif()
-    if(UNIX)
-        target_link_libraries(test_engine_runtime PRIVATE m)
-    endif()
+    velri_apply_warnings(test_engine_runtime)
     add_test(NAME engine_runtime COMMAND test_engine_runtime)
 endif()
