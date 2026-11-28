@@ -77,13 +77,31 @@ static velri_status cpu_submit(velri_backend_device *dev, const velri_submit_ite
     uint64_t start = velri_os_monotonic_ns();
     velri_status rc = cpu->submit(dev, item, completion);
     uint64_t elapsed = velri_os_monotonic_ns() - start;
-    if (length == capacity) {
-        capacity = capacity ? capacity * 2U : 1024U;
-        samples = realloc(samples, capacity * sizeof(*samples));
-        if (!samples) trace_fail("allocating CPU samples");
+    if (rc == VELRI_OK) {
+        if (length == capacity) {
+            size_t new_cap = capacity ? capacity * 2U : 1024U;
+            cpu_sample *grown = realloc(samples, new_cap * sizeof(*samples));
+            if (!grown) trace_fail("allocating CPU samples");
+            samples = grown;
+            capacity = new_cap;
+        }
+        samples[length++] = (cpu_sample){item->op, item->region, elapsed};
     }
-    samples[length++] = (cpu_sample){item->op, item->region, elapsed};
     return rc;
+}
+
+static velri_status cpu_submit_batch(velri_backend_device *dev, const velri_submit_item *items,
+                                     uint32_t count, velri_completion **completion) {
+    if (!trace_active) return cpu->submit_batch(dev, items, count, completion);
+    if (!completion) return VELRI_ERR_INVALID;
+    *completion = nullptr;
+    if (!dev || !items || count == 0U) return VELRI_ERR_INVALID;
+    for (uint32_t i = 0U; i < count; ++i) {
+        velri_completion *comp = nullptr;
+        velri_status rc = cpu_submit(dev, &items[i], &comp);
+        if (rc != VELRI_OK) return rc;
+    }
+    return VELRI_OK;
 }
 
 const velri_backend_vtable *__real_velri_backend_cpu_vtable(void);
@@ -92,9 +110,26 @@ const velri_backend_vtable *__wrap_velri_backend_cpu_vtable(void) {
     cpu = __real_velri_backend_cpu_vtable();
     copy = *cpu;
     copy.submit = cpu_submit;
+    if (cpu->submit_batch) copy.submit_batch = cpu_submit_batch;
     return &copy;
 }
 #endif
+
+static void trace_cleanup(void) {
+#ifdef TRACE_CPU
+    free(samples);
+    samples = nullptr;
+    length = 0U;
+    capacity = 0U;
+#endif
+    if (trace_file) {
+        FILE *f = trace_file;
+        trace_file = nullptr;
+        if (fclose(f) != 0) {
+            fprintf(stderr, "session profiler: failed flushing trace file\n");
+        }
+    }
+}
 
 static uint64_t sampler_ns;
 static uint32_t sampler_vocab;
@@ -115,6 +150,11 @@ velri_rc __wrap_velri_session_step(velri_session *session, const int32_t *ids, u
                                    const velri_sampling_params *sampling, velri_cancel *cancel,
                                    velri_step_result *result) {
     if (!trace_file) {
+        static bool cleanup_registered = false;
+        if (!cleanup_registered) {
+            (void)atexit(trace_cleanup);
+            cleanup_registered = true;
+        }
         const char *path = getenv("VELRI_TRACE_FILE");
         if (!path || !(trace_file = fopen(path, "w"))) trace_fail("set VELRI_TRACE_FILE to a writable path");
         fputs("sequence,position,pipeline,ops,gx,gy,ns\n", trace_file);
@@ -142,6 +182,12 @@ velri_rc __wrap_velri_session_step(velri_session *session, const int32_t *ids, u
         }
 #endif
 #ifdef TRACE_VULKAN
+        trace_gpu_collect();
+#endif
+    } else if (trace_active) {
+        trace_active = false;
+#ifdef TRACE_VULKAN
+        /* Clear pending `submitted` flags on failed/cancelled steps without reading queries. */
         trace_gpu_collect();
 #endif
     }

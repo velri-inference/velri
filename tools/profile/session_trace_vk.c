@@ -13,6 +13,7 @@ typedef struct {
 
 typedef struct command_trace {
     VkCommandBuffer cmd;
+    VkCommandPool owner_pool;
     VkQueryPool pool;
     dispatch *events;
     uint64_t *ticks;
@@ -25,6 +26,9 @@ static velri_backend_device *device;
 static PFN_vkCmdDispatch real_dispatch;
 static PFN_vkCmdBindPipeline real_bind;
 static PFN_vkBeginCommandBuffer real_begin;
+static PFN_vkEndCommandBuffer real_end;
+static PFN_vkAllocateCommandBuffers real_alloc_cmds;
+static PFN_vkDestroyCommandPool real_destroy_cmd_pool;
 static PFN_vkQueueSubmit real_submit;
 static PFN_vkDestroyDevice real_destroy;
 static PFN_vkCreateQueryPool create_pool;
@@ -37,6 +41,7 @@ static float ns_per_tick;
 static uint64_t tick_mask;
 static const velri_submit_item *active_items;
 static uint32_t group_size, remaining;
+static bool dispatched_current;
 static int pipeline;
 
 static command_trace *find_command(VkCommandBuffer cmd) {
@@ -45,18 +50,7 @@ static command_trace *find_command(VkCommandBuffer cmd) {
     return NULL;
 }
 
-static VkResult VKAPI_CALL begin(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info) {
-    command_trace *c = find_command(cmd);
-    if (c) c->count = 0;
-    return real_begin(cmd, info);
-}
-
-static void VKAPI_CALL bind(VkCommandBuffer cmd, VkPipelineBindPoint bp, VkPipeline p) {
-    for (pipeline = 0; pipeline < PIPE_COUNT && device->pipes[pipeline] != p; ++pipeline) {}
-    real_bind(cmd, bp, p);
-}
-
-static command_trace *reserve(VkCommandBuffer cmd) {
+static command_trace *get_or_create_command(VkCommandBuffer cmd) {
     command_trace *c = find_command(cmd);
     if (!c) {
         c = calloc(1, sizeof(*c));
@@ -65,12 +59,80 @@ static command_trace *reserve(VkCommandBuffer cmd) {
         c->next = commands;
         commands = c;
     }
+    return c;
+}
+
+static void free_command_trace(VkDevice vk, command_trace *c) {
+    if (c->pool) destroy_pool(vk, c->pool, NULL);
+    free(c->events);
+    free(c->ticks);
+    free(c);
+}
+
+static VkResult VKAPI_CALL alloc_cmds(VkDevice vk, const VkCommandBufferAllocateInfo *info,
+                                      VkCommandBuffer *out) {
+    VkResult res = real_alloc_cmds(vk, info, out);
+    if (res == VK_SUCCESS && info && out) {
+        for (uint32_t i = 0; i < info->commandBufferCount; ++i) {
+            command_trace *c = get_or_create_command(out[i]);
+            c->owner_pool = info->commandPool;
+            c->count = 0;
+            c->submitted = false;
+        }
+    }
+    return res;
+}
+
+static void VKAPI_CALL destroy_cmd_pool(VkDevice vk, VkCommandPool pool,
+                                        const VkAllocationCallbacks *callbacks) {
+    if (pool != VK_NULL_HANDLE) {
+        command_trace **pp = &commands;
+        while (*pp) {
+            command_trace *c = *pp;
+            if (c->owner_pool == pool) {
+                *pp = c->next;
+                free_command_trace(vk, c);
+            } else {
+                pp = &c->next;
+            }
+        }
+    }
+    real_destroy_cmd_pool(vk, pool, callbacks);
+}
+
+static VkResult VKAPI_CALL begin(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info) {
+    command_trace *c = find_command(cmd);
+    if (c) {
+        c->count = 0;
+        c->submitted = false;
+    }
+    active_items = NULL;
+    dispatched_current = false;
+    return real_begin(cmd, info);
+}
+
+static VkResult VKAPI_CALL end_cmd(VkCommandBuffer cmd) {
+    active_items = NULL;
+    dispatched_current = false;
+    return real_end(cmd);
+}
+
+static void VKAPI_CALL bind(VkCommandBuffer cmd, VkPipelineBindPoint bp, VkPipeline p) {
+    for (pipeline = 0; pipeline < PIPE_COUNT && device->pipes[pipeline] != p; ++pipeline) {}
+    real_bind(cmd, bp, p);
+}
+
+static command_trace *reserve(VkCommandBuffer cmd) {
+    command_trace *c = get_or_create_command(cmd);
     if (!c->count) {
         if (remaining > (UINT32_MAX / 2U - 2U) / VK_MAX_DISPATCH_STAGES)
             trace_fail("command buffer exceeds timestamp index range");
         const uint32_t capacity = remaining * VK_MAX_DISPATCH_STAGES + 2U;
         if (capacity > c->capacity) {
-            if (c->pool) destroy_pool(device->device, c->pool, NULL);
+            if (c->pool) {
+                destroy_pool(device->device, c->pool, NULL);
+                c->pool = VK_NULL_HANDLE;
+            }
             c->capacity = capacity; /* Includes empty bracket and optional logits readback. */
             c->ticks = realloc(c->ticks, 2U * c->capacity * sizeof(*c->ticks));
             c->events = realloc(c->events, c->capacity * sizeof(*c->events));
@@ -119,6 +181,7 @@ static void VKAPI_CALL measure(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint
     trace_shape(e->ops, sizeof(e->ops), active_items, group_size);
     real_dispatch(cmd, x, y, z);
     event_end(c);
+    dispatched_current = true;
 }
 
 void __real_velri_vk_record_readback(velri_backend_device *, VkCommandBuffer, VkBuffer,
@@ -152,14 +215,16 @@ static VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count, const VkSubmitI
 void trace_gpu_collect(void) {
     for (command_trace *c = commands; c; c = c->next) {
         if (!c->submitted) continue;
-        uint32_t n = 2U * c->count;
-        if (read_results(device->device, c->pool, 0, n, n * sizeof(*c->ticks), c->ticks,
-                         sizeof(*c->ticks), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
-            trace_fail("unavailable GPU timestamps after completed step");
-        for (uint32_t i = 0; i < c->count; ++i) {
-            const dispatch *e = &c->events[i];
-            uint64_t dt = (c->ticks[2*i+1] - c->ticks[2*i]) & tick_mask;
-            trace_sample(e->pipe, e->ops, (double)dt * ns_per_tick, e->gx, e->gy);
+        if (trace_active) {
+            uint32_t n = 2U * c->count;
+            if (read_results(device->device, c->pool, 0, n, n * sizeof(*c->ticks), c->ticks,
+                             sizeof(*c->ticks), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+                trace_fail("unavailable GPU timestamps after completed step");
+            for (uint32_t i = 0; i < c->count; ++i) {
+                const dispatch *e = &c->events[i];
+                uint64_t dt = (c->ticks[2*i+1] - c->ticks[2*i]) & tick_mask;
+                trace_sample(e->pipe, e->ops, (double)dt * ns_per_tick, e->gx, e->gy);
+            }
         }
         c->submitted = false;
     }
@@ -168,12 +233,11 @@ void trace_gpu_collect(void) {
 static void VKAPI_CALL destroy(VkDevice vk, const VkAllocationCallbacks *callbacks) {
     while (commands) {
         command_trace *next = commands->next;
-        destroy_pool(vk, commands->pool, NULL);
-        free(commands->events);
-        free(commands->ticks);
-        free(commands);
+        free_command_trace(vk, commands);
         commands = next;
     }
+    active_items = NULL;
+    dispatched_current = false;
     real_destroy(vk, callbacks);
     device = NULL;
 }
@@ -203,6 +267,9 @@ static void install(velri_backend_device *dev) {
     real_dispatch = dev->vkCmdDispatch; dev->vkCmdDispatch = measure;
     real_bind = dev->vkCmdBindPipeline; dev->vkCmdBindPipeline = bind;
     real_begin = dev->vkBeginCommandBuffer; dev->vkBeginCommandBuffer = begin;
+    real_end = dev->vkEndCommandBuffer; dev->vkEndCommandBuffer = end_cmd;
+    real_alloc_cmds = dev->vkAllocateCommandBuffers; dev->vkAllocateCommandBuffers = alloc_cmds;
+    real_destroy_cmd_pool = dev->vkDestroyCommandPool; dev->vkDestroyCommandPool = destroy_cmd_pool;
     real_submit = dev->vkQueueSubmit; dev->vkQueueSubmit = submit;
     real_destroy = dev->vkDestroyDevice; dev->vkDestroyDevice = destroy;
 }
@@ -215,9 +282,17 @@ uint32_t __wrap_velri_vk_fuse_decode(velri_backend_device *dev, const velri_subm
     if (!device) install(dev);
     if (device != dev) trace_fail("expected a single GPU device");
     uint32_t n = __real_velri_vk_fuse_decode(dev, items, enc, count, out);
+    /* Wave-scheduler lookahead probes a strict suffix of the same batch before dispatching
+     * `active_items`; ignore those probes so labels and query-pool capacity stay intact. */
+    if (active_items && !dispatched_current &&
+        (uintptr_t)items > (uintptr_t)active_items &&
+        (uintptr_t)(items + count) == (uintptr_t)(active_items + remaining)) {
+        return n;
+    }
     bool decode = items->params && items->params->has_seq_len && items->params->seq_len_override == 1;
     active_items = decode ? items : NULL;
     group_size = n ? n : 1;
     remaining = count;
+    dispatched_current = false;
     return n;
 }

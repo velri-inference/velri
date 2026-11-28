@@ -208,14 +208,14 @@ static velri_rc build_program_graph(velri_program *prog, bool is_prefill, uint32
 }
 
 static velri_rc compile_program_plan(velri_program *prog, velri_graph *g, const char *phase,
-                                     bool allow_cpu_fb, velri_plan *share_weights_from,
-                                     velri_plan **out_plan) {
+                                     bool allow_cpu_fb, bool pack_weights,
+                                     velri_plan *share_weights_from, velri_plan **out_plan) {
     velri_plan_options popts = {
         .allow_cpu_fallback = allow_cpu_fb,
         .share_weights_from = share_weights_from,
     };
     uint32_t plan_flags = 0U;
-    if (!share_weights_from && prog->model->desc.weight_type == VELRI_TYPE_W8A8) {
+    if (pack_weights && !share_weights_from && prog->model->desc.weight_type == VELRI_TYPE_W8A8) {
         plan_flags |= VELRI_PLAN_PACK_WEIGHTS;
     }
     velri_status st = velri_plan_prepare_ex(prog->ctx->vl_ctx, g, &popts, plan_flags, out_plan);
@@ -225,6 +225,15 @@ static velri_rc compile_program_plan(velri_program *prog, velri_graph *g, const 
         return velri_rt_rc_from_vl(st);
     }
     return VELRI_RC_OK;
+}
+
+static bool plan_has_packed_weights(const velri_plan *plan, const velri_manifest *m) {
+    for (uint32_t i = 0U; i < m->num_weights; ++i) {
+        if (velri_plan_weight_is_packed(plan, m->weights[i].storage_id)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool allow_cpu_fb) {
@@ -254,16 +263,30 @@ static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool 
             rc = VELRI_RC_ERR_INVALID;
         }
         if (rc == VELRI_RC_OK) {
-            rc = compile_program_plan(prog, decode_graph, "decode", allow_cpu_fb, nullptr,
+            rc = compile_program_plan(prog, decode_graph, "decode", allow_cpu_fb, true, nullptr,
                                       &prog->decode_plan);
         }
-        velri_graph_destroy(decode_graph);
         if (rc == VELRI_RC_OK) {
-            rc = compile_program_plan(prog, chunk_graph, "prefill", allow_cpu_fb, prog->decode_plan,
-                                      &prog->prefill_plan);
+            rc = compile_program_plan(prog, chunk_graph, "prefill", allow_cpu_fb, false,
+                                      prog->decode_plan, &prog->prefill_plan);
+            /* If decode packed a host-stored W8A8 weight that prefill transfers off-host,
+             * prefill rejects the incompatible packed layout with INVALID; retry unpacked. */
+            if (rc == VELRI_RC_ERR_INVALID &&
+                plan_has_packed_weights(prog->decode_plan, &prog->decode_manifest)) {
+                velri_plan_destroy(prog->decode_plan);
+                prog->decode_plan = nullptr;
+                velri_rt_ctx_clear_tls_error(prog->ctx);
+                rc = compile_program_plan(prog, decode_graph, "decode", allow_cpu_fb, false,
+                                          nullptr, &prog->decode_plan);
+                if (rc == VELRI_RC_OK) {
+                    rc = compile_program_plan(prog, chunk_graph, "prefill", allow_cpu_fb, false,
+                                              prog->decode_plan, &prog->prefill_plan);
+                }
+            }
         }
+        velri_graph_destroy(decode_graph);
     } else {
-        rc = compile_program_plan(prog, chunk_graph, "decode", allow_cpu_fb, nullptr,
+        rc = compile_program_plan(prog, chunk_graph, "decode", allow_cpu_fb, true, nullptr,
                                   &prog->decode_plan);
     }
     velri_graph_destroy(chunk_graph);

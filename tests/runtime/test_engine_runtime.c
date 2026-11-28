@@ -375,6 +375,39 @@ static void test_cpu_pool_configuration(void) {
     CHECK_RC(velri_model_destroy(model), "destroy default model");
     CHECK_RC(velri_ctx_destroy(ctx), "destroy default ctx");
     pool_destroy(&def_pool);
+
+    /* Equivalent boolean spellings ("1"/"0" vs JSON true/false) must agree without false conflict. */
+    const velri_backend_opt bool_one[] = {{"cpu", "use-physical-cores", "1"}};
+    const velri_backend_opt bool_zero[] = {{"cpu", "use-physical-cores", "0"}};
+    const char bool_true_json[] = "{\"model\":{},\"backends\":{\"cpu\":{\"use-physical-cores\":true}}}";
+    velri_ctx_options bool_one_opts = {
+        .backends = cpu_only, .num_backends = 1U,
+        .backend_options = bool_one, .num_backend_options = 1U,
+    };
+    velri_ctx_options bool_zero_opts = {
+        .backends = cpu_only, .num_backends = 1U,
+        .backend_options = bool_zero, .num_backend_options = 1U,
+    };
+    CHECK(velri_ctx_create_from_json(&bool_zero_opts, bool_true_json, sizeof(bool_true_json) - 1U,
+                                     &ctx, err, sizeof(err)) == VELRI_RC_ERR_INVALID &&
+              !ctx,
+          "conflicting bool '0' vs true still rejected");
+    CHECK_RC(velri_ctx_create_from_json(&bool_one_opts, bool_true_json, sizeof(bool_true_json) - 1U,
+                                        &ctx, err, sizeof(err)),
+             "bool '1' matches JSON true during context creation");
+    CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "bool norm model");
+    weight_pool bool_pool = {0};
+    populate_gpt2_weights(model, &md, &bool_pool);
+    velri_program_options bool_popts = {
+        .placement_json = bool_true_json,
+        .placement_json_len = sizeof(bool_true_json) - 1U,
+    };
+    CHECK_RC(velri_program_prepare(ctx, model, &bool_popts, &prog),
+             "bool '1' matches JSON true during program prepare");
+    CHECK_RC(velri_program_destroy(prog), "destroy bool prog");
+    CHECK_RC(velri_model_destroy(model), "destroy bool model");
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy bool ctx");
+    pool_destroy(&bool_pool);
 }
 
 typedef struct {
@@ -495,6 +528,77 @@ static void test_lifecycle_and_diagnostics(void) {
     CHECK_RC(velri_ctx_destroy(ctx), "ctx destroy");
     pool_destroy(&pool);
     printf("  [PASS] Strict lifecycle parent-before-child BUSY guards & error diagnostics.\n");
+}
+
+typedef struct {
+    velri_ctx *old_ctx;
+    velri_ctx *new_ctx;
+    bool set_new_err;
+} ctx_aba_args;
+
+#if defined(_WIN32)
+static DWORD WINAPI ctx_aba_worker_fn(LPVOID arg) {
+#else
+static void *ctx_aba_worker_fn(void *arg) {
+#endif
+    ctx_aba_args *a = (ctx_aba_args *)arg;
+    const char *cpu_only[] = {"cpu"};
+    const velri_backend_opt bopts[] = {{"cpu", "threads", "1"}};
+    const velri_ctx_options copts = {
+        .backends = cpu_only, .num_backends = 1U,
+        .backend_options = bopts, .num_backend_options = 1U,
+    };
+    if (a->old_ctx) {
+        CHECK_RC(velri_ctx_destroy(a->old_ctx), "aba worker destroy old ctx");
+    }
+    CHECK_RC(velri_ctx_create(&copts, &a->new_ctx), "aba worker create new ctx");
+    if (a->set_new_err) {
+        velri_device_info di;
+        CHECK(velri_ctx_device_info(a->new_ctx, 777U, &di) == VELRI_RC_ERR_NOT_FOUND,
+              "aba worker record error on new ctx");
+    }
+    return 0;
+}
+
+static void run_ctx_aba_worker(ctx_aba_args *a) {
+#if defined(_WIN32)
+    HANDLE th = CreateThread(nullptr, 0, ctx_aba_worker_fn, a, 0, nullptr);
+    CHECK(th != nullptr, "aba CreateThread");
+    CHECK(WaitForSingleObject(th, INFINITE) == WAIT_OBJECT_0, "aba join");
+    CloseHandle(th);
+#else
+    pthread_t th;
+    CHECK(pthread_create(&th, nullptr, ctx_aba_worker_fn, a) == 0, "aba pthread_create");
+    CHECK(pthread_join(th, nullptr) == 0, "aba pthread_join");
+#endif
+}
+
+static void test_ctx_last_error_no_cross_thread_aba(void) {
+    /* Destroy+recreate on another thread can reuse the exact `velri_ctx` address; monotonic
+     * context IDs must ensure the main thread never reads stale TLS errors from a dead ctx. */
+    velri_ctx *cur = nullptr;
+    for (unsigned round = 0U; round < 8U; ++round) {
+        ctx_aba_args a = {.old_ctx = cur, .new_ctx = nullptr, .set_new_err = (round & 1U) != 0U};
+        run_ctx_aba_worker(&a);
+        cur = a.new_ctx;
+
+        const char *err = velri_ctx_last_error(cur);
+        if (a.set_new_err) {
+            CHECK(strstr(err, "777") != nullptr && strstr(err, "999") == nullptr,
+                  "cross-thread new ctx exposes its own error, not stale TLS error");
+        } else {
+            CHECK(err[0] == '\0',
+                  "cross-thread fresh ctx exposes empty error, not stale TLS error");
+        }
+
+        /* Seed main thread's TLS slot with a distinct error on `cur` before next destroy+recreate. */
+        velri_device_info di;
+        CHECK(velri_ctx_device_info(cur, 999U, &di) == VELRI_RC_ERR_NOT_FOUND,
+              "main thread seed TLS error");
+        CHECK(strstr(velri_ctx_last_error(cur), "999") != nullptr, "main thread sees seeded error");
+    }
+    CHECK_RC(velri_ctx_destroy(cur), "aba destroy final ctx");
+    printf("  [PASS] Context TLS last_error immune to cross-thread pointer-reuse ABA.\n");
 }
 
 /* ---- Test 3: End-to-End Synthetic GPT-2 (Chunked Prefill, Decode, Isolation, Validation) ---- */
@@ -909,6 +1013,163 @@ static void check_f16_kv(velri_ctx *ctx, velri_model *model, velri_program *refe
     CHECK_RC(velri_program_destroy(compact), "destroy F16 KV program");
 }
 
+static void check_vulkan_default_options(velri_ctx *ctx, velri_model *model) {
+    /* Context with default Vulkan options must accept explicit Vulkan defaults in program JSON. */
+    const char def_vk_json[] =
+        "{\"model\":{\"store\":\"vulkan:0\",\"compute\":\"vulkan:0\"},"
+        "\"backends\":{\"vulkan\":{\"prefill-matmul-bits\":32,\"prefill-attention-bits\":32,"
+        "\"defer-secondary-devices\":true}}}";
+    velri_program_options popts = {
+        .max_ctx = 32U,
+        .prefill_chunk_size = 4U,
+        .placement_json = def_vk_json,
+        .placement_json_len = sizeof(def_vk_json) - 1U,
+    };
+    velri_program *prog = nullptr;
+    CHECK_RC(velri_program_prepare(ctx, model, &popts, &prog),
+             "default Vulkan context accepts explicit Vulkan default options");
+    CHECK_RC(velri_program_destroy(prog), "destroy default Vulkan opts prog");
+
+    /* Equivalent boolean spellings ("1" vs JSON true) must agree for Vulkan options too. */
+    const velri_backend_opt vk_one[] = {{"vulkan", "defer-secondary-devices", "1"}};
+    const velri_ctx_options copts = {.backend_options = vk_one, .num_backend_options = 1U};
+    const char vk_true_json[] = "{\"backends\":{\"vulkan\":{\"defer-secondary-devices\":true}}}";
+    velri_ctx *vk_ctx = nullptr;
+    char err[256] = {0};
+    CHECK_RC(velri_ctx_create_from_json(&copts, vk_true_json, sizeof(vk_true_json) - 1U, &vk_ctx,
+                                        err, sizeof(err)),
+             "Vulkan bool '1' matches JSON true");
+    CHECK_RC(velri_ctx_destroy(vk_ctx), "destroy bool-norm vk ctx");
+}
+
+static int8_t *alloc_i8_weights(void **list, uint32_t *count, size_t elems, uint32_t seed) {
+    int8_t *buf = (int8_t *)calloc(elems, sizeof(int8_t));
+    CHECK(buf != nullptr, "alloc i8 weights");
+    uint32_t s = seed * 2654435761U + 29U;
+    for (size_t i = 0U; i < elems; ++i) {
+        s = s * 1664525U + 1013904223U;
+        buf[i] = (int8_t)((int32_t)((s >> 16U) % 97U) - 48);
+    }
+    list[(*count)++] = buf;
+    return buf;
+}
+
+static void check_dual_plan_w8a8(velri_ctx *ctx) {
+    const velri_model_desc md = {
+        .arch = VELRI_ARCH_LLAMA,
+        .vocab_size = 64U,
+        .max_position_embeddings = 32U,
+        .hidden_size = 64U,
+        .num_hidden_layers = 1U,
+        .num_attention_heads = 4U,
+        .num_key_value_heads = 2U,
+        .head_dim = 16U,
+        .intermediate_size = 128U,
+        .norm_eps = 1e-5f,
+        .hidden_act = VELRI_ACTIVATION_SILU,
+        .tie_word_embeddings = false,
+        .weight_type = VELRI_TYPE_W8A8,
+        .rope_theta = 10000.0f,
+        .rotary_dim = 16U,
+        .rope_mode = VELRI_ROTARY_HALF,
+        .qkv_bias = false,
+    };
+    velri_model *model = nullptr;
+    CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "dual W8A8 model");
+
+    weight_pool f32_pool = {0};
+    void *i8_ptrs[16] = {nullptr};
+    uint32_t n_i8 = 0U;
+    uint32_t seed = 900U;
+    const uint32_t V = md.vocab_size, D = md.hidden_size, I = md.intermediate_size;
+    const uint32_t q_dim = md.num_attention_heads * md.head_dim;
+    const uint32_t kv_dim = md.num_key_value_heads * md.head_dim;
+
+    bind_w(model, &f32_pool, "model.embed_tokens.weight", (size_t)V * D, seed++, 0.12f, 0.0f);
+    bind_w(model, &f32_pool, "model.layers.0.input_layernorm.weight", D, seed++, 0.05f, 1.0f);
+    bind_w(model, &f32_pool, "model.layers.0.post_attention_layernorm.weight", D, seed++, 0.05f, 1.0f);
+    bind_w(model, &f32_pool, "model.norm.weight", D, seed++, 0.05f, 1.0f);
+
+    const struct {
+        const char *name;
+        uint32_t out_dim;
+        uint32_t in_dim;
+    } projs[] = {
+        {"model.layers.0.self_attn.q_proj", q_dim, D},
+        {"model.layers.0.self_attn.k_proj", kv_dim, D},
+        {"model.layers.0.self_attn.v_proj", kv_dim, D},
+        {"model.layers.0.self_attn.o_proj", D, q_dim},
+        {"model.layers.0.mlp.gate_proj", I, D},
+        {"model.layers.0.mlp.up_proj", I, D},
+        {"model.layers.0.mlp.down_proj", D, I},
+        {"lm_head", V, D},
+    };
+    for (size_t i = 0U; i < sizeof(projs) / sizeof(projs[0]); ++i) {
+        char wname[128], sname[128];
+        snprintf(wname, sizeof(wname), "%s.weight", projs[i].name);
+        snprintf(sname, sizeof(sname), "%s.weight_scale", projs[i].name);
+        size_t elems = (size_t)projs[i].out_dim * (size_t)projs[i].in_dim;
+        int8_t *w = alloc_i8_weights(i8_ptrs, &n_i8, elems, seed++);
+        CHECK_RC(velri_model_bind_weight(model, wname, w, elems), wname);
+        bind_w(model, &f32_pool, sname, projs[i].out_dim, seed++, 0.0005f, 0.002f);
+    }
+
+    const char cpu_json[] = "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
+    const char dual_w8_json[] =
+        "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\",\"prefill-compute\":\"vulkan:0\"}}";
+    velri_program_options cpu_opts = {
+        .max_ctx = 32U, .prefill_chunk_size = 4U,
+        .placement_json = cpu_json, .placement_json_len = sizeof(cpu_json) - 1U,
+    };
+    velri_program_options dual_opts = {
+        .max_ctx = 32U, .prefill_chunk_size = 4U,
+        .placement_json = dual_w8_json, .placement_json_len = sizeof(dual_w8_json) - 1U,
+    };
+
+    velri_program *cpu_prog = nullptr, *dual_prog = nullptr;
+    CHECK_RC(velri_program_prepare(ctx, model, &cpu_opts, &cpu_prog), "W8A8 cpu ref prepare");
+    velri_rc rc = velri_program_prepare(ctx, model, &dual_opts, &dual_prog);
+    CHECK(rc != VELRI_RC_ERR_INVALID,
+          "dual-plan W8A8 (ram:0 store, cpu decode, vulkan prefill) must not fail packing check");
+    if (rc == VELRI_RC_ERR_UNSUPPORTED) {
+        puts("  [SKIP] W8A8 dual-plan parity skipped (W8A8 unavailable on this Vulkan device).");
+    } else {
+        CHECK_RC(rc, "W8A8 dual-plan prepare");
+        CHECK(velri_program_has_distinct_prefill(dual_prog), "W8A8 dual-plan has distinct prefill");
+
+        velri_session *s_cpu = nullptr, *s_dual = nullptr;
+        CHECK_RC(velri_session_create(cpu_prog, nullptr, &s_cpu), "W8A8 cpu sess");
+        CHECK_RC(velri_session_create(dual_prog, nullptr, &s_dual), "W8A8 dual sess");
+
+        const int32_t prompt[6] = {2, 17, 31, 45, 8, 59};
+        const velri_sampling_params greedy = {.temperature = 0.0f};
+        velri_step_result r_cpu, r_dual;
+        CHECK_RC(velri_session_step(s_cpu, prompt, 6U, &greedy, nullptr, &r_cpu), "W8A8 cpu prefill");
+        CHECK_RC(velri_session_step(s_dual, prompt, 6U, &greedy, nullptr, &r_dual), "W8A8 dual prefill");
+        CHECK(r_dual.kv_len == 6U && r_dual.last_step_allocs == 0U, "W8A8 dual prefill contract");
+        CHECK(max_abs_diff(r_cpu.logits, r_dual.logits, V) < 1e-2f,
+              "W8A8 dual prefill logits match CPU reference");
+
+        int32_t tok = r_cpu.sampled_token;
+        for (int step = 0; step < 3; ++step) {
+            CHECK_RC(velri_session_step(s_cpu, &tok, 1U, &greedy, nullptr, &r_cpu), "W8A8 cpu decode");
+            CHECK_RC(velri_session_step(s_dual, &tok, 1U, &greedy, nullptr, &r_dual), "W8A8 dual decode");
+            CHECK(r_dual.last_step_allocs == 0U, "W8A8 dual decode 0 allocs");
+            CHECK(max_abs_diff(r_cpu.logits, r_dual.logits, V) < 1e-2f,
+                  "W8A8 dual decode logits match CPU reference");
+            tok = r_cpu.sampled_token;
+        }
+        CHECK_RC(velri_session_destroy(s_dual), "destroy W8A8 dual sess");
+        CHECK_RC(velri_session_destroy(s_cpu), "destroy W8A8 cpu sess");
+        CHECK_RC(velri_program_destroy(dual_prog), "destroy W8A8 dual prog");
+    }
+
+    CHECK_RC(velri_program_destroy(cpu_prog), "destroy W8A8 cpu prog");
+    CHECK_RC(velri_model_destroy(model), "destroy W8A8 dual model");
+    for (uint32_t i = 0U; i < n_i8; ++i) free(i8_ptrs[i]);
+    pool_destroy(&f32_pool);
+}
+
 static void test_dual_plan_prefill_compute_and_vulkan(void) {
     velri_ctx *ctx = nullptr;
     const velri_backend_opt bopts[] = {{"cpu", "threads", "2"}};
@@ -1058,6 +1319,8 @@ static void test_dual_plan_prefill_compute_and_vulkan(void) {
     CHECK_RC(velri_program_memory_report(ref_prog, &ref_rep), "ref mem report");
     CHECK_RC(velri_program_memory_report(dual_prog, &dual_rep), "dual mem report");
     check_f16_kv(ctx, model, ref_prog, vk_dev_id, ref_rep.devices[vk_dev_id].state_bytes);
+    check_vulkan_default_options(ctx, model);
+    check_dual_plan_w8a8(ctx);
     CHECK(!ref_rep.has_distinct_prefill_plan && dual_rep.has_distinct_prefill_plan,
           "mem report flags dual plan");
     CHECK(dual_rep.devices[vk_dev_id].weight_bytes == ref_rep.devices[vk_dev_id].weight_bytes &&
@@ -1131,6 +1394,7 @@ int main(void) {
     test_sampler_unit();
     test_cpu_pool_configuration();
     test_lifecycle_and_diagnostics();
+    test_ctx_last_error_no_cross_thread_aba();
     test_gpt2_runtime_e2e();
     test_w8a8_model(false);
     test_w8a8_model(true);

@@ -61,11 +61,12 @@ const char *velri_rc_str(velri_rc rc) {
 /* ---- Thread-Local + Context-Backed Diagnostics ---- */
 
 typedef struct {
-    const velri_ctx *owner;
+    uint64_t owner_id;
     char msg[256];
 } tls_err_slot;
 
-static thread_local tls_err_slot g_tls_err = {.owner = nullptr, .msg = {0}};
+static _Atomic uint64_t g_next_ctx_id = 0ULL;
+static thread_local tls_err_slot g_tls_err = {.owner_id = 0ULL, .msg = {0}};
 
 static inline void err_lock_acquire(velri_ctx *ctx) {
     while (atomic_flag_test_and_set_explicit(&ctx->err_lock, memory_order_acquire)) {
@@ -88,7 +89,7 @@ void velri_rt_ctx_set_error(velri_ctx *ctx, const char *fmt, ...) {
     va_end(ap);
     tmp[sizeof(tmp) - 1U] = '\0';
 
-    g_tls_err.owner = ctx;
+    g_tls_err.owner_id = ctx->id;
     memcpy(g_tls_err.msg, tmp, sizeof(tmp));
 
     err_lock_acquire(ctx);
@@ -97,7 +98,7 @@ void velri_rt_ctx_set_error(velri_ctx *ctx, const char *fmt, ...) {
 }
 
 void velri_rt_ctx_clear_tls_error(const velri_ctx *ctx) {
-    if (g_tls_err.owner == ctx) {
+    if (ctx && g_tls_err.owner_id == ctx->id) {
         g_tls_err.msg[0] = '\0';
     }
 }
@@ -162,17 +163,46 @@ static bool ctx_has_backend(const velri_ctx *ctx, const char *backend_name) {
     return false;
 }
 
+static bool is_bool_option_key(const char *key) {
+    return strcmp(key, "use-physical-cores") == 0 ||
+           strcmp(key, "defer-secondary-devices") == 0;
+}
+
+static const char *normalize_option_value(const char *key, const char *val) {
+    if (is_bool_option_key(key)) {
+        if (strcmp(val, "1") == 0) {
+            return "true";
+        }
+        if (strcmp(val, "0") == 0) {
+            return "false";
+        }
+    }
+    return val;
+}
+
+static bool backend_option_values_equal(const char *key, const char *a, const char *b) {
+    return strcmp(normalize_option_value(key, a), normalize_option_value(key, b)) == 0;
+}
+
 static bool is_default_backend_option(const char *key, const char *val) {
-    if (strcmp(val, "auto") == 0 || strcmp(val, "none") == 0) {
+    const char *norm = normalize_option_value(key, val);
+    if (strcmp(norm, "auto") == 0 || strcmp(norm, "none") == 0) {
         return true;
     }
-    if (strcmp(key, "threads") == 0 && strcmp(val, "0") == 0) {
+    if (strcmp(key, "threads") == 0 && strcmp(norm, "0") == 0) {
         return true;
     }
-    if (strcmp(key, "reserve-cores") == 0 && strcmp(val, "1") == 0) {
+    if (strcmp(key, "reserve-cores") == 0 && strcmp(norm, "1") == 0) {
         return true;
     }
-    if (strcmp(key, "use-physical-cores") == 0 && strcmp(val, "true") == 0) {
+    if (strcmp(key, "use-physical-cores") == 0 && strcmp(norm, "true") == 0) {
+        return true;
+    }
+    if (strcmp(key, "defer-secondary-devices") == 0 && strcmp(norm, "true") == 0) {
+        return true;
+    }
+    if ((strcmp(key, "prefill-attention-bits") == 0 || strcmp(key, "prefill-matmul-bits") == 0) &&
+        strcmp(norm, "32") == 0) {
         return true;
     }
     return false;
@@ -198,7 +228,7 @@ velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
             velri_cfg_find_backend_opt_in(ctx->active_options, ctx->num_active_options,
                                           req->backend_name, req->key);
         if (active) {
-            if (strcmp(active, req->value) != 0) {
+            if (!backend_option_values_equal(req->key, active, req->value)) {
                 set_opt_errf(err_msg, err_cap,
                              "backends.%s.%s='%s' conflicts with context setting '%s'",
                              req->backend_name, req->key, req->value, active);
@@ -302,7 +332,7 @@ static velri_rc merge_backend_options(const velri_ctx_options *opts,
         const char *existing =
             velri_cfg_find_backend_opt_in(merged, count, jo->backend_name, jo->key);
         if (existing) {
-            if (strcmp(existing, jo->value) != 0) {
+            if (!backend_option_values_equal(jo->key, existing, jo->value)) {
                 set_opt_errf(err_msg, err_cap,
                              "backends.%s.%s='%s' conflicts with context option '%s'",
                              jo->backend_name, jo->key, jo->value, existing);
@@ -336,6 +366,7 @@ static velri_rc create_context_with_options(const velri_ctx_options *opts,
         free(merged_opts);
         return VELRI_RC_ERR_NOMEM;
     }
+    ctx->id = atomic_fetch_add_explicit(&g_next_ctx_id, 1ULL, memory_order_relaxed) + 1ULL;
     atomic_init(&ctx->live_children, 0U);
     atomic_flag_clear(&ctx->err_lock);
     ctx->active_options = merged_opts;
@@ -374,10 +405,6 @@ static velri_rc create_context_with_options(const velri_ctx_options *opts,
         return rc;
     }
 
-    if (g_tls_err.owner == ctx) {
-        g_tls_err.owner = nullptr;
-        g_tls_err.msg[0] = '\0';
-    }
     *out_ctx = ctx;
     return VELRI_RC_OK;
 }
@@ -438,8 +465,8 @@ velri_rc velri_ctx_destroy(velri_ctx *ctx) {
                                lc);
         return VELRI_RC_ERR_BUSY;
     }
-    if (g_tls_err.owner == ctx) {
-        g_tls_err.owner = nullptr;
+    if (g_tls_err.owner_id == ctx->id) {
+        g_tls_err.owner_id = 0ULL;
         g_tls_err.msg[0] = '\0';
     }
     velri_context_destroy(ctx->vl_ctx);
@@ -487,7 +514,7 @@ const char *velri_ctx_last_error(const velri_ctx *ctx) {
         fallback_buf[0] = '\0';
         return fallback_buf;
     }
-    if (g_tls_err.owner == ctx) {
+    if (g_tls_err.owner_id == ctx->id) {
         return g_tls_err.msg;
     }
     velri_ctx *mctx = (velri_ctx *)ctx;
