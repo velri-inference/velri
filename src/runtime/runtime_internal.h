@@ -25,6 +25,7 @@ struct velri_cancel {
 };
 
 struct velri_ctx {
+    uint64_t id;
     velri_context *vl_ctx;
     velri_cfg_backend_option *active_options;
     uint32_t num_active_options;
