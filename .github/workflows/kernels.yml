@@ -106,7 +106,7 @@ jobs:
             -DANDROID_ABI=${{ matrix.abi }} \
             -DANDROID_PLATFORM=android-28 \
             -DCMAKE_C_FLAGS=-Werror \
-            -DVELRI_ENABLE_VULKAN=ON
+            -DVELRI_BACKENDS="cpu;vulkan"
           cmake --build build --parallel 2
 
   windows-x64:

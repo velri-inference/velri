@@ -18,7 +18,19 @@ void trace_fail(const char *message) {
     exit(EXIT_FAILURE);
 }
 
-static int shape(char *dst, size_t size, const velri_resolved_op *op) {
+static int shape_item(char *dst, size_t size, const velri_submit_item *item) {
+    if (item->region) {
+        const velri_resolved_region *reg = item->region;
+        if (reg->kind == VELRI_REGION_SDPA) {
+            const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
+            const uint32_t dv = reg->raw.attr.sdpa.head_dim_v;
+            return snprintf(dst, size, "sdpa:%ux%ux%ux%ux%zu",
+                            reg->raw.attr.sdpa.n_heads, reg->raw.attr.sdpa.n_kv_heads,
+                            dk, dv ? dv : dk, velri_dtype_bytes(reg->outputs[1].dtype));
+        }
+        return snprintf(dst, size, "region-%d", (int)reg->kind);
+    }
+    const velri_resolved_op *op = item->op;
     const velri_tensor_view *x = &op->inputs[0];
     size_t d = x->dims[x->rank - 1U];
     switch (op->kind) {
@@ -27,19 +39,14 @@ static int shape(char *dst, size_t size, const velri_resolved_op *op) {
                         ? "W8A8" : "linear", op->inputs[1].dims[0], op->inputs[1].dims[1]);
     case VELRI_OP_ROPE:
         return snprintf(dst, size, "rope:%zux%zux%zu", x->dims[1], d, op->raw.attr.rope.rotary_dim);
-    case VELRI_OP_ATTENTION: {
-        const uint32_t dk = op->raw.attr.attention.head_dim, dv = op->raw.attr.attention.v_head_dim;
-        return snprintf(dst, size, "attention:%ux%ux%ux%ux%zu", op->raw.attr.attention.n_heads,
-                        op->raw.attr.attention.n_kv_heads, dk, dv ? dv : dk,
-                        velri_dtype_bytes(op->outputs[1].dtype));
-    }
     case VELRI_OP_QUANTIZE_ROW: return snprintf(dst, size, "quant:%zu", d);
     case VELRI_OP_RMSNORM: return snprintf(dst, size, "rms:%zu", d);
-    case VELRI_OP_GATED_MLP: return snprintf(dst, size, "gated:%zu", d);
-    case VELRI_OP_EMBEDDING: return snprintf(dst, size, "embedding:%zu", d);
-    case VELRI_OP_COPY_LAST_ROW: return snprintf(dst, size, "last:%zu", d);
+    case VELRI_OP_ACTIVATION: return snprintf(dst, size, "act:%zu", d);
+    case VELRI_OP_GATHER: return snprintf(dst, size, "gather:%zu", d);
+    case VELRI_OP_SLICE_READ: return snprintf(dst, size, "slice-read:%zu", d);
+    case VELRI_OP_SLICE_WRITE: return snprintf(dst, size, "slice-write:%zu", d);
     case VELRI_OP_VEC_AXPBY: return snprintf(dst, size, "residual:%zu", d);
-    case VELRI_OP_FUSED_ADD_RMSNORM: return snprintf(dst, size, "residual-rms:%zu", d);
+    case VELRI_OP_VEC_MUL: return snprintf(dst, size, "mul:%zu", d);
     default: return snprintf(dst, size, "op-%d:%zu", (int)op->kind, d);
     }
 }
@@ -48,7 +55,7 @@ void trace_shape(char *out, size_t size, const velri_submit_item *items, uint32_
     size_t offset = 0;
     for (uint32_t i = 0; i < count; ++i) {
         if (i) out[offset++] = '+';
-        int n = shape(out + offset, size - offset, items[i].op);
+        int n = shape_item(out + offset, size - offset, &items[i]);
         if (n < 0 || (size_t)n + 1 >= size - offset) trace_fail("shape descriptor too large");
         offset += (size_t)n;
     }
@@ -58,8 +65,9 @@ void trace_sample(int pipe, const char *description, double ns, uint32_t gx, uin
     fprintf(trace_file, "%u,%u,%d,%s,%u,%u,%.1f\n", run, position, pipe, description, gx, gy, ns);
 }
 
+#ifdef TRACE_CPU
 static const velri_backend_vtable *cpu;
-typedef struct { const velri_resolved_op *op; uint64_t ns; } cpu_sample;
+typedef struct { const velri_resolved_op *op; const velri_resolved_region *region; uint64_t ns; } cpu_sample;
 static cpu_sample *samples;
 static size_t length, capacity;
 
@@ -74,18 +82,19 @@ static velri_status cpu_submit(velri_backend_device *dev, const velri_submit_ite
         samples = realloc(samples, capacity * sizeof(*samples));
         if (!samples) trace_fail("allocating CPU samples");
     }
-    samples[length++] = (cpu_sample){item->op, elapsed};
+    samples[length++] = (cpu_sample){item->op, item->region, elapsed};
     return rc;
 }
 
-const velri_backend_vtable *__real_velri_cpu_backend_vtable(void);
-const velri_backend_vtable *__wrap_velri_cpu_backend_vtable(void) {
+const velri_backend_vtable *__real_velri_backend_cpu_vtable(void);
+const velri_backend_vtable *__wrap_velri_backend_cpu_vtable(void) {
     static velri_backend_vtable copy;
-    cpu = __real_velri_cpu_backend_vtable();
+    cpu = __real_velri_backend_cpu_vtable();
     copy = *cpu;
     copy.submit = cpu_submit;
     return &copy;
 }
+#endif
 
 static uint64_t sampler_ns;
 static uint32_t sampler_vocab;
@@ -114,7 +123,9 @@ velri_rc __wrap_velri_session_step(velri_session *session, const int32_t *ids, u
     position = velri_session_kv_len(session);
     const char *pick = getenv("VELRI_TRACE_RUN");
     trace_active = count == 1 && (!pick || strtoul(pick, NULL, 10) == run);
+#ifdef TRACE_CPU
     length = 0;
+#endif
     sampler_ns = 0;
     velri_rc rc = __real_velri_session_step(session, ids, count, sampling, cancel, result);
     if (trace_active && rc == VELRI_RC_OK) {
@@ -123,11 +134,13 @@ velri_rc __wrap_velri_session_step(velri_session *session, const int32_t *ids, u
             snprintf(description, sizeof(description), "sampler:%u", sampler_vocab);
             trace_sample(-4, description, sampler_ns, 0, 0);
         }
+#ifdef TRACE_CPU
         for (size_t i = 0; i < length; ++i) {
-            velri_submit_item item = {.op = samples[i].op};
+            velri_submit_item item = {.op = samples[i].op, .region = samples[i].region};
             trace_shape(description, sizeof(description), &item, 1);
             trace_sample(-1, description, samples[i].ns, 0, 0);
         }
+#endif
 #ifdef TRACE_VULKAN
         trace_gpu_collect();
 #endif

@@ -102,6 +102,16 @@ void velri_rt_ctx_clear_tls_error(const velri_ctx *ctx) {
     }
 }
 
+static void set_opt_errf(char *err_msg, size_t err_cap, const char *fmt, ...) {
+    if (!err_msg || err_cap == 0U) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err_msg, err_cap, fmt, ap);
+    va_end(ap);
+}
+
 /* ---- Cancel Handle API ---- */
 
 velri_rc velri_cancel_create(velri_cancel **out_cancel) {
@@ -138,110 +148,282 @@ bool velri_cancel_triggered(const velri_cancel *cancel) {
     return cancel ? velri_cancel_is_requested(&cancel->tok) : false;
 }
 
-/* ---- Context API ---- */
+/* ---- Generic Backend Option Merging & Conflict Validation ---- */
 
-velri_rc velri_rt_check_cpu_policy(const velri_cpu_backend_cfg *request,
-                                   const velri_cpu_backend_cfg *existing,
-                                   char *err_msg, size_t err_cap) {
-    if (request->affinity == VELRI_AFFINITY_REQUIRED) {
-        if (err_msg && err_cap) {
-            snprintf(err_msg, err_cap,
-                     "backends.cpu.affinity='required': worker pinning is unavailable");
+static bool ctx_has_backend(const velri_ctx *ctx, const char *backend_name) {
+    uint32_t n = velri_context_device_count(ctx->vl_ctx);
+    for (uint32_t d = 0U; d < n; ++d) {
+        velri_device_caps caps;
+        if (velri_context_device_caps(ctx->vl_ctx, d, &caps) == VELRI_OK &&
+            strcmp(caps.backend_name, backend_name) == 0) {
+            return true;
         }
-        return VELRI_RC_ERR_UNSUPPORTED;
     }
-    if (existing && request->has_threads && request->threads != existing->threads) {
-        if (err_msg && err_cap) {
-            snprintf(err_msg, err_cap, "backends.cpu.threads=%u conflicts with context cpu_threads=%u",
-                     request->threads, existing->threads);
-        }
+    return false;
+}
+
+static bool is_default_backend_option(const char *key, const char *val) {
+    if (strcmp(val, "auto") == 0 || strcmp(val, "none") == 0) {
+        return true;
+    }
+    if (strcmp(key, "threads") == 0 && strcmp(val, "0") == 0) {
+        return true;
+    }
+    if (strcmp(key, "reserve-cores") == 0 && strcmp(val, "1") == 0) {
+        return true;
+    }
+    if (strcmp(key, "use-physical-cores") == 0 && strcmp(val, "true") == 0) {
+        return true;
+    }
+    return false;
+}
+
+velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
+                                        const velri_cfg_backend_option *req_opts,
+                                        uint32_t num_req_opts, char *err_msg, size_t err_cap) {
+    if (!ctx) {
         return VELRI_RC_ERR_INVALID;
     }
-    if (existing && existing->threads == 0U && request->has_reserve_cores &&
-        request->reserve_cores != existing->reserve_cores) {
-        if (err_msg && err_cap) {
-            snprintf(err_msg, err_cap, "backends.cpu.reserve-cores=%u conflicts with context setting %u",
-                     request->reserve_cores, existing->reserve_cores);
+    for (uint32_t i = 0U; i < num_req_opts; ++i) {
+        const velri_cfg_backend_option *req = &req_opts[i];
+        /* Options targeting a backend not active in this context do not conflict. */
+        if (!ctx_has_backend(ctx, req->backend_name)) {
+            continue;
         }
-        return VELRI_RC_ERR_INVALID;
-    }
-    if (!velri_cpu_variant_supported(request->variant)) {
-        if (err_msg && err_cap) snprintf(err_msg, err_cap, "backends.cpu.variant unavailable on this host or build");
-        return VELRI_RC_ERR_UNSUPPORTED;
-    }
-    if (existing && request->variant != VELRI_CPU_AUTO &&
-        request->variant != velri_cpu_resolve_variant(existing->variant)) {
-        if (err_msg && err_cap) snprintf(err_msg, err_cap, "backends.cpu.variant conflicts with context setting");
+        /* Per-program runtime hints do not require re-opening the backend device. */
+        if (strcmp(req->key, "prefill-chunk-size") == 0) {
+            continue;
+        }
+        const char *active =
+            velri_cfg_find_backend_opt_in(ctx->active_options, ctx->num_active_options,
+                                          req->backend_name, req->key);
+        if (active) {
+            if (strcmp(active, req->value) != 0) {
+                set_opt_errf(err_msg, err_cap,
+                             "backends.%s.%s='%s' conflicts with context setting '%s'",
+                             req->backend_name, req->key, req->value, active);
+                return VELRI_RC_ERR_INVALID;
+            }
+            continue;
+        }
+        if (is_default_backend_option(req->key, req->value)) {
+            continue;
+        }
+        set_opt_errf(
+            err_msg, err_cap,
+            "backends.%s.%s='%s' conflicts with context defaults (set at context creation)",
+            req->backend_name, req->key, req->value);
         return VELRI_RC_ERR_INVALID;
     }
     return VELRI_RC_OK;
 }
 
-static velri_rc create_context(const velri_ctx_options *opts, velri_cpu_backend_cfg cpu,
-                               velri_ctx **out_ctx) {
+static velri_rc merge_backend_options(const velri_ctx_options *opts,
+                                      const velri_cfg_backend_option *json_opts,
+                                      uint32_t num_json_opts,
+                                      velri_cfg_backend_option **out_merged,
+                                      uint32_t *out_count, char *err_msg, size_t err_cap) {
+    *out_merged = nullptr;
+    *out_count = 0U;
+
+    uint32_t n_explicit = (opts && opts->backend_options) ? opts->num_backend_options : 0U;
+    if (opts && opts->num_backend_options > 0U && !opts->backend_options) {
+        set_opt_errf(err_msg, err_cap, "backend_options is null with num_backend_options > 0");
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (opts && opts->num_backends > 0U) {
+        if (!opts->backends) {
+            set_opt_errf(err_msg, err_cap, "backends allowlist is null with num_backends > 0");
+            return VELRI_RC_ERR_INVALID;
+        }
+        for (uint32_t i = 0U; i < opts->num_backends; ++i) {
+            if (!opts->backends[i] || opts->backends[i][0] == '\0') {
+                set_opt_errf(err_msg, err_cap, "backends[%u]: null or empty backend name", i);
+                return VELRI_RC_ERR_INVALID;
+            }
+        }
+    }
+
+    uint32_t max_total = n_explicit + num_json_opts;
+    if (max_total < n_explicit) {
+        return VELRI_RC_ERR_OVERFLOW;
+    }
+    if (max_total == 0U) {
+        return VELRI_RC_OK;
+    }
+
+    velri_cfg_backend_option *merged =
+        (velri_cfg_backend_option *)calloc(max_total, sizeof(*merged));
+    if (!merged) {
+        return VELRI_RC_ERR_NOMEM;
+    }
+    uint32_t count = 0U;
+
+    for (uint32_t i = 0U; i < n_explicit; ++i) {
+        const velri_backend_opt *eo = &opts->backend_options[i];
+        if (!eo->backend_name || !eo->backend_name[0] || !eo->key || !eo->key[0] || !eo->value) {
+            set_opt_errf(err_msg, err_cap, "backend_options[%u]: null or empty field", i);
+            free(merged);
+            return VELRI_RC_ERR_INVALID;
+        }
+        if (strlen(eo->backend_name) >= VELRI_CFG_BACKEND_NAME_MAX ||
+            strlen(eo->key) >= VELRI_CFG_OPT_KEY_MAX ||
+            strlen(eo->value) >= VELRI_CFG_OPT_VAL_MAX) {
+            set_opt_errf(err_msg, err_cap, "backend_options[%u]: field exceeds maximum length", i);
+            free(merged);
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        if (velri_cfg_find_backend_opt_in(merged, count, eo->backend_name, eo->key) != nullptr) {
+            set_opt_errf(err_msg, err_cap, "duplicate context option backends.%s.%s",
+                         eo->backend_name, eo->key);
+            free(merged);
+            return VELRI_RC_ERR_INVALID;
+        }
+        if (velri_builtin_backend_exists(eo->backend_name)) {
+            char opt_err[256] = {0};
+            velri_status vst = velri_backend_validate_option(eo->backend_name, eo->key, eo->value,
+                                                             opt_err, sizeof(opt_err));
+            if (vst != VELRI_OK) {
+                set_opt_errf(err_msg, err_cap, "%s",
+                             opt_err[0] ? opt_err : "invalid backend option");
+                free(merged);
+                return velri_rt_rc_from_vl(vst);
+            }
+        }
+        snprintf(merged[count].backend_name, sizeof(merged[count].backend_name), "%s",
+                 eo->backend_name);
+        snprintf(merged[count].key, sizeof(merged[count].key), "%s", eo->key);
+        snprintf(merged[count].value, sizeof(merged[count].value), "%s", eo->value);
+        count++;
+    }
+
+    for (uint32_t i = 0U; i < num_json_opts; ++i) {
+        const velri_cfg_backend_option *jo = &json_opts[i];
+        const char *existing =
+            velri_cfg_find_backend_opt_in(merged, count, jo->backend_name, jo->key);
+        if (existing) {
+            if (strcmp(existing, jo->value) != 0) {
+                set_opt_errf(err_msg, err_cap,
+                             "backends.%s.%s='%s' conflicts with context option '%s'",
+                             jo->backend_name, jo->key, jo->value, existing);
+                free(merged);
+                return VELRI_RC_ERR_INVALID;
+            }
+            continue;
+        }
+        merged[count++] = *jo;
+    }
+
+    *out_merged = merged;
+    *out_count = count;
+    return VELRI_RC_OK;
+}
+
+/* ---- Context API ---- */
+
+static velri_rc create_context_with_options(const velri_ctx_options *opts,
+                                            velri_cfg_backend_option *merged_opts,
+                                            uint32_t num_merged_opts, velri_ctx **out_ctx,
+                                            char *err_msg, size_t err_cap) {
     if (!out_ctx) {
+        free(merged_opts);
         return VELRI_RC_ERR_INVALID;
     }
     *out_ctx = nullptr;
+
     velri_ctx *ctx = (velri_ctx *)calloc(1U, sizeof(*ctx));
     if (!ctx) {
+        free(merged_opts);
         return VELRI_RC_ERR_NOMEM;
     }
     atomic_init(&ctx->live_children, 0U);
     atomic_flag_clear(&ctx->err_lock);
-    ctx->vulkan_requested = opts ? opts->enable_vulkan : false;
-    ctx->cpu_policy = cpu;
+    ctx->active_options = merged_opts;
+    ctx->num_active_options = num_merged_opts;
+
+    velri_backend_option *vl_opts = nullptr;
+    if (num_merged_opts > 0U) {
+        vl_opts = (velri_backend_option *)calloc(num_merged_opts, sizeof(*vl_opts));
+        if (!vl_opts) {
+            free(ctx->active_options);
+            free(ctx);
+            return VELRI_RC_ERR_NOMEM;
+        }
+        for (uint32_t i = 0U; i < num_merged_opts; ++i) {
+            vl_opts[i] = (velri_backend_option){
+                .backend_name = ctx->active_options[i].backend_name,
+                .key = ctx->active_options[i].key,
+                .value = ctx->active_options[i].value,
+            };
+        }
+    }
 
     velri_context_config vcfg = {
-        .cpu_workers = cpu.threads,
-        .cpu_variant = cpu.variant,
-        .enable_vulkan = ctx->vulkan_requested,
-        .use_physical_cores = true,
-        .cpu_reserve_cores = cpu.reserve_cores,
+        .options = vl_opts,
+        .num_options = num_merged_opts,
+        .enabled_backends = opts ? opts->backends : nullptr,
+        .num_enabled_backends = opts ? opts->num_backends : 0U,
     };
     velri_status st = velri_context_create(&vcfg, &ctx->vl_ctx);
+    free(vl_opts);
     if (st != VELRI_OK) {
+        velri_rc rc = velri_rt_rc_from_vl(st);
+        set_opt_errf(err_msg, err_cap, "failed to open context: %s", velri_rc_str(rc));
+        free(ctx->active_options);
         free(ctx);
-        return velri_rt_rc_from_vl(st);
+        return rc;
+    }
+
+    if (g_tls_err.owner == ctx) {
+        g_tls_err.owner = nullptr;
+        g_tls_err.msg[0] = '\0';
     }
     *out_ctx = ctx;
     return VELRI_RC_OK;
 }
 
 velri_rc velri_ctx_create(const velri_ctx_options *opts, velri_ctx **out_ctx) {
-    velri_cpu_backend_cfg cpu = {
-        .threads = opts ? opts->cpu_threads : 0U,
-        .reserve_cores = VELRI_DEFAULT_CPU_RESERVE_CORES,
-    };
-    return create_context(opts, cpu, out_ctx);
-}
-
-velri_rc velri_ctx_create_from_json(const velri_ctx_options *opts, const char *json, size_t json_len,
-                                    velri_ctx **out_ctx, char *err_msg, size_t err_cap) {
     if (!out_ctx) {
         return VELRI_RC_ERR_INVALID;
     }
     *out_ctx = nullptr;
-    velri_cpu_backend_cfg cpu;
-    velri_status st = velri_cpu_config_parse(json, json_len, &cpu, err_msg, err_cap);
-    if (st != VELRI_OK) {
-        return velri_rt_rc_from_vl(st);
-    }
-    velri_cpu_backend_cfg fixed = {.threads = opts ? opts->cpu_threads : 0U, .variant = cpu.variant};
-    velri_rc rc = velri_rt_check_cpu_policy(&cpu, fixed.threads ? &fixed : nullptr,
-                                            err_msg, err_cap);
+    velri_cfg_backend_option *merged = nullptr;
+    uint32_t num_merged = 0U;
+    velri_rc rc = merge_backend_options(opts, nullptr, 0U, &merged, &num_merged, nullptr, 0U);
     if (rc != VELRI_RC_OK) {
         return rc;
     }
-    if (fixed.threads) {
-        cpu.threads = fixed.threads;
+    return create_context_with_options(opts, merged, num_merged, out_ctx, nullptr, 0U);
+}
+
+velri_rc velri_ctx_create_from_json(const velri_ctx_options *opts, const char *json, size_t json_len,
+                                    velri_ctx **out_ctx, char *err_msg, size_t err_cap) {
+    if (err_msg && err_cap > 0U) {
+        err_msg[0] = '\0';
     }
-    rc = create_context(opts, cpu, out_ctx);
-    if (rc != VELRI_RC_OK && err_msg && err_cap) {
-        snprintf(err_msg, err_cap, "failed to open context with backends.cpu.threads=%u: %s",
-                 cpu.threads, velri_rc_str(rc));
+    if (!out_ctx) {
+        return VELRI_RC_ERR_INVALID;
     }
-    return rc;
+    *out_ctx = nullptr;
+
+    velri_engine_config cfg;
+    velri_engine_config_init(&cfg);
+    velri_status st =
+        velri_engine_config_parse_backends(json, json_len, &cfg, err_msg, err_cap);
+    if (st != VELRI_OK) {
+        velri_engine_config_destroy(&cfg);
+        return velri_rt_rc_from_vl(st);
+    }
+
+    velri_cfg_backend_option *merged = nullptr;
+    uint32_t num_merged = 0U;
+    velri_rc rc = merge_backend_options(opts, cfg.backend_options, cfg.num_backend_options, &merged,
+                                        &num_merged, err_msg, err_cap);
+    velri_engine_config_destroy(&cfg);
+    if (rc != VELRI_RC_OK) {
+        return rc;
+    }
+    return create_context_with_options(opts, merged, num_merged, out_ctx, err_msg, err_cap);
 }
 
 velri_rc velri_ctx_destroy(velri_ctx *ctx) {
@@ -261,6 +443,7 @@ velri_rc velri_ctx_destroy(velri_ctx *ctx) {
         g_tls_err.msg[0] = '\0';
     }
     velri_context_destroy(ctx->vl_ctx);
+    free(ctx->active_options);
     free(ctx);
     return VELRI_RC_OK;
 }
@@ -292,7 +475,7 @@ velri_rc velri_ctx_device_info(const velri_ctx *ctx, uint32_t device_id,
     snprintf(out_info->backend_name, sizeof(out_info->backend_name), "%s", caps.backend_name);
     snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", caps.device_name);
     out_info->is_host_memory = caps.is_host_memory;
-    out_info->cpu_workers = caps.cpu_workers;
+    out_info->worker_count = caps.worker_count;
     out_info->is_uma = caps.is_uma;
     out_info->total_memory_bytes = caps.mem_total_known ? caps.mem_total_bytes : 0ULL;
     return VELRI_RC_OK;

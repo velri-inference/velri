@@ -1,7 +1,9 @@
 #include "runtime/runtime_internal.h"
-#include "format/inspect.h"
-#include "model/manifest.h"
+#include "config/inspect.h"
+#include "config/placement_scopes.h"
+#include "models/manifest.h"
 
+#include <errno.h>
 #include <string.h>
 
 static_assert((uint32_t)VELRI_PROGRAM_MAX_DEVICES == (uint32_t)VELRI_MAX_REPORT_DEVICES,
@@ -10,13 +12,12 @@ static_assert((uint32_t)VELRI_PROGRAM_MAX_DEVICES == (uint32_t)VELRI_MAX_REPORT_
 /* ---- Config Validation & Limits Resolution Helpers ---- */
 
 static velri_device_id select_default_device(const velri_ctx *ctx) {
-    velri_device_id dev = 0U;
-    if (ctx->vulkan_requested &&
-        velri_context_find_device(ctx->vl_ctx, "vulkan", 0U, &dev) == VELRI_OK) {
-        return dev;
-    }
-    if (velri_context_find_device(ctx->vl_ctx, "cpu", 0U, &dev) == VELRI_OK) {
-        return dev;
+    uint32_t n_dev = velri_context_device_count(ctx->vl_ctx);
+    for (uint32_t d = 0U; d < n_dev; ++d) {
+        velri_device_caps caps;
+        if (velri_context_device_caps(ctx->vl_ctx, d, &caps) == VELRI_OK && !caps.is_host_memory) {
+            return d;
+        }
     }
     return 0U;
 }
@@ -43,11 +44,11 @@ static velri_rc program_parse_and_validate_config(velri_program *prog,
             prog->cfg.kv_k_bits, prog->cfg.kv_v_bits);
         return VELRI_RC_ERR_UNSUPPORTED;
     }
-    velri_rc cpu_rc = velri_rt_check_cpu_policy(&prog->cfg.cpu_backend, &ctx->cpu_policy,
-                                                err_buf, sizeof(err_buf));
-    if (cpu_rc != VELRI_RC_OK) {
+    velri_rc opt_rc = velri_rt_check_backend_options(
+        ctx, prog->cfg.backend_options, prog->cfg.num_backend_options, err_buf, sizeof(err_buf));
+    if (opt_rc != VELRI_RC_OK) {
         velri_rt_ctx_set_error(ctx, "program_prepare: %s", err_buf);
-        return cpu_rc;
+        return opt_rc;
     }
 
     bool strict_layers = opts ? opts->strict_layer_selectors : false;
@@ -88,13 +89,38 @@ static velri_rc program_resolve_limits(velri_program *prog, const velri_program_
     uint32_t chunk = 64U;
     if (opts && opts->prefill_chunk_size > 0U) {
         chunk = opts->prefill_chunk_size;
-    } else if (prog->cfg.vulkan_backend.prefill_chunk_size > 0U && prog->ctx->vulkan_requested) {
-        chunk = prog->cfg.vulkan_backend.prefill_chunk_size;
-        if (prog->cfg.max_seq_len > 0U && chunk > prog->cfg.max_seq_len) {
+    } else {
+        uint32_t backend_chunk = 0U;
+        velri_device_id prefill_dev = prog->placement.default_compute_dev;
+        velri_resolved_placement root_res;
+        if (velri_placement_resolve(&prog->placement, VELRI_SCOPE_ROOT, -1, &root_res, nullptr,
+                                    0U) == VELRI_OK) {
+            prefill_dev = root_res.prefill_dev;
+        }
+        velri_device_caps comp_caps;
+        if (velri_context_device_caps(prog->ctx->vl_ctx, prefill_dev, &comp_caps) == VELRI_OK) {
+            const char *opt_chunk = velri_engine_config_find_backend_opt(
+                &prog->cfg, comp_caps.backend_name, "prefill-chunk-size");
+            if (opt_chunk && opt_chunk[0] >= '0' && opt_chunk[0] <= '9') {
+                errno = 0;
+                char *end = nullptr;
+                unsigned long v = strtoul(opt_chunk, &end, 10);
+                if (errno == 0 && end && *end == '\0' && v > 0UL &&
+                    v <= (unsigned long)UINT32_MAX) {
+                    backend_chunk = (uint32_t)v;
+                }
+            } else if (!opt_chunk && comp_caps.preferred_prefill_chunk > 0U) {
+                backend_chunk = comp_caps.preferred_prefill_chunk;
+            }
+        }
+        if (backend_chunk > 0U) {
+            chunk = backend_chunk;
+            if (prog->cfg.max_seq_len > 0U && chunk > prog->cfg.max_seq_len) {
+                chunk = prog->cfg.max_seq_len;
+            }
+        } else if (prog->cfg.max_seq_len > 0U) {
             chunk = prog->cfg.max_seq_len;
         }
-    } else if (prog->cfg.max_seq_len > 0U) {
-        chunk = prog->cfg.max_seq_len;
     }
     if (chunk > max_ctx) {
         chunk = max_ctx;
@@ -127,8 +153,6 @@ static velri_rc build_program_graph(velri_program *prog, bool is_prefill, uint32
     velri_builder b;
     velri_b_init_checked(&b, g, out_manifest, prog->placement.default_store_dev,
                          prog->placement.default_compute_dev, velri_placement_builder_cb, &ad);
-    b.allow_f16_attention_matmul = prog->cfg.vulkan_backend.prefill_attention_bits == 16U;
-    b.allow_f16_matmul = prog->cfg.vulkan_backend.prefill_matmul_bits == 16U;
 
     const velri_model *m = prog->model;
     const velri_model_desc *d = &m->desc;
@@ -192,7 +216,7 @@ static velri_rc compile_program_plan(velri_program *prog, velri_graph *g, const 
     };
     uint32_t plan_flags = 0U;
     if (!share_weights_from && prog->model->desc.weight_type == VELRI_TYPE_W8A8) {
-        plan_flags |= VELRI_PLAN_PACK_CPU_WEIGHTS;
+        plan_flags |= VELRI_PLAN_PACK_WEIGHTS;
     }
     velri_status st = velri_plan_prepare_ex(prog->ctx->vl_ctx, g, &popts, plan_flags, out_plan);
     if (st != VELRI_OK) {
@@ -523,7 +547,6 @@ velri_rc velri_program_prepare(velri_ctx *ctx, velri_model *model,
     prog->ctx = ctx;
     prog->model = model;
     prog->vocab_size = model->desc.vocab_size;
-    prog->logits_dtype = VELRI_DTYPE_F32;
     velri_engine_config_init(&prog->cfg);
     velri_manifest_init(&prog->decode_manifest);
     velri_manifest_init(&prog->prefill_manifest);

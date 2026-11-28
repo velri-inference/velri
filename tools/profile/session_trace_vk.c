@@ -1,7 +1,7 @@
 /* Observes one benchmark device and one queue. Captures the exact recorded pipeline after
  * fusion and reads query pairs after public session_step has waited for the frame. */
 #include "session_trace.h"
-#include "vk_internal.h"
+#include "backend.h"
 #include <stdio.h>
 #include <stdlib.h>
 

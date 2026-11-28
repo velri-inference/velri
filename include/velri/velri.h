@@ -70,11 +70,21 @@ void velri_cancel_trigger(velri_cancel *cancel);
 void velri_cancel_reset(velri_cancel *cancel);
 bool velri_cancel_triggered(const velri_cancel *cancel);
 
-/* ---- Context (Devices, Shared CPU Pool, Diagnostics) ---- */
+/* ---- Context (Devices, Generic Backend Options, Diagnostics) ---- */
 
 typedef struct {
-    uint32_t cpu_threads; /* 0 => automatic physical-core selection or the JSON setting */
-    bool enable_vulkan;   /* Opt-in Vulkan backend when compiled into VelriLib */
+    const char *backend_name; /* Target backend name (e.g. "cpu", "vulkan", "metal") */
+    const char *key;          /* Backend-private option key */
+    const char *value;        /* Option value as UTF-8 string */
+} velri_backend_opt;
+
+typedef struct {
+    /* Optional backend allowlist (nullptr / 0 => open all compiled-in backends). */
+    const char *const *backends;
+    uint32_t num_backends;
+    /* Optional generic key-value options forwarded to owning backend bricks. */
+    const velri_backend_opt *backend_options;
+    uint32_t num_backend_options;
 } velri_ctx_options;
 
 typedef struct {
@@ -85,15 +95,15 @@ typedef struct {
     bool is_host_memory;
     bool is_uma;
     uint64_t total_memory_bytes; /* 0 when unknown */
-    uint32_t cpu_workers;        /* Pool size including the caller; 0 for other devices */
+    uint32_t worker_count;       /* Host pool size including caller; 0 for accelerators */
 } velri_device_info;
 
-/* `opts` may be nullptr for defaults (auto CPU threads, Vulkan disabled). */
+/* `opts` may be nullptr for defaults (all compiled-in backends with default options). */
 velri_rc velri_ctx_create(const velri_ctx_options *opts, velri_ctx **out_ctx);
 
-/* Apply backends.cpu before opening the shared pool. Accepts a full engine config or a
- * backend-only object. Nonzero opts->cpu_threads and explicitly specified JSON threads
- * must agree. JSON is borrowed for the call; err_msg is an optional diagnostic buffer. */
+/* Apply JSON `backends.*` options before opening backend devices. Accepts a full engine config or
+ * a backend-only object. Explicit `opts->backend_options` and JSON options for the same
+ * `(backend_name, key)` must agree. JSON is borrowed for the call; `err_msg` is optional. */
 velri_rc velri_ctx_create_from_json(const velri_ctx_options *opts, const char *json, size_t json_len,
                                     velri_ctx **out_ctx, char *err_msg, size_t err_cap);
 

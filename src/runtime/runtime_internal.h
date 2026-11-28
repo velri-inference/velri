@@ -2,7 +2,7 @@
 #define VELRI_RUNTIME_INTERNAL_H
 
 #include "config/placement.h"
-#include "model/arch_registry.h"
+#include "models/arch_registry.h"
 #include "runtime/sampler.h"
 #include "velri/velri.h"
 
@@ -26,8 +26,8 @@ struct velri_cancel {
 
 struct velri_ctx {
     velri_context *vl_ctx;
-    bool vulkan_requested;
-    velri_cpu_backend_cfg cpu_policy;
+    velri_cfg_backend_option *active_options;
+    uint32_t num_active_options;
     _Atomic uint32_t live_children; /* Models + Programs; high bit = VELRI_EXCLUSIVE_BIT */
     atomic_flag err_lock;
     char last_error[256];
@@ -73,7 +73,6 @@ struct velri_program {
     uint32_t max_ctx;
     uint32_t prefill_chunk_size;
     uint32_t vocab_size;
-    velri_dtype logits_dtype;
     uint64_t default_seed;
     bool has_default_seed;
 
@@ -158,11 +157,11 @@ static inline size_t velri_rt_sat_add_size(size_t a, size_t b) {
     return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
 }
 
-/* Cross-TU runtime helpers (defined in context.c and model.c). */
+/* Cross-TU runtime helpers (defined in context.c and weights.c). */
 velri_rc velri_rt_rc_from_vl(velri_status st);
-velri_rc velri_rt_check_cpu_policy(const velri_cpu_backend_cfg *request,
-                                   const velri_cpu_backend_cfg *existing,
-                                   char *err_msg, size_t err_cap);
+velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
+                                        const velri_cfg_backend_option *req_opts,
+                                        uint32_t num_req_opts, char *err_msg, size_t err_cap);
 void velri_rt_ctx_set_error(velri_ctx *ctx, const char *fmt, ...);
 void velri_rt_ctx_clear_tls_error(const velri_ctx *ctx);
 const velri_rt_weight_entry *velri_rt_model_find_weight(const velri_model *model, const char *name);

@@ -1,6 +1,6 @@
 # Profiling a 64-token session
 
-A Linux Release benchmark build produces `bench_session` and `profile_session`. Both run the same model and public session API. Use `bench_session` for wall time. The profiler observes a single host session, device and queue with GNU linker wrappers. It needs Vulkan compute queue timestamps for the GPU backend.
+A Linux Release benchmark build with `-DVELRI_BUILD_BENCHMARKS=ON -DVELRI_BUILD_PROFILER=ON` produces `bench_session` and `profile_session`. Both run the same model and public session API. Use `bench_session` for wall time. The profiler observes a single host session, device and queue with GNU linker wrappers. It needs Vulkan compute queue timestamps for the GPU backend.
 
 ```sh
 for trial in 1 2 3; do
@@ -10,7 +10,7 @@ done
 python3 tools/profile/summarize.py avx2 avx2-{1,2,3}.trace > avx2.csv
 ```
 
-Repeat with `--isa avx512` or `profile_session vulkan 1`. The CPU list in the example covers the 16 physical cores of the measured Ryzen 9 9950X. Select the intended Vulkan ICD when several are present. Supply `--vk-header path/to/vk_internal.h` to the summarizer when reading traces from another checkout. Keep one independent process and one measured sequence per trace.
+Repeat with `--isa avx512` or `profile_session vulkan 1`. The CPU list in the example covers the 16 physical cores of the measured Ryzen 9 9950X. Select the intended Vulkan ICD when several are present. Supply `--vk-header path/to/backend.h` to the summarizer when reading traces from another checkout. Keep one independent process and one measured sequence per trace.
 
 CPU time spans each synchronous operator submission, including worker rendezvous. The sampler has a separate host timer. Vulkan records a pair of device timestamps for each actual dispatch in the captured graph, plus one pair for the logits copy and one empty bracket per command buffer. A shader-write to transfer-read dependency before the closing timestamp forces completion of the measured shader on the RTX 5070 Ti. Without a cross-stage dependency, queries on this driver can attribute work to a later dispatch. The profiler serializes otherwise independent work. The reported time includes that boundary. It can be substantial for small tensors. Device timestamps are converted with the physical device's timestamp period and queue-family valid-bit mask. Use the ordinary executable for full-session performance.
 

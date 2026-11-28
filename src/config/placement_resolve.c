@@ -3,28 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#define ARRAY_COUNT(arr) (sizeof(arr) / sizeof((arr)[0]))
-
-/* ---- Shared Canonical Layer Scope Metadata ---- */
-
-const velri_cfg_layer_scope_meta velri_cfg_layer_scopes[] = {
-    {VELRI_SCOPE_HIDDEN_LAYERS, nullptr, false},
-    {VELRI_SCOPE_HL_ATTENTION, "attention", true},
-    {VELRI_SCOPE_HL_KV_CACHE, "kv-cache", true},
-    {VELRI_SCOPE_HL_INDEXER, "attention.indexer", false},
-    {VELRI_SCOPE_HL_INDEXER_KEYS, "attention.indexer.keys", false},
-    {VELRI_SCOPE_HL_DENSE_MLP, "dense-mlp", true},
-    {VELRI_SCOPE_HL_MOE, "moe", false},
-    {VELRI_SCOPE_HL_MOE_ROUTER, "moe.router", false},
-    {VELRI_SCOPE_HL_MOE_SHARED, "moe.shared-experts", false},
-    {VELRI_SCOPE_HL_MOE_ROUTED, "moe.routed-experts", false},
-    {VELRI_SCOPE_HL_GDN, "gdn", false},
-    {VELRI_SCOPE_HL_CONV, "conv", false},
-};
-const size_t velri_cfg_layer_scopes_len = ARRAY_COUNT(velri_cfg_layer_scopes);
-static_assert(ARRAY_COUNT(velri_cfg_layer_scopes) <= VELRI_CFG_MAX_LAYER_SCOPES,
-              "velri_cfg_layer_scopes exceeds VELRI_CFG_MAX_LAYER_SCOPES");
-
 /* ---- Context Binding & Cascading Resolution ---- */
 
 static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_id host_ram_dev,
@@ -242,7 +220,7 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
 
     size_t prefix_lens[16];
     uint32_t num_prefixes = 0U;
-    for (size_t cur = plen; cur > 0U && num_prefixes < ARRAY_COUNT(prefix_lens);) {
+    for (size_t cur = plen; cur > 0U && num_prefixes < VELRI_CFG_ARRAY_COUNT(prefix_lens);) {
         prefix_lens[num_prefixes++] = cur;
         while (cur > 0U && path[cur - 1U] != '/') {
             cur--;

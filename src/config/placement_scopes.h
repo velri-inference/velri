@@ -4,8 +4,9 @@
 /*
  * Canonical Velri Placement Scope Keys & Paths (Single Source of Truth).
  *
- * Shared across config parsing (`placement.c`), cascading resolution (`placement_resolve.c`),
- * inspect formatting (`placement_inspect.c`) and model layer builders (`src/model/layers.c`).
+ * Shared across config parsing (`config_parse.c`, `placement_rules.c`), cascading resolution
+ * (`placement_resolve.c`), inspect formatting (`placement_inspect.c`) and model layer builders
+ * (`src/models/layers.c`).
  */
 
 #define VELRI_SCOPE_ROOT            ""
