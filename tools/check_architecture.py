@@ -179,21 +179,52 @@ def check_velri_lib_boundaries(errors: list[str]) -> None:
             errors.append(f"[orphan-shader] {rel(sf)}: not referenced by CMake or any Slang import")
 
 
+OS_LEAK_HEADERS = (
+    "sys/mman.h",
+    "sys/stat.h",
+    "sys/sysinfo.h",
+    "sys/sysctl.h",
+    "unistd.h",
+    "fcntl.h",
+    "windows.h",
+    "dlfcn.h",
+    "pthread.h",
+    "malloc.h",
+    "cpuid.h",
+    "intrin.h",
+)
+
+OS_LEAK_PATTERNS = [
+    (re.compile(r"\b_WIN32\b"), "OS macro _WIN32 outside src/platform/"),
+    (re.compile(r"\b__linux__\b"), "OS macro __linux__ outside src/platform/"),
+    (re.compile(r"\b__APPLE__\b"), "OS macro __APPLE__ outside src/platform/"),
+]
+
+
 def check_velri_engine_boundaries(errors: list[str]) -> None:
     # 1. Public engine header & engine src must not hardcode backend names or private velri-lib internals.
+    #    OS-specific headers and platform macros are restricted strictly to src/platform/.
     engine_dirs = [ROOT / "include" / "velri", ROOT / "src"]
     for d in engine_dirs:
         for f in iter_files(d, (".c", ".h")):
+            rpath = rel(f)
+            in_platform = rpath.startswith("src/platform/")
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for pat, desc in BACKEND_LEAK_PATTERNS:
                 if pat.search(code):
-                    errors.append(f"[engine-leak] {rel(f)}: {desc}")
+                    errors.append(f"[engine-leak] {rpath}: {desc}")
             for inc in INCLUDE_RE.findall(code):
                 if "velri-lib/src/" in inc or inc in ("core_internal.h", "backend.h", "vk_internal.h", "cpu_internal.h"):
-                    errors.append(f"[engine-private-inc] {rel(f)}: includes private velri-lib header '{inc}'")
+                    errors.append(f"[engine-private-inc] {rpath}: includes private velri-lib header '{inc}'")
+                if not in_platform and inc in OS_LEAK_HEADERS:
+                    errors.append(f"[os-leak] {rpath}: OS header '<{inc}>' must live in src/platform/")
+            if not in_platform:
+                for pat, desc in OS_LEAK_PATTERNS:
+                    if pat.search(code):
+                        errors.append(f"[os-leak] {rpath}: {desc}")
 
-    # 2. Expected clean engine module layout: src/json/, src/config/, src/formats/, src/models/, src/runtime/.
-    for req_dir in ("json", "config", "formats", "models", "runtime"):
+    # 2. Expected clean engine module layout: src/platform/, src/util/, src/json/, src/config/, src/formats/, src/models/, src/runtime/.
+    for req_dir in ("platform", "util", "json", "config", "formats", "models", "runtime"):
         p = ROOT / "src" / req_dir
         if not p.is_dir():
             errors.append(f"[engine-layout] {rel(p)}: missing canonical engine module directory")
@@ -208,7 +239,7 @@ def check_velri_engine_boundaries(errors: list[str]) -> None:
         for f in iter_files(apps_dir, (".c", ".h")):
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for inc in INCLUDE_RE.findall(code):
-                if inc.startswith(("velri_lib/", "runtime/", "config/", "models/", "formats/", "json/")):
+                if inc.startswith(("velri_lib/", "platform/", "util/", "runtime/", "config/", "models/", "formats/", "json/")):
                     errors.append(f"[app-boundary] {rel(f)}: app includes internal/lib header '{inc}'")
 
     # 4. Zero orphan .c files in src/ (excluding arch/*.c which are globbed).

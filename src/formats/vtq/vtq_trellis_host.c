@@ -75,11 +75,7 @@ const vtq_trellis_luts *vtq_trellis_get_luts(void) {
         atomic_store_explicit(&g_vtq_luts_state, 2U, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_vtq_luts_state, memory_order_acquire) != 2U) {
-#if defined(__x86_64__) || defined(_M_X64)
-            __asm__ volatile("pause" ::: "memory");
-#elif defined(__aarch64__)
-            __asm__ volatile("yield" ::: "memory");
-#endif
+            velri_sys_cpu_relax();
         }
     }
     return &g_vtq_luts;
@@ -310,7 +306,7 @@ void vtq_trellis_linear_portable_f32(const float *x, uint32_t x_stride, uint32_t
                 if (d_row_f16) {
                     uint16_t bits = 0U;
                     memcpy(&bits, (const uint8_t *)d_row + (size_t)row_idx * 2U, sizeof(bits));
-                    dr_band[r] = vtq_f16_bits_to_f32(bits);
+                    dr_band[r] = velri_f16_to_f32(bits);
                 } else {
                     dr_band[r] = ((const float *)d_row)[row_idx];
                 }
@@ -372,7 +368,7 @@ void vtq_trellis_gather_host_f32(const int32_t *ids, const uint8_t *w_data, cons
             if (d_row_f16) {
                 uint16_t bits = 0U;
                 memcpy(&bits, (const uint8_t *)d_row + (size_t)row_idx * 2U, sizeof(bits));
-                dr = vtq_f16_bits_to_f32(bits);
+                dr = velri_f16_to_f32(bits);
             } else {
                 dr = ((const float *)d_row)[row_idx];
             }

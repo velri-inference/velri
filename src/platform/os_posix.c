@@ -1,0 +1,689 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#elif defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#elif !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "platform/os.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/sysinfo.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
+
+static void set_errf(char *err_msg, size_t err_cap, const char *fmt, ...) {
+    if (!err_msg || err_cap == 0U || err_msg[0] != '\0') {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err_msg, err_cap, fmt, ap);
+    va_end(ap);
+    err_msg[err_cap - 1U] = '\0';
+}
+
+/* ---- Aligned Host Memory ---- */
+
+void *velri_sys_aligned_alloc(size_t align, size_t bytes) {
+    size_t eff_align = 0U, sz = 0U;
+    if (!velri_sys_aligned_size(align, bytes, &eff_align, &sz)) {
+        return nullptr;
+    }
+    void *p = nullptr;
+    if (posix_memalign(&p, eff_align, sz) != 0) {
+        return nullptr;
+    }
+    return p;
+}
+
+void velri_sys_aligned_free(void *ptr) { free(ptr); }
+
+/* ---- System Page Size, Host RAM, Monotonic Clock ---- */
+
+size_t velri_sys_page_size(void) {
+    static _Atomic size_t g_page_size = 0U;
+    size_t ps = atomic_load_explicit(&g_page_size, memory_order_relaxed);
+    if (ps == 0U) {
+        long v = sysconf(_SC_PAGESIZE);
+        if (v >= 4096L && ((size_t)v & ((size_t)v - 1U)) == 0U) {
+            ps = (size_t)v;
+        } else {
+            ps = 4096U;
+        }
+        atomic_store_explicit(&g_page_size, ps, memory_order_relaxed);
+    }
+    return ps;
+}
+
+bool velri_sys_query_ram(velri_sys_ram_info *out_info) {
+    if (!out_info) {
+        return false;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+#if defined(__linux__)
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        uint64_t total_kb = 0U, avail_kb = 0U;
+        bool has_total = false, has_avail = false;
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long val = 0ULL;
+            if (!has_total && sscanf(line, "MemTotal: %llu kB", &val) == 1) {
+                total_kb = (uint64_t)val;
+                has_total = true;
+            } else if (!has_avail && sscanf(line, "MemAvailable: %llu kB", &val) == 1) {
+                avail_kb = (uint64_t)val;
+                has_avail = true;
+            }
+            if (has_total && has_avail) {
+                break;
+            }
+        }
+        fclose(f);
+        if (has_total && total_kb > 0U) {
+            out_info->total_bytes = total_kb * UINT64_C(1024);
+            out_info->available_bytes = has_avail ? (avail_kb * UINT64_C(1024)) : 0U;
+            return true;
+        }
+    }
+    struct sysinfo si;
+    if (sysinfo(&si) == 0 && si.totalram > 0U) {
+        uint64_t unit = si.mem_unit ? (uint64_t)si.mem_unit : UINT64_C(1);
+        out_info->total_bytes = (uint64_t)si.totalram * unit;
+        out_info->available_bytes = (uint64_t)si.freeram * unit;
+        return true;
+    }
+    return false;
+#elif defined(__APPLE__)
+    uint64_t memsize = 0U;
+    size_t sz = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &sz, nullptr, 0U) != 0 || memsize == 0U) {
+        return false;
+    }
+    out_info->total_bytes = memsize;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) ==
+        KERN_SUCCESS) {
+        uint64_t ps = (uint64_t)velri_sys_page_size();
+        out_info->available_bytes =
+            ((uint64_t)vm.free_count + (uint64_t)vm.inactive_count) * ps;
+    }
+    return true;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES);
+    if (pages <= 0L) {
+        return false;
+    }
+    out_info->total_bytes = (uint64_t)pages * (uint64_t)velri_sys_page_size();
+    long avail = sysconf(_SC_AVPHYS_PAGES);
+    if (avail > 0L) {
+        out_info->available_bytes = (uint64_t)avail * (uint64_t)velri_sys_page_size();
+    }
+    return true;
+#endif
+}
+
+uint64_t velri_sys_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+/* ---- CPU Hints & Runtime ISA Capabilities ---- */
+
+void velri_sys_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+static uint64_t x86_xgetbv0(void) {
+    uint32_t eax = 0U, edx = 0U;
+    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0U));
+    return ((uint64_t)edx << 32U) | (uint64_t)eax;
+}
+#endif
+
+uint32_t velri_sys_cpu_isa_mask(void) {
+    static _Atomic uint32_t g_isa_cached = UINT32_MAX;
+    uint32_t cached = atomic_load_explicit(&g_isa_cached, memory_order_relaxed);
+    if (cached != UINT32_MAX) {
+        return cached;
+    }
+
+    uint32_t mask = VELRI_SYS_CPU_NONE;
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    unsigned int max_leaf = __get_cpuid_max(0U, nullptr);
+    if (max_leaf >= 1U && __get_cpuid(1U, &eax, &ebx, &ecx, &edx)) {
+        bool has_osxsave = (ecx & (1U << 27U)) != 0U;
+        bool has_fma = (ecx & (1U << 12U)) != 0U;
+        if (has_osxsave) {
+            uint64_t xcr0 = x86_xgetbv0();
+            bool os_avx = (xcr0 & 0x6ULL) == 0x6ULL;
+            bool os_avx512 = os_avx && ((xcr0 & 0xE0ULL) == 0xE0ULL);
+            if (max_leaf >= 7U && __get_cpuid_count(7U, 0U, &eax, &ebx, &ecx, &edx)) {
+                if (os_avx && (ebx & (1U << 5U)) != 0U) {
+                    mask |= VELRI_SYS_CPU_AVX2;
+                    if (has_fma) {
+                        mask |= VELRI_SYS_CPU_FMA;
+                    }
+                }
+                if (os_avx512 && (ebx & (1U << 16U)) != 0U) {
+                    mask |= VELRI_SYS_CPU_AVX512F;
+                    if ((ecx & (1U << 11U)) != 0U) {
+                        mask |= VELRI_SYS_CPU_AVX512_VNNI;
+                    }
+                }
+            }
+        }
+    }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    mask |= VELRI_SYS_CPU_NEON;
+#endif
+    atomic_store_explicit(&g_isa_cached, mask, memory_order_relaxed);
+    return mask;
+}
+
+uint32_t velri_sys_hardware_threads(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return (n > 0L && n <= (long)UINT32_MAX) ? (uint32_t)n : 1U;
+}
+
+/* ---- Filesystem Path Queries & Prefix Reading ---- */
+
+velri_sys_path_kind velri_sys_path_stat(const char *path) {
+    if (!path || path[0] == '\0') {
+        return VELRI_SYS_PATH_MISSING;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return VELRI_SYS_PATH_MISSING;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        return VELRI_SYS_PATH_DIR;
+    }
+    if (S_ISREG(st.st_mode)) {
+        return VELRI_SYS_PATH_FILE;
+    }
+    return VELRI_SYS_PATH_OTHER;
+}
+
+velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size_t max_bytes,
+                                               size_t *out_read, char *err_msg, size_t err_cap) {
+    if (out_read) {
+        *out_read = 0U;
+    }
+    if (!path || path[0] == '\0' || (!buf && max_bytes > 0U)) {
+        set_errf(err_msg, err_cap, "invalid arguments");
+        return VELRI_SYS_IO_ERR_INVALID;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        set_errf(err_msg, err_cap, "cannot open '%s': %s", path, strerror(errno));
+        return VELRI_SYS_IO_ERR_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        set_errf(err_msg, err_cap, "cannot stat '%s': %s", path, strerror(e));
+        return VELRI_SYS_IO_ERR_IO;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        set_errf(err_msg, err_cap, "'%s' is a directory", path);
+        return VELRI_SYS_IO_ERR_IS_DIR;
+    }
+
+    size_t total = 0U;
+    uint8_t *dst = (uint8_t *)buf;
+    while (total < max_bytes) {
+        ssize_t n = read(fd, dst + total, max_bytes - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int e = errno;
+            close(fd);
+            set_errf(err_msg, err_cap, "cannot read '%s': %s", path, strerror(e));
+            return VELRI_SYS_IO_ERR_IO;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    close(fd);
+    if (out_read) {
+        *out_read = total;
+    }
+    return VELRI_SYS_IO_OK;
+}
+
+/* ---- Thread-Safe Positional Read-Only File Handle ---- */
+
+struct velri_sys_file {
+    int fd;
+    uint64_t size;
+    bool direct_io;
+};
+
+velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
+                                           velri_sys_file **out_file, char *err_msg,
+                                           size_t err_cap) {
+    if (!out_file) {
+        return VELRI_SYS_IO_ERR_INVALID;
+    }
+    *out_file = nullptr;
+    if (!path || path[0] == '\0') {
+        set_errf(err_msg, err_cap, "empty file path");
+        return VELRI_SYS_IO_ERR_INVALID;
+    }
+
+    int flags = O_RDONLY | O_CLOEXEC;
+    bool used_direct = false;
+    int fd = -1;
+#if defined(O_DIRECT)
+    if (direct_io) {
+        fd = open(path, flags | O_DIRECT);
+        if (fd >= 0) {
+            used_direct = true;
+        }
+    }
+#else
+    (void)direct_io;
+#endif
+    if (fd < 0) {
+        fd = open(path, flags);
+    }
+    if (fd < 0) {
+        set_errf(err_msg, err_cap, "cannot open '%s': %s", path, strerror(errno));
+        return VELRI_SYS_IO_ERR_IO;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        set_errf(err_msg, err_cap, "cannot stat '%s': %s", path, strerror(e));
+        return VELRI_SYS_IO_ERR_IO;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        set_errf(err_msg, err_cap, "'%s' is a directory", path);
+        return VELRI_SYS_IO_ERR_IS_DIR;
+    }
+    if (st.st_size < 0) {
+        close(fd);
+        set_errf(err_msg, err_cap, "invalid file size for '%s'", path);
+        return VELRI_SYS_IO_ERR_IO;
+    }
+
+    velri_sys_file *f = (velri_sys_file *)calloc(1U, sizeof(*f));
+    if (!f) {
+        close(fd);
+        set_errf(err_msg, err_cap, "out of memory allocating file handle");
+        return VELRI_SYS_IO_ERR_IO;
+    }
+    f->fd = fd;
+    f->size = (uint64_t)st.st_size;
+    f->direct_io = used_direct;
+    *out_file = f;
+    return VELRI_SYS_IO_OK;
+}
+
+void velri_sys_file_close(velri_sys_file *file) {
+    if (!file) {
+        return;
+    }
+    if (file->fd >= 0) {
+        close(file->fd);
+    }
+    free(file);
+}
+
+uint64_t velri_sys_file_size(const velri_sys_file *file) { return file ? file->size : 0U; }
+
+bool velri_sys_file_is_direct(const velri_sys_file *file) { return file ? file->direct_io : false; }
+
+velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t offset, void *dst,
+                                         size_t bytes, size_t *out_read) {
+    if (out_read) {
+        *out_read = 0U;
+    }
+    if (!file || file->fd < 0 || (!dst && bytes > 0U)) {
+        return VELRI_SYS_IO_ERR_INVALID;
+    }
+    if (bytes == 0U || offset >= file->size) {
+        return VELRI_SYS_IO_OK;
+    }
+    size_t total = 0U;
+    uint8_t *out = (uint8_t *)dst;
+    while (total < bytes) {
+        uint64_t cur_off = offset + (uint64_t)total;
+        if (cur_off > (uint64_t)INT64_MAX) {
+            return VELRI_SYS_IO_ERR_INVALID;
+        }
+        size_t req = bytes - total;
+        if (req > (size_t)SSIZE_MAX) {
+            req = (size_t)SSIZE_MAX;
+        }
+        ssize_t n = pread(file->fd, out + total, req, (off_t)cur_off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return VELRI_SYS_IO_ERR_IO;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    if (out_read) {
+        *out_read = total;
+    }
+    return VELRI_SYS_IO_OK;
+}
+
+/* ---- Read-Only Memory-Mapped Files & Page-Cache Control ---- */
+
+struct velri_sys_mmap {
+    const uint8_t *base;
+    size_t size;
+    int fd; /* Kept open so `posix_fadvise` can evict clean pages from kernel page cache. */
+};
+
+velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **out_map,
+                                             char *err_msg, size_t err_cap) {
+    if (!out_map) {
+        return VELRI_SYS_MMAP_ERR_INVALID;
+    }
+    *out_map = nullptr;
+    if (!path || path[0] == '\0') {
+        set_errf(err_msg, err_cap, "empty file path");
+        return VELRI_SYS_MMAP_ERR_INVALID;
+    }
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        set_errf(err_msg, err_cap, "cannot open '%s': %s", path, strerror(errno));
+        return VELRI_SYS_MMAP_ERR_IO;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        set_errf(err_msg, err_cap, "cannot stat '%s': %s", path, strerror(e));
+        return VELRI_SYS_MMAP_ERR_IO;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        set_errf(err_msg, err_cap, "'%s' is a directory", path);
+        return VELRI_SYS_MMAP_ERR_IS_DIR;
+    }
+    if (st.st_size == 0) {
+        close(fd);
+        set_errf(err_msg, err_cap, "'%s' is empty", path);
+        return VELRI_SYS_MMAP_ERR_EMPTY;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+        close(fd);
+        set_errf(err_msg, err_cap, "file size out of range for '%s'", path);
+        return VELRI_SYS_MMAP_ERR_TOO_LARGE;
+    }
+
+    size_t file_size = (size_t)st.st_size;
+    void *mapped = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped == MAP_FAILED) {
+        int e = errno;
+        close(fd);
+        set_errf(err_msg, err_cap, "mmap failed for '%s': %s", path, strerror(e));
+        return VELRI_SYS_MMAP_ERR_IO;
+    }
+
+    velri_sys_mmap *m = (velri_sys_mmap *)calloc(1U, sizeof(*m));
+    if (!m) {
+        (void)munmap(mapped, file_size);
+        close(fd);
+        set_errf(err_msg, err_cap, "out of memory allocating mmap handle");
+        return VELRI_SYS_MMAP_ERR_NOMEM;
+    }
+    m->base = (const uint8_t *)mapped;
+    m->size = file_size;
+    m->fd = fd;
+    *out_map = m;
+    return VELRI_SYS_MMAP_OK;
+}
+
+void velri_sys_mmap_close(velri_sys_mmap *map) {
+    if (!map) {
+        return;
+    }
+    if (map->base && map->size > 0U) {
+        (void)munmap((void *)map->base, map->size);
+    }
+    if (map->fd >= 0) {
+        close(map->fd);
+    }
+    free(map);
+}
+
+const uint8_t *velri_sys_mmap_data(const velri_sys_mmap *map) {
+    return map ? map->base : nullptr;
+}
+
+size_t velri_sys_mmap_size(const velri_sys_mmap *map) { return map ? map->size : 0U; }
+
+/* Compute the strictly interior page-aligned subrange `[start, end)` within `[offset, offset+bytes)`.
+ * Returns false if fewer than one full interior page lies inside the range. */
+static bool inward_page_range(size_t map_size, size_t offset, size_t bytes, size_t *out_start,
+                              size_t *out_len) {
+    if (bytes == 0U || offset >= map_size) {
+        return false;
+    }
+    if (bytes > map_size - offset) {
+        bytes = map_size - offset;
+    }
+    size_t ps = velri_sys_page_size();
+    size_t mask = ps - 1U;
+    size_t rem = offset & mask;
+    size_t start = offset;
+    if (rem != 0U) {
+        size_t add = ps - rem;
+        if (offset > SIZE_MAX - add) {
+            return false;
+        }
+        start = offset + add;
+    }
+    size_t end = (offset + bytes) & ~mask;
+    if (end <= start) {
+        return false;
+    }
+    *out_start = start;
+    *out_len = end - start;
+    return true;
+}
+
+void velri_sys_mmap_advise_sequential(const velri_sys_mmap *map, size_t offset, size_t bytes) {
+    if (!map || !map->base || map->size == 0U) {
+        return;
+    }
+    size_t start = 0U, len = 0U;
+    if (!inward_page_range(map->size, offset, bytes, &start, &len)) {
+        return;
+    }
+#if defined(MADV_SEQUENTIAL)
+    (void)madvise((void *)(map->base + start), len, MADV_SEQUENTIAL);
+#endif
+#if defined(POSIX_FADV_SEQUENTIAL)
+    if (map->fd >= 0 && (uint64_t)start <= (uint64_t)INT64_MAX &&
+        (uint64_t)len <= (uint64_t)INT64_MAX) {
+        (void)posix_fadvise(map->fd, (off_t)start, (off_t)len, POSIX_FADV_SEQUENTIAL);
+    }
+#endif
+}
+
+void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes) {
+    if (!map || !map->base || map->size == 0U) {
+        return;
+    }
+    size_t start = 0U, len = 0U;
+    if (!inward_page_range(map->size, offset, bytes, &start, &len)) {
+        return;
+    }
+    /* Step 1: Unmap PTEs from this process (drops RSS and decrements page mapcount to 0 so
+     * the kernel can immediately reclaim the underlying file-backed page-cache folios). */
+#if defined(MADV_DONTNEED)
+    (void)madvise((void *)(map->base + start), len, MADV_DONTNEED);
+#endif
+    /* Step 2: Evict the unmapped clean file pages from the OS page cache. */
+#if defined(POSIX_FADV_DONTNEED)
+    if (map->fd >= 0 && (uint64_t)start <= (uint64_t)INT64_MAX &&
+        (uint64_t)len <= (uint64_t)INT64_MAX) {
+        (void)posix_fadvise(map->fd, (off_t)start, (off_t)len, POSIX_FADV_DONTNEED);
+    }
+#endif
+}
+
+/* ---- Threads, Mutex, Condition Variable ---- */
+
+struct velri_sys_thread {
+    pthread_t handle;
+    velri_sys_thread_fn fn;
+    void *arg;
+};
+
+struct velri_sys_mutex {
+    pthread_mutex_t handle;
+};
+
+struct velri_sys_cond {
+    pthread_cond_t handle;
+};
+
+static void *posix_thread_trampoline(void *raw) {
+    velri_sys_thread *t = (velri_sys_thread *)raw;
+    t->fn(t->arg);
+    return nullptr;
+}
+
+bool velri_sys_thread_spawn(velri_sys_thread **out_thread, velri_sys_thread_fn fn, void *arg) {
+    if (!out_thread || !fn) {
+        return false;
+    }
+    *out_thread = nullptr;
+    velri_sys_thread *t = (velri_sys_thread *)calloc(1U, sizeof(*t));
+    if (!t) {
+        return false;
+    }
+    t->fn = fn;
+    t->arg = arg;
+    if (pthread_create(&t->handle, nullptr, posix_thread_trampoline, t) != 0) {
+        free(t);
+        return false;
+    }
+    *out_thread = t;
+    return true;
+}
+
+void velri_sys_thread_join(velri_sys_thread *thread) {
+    if (!thread) {
+        return;
+    }
+    (void)pthread_join(thread->handle, nullptr);
+    free(thread);
+}
+
+bool velri_sys_mutex_create(velri_sys_mutex **out_mtx) {
+    if (!out_mtx) {
+        return false;
+    }
+    *out_mtx = nullptr;
+    velri_sys_mutex *m = (velri_sys_mutex *)calloc(1U, sizeof(*m));
+    if (!m) {
+        return false;
+    }
+    if (pthread_mutex_init(&m->handle, nullptr) != 0) {
+        free(m);
+        return false;
+    }
+    *out_mtx = m;
+    return true;
+}
+
+void velri_sys_mutex_destroy(velri_sys_mutex *mtx) {
+    if (!mtx) {
+        return;
+    }
+    pthread_mutex_destroy(&mtx->handle);
+    free(mtx);
+}
+
+void velri_sys_mutex_lock(velri_sys_mutex *mtx) { pthread_mutex_lock(&mtx->handle); }
+
+void velri_sys_mutex_unlock(velri_sys_mutex *mtx) { pthread_mutex_unlock(&mtx->handle); }
+
+bool velri_sys_cond_create(velri_sys_cond **out_cv) {
+    if (!out_cv) {
+        return false;
+    }
+    *out_cv = nullptr;
+    velri_sys_cond *c = (velri_sys_cond *)calloc(1U, sizeof(*c));
+    if (!c) {
+        return false;
+    }
+    if (pthread_cond_init(&c->handle, nullptr) != 0) {
+        free(c);
+        return false;
+    }
+    *out_cv = c;
+    return true;
+}
+
+void velri_sys_cond_destroy(velri_sys_cond *cv) {
+    if (!cv) {
+        return;
+    }
+    pthread_cond_destroy(&cv->handle);
+    free(cv);
+}
+
+void velri_sys_cond_wait(velri_sys_cond *cv, velri_sys_mutex *mtx) {
+    pthread_cond_wait(&cv->handle, &mtx->handle);
+}
+
+void velri_sys_cond_signal(velri_sys_cond *cv) { pthread_cond_signal(&cv->handle); }
+
+void velri_sys_cond_broadcast(velri_sys_cond *cv) { pthread_cond_broadcast(&cv->handle); }

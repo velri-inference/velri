@@ -1,18 +1,10 @@
-#if !defined(_WIN32)
-#define _POSIX_C_SOURCE 200809L
-#endif
-
 #include "runtime/runtime_internal.h"
 #include "tokenizer/tokenizer_internal.h"
+#include "util/float16.h"
 
-#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
-#if !defined(_WIN32)
-#include <sys/stat.h>
-#endif
 
 /* ---- Public-to-VelriLib Enum Mapping (switch retains -Wswitch exhaustiveness checks) ---- */
 
@@ -176,50 +168,12 @@ fail:
     return rc;
 }
 
-static float f16_bits_to_f32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15U) << 31U;
-    uint32_t exp = (uint32_t)((h >> 10U) & 0x1FU);
-    uint32_t mant = (uint32_t)(h & 0x3FFU);
-    uint32_t bits = 0U;
-    if (exp == 0U) {
-        if (mant == 0U) {
-            bits = sign;
-        } else {
-            exp = 1U;
-            while ((mant & 0x400U) == 0U) {
-                mant <<= 1U;
-                exp--;
-            }
-            mant &= 0x3FFU;
-            bits = sign | ((exp + (127U - 15U)) << 23U) | (mant << 13U);
-        }
-    } else if (exp == 0x1FU) {
-        bits = sign | 0x7F800000U | (mant << 13U);
-    } else {
-        bits = sign | ((exp + (127U - 15U)) << 23U) | (mant << 13U);
-    }
-    float out = 0.0f;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
-static float bf16_bits_to_f32(uint16_t b) {
-    uint32_t bits = (uint32_t)b << 16U;
-    float out = 0.0f;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
 void velri_rt_convert_f16_to_f32(const uint16_t *src, float *dst, size_t elems) {
-    for (size_t i = 0U; i < elems; ++i) {
-        dst[i] = f16_bits_to_f32(src[i]);
-    }
+    velri_f16_to_f32_bulk(src, dst, elems);
 }
 
 void velri_rt_convert_bf16_to_f32(const uint16_t *src, float *dst, size_t elems) {
-    for (size_t i = 0U; i < elems; ++i) {
-        dst[i] = bf16_bits_to_f32(src[i]);
-    }
+    velri_bf16_to_f32_bulk(src, dst, elems);
 }
 
 velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **out_model) {
@@ -236,25 +190,22 @@ velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **o
     velri_rt_ctx_clear_tls_error(ctx);
     velri_formats_register_builtin();
 
-#if !defined(_WIN32)
-    struct stat st_path;
-    if (stat(path, &st_path) == 0 && S_ISDIR(st_path.st_mode)) {
+    uint8_t magic[64] = {0};
+    size_t nread = 0U;
+    char io_err[256] = {0};
+    velri_sys_io_status ist =
+        velri_sys_read_file_prefix(path, magic, sizeof(magic), &nread, io_err, sizeof(io_err));
+    if (ist == VELRI_SYS_IO_ERR_IS_DIR) {
         velri_rt_ctx_set_error(ctx, "model_load_file: '%s' is a directory; expected a model file",
                                path);
         return VELRI_RC_ERR_INVALID;
     }
-#endif
-
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        velri_rt_ctx_set_error(ctx, "model_load_file: cannot open '%s': %s", path, strerror(errno));
-        return VELRI_RC_ERR_IO;
+    if (ist != VELRI_SYS_IO_OK) {
+        velri_rt_ctx_set_error(ctx, "model_load_file: %s",
+                               io_err[0] ? io_err : "failed reading file header");
+        return (ist == VELRI_SYS_IO_ERR_INVALID) ? VELRI_RC_ERR_INVALID : VELRI_RC_ERR_IO;
     }
-    uint8_t magic[64] = {0};
-    size_t nread = fread(magic, 1U, sizeof(magic), f);
-    bool f_err = ferror(f) != 0;
-    fclose(f);
-    if (f_err || nread == 0U) {
+    if (nread == 0U) {
         velri_rt_ctx_set_error(ctx, "model_load_file: failed reading header of '%s'", path);
         return VELRI_RC_ERR_IO;
     }

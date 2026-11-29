@@ -86,6 +86,10 @@ typedef struct velri_format_vtable {
                                velri_builder *b, velri_format_builder_ctx *bctx);
     velri_rc (*read_quant_codecs)(const velri_format_reader *reader, const char **out_name,
                                   const void **out_data, size_t *out_bytes);
+    /* Optional: advise OS to evict clean file-backed pages for `[data, data + bytes)` after
+     * copying a tensor off-host (e.g. into discrete GPU VRAM). Passing `data == nullptr, bytes == 0`
+     * evicts the entire tensor payload area of all shards while preserving container metadata. */
+    void (*release_host_pages)(const velri_format_reader *reader, const void *data, size_t bytes);
 } velri_format_vtable;
 
 velri_rc velri_format_register(const velri_format_vtable *vtable);

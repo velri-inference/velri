@@ -1,22 +1,10 @@
-#if !defined(_WIN32)
-#define _POSIX_C_SOURCE 200809L
-#endif
-
 #include "formats/vtq/vtq_internal.h"
 
-#include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#if !defined(_WIN32)
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 /*
  * `.vtq` v2 Container Reader (`VTQ\0`, little-endian mmap layout):
@@ -50,30 +38,6 @@ void velri_vtq_set_errf(char *err_msg, size_t err_cap, const char *fmt, ...) {
 }
 
 #define set_errf velri_vtq_set_errf
-
-static uint32_t read_u32_le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8U) | ((uint32_t)p[2] << 16U) |
-           ((uint32_t)p[3] << 24U);
-}
-
-static uint64_t read_u64_le(const uint8_t *p) {
-    return (uint64_t)p[0] | ((uint64_t)p[1] << 8U) | ((uint64_t)p[2] << 16U) |
-           ((uint64_t)p[3] << 24U) | ((uint64_t)p[4] << 32U) | ((uint64_t)p[5] << 40U) |
-           ((uint64_t)p[6] << 48U) | ((uint64_t)p[7] << 56U);
-}
-
-static bool is_little_endian_host(void) {
-    const uint32_t v = 1U;
-    return *(const uint8_t *)&v == 1U;
-}
-
-static uint32_t fnv1a_32(const char *s) {
-    uint32_t h = 2166136261U;
-    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-        h = (h ^ *p) * 16777619U;
-    }
-    return h;
-}
 
 static void skip_ws(velri_json_reader *r) {
     while (r->pos < r->len) {
@@ -191,7 +155,7 @@ static velri_rc build_tensor_hash(struct velri_format_reader *rd, char *err_msg,
     uint32_t mask = cap - 1U;
     for (uint32_t i = 0U; i < rd->num_tensors; ++i) {
         const char *name = rd->tensors[i].desc.name;
-        uint32_t slot = fnv1a_32(name) & mask;
+        uint32_t slot = velri_fnv1a_32(name) & mask;
         while (buckets[slot] != 0U) {
             if (strcmp(rd->tensors[buckets[slot] - 1U].desc.name, name) == 0) {
                 free(buckets);
@@ -500,18 +464,10 @@ static bool vtq_probe(const uint8_t *magic, size_t magic_len) {
 }
 
 static void unmap_vtq_shard(vtq_shard *sh) {
-    if (!sh || !sh->base) {
+    if (!sh) {
         return;
     }
-#if !defined(_WIN32)
-    if (sh->is_mmap) {
-        (void)munmap((void *)sh->base, sh->file_size);
-    } else {
-        free((void *)sh->base);
-    }
-#else
-    free((void *)sh->base);
-#endif
+    velri_sys_mmap_close(sh->map);
     memset(sh, 0, sizeof(*sh));
 }
 
@@ -570,12 +526,7 @@ static velri_rc parse_vtq_shard_path(const char *path, vtq_shard_path_info *out,
         return VELRI_RC_OK;
     }
 
-    const char *base_start = path;
-    for (size_t i = 0U; i < len; ++i) {
-        if (path[i] == '/' || path[i] == '\\') {
-            base_start = path + i + 1U;
-        }
-    }
+    const char *base_start = velri_sys_path_basename(path);
     const char *stem_end = path + len - 4U;
     if (stem_end <= base_start) {
         return VELRI_RC_OK;
@@ -628,95 +579,52 @@ static velri_rc parse_vtq_shard_path(const char *path, vtq_shard_path_info *out,
 }
 
 static velri_rc map_vtq_shard(const char *path, vtq_shard *sh, char *err_msg, size_t err_cap) {
-    const uint8_t *base = nullptr;
-    size_t file_size = 0U;
-    bool is_mmap = false;
+    char map_err[256] = {0};
+    velri_sys_mmap *map = nullptr;
+    velri_sys_mmap_status mst = velri_sys_mmap_open_ro(path, &map, map_err, sizeof(map_err));
+    if (mst != VELRI_SYS_MMAP_OK) {
+        set_errf(err_msg, err_cap, "vtq: %s", map_err[0] ? map_err : "failed mapping file");
+        switch (mst) {
+        case VELRI_SYS_MMAP_ERR_IS_DIR:
+        case VELRI_SYS_MMAP_ERR_EMPTY:
+        case VELRI_SYS_MMAP_ERR_INVALID:
+            return VELRI_RC_ERR_INVALID;
+        case VELRI_SYS_MMAP_ERR_TOO_LARGE:
+            return VELRI_RC_ERR_OVERFLOW;
+        case VELRI_SYS_MMAP_ERR_NOMEM:
+            return VELRI_RC_ERR_NOMEM;
+        case VELRI_SYS_MMAP_ERR_IO:
+        default:
+            return VELRI_RC_ERR_IO;
+        }
+    }
 
-#if !defined(_WIN32)
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        set_errf(err_msg, err_cap, "vtq: cannot open '%s': %s", path, strerror(errno));
-        return VELRI_RC_ERR_IO;
-    }
-    struct stat st_buf;
-    if (fstat(fd, &st_buf) != 0) {
-        int e = errno;
-        close(fd);
-        set_errf(err_msg, err_cap, "vtq: cannot stat '%s': %s", path, strerror(e));
-        return VELRI_RC_ERR_IO;
-    }
-    if (S_ISDIR(st_buf.st_mode)) {
-        close(fd);
-        set_errf(err_msg, err_cap, "vtq: '%s' is a directory, expected a .vtq file", path);
-        return VELRI_RC_ERR_INVALID;
-    }
-    if (st_buf.st_size < 0 || (uint64_t)st_buf.st_size > (uint64_t)SIZE_MAX) {
-        close(fd);
-        set_errf(err_msg, err_cap, "vtq: file size out of range for '%s'", path);
-        return VELRI_RC_ERR_IO;
-    }
-    file_size = (size_t)st_buf.st_size;
+    const uint8_t *base = velri_sys_mmap_data(map);
+    size_t file_size = velri_sys_mmap_size(map);
     if (file_size < VTQ_PREFIX_BYTES) {
-        close(fd);
+        velri_sys_mmap_close(map);
         set_errf(err_msg, err_cap, "vtq: truncated prefix in '%s'", path);
         return VELRI_RC_ERR_INVALID;
     }
-    void *mapped = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    int map_err = errno;
-    close(fd);
-    if (mapped == MAP_FAILED) {
-        set_errf(err_msg, err_cap, "vtq: mmap failed for '%s': %s", path, strerror(map_err));
-        return VELRI_RC_ERR_IO;
-    }
-    base = (const uint8_t *)mapped;
-    is_mmap = true;
-#else
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        set_errf(err_msg, err_cap, "vtq: cannot open '%s'", path);
-        return VELRI_RC_ERR_IO;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return VELRI_RC_ERR_IO;
-    }
-    long lsz = ftell(f);
-    if (lsz < (long)VTQ_PREFIX_BYTES) {
-        fclose(f);
-        set_errf(err_msg, err_cap, "vtq: truncated prefix in '%s'", path);
-        return VELRI_RC_ERR_INVALID;
-    }
-    rewind(f);
-    file_size = (size_t)lsz;
-    uint8_t *buf = (uint8_t *)malloc(file_size);
-    if (!buf || fread(buf, 1U, file_size, f) != file_size) {
-        free(buf);
-        fclose(f);
-        return VELRI_RC_ERR_IO;
-    }
-    fclose(f);
-    base = buf;
-    is_mmap = false;
-#endif
 
+    sh->map = map;
     sh->base = base;
     sh->file_size = file_size;
-    sh->is_mmap = is_mmap;
 
     if (memcmp(base, k_vtq_magic, 4U) != 0) {
         set_errf(err_msg, err_cap, "vtq: invalid magic bytes in '%s'", path);
         unmap_vtq_shard(sh);
         return VELRI_RC_ERR_INVALID;
     }
-    uint32_t ver = read_u32_le(base + 4U);
+    uint32_t ver = velri_read_u32_le(base + 4U);
     if (ver != VTQ_VERSION_2) {
         set_errf(err_msg, err_cap, "vtq: unsupported container version %u (expected 2)", ver);
         unmap_vtq_shard(sh);
         return VELRI_RC_ERR_UNSUPPORTED;
     }
-    sh->header_offset = read_u64_le(base + 8U);
-    sh->header_len = read_u64_le(base + 16U);
-    sh->data_off = read_u64_le(base + 24U);
+    sh->header_offset = velri_read_u64_le(base + 8U);
+    sh->header_len = velri_read_u64_le(base + 16U);
+    sh->data_off = velri_read_u64_le(base + 24U);
 
     for (size_t i = 32U; i < VTQ_PREFIX_BYTES; ++i) {
         if (base[i] != 0U) {
@@ -745,7 +653,7 @@ static velri_rc vtq_open(const char *path, velri_format_reader **out_reader, cha
         return VELRI_RC_ERR_INVALID;
     }
     *out_reader = nullptr;
-    if (!is_little_endian_host()) {
+    if (!velri_is_little_endian()) {
         set_errf(err_msg, err_cap, "vtq: little-endian host required");
         return VELRI_RC_ERR_UNSUPPORTED;
     }
@@ -1028,7 +936,7 @@ velri_rc velri_vtq_find_tensor(const velri_format_reader *reader, const char *na
         return VELRI_RC_ERR_INVALID;
     }
     uint32_t mask = reader->hash_cap - 1U;
-    uint32_t slot = fnv1a_32(name) & mask;
+    uint32_t slot = velri_fnv1a_32(name) & mask;
     while (reader->hash_buckets[slot] != 0U) {
         uint32_t idx = reader->hash_buckets[slot] - 1U;
         if (strcmp(reader->tensors[idx].desc.name, name) == 0) {
@@ -1070,6 +978,45 @@ static velri_rc vtq_read_metadata(const velri_format_reader *reader,
     return VELRI_RC_OK;
 }
 
+static void vtq_release_host_pages(const velri_format_reader *reader, const void *data,
+                                   size_t bytes) {
+    if (!reader || !reader->shards) {
+        return;
+    }
+    if (!data && bytes == 0U) {
+        for (uint32_t s = 0U; s < reader->num_shards; ++s) {
+            const vtq_shard *sh = &reader->shards[s];
+            if (sh->map && sh->header_offset > 0U) {
+                velri_sys_mmap_evict(sh->map, 0U, (size_t)sh->header_offset);
+            }
+        }
+        return;
+    }
+    if (!data || bytes == 0U) {
+        return;
+    }
+    uintptr_t p = (uintptr_t)data;
+    for (uint32_t s = 0U; s < reader->num_shards; ++s) {
+        const vtq_shard *sh = &reader->shards[s];
+        if (!sh->map || !sh->base || bytes > sh->file_size) {
+            continue;
+        }
+        uintptr_t b = (uintptr_t)sh->base;
+        if (p >= b && (size_t)(p - b) <= sh->file_size - bytes) {
+            size_t off = (size_t)(p - b);
+            size_t len = bytes;
+            /* Offset `data_off` (64 B) follows only the read-once prefix header; extend back to 0
+             * so Linux large page-cache folios starting at offset 0 can be fully evicted too. */
+            if (off == (size_t)sh->data_off) {
+                len += off;
+                off = 0U;
+            }
+            velri_sys_mmap_evict(sh->map, off, len);
+            return;
+        }
+    }
+}
+
 const velri_format_vtable *velri_format_vtq_vtable(void) {
     static const velri_format_vtable k_vtq = {
         .name = "vtq",
@@ -1083,6 +1030,7 @@ const velri_format_vtable *velri_format_vtq_vtable(void) {
         .read_metadata = vtq_read_metadata,
         .attach_builder = velri_vtq_attach_builder,
         .read_quant_codecs = velri_vtq_read_quant_codecs,
+        .release_host_pages = vtq_release_host_pages,
     };
     return &k_vtq;
 }

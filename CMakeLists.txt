@@ -138,9 +138,17 @@ if(_velri_engine_is_x86_64)
     set(VELRI_VTQ_X86_AVX2 1)
 endif()
 
-# Velri engine: streaming JSON, cascading config/placement, pluggable weight formats,
-# model architectures, and public C23 runtime API.
+if(WIN32)
+    set(VELRI_ENGINE_PLATFORM_SRC src/platform/os_win32.c)
+else()
+    find_package(Threads REQUIRED)
+    set(VELRI_ENGINE_PLATFORM_SRC src/platform/os_posix.c)
+endif()
+
+# Velri engine: OS platform layer, streaming JSON, cascading config/placement,
+# pluggable weight formats, model architectures, and public C23 runtime API.
 add_library(velri_engine STATIC
+    ${VELRI_ENGINE_PLATFORM_SRC}
     src/json/json.c
     src/config/inspect.c
     src/config/config_parse.c
@@ -191,6 +199,9 @@ target_include_directories(velri_engine
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${velri_generated_include_dir}"
 )
 target_link_libraries(velri_engine PRIVATE VelriLib::velri)
+if(NOT WIN32)
+    target_link_libraries(velri_engine PRIVATE Threads::Threads)
+endif()
 velri_apply_warnings(velri_engine)
 
 if(VELRI_BUILD_BENCHMARKS AND VELRI_LIB_SOURCE_DIR)
@@ -222,6 +233,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_gpt2_blocks PRIVATE velri_engine VelriLib::velri)
     velri_apply_warnings(test_gpt2_blocks)
     add_test(NAME gpt2_blocks COMMAND test_gpt2_blocks)
+
+    add_executable(test_platform_os tests/platform/test_platform_os.c)
+    target_include_directories(test_platform_os PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_platform_os PRIVATE velri_engine)
+    velri_apply_warnings(test_platform_os)
+    add_test(NAME platform_os COMMAND test_platform_os)
 
     add_executable(test_config_placement tests/config/test_config_placement.c)
     target_include_directories(test_config_placement PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

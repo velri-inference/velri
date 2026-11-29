@@ -4,6 +4,7 @@
 #include "config/placement.h"
 #include "formats/format.h"
 #include "models/arch_registry.h"
+#include "platform/os.h"
 #include "runtime/sampler.h"
 #include "velri/velri.h"
 
@@ -13,10 +14,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
-
-#if defined(_WIN32)
-#include <malloc.h>
-#endif
 
 /* An exclusive owner (destruction or weight binding) excludes all child readers. */
 enum { VELRI_EXCLUSIVE_BIT = 0x80000000U };
@@ -134,34 +131,10 @@ static inline bool velri_rt_try_acquire_exclusive(_Atomic uint32_t *counter) {
 }
 
 static inline void *velri_rt_aligned_alloc(size_t align, size_t bytes) {
-    if (align < sizeof(void *)) {
-        align = sizeof(void *);
-    }
-    if (bytes == 0U) {
-        bytes = align;
-    }
-#if defined(_WIN32)
-    return _aligned_malloc(bytes, align);
-#else
-    size_t rem = bytes % align;
-    if (rem != 0U) {
-        size_t add = align - rem;
-        if (bytes > SIZE_MAX - add) {
-            return nullptr;
-        }
-        bytes += add;
-    }
-    return aligned_alloc(align, bytes);
-#endif
+    return velri_sys_aligned_alloc(align, bytes);
 }
 
-static inline void velri_rt_aligned_free(void *ptr) {
-#if defined(_WIN32)
-    _aligned_free(ptr);
-#else
-    free(ptr);
-#endif
-}
+static inline void velri_rt_aligned_free(void *ptr) { velri_sys_aligned_free(ptr); }
 
 static inline size_t velri_rt_sat_add_size(size_t a, size_t b) {
     return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);

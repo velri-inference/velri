@@ -1,4 +1,5 @@
 #include "runtime/runtime_internal.h"
+#include "util/bytes.h"
 
 #include <string.h>
 
@@ -6,12 +7,8 @@
  * denotes a free bucket. Entries never move while a program holds the model. */
 static velri_rt_weight_entry *weight_bucket(velri_rt_weight_entry *table, uint32_t capacity,
                                             const char *name) {
-    uint32_t hash = 2166136261U;
-    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
-        hash = (hash ^ *p) * 16777619U;
-    }
     uint32_t mask = capacity - 1U;
-    uint32_t i = hash & mask;
+    uint32_t i = velri_fnv1a_32(name) & mask;
     while (table[i].name[0] && strcmp(table[i].name, name) != 0) {
         i = (i + 1U) & mask;
     }

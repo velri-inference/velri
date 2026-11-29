@@ -381,6 +381,14 @@ static velri_rc bind_program_weights(velri_program *prog) {
     float *tmp_conv = nullptr;
     size_t tmp_conv_cap = 0U;
     bool auto_rope_on_host = false;
+    bool any_host_container_weight = false;
+    /* Coalesce contiguous off-host container weight ranges before evicting OS page cache so
+     * Linux large folios (up to 2 MiB) straddling neighboring GPU tensors are fully reclaimed,
+     * while streaming eviction every 64 MiB caps peak page cache on huge models. */
+    const size_t evict_stream_bytes = 64U * 1024U * 1024U;
+    const size_t evict_folio_align = 2U * 1024U * 1024U;
+    const uint8_t *evict_base = nullptr;
+    size_t evict_len = 0U;
     const velri_manifest *m = &prog->decode_manifest;
     for (uint32_t i = 0U; i < m->num_weights; ++i) {
         const velri_manifest_entry *e = &m->weights[i];
@@ -479,8 +487,71 @@ static velri_rc bind_program_weights(velri_program *prog) {
             goto out;
         }
 
+        if (is_host && mw) {
+            any_host_container_weight = true;
+        }
+        /* After copying a container-backed weight off-host (e.g. into discrete GPU VRAM),
+         * coalesce contiguous mmap ranges and evict clean file-backed pages from OS page cache
+         * unless another manifest entry retains the same weight on a host device. */
+        if (!is_host && mw && prog->model->format_vt &&
+            prog->model->format_vt->release_host_pages) {
+            bool also_on_host = false;
+            for (uint32_t j = 0U; j < m->num_weights; ++j) {
+                if (j == i) {
+                    continue;
+                }
+                const velri_manifest_entry *other = &m->weights[j];
+                if (strcmp(velri_manifest_weight_source(other), lookup) != 0) {
+                    continue;
+                }
+                velri_device_caps ocaps;
+                if (velri_context_device_caps(prog->ctx->vl_ctx, other->device_id, &ocaps) !=
+                        VELRI_OK ||
+                    ocaps.is_host_memory) {
+                    also_on_host = true;
+                    break;
+                }
+            }
+            if (!also_on_host) {
+                const uint8_t *wptr = (const uint8_t *)mw->host_ptr;
+                size_t wbytes = mw->byte_size;
+                if (evict_base && wptr == evict_base + evict_len) {
+                    evict_len += wbytes;
+                } else {
+                    if (evict_base && evict_len > 0U) {
+                        prog->model->format_vt->release_host_pages(prog->model->format_reader,
+                                                                   evict_base, evict_len);
+                    }
+                    evict_base = wptr;
+                    evict_len = wbytes;
+                }
+                if (evict_len >= evict_stream_bytes) {
+                    /* Flush a folio-aligned prefix so the tail merges seamlessly with the next
+                     * contiguous tensor without stranding a 2 MiB boundary folio. */
+                    uintptr_t end_addr = (uintptr_t)(evict_base + evict_len);
+                    uintptr_t flush_end = end_addr & ~(uintptr_t)(evict_folio_align - 1U);
+                    if (flush_end > (uintptr_t)evict_base) {
+                        size_t flen = (size_t)(flush_end - (uintptr_t)evict_base);
+                        prog->model->format_vt->release_host_pages(prog->model->format_reader,
+                                                                   evict_base, flen);
+                        evict_base += flen;
+                        evict_len -= flen;
+                    }
+                }
+            }
+        }
+
         if (is_auto_rope && is_host) {
             auto_rope_on_host = true;
+        }
+    }
+
+    if (prog->model->format_vt && prog->model->format_vt->release_host_pages) {
+        if (!any_host_container_weight) {
+            prog->model->format_vt->release_host_pages(prog->model->format_reader, nullptr, 0U);
+        } else if (evict_base && evict_len > 0U) {
+            prog->model->format_vt->release_host_pages(prog->model->format_reader, evict_base,
+                                                       evict_len);
         }
     }
 
