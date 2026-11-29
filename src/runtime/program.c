@@ -150,9 +150,22 @@ static velri_rc build_program_graph(velri_program *prog, bool is_prefill, uint32
     }
 
     velri_placement_builder_adapter ad = {.plan = &prog->placement, .is_prefill = is_prefill};
+    velri_format_builder_ctx fmt_bctx;
+    memset(&fmt_bctx, 0, sizeof(fmt_bctx));
     velri_builder b;
     velri_b_init_checked(&b, g, out_manifest, prog->placement.default_store_dev,
                          prog->placement.default_compute_dev, velri_placement_builder_cb, &ad);
+    if (prog->model->format_vt && prog->model->format_reader &&
+        prog->model->format_vt->attach_builder) {
+        velri_rc arc = prog->model->format_vt->attach_builder(
+            prog->model->format_reader, prog->ctx->vl_ctx, &b, &fmt_bctx);
+        if (arc != VELRI_RC_OK) {
+            velri_rt_ctx_set_error(prog->ctx, "program_prepare: format plugin attach failed (%s)",
+                                   velri_rc_str(arc));
+            velri_graph_destroy(g);
+            return arc;
+        }
+    }
 
     const velri_model *m = prog->model;
     const velri_model_desc *d = &m->desc;
@@ -333,6 +346,23 @@ static velri_rc ensure_auto_rope(velri_program *prog) {
     return VELRI_RC_OK;
 }
 
+static bool push_owned_host_weight(velri_program *prog, void *ptr) {
+    if (prog->num_owned_host_weights == prog->cap_owned_host_weights) {
+        if (prog->cap_owned_host_weights > UINT32_MAX / 2U) {
+            return false;
+        }
+        uint32_t nc = prog->cap_owned_host_weights ? prog->cap_owned_host_weights * 2U : 64U;
+        void **np = (void **)realloc(prog->owned_host_weights, (size_t)nc * sizeof(void *));
+        if (!np) {
+            return false;
+        }
+        prog->owned_host_weights = np;
+        prog->cap_owned_host_weights = nc;
+    }
+    prog->owned_host_weights[prog->num_owned_host_weights++] = ptr;
+    return true;
+}
+
 static velri_rc bind_program_weights(velri_program *prog) {
     bool has_auto_rope = prog->model->arch_ops->policy->has_auto_rope;
     if (has_auto_rope) {
@@ -347,6 +377,9 @@ static velri_rc bind_program_weights(velri_program *prog) {
         }
     }
 
+    velri_rc rc = VELRI_RC_OK;
+    float *tmp_conv = nullptr;
+    size_t tmp_conv_cap = 0U;
     bool auto_rope_on_host = false;
     const velri_manifest *m = &prog->decode_manifest;
     for (uint32_t i = 0U; i < m->num_weights; ++i) {
@@ -356,21 +389,77 @@ static velri_rc bind_program_weights(velri_program *prog) {
         size_t bytes = 0U;
         bool is_auto_rope = false;
 
+        velri_device_caps caps;
+        bool is_host =
+            (velri_context_device_caps(prog->ctx->vl_ctx, e->device_id, &caps) != VELRI_OK ||
+             caps.is_host_memory);
+
         const velri_rt_weight_entry *mw = velri_rt_model_find_weight(prog->model, lookup);
         if (mw) {
             ptr = mw->host_ptr;
             bytes = mw->byte_size;
+            if (e->dtype == VELRI_DTYPE_F32 &&
+                (mw->raw_dtype == VELRI_FMT_DTYPE_F16 || mw->raw_dtype == VELRI_FMT_DTYPE_BF16)) {
+                if ((mw->byte_size % 2U) != 0U || mw->byte_size == 0U ||
+                    (mw->byte_size / 2U) > SIZE_MAX / sizeof(float)) {
+                    velri_rt_ctx_set_error(prog->ctx, "program_prepare: tensor '%s' size overflow",
+                                           lookup);
+                    rc = VELRI_RC_ERR_OVERFLOW;
+                    goto out;
+                }
+                size_t elems = mw->byte_size / 2U;
+                size_t fbytes = elems * sizeof(float);
+                float *dst = nullptr;
+                if (!is_host) {
+                    /* Device-stored weight: convert in a single reusable aligned scratch buffer and
+                     * upload synchronously into VRAM without retaining a duplicate FP32 RAM copy. */
+                    if (fbytes > tmp_conv_cap) {
+                        velri_rt_aligned_free(tmp_conv);
+                        tmp_conv = (float *)velri_rt_aligned_alloc(64U, fbytes);
+                        if (!tmp_conv) {
+                            tmp_conv_cap = 0U;
+                            velri_rt_ctx_set_error(prog->ctx,
+                                                   "program_prepare: out of memory converting '%s'",
+                                                   lookup);
+                            rc = VELRI_RC_ERR_NOMEM;
+                            goto out;
+                        }
+                        tmp_conv_cap = fbytes;
+                    }
+                    dst = tmp_conv;
+                } else {
+                    float *hbuf = (float *)velri_rt_aligned_alloc(64U, fbytes);
+                    if (!hbuf || !push_owned_host_weight(prog, hbuf)) {
+                        velri_rt_aligned_free(hbuf);
+                        velri_rt_ctx_set_error(prog->ctx,
+                                               "program_prepare: out of memory converting '%s'",
+                                               lookup);
+                        rc = VELRI_RC_ERR_NOMEM;
+                        goto out;
+                    }
+                    dst = hbuf;
+                }
+                if (mw->raw_dtype == VELRI_FMT_DTYPE_F16) {
+                    velri_rt_convert_f16_to_f32((const uint16_t *)mw->host_ptr, dst, elems);
+                } else {
+                    velri_rt_convert_bf16_to_f32((const uint16_t *)mw->host_ptr, dst, elems);
+                }
+                ptr = dst;
+                bytes = fbytes;
+            }
         } else if (has_auto_rope) {
             bool is_cos = (strcmp(lookup, VELRI_WEIGHT_ROPE_COS) == 0);
             bool is_sin = (!is_cos && strcmp(lookup, VELRI_WEIGHT_ROPE_SIN) == 0);
             if (!is_cos && !is_sin) {
                 velri_rt_ctx_set_error(prog->ctx, "program_prepare: missing required weight '%s'",
                                        lookup);
-                return VELRI_RC_ERR_NOT_FOUND;
+                rc = VELRI_RC_ERR_NOT_FOUND;
+                goto out;
             }
             velri_rc rrc = ensure_auto_rope(prog);
             if (rrc != VELRI_RC_OK) {
-                return rrc;
+                rc = rrc;
+                goto out;
             }
             ptr = is_cos ? (const void *)prog->auto_rope_cos : (const void *)prog->auto_rope_sin;
             bytes = prog->auto_rope_bytes;
@@ -378,22 +467,20 @@ static velri_rc bind_program_weights(velri_program *prog) {
         } else {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: missing required weight '%s'",
                                    lookup);
-            return VELRI_RC_ERR_NOT_FOUND;
+            rc = VELRI_RC_ERR_NOT_FOUND;
+            goto out;
         }
 
         velri_status st = velri_plan_bind_weight_host(prog->decode_plan, e->storage_id, ptr, bytes);
         if (st != VELRI_OK) {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: failed binding weight '%s' (%zu B): %s",
                                    lookup, bytes, velri_rc_str(velri_rt_rc_from_vl(st)));
-            return velri_rt_rc_from_vl(st);
+            rc = velri_rt_rc_from_vl(st);
+            goto out;
         }
 
-        if (is_auto_rope) {
-            velri_device_caps caps;
-            if (velri_context_device_caps(prog->ctx->vl_ctx, e->device_id, &caps) != VELRI_OK ||
-                caps.is_host_memory) {
-                auto_rope_on_host = true;
-            }
+        if (is_auto_rope && is_host) {
+            auto_rope_on_host = true;
         }
     }
 
@@ -404,7 +491,10 @@ static velri_rc bind_program_weights(velri_program *prog) {
         prog->auto_rope_sin = nullptr;
         prog->auto_rope_bytes = 0U;
     }
-    return VELRI_RC_OK;
+
+out:
+    velri_rt_aligned_free(tmp_conv);
+    return rc;
 }
 
 /* ---- De-Duplicated Dual-Plan Memory Report ---- */
@@ -519,6 +609,10 @@ static void program_cleanup_partial(velri_program *prog) {
     velri_manifest_destroy(&prog->decode_manifest);
     velri_rt_aligned_free(prog->auto_rope_cos);
     velri_rt_aligned_free(prog->auto_rope_sin);
+    for (uint32_t i = 0U; i < prog->num_owned_host_weights; ++i) {
+        velri_rt_aligned_free(prog->owned_host_weights[i]);
+    }
+    free(prog->owned_host_weights);
     velri_engine_config_destroy(&prog->cfg);
     free(prog);
 }

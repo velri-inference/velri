@@ -102,3 +102,9 @@ uint32_t velri_format_count(void) {
     fmt_unlock();
     return n;
 }
+
+void velri_formats_register_builtin(void) {
+    if (!velri_format_find("vtq")) {
+        (void)velri_format_register(velri_format_vtq_vtable());
+    }
+}

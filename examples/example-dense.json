@@ -1,6 +1,6 @@
 {
   "model": {
-    "path": "models/qwen3.8-27b",
+    "path": "models/qwen3.8-27b/model.vtq",
     "compute": "vulkan:0",
     "store": "vulkan:0",
     "input-layer": {

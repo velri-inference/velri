@@ -231,7 +231,7 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
     CHECK_OK(velri_engine_config_parse(moe_txt, moe_len, &moe_cfg, err, sizeof(err)),
              "parse example-moe.json");
 
-    CHECK(strcmp(dense_cfg.model_path, "models/qwen3.8-27b") == 0, "dense model path");
+    CHECK(strcmp(dense_cfg.model_path, "models/qwen3.8-27b/model.vtq") == 0, "dense model path");
     CHECK(dense_cfg.context_size == 262144U, "dense context size");
     const char *d_thr = velri_engine_config_find_backend_opt(&dense_cfg, "cpu", "threads");
     const char *d_res = velri_engine_config_find_backend_opt(&dense_cfg, "cpu", "reserve-cores");
@@ -248,7 +248,8 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
     CHECK(fabsf(dense_cfg.sampling.temperature - 0.6f) < 1e-5f && dense_cfg.sampling.top_k == 20U,
           "dense sampling cfg");
 
-    CHECK(strcmp(moe_cfg.model_path, "models/qwen3.8-flash-next") == 0, "moe model path");
+    CHECK(strcmp(moe_cfg.model_path, "models/qwen3.8-flash-next/model-00001-of-00004.vtq") == 0,
+          "moe model path");
     CHECK(moe_cfg.disk_io_threads == 4U, "moe disk io threads");
     const char *m_vkc = velri_engine_config_find_backend_opt(&moe_cfg, "vulkan", "prefill-chunk-size");
     CHECK(m_vkc && strcmp(m_vkc, "4096") == 0, "moe vk chunk");

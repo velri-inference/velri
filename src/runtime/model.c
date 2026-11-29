@@ -1,6 +1,18 @@
-#include "runtime/runtime_internal.h"
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
+#include "runtime/runtime_internal.h"
+#include "tokenizer/tokenizer_internal.h"
+
+#include <errno.h>
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 /* ---- Public-to-VelriLib Enum Mapping (switch retains -Wswitch exhaustiveness checks) ---- */
 
@@ -164,6 +176,253 @@ fail:
     return rc;
 }
 
+static float f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15U) << 31U;
+    uint32_t exp = (uint32_t)((h >> 10U) & 0x1FU);
+    uint32_t mant = (uint32_t)(h & 0x3FFU);
+    uint32_t bits = 0U;
+    if (exp == 0U) {
+        if (mant == 0U) {
+            bits = sign;
+        } else {
+            exp = 1U;
+            while ((mant & 0x400U) == 0U) {
+                mant <<= 1U;
+                exp--;
+            }
+            mant &= 0x3FFU;
+            bits = sign | ((exp + (127U - 15U)) << 23U) | (mant << 13U);
+        }
+    } else if (exp == 0x1FU) {
+        bits = sign | 0x7F800000U | (mant << 13U);
+    } else {
+        bits = sign | ((exp + (127U - 15U)) << 23U) | (mant << 13U);
+    }
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static float bf16_bits_to_f32(uint16_t b) {
+    uint32_t bits = (uint32_t)b << 16U;
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+void velri_rt_convert_f16_to_f32(const uint16_t *src, float *dst, size_t elems) {
+    for (size_t i = 0U; i < elems; ++i) {
+        dst[i] = f16_bits_to_f32(src[i]);
+    }
+}
+
+void velri_rt_convert_bf16_to_f32(const uint16_t *src, float *dst, size_t elems) {
+    for (size_t i = 0U; i < elems; ++i) {
+        dst[i] = bf16_bits_to_f32(src[i]);
+    }
+}
+
+velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **out_model) {
+    if (!out_model) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_model = nullptr;
+    if (!ctx || !path || path[0] == '\0') {
+        if (ctx) {
+            velri_rt_ctx_set_error(ctx, "model_load_file: null context or empty path");
+        }
+        return VELRI_RC_ERR_INVALID;
+    }
+    velri_rt_ctx_clear_tls_error(ctx);
+    velri_formats_register_builtin();
+
+#if !defined(_WIN32)
+    struct stat st_path;
+    if (stat(path, &st_path) == 0 && S_ISDIR(st_path.st_mode)) {
+        velri_rt_ctx_set_error(ctx, "model_load_file: '%s' is a directory; expected a model file",
+                               path);
+        return VELRI_RC_ERR_INVALID;
+    }
+#endif
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        velri_rt_ctx_set_error(ctx, "model_load_file: cannot open '%s': %s", path, strerror(errno));
+        return VELRI_RC_ERR_IO;
+    }
+    uint8_t magic[64] = {0};
+    size_t nread = fread(magic, 1U, sizeof(magic), f);
+    bool f_err = ferror(f) != 0;
+    fclose(f);
+    if (f_err || nread == 0U) {
+        velri_rt_ctx_set_error(ctx, "model_load_file: failed reading header of '%s'", path);
+        return VELRI_RC_ERR_IO;
+    }
+
+    const velri_format_vtable *vt = velri_format_probe(magic, nread);
+    if (!vt) {
+        velri_rt_ctx_set_error(ctx, "model_load_file: unrecognized container format in '%s'", path);
+        return VELRI_RC_ERR_UNSUPPORTED;
+    }
+
+    char fmt_err[256] = {0};
+    velri_format_reader *reader = nullptr;
+    velri_rc rc = vt->open(path, &reader, fmt_err, sizeof(fmt_err));
+    if (rc != VELRI_RC_OK) {
+        velri_rt_ctx_set_error(ctx, "model_load_file: %s",
+                               fmt_err[0] ? fmt_err : velri_rc_str(rc));
+        return rc;
+    }
+
+    const char *codecs_name = nullptr;
+    const void *codecs_data = nullptr;
+    size_t codecs_bytes = 0U;
+    bool has_codecs =
+        (vt->read_quant_codecs &&
+         vt->read_quant_codecs(reader, &codecs_name, &codecs_data, &codecs_bytes) == VELRI_RC_OK);
+
+    if (vt->read_metadata) {
+        velri_format_metadata meta;
+        memset(&meta, 0, sizeof(meta));
+        if (vt->read_metadata(reader, &meta) == VELRI_RC_OK) {
+            if (meta.has_unsupported_ring_weights) {
+                vt->close(reader);
+                velri_rt_ctx_set_error(
+                    ctx, "model_load_file: ring-quantized tensors are not yet supported");
+                return VELRI_RC_ERR_UNSUPPORTED;
+            }
+            if (meta.has_quantized_weights && !has_codecs) {
+                vt->close(reader);
+                velri_rt_ctx_set_error(
+                    ctx, "model_load_file: quantized container is missing quantization.formats codecs");
+                return VELRI_RC_ERR_UNSUPPORTED;
+            }
+        }
+    }
+
+    velri_model_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    rc = vt->read_desc(reader, &desc, fmt_err, sizeof(fmt_err));
+    if (rc != VELRI_RC_OK) {
+        vt->close(reader);
+        velri_rt_ctx_set_error(ctx, "model_load_file: %s",
+                               fmt_err[0] ? fmt_err : velri_rc_str(rc));
+        return rc;
+    }
+
+    /* Dense F16/BF16 tensors remain raw mmap'd in `model` with `raw_dtype` recorded;
+     * `velri_program_prepare` converts them to FP32 per placement (RAM copy vs scratch upload). */
+    if (desc.weight_type == VELRI_TYPE_F16 || desc.weight_type == VELRI_TYPE_BF16) {
+        desc.weight_type = VELRI_TYPE_F32;
+    } else if (desc.weight_type != VELRI_TYPE_F32) {
+        vt->close(reader);
+        velri_rt_ctx_set_error(ctx, "model_load_file: unsupported dense container weight type %d",
+                               (int)desc.weight_type);
+        return VELRI_RC_ERR_UNSUPPORTED;
+    }
+
+    velri_model *m = nullptr;
+    rc = velri_model_create_synthetic(ctx, &desc, &m);
+    if (rc != VELRI_RC_OK) {
+        vt->close(reader);
+        return rc;
+    }
+    m->format_vt = vt;
+    m->format_reader = reader;
+
+    if (!vt->tensor_count || !vt->tensor_at) {
+        (void)velri_model_destroy(m);
+        velri_rt_ctx_set_error(ctx, "model_load_file: format '%s' lacks indexed enumeration",
+                               vt->name);
+        return VELRI_RC_ERR_UNSUPPORTED;
+    }
+
+    uint32_t count = vt->tensor_count(reader);
+    for (uint32_t i = 0U; i < count; ++i) {
+        velri_format_tensor_desc td;
+        const void *data = nullptr;
+        rc = vt->tensor_at(reader, i, &td, &data);
+        if (rc != VELRI_RC_OK) {
+            (void)velri_model_destroy(m);
+            velri_rt_ctx_set_error(ctx, "model_load_file: failed reading tensor %u", i);
+            return rc;
+        }
+        if (td.raw_dtype == VELRI_FMT_DTYPE_F32 || td.raw_dtype == VELRI_FMT_DTYPE_U8 ||
+            td.raw_dtype == VELRI_FMT_DTYPE_I32 || td.raw_dtype == VELRI_FMT_DTYPE_I8) {
+            rc = velri_rt_model_bind_weight_typed(m, td.name, data, td.byte_size, td.raw_dtype);
+        } else if (td.raw_dtype == VELRI_FMT_DTYPE_F16 || td.raw_dtype == VELRI_FMT_DTYPE_BF16) {
+            if ((td.byte_size % 2U) != 0U || td.byte_size == 0U) {
+                (void)velri_model_destroy(m);
+                velri_rt_ctx_set_error(ctx, "model_load_file: invalid 16-bit tensor '%s'", td.name);
+                return VELRI_RC_ERR_INVALID;
+            }
+            if ((td.byte_size / 2U) > SIZE_MAX / sizeof(float)) {
+                (void)velri_model_destroy(m);
+                velri_rt_ctx_set_error(ctx, "model_load_file: tensor '%s' size overflow", td.name);
+                return VELRI_RC_ERR_OVERFLOW;
+            }
+            rc = velri_rt_model_bind_weight_typed(m, td.name, data, td.byte_size, td.raw_dtype);
+        } else {
+            (void)velri_model_destroy(m);
+            velri_rt_ctx_set_error(ctx, "model_load_file: unsupported tensor dtype for '%s'",
+                                   td.name);
+            return VELRI_RC_ERR_UNSUPPORTED;
+        }
+        if (rc != VELRI_RC_OK) {
+            (void)velri_model_destroy(m);
+            return rc;
+        }
+    }
+    if (has_codecs) {
+        rc = velri_rt_model_bind_weight_typed(m, codecs_name, codecs_data, codecs_bytes,
+                                              VELRI_FMT_DTYPE_U8);
+        if (rc != VELRI_RC_OK) {
+            (void)velri_model_destroy(m);
+            return rc;
+        }
+    }
+
+    *out_model = m;
+    return VELRI_RC_OK;
+}
+
+velri_rc velri_model_load_from_config(velri_ctx *ctx, const char *config_json,
+                                      size_t config_json_len, velri_model **out_model) {
+    if (!out_model) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_model = nullptr;
+    if (!ctx || !config_json || config_json_len == 0U) {
+        if (ctx) {
+            velri_rt_ctx_set_error(ctx, "model_load_from_config: null context or empty config");
+        }
+        return VELRI_RC_ERR_INVALID;
+    }
+    velri_rt_ctx_clear_tls_error(ctx);
+
+    velri_engine_config cfg;
+    velri_engine_config_init(&cfg);
+    char err_buf[VELRI_CFG_ERR_MAX] = {0};
+    velri_status st =
+        velri_engine_config_parse(config_json, config_json_len, &cfg, err_buf, sizeof(err_buf));
+    if (st != VELRI_OK) {
+        velri_rt_ctx_set_error(ctx, "model_load_from_config: %s",
+                               err_buf[0] ? err_buf : "invalid config JSON");
+        velri_engine_config_destroy(&cfg);
+        return velri_rt_rc_from_vl(st);
+    }
+    if (cfg.model_path[0] == '\0') {
+        velri_engine_config_destroy(&cfg);
+        velri_rt_ctx_set_error(ctx, "model_load_from_config: missing 'model.path' in config");
+        return VELRI_RC_ERR_INVALID;
+    }
+
+    char path_copy[VELRI_CFG_PATH_MAX];
+    snprintf(path_copy, sizeof(path_copy), "%s", cfg.model_path);
+    velri_engine_config_destroy(&cfg);
+    return velri_model_load_file(ctx, path_copy, out_model);
+}
+
 velri_rc velri_model_destroy(velri_model *model) {
     if (!model) {
         return VELRI_RC_OK;
@@ -173,6 +432,9 @@ velri_rc velri_model_destroy(velri_model *model) {
         return VELRI_RC_ERR_BUSY;
     }
     velri_ctx *ctx = model->ctx;
+    if (model->format_vt && model->format_reader && model->format_vt->close) {
+        model->format_vt->close(model->format_reader);
+    }
     free(model->weights);
     free(model);
     velri_rt_release_child(&ctx->live_children);
@@ -185,4 +447,32 @@ velri_rc velri_model_get_desc(const velri_model *model, velri_model_desc *out_de
     }
     *out_desc = model->desc;
     return VELRI_RC_OK;
+}
+
+velri_rc velri_tokenizer_load_from_model(const velri_model *model, velri_tokenizer **out_tok) {
+    if (!out_tok) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_tok = nullptr;
+    if (!model) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (!model->format_vt || !model->format_reader || !model->format_vt->read_metadata) {
+        velri_rt_ctx_set_error(model->ctx,
+                               "tokenizer_load_from_model: model has no attached container metadata");
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+    velri_format_metadata meta;
+    memset(&meta, 0, sizeof(meta));
+    velri_rc rc = model->format_vt->read_metadata(model->format_reader, &meta);
+    if (rc != VELRI_RC_OK) {
+        return rc;
+    }
+    char err[256] = {0};
+    rc = velri_tokenizer_load_from_metadata(&meta, out_tok, err, sizeof(err));
+    if (rc != VELRI_RC_OK) {
+        velri_rt_ctx_set_error(model->ctx, "tokenizer_load_from_model: %s",
+                               err[0] ? err : velri_rc_str(rc));
+    }
+    return rc;
 }

@@ -1,0 +1,764 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "velri/velri.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
+#define CHECK(cond, msg)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));                      \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+
+#define CHECK_RC(rc, msg)                                                                          \
+    do {                                                                                           \
+        velri_rc _rc = (rc);                                                                       \
+        if (_rc != VELRI_RC_OK) {                                                                  \
+            fprintf(stderr, "FAIL [%s:%d]: %s (rc=%d: %s)\n", __FILE__, __LINE__, (msg),           \
+                    (int)_rc, velri_rc_str(_rc));                                                  \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+
+/* ---- Minimal `.vtq` v2 Writer for Hermetic Self-Tests ---- */
+
+typedef struct {
+    const char *name;
+    const char *dtype_str;
+    uint32_t rank;
+    size_t dims[4];
+    const void *data;
+    size_t byte_size;
+} test_vtq_tensor;
+
+typedef struct {
+    test_vtq_tensor *items;
+    size_t count;
+    size_t cap;
+} test_tensor_list;
+
+static uint16_t f32_to_f16_bits(float v) {
+    uint32_t u = 0U;
+    memcpy(&u, &v, sizeof(u));
+    uint32_t sign = (u >> 16U) & 0x8000U;
+    int32_t exp = (int32_t)((u >> 23U) & 0xFFU) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFU;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00U);
+    return (uint16_t)(sign | ((uint32_t)exp << 10U) | (mant >> 13U));
+}
+
+static uint16_t f32_to_bf16_bits(float v) {
+    uint32_t u = 0U;
+    memcpy(&u, &v, sizeof(u));
+    uint32_t rb = 0x7FFFU + ((u >> 16U) & 1U);
+    return (uint16_t)((u + rb) >> 16U);
+}
+
+static void add_tensor(test_tensor_list *l, const char *name, const char *dt, uint32_t rank,
+                       const size_t *dims, const void *data, size_t byte_size) {
+    if (l->count == l->cap) {
+        l->cap = l->cap ? l->cap * 2U : 32U;
+        l->items = (test_vtq_tensor *)realloc(l->items, l->cap * sizeof(*l->items));
+        CHECK(l->items != nullptr, "realloc test tensor list");
+    }
+    test_vtq_tensor t = {.name = name, .dtype_str = dt, .rank = rank, .data = data, .byte_size = byte_size};
+    for (uint32_t i = 0U; i < rank; ++i) t.dims[i] = dims[i];
+    l->items[l->count++] = t;
+}
+
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8U) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16U) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24U) & 0xFFU);
+}
+
+static void write_u64_le(uint8_t *p, uint64_t v) {
+    for (unsigned i = 0U; i < 8U; ++i) {
+        p[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+    }
+}
+
+static void write_vtq_v2(const char *path, const char *extra_footer_kv, const test_tensor_list *l) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != nullptr, "open test vtq for write");
+    uint8_t prefix[64] = {0};
+    CHECK(fwrite(prefix, 1U, 64U, f) == 64U, "write prefix placeholder");
+
+    uint64_t *offsets = (uint64_t *)calloc(l->count ? l->count : 1U, sizeof(uint64_t));
+    CHECK(offsets != nullptr, "alloc offsets");
+    uint64_t rel = 0U;
+    uint8_t zeros[64] = {0};
+    for (size_t i = 0U; i < l->count; ++i) {
+        uint64_t aligned = (rel + 63ULL) & ~63ULL;
+        if (aligned > rel) {
+            CHECK(fwrite(zeros, 1U, (size_t)(aligned - rel), f) == (size_t)(aligned - rel), "pad");
+            rel = aligned;
+        }
+        offsets[i] = rel;
+        CHECK(fwrite(l->items[i].data, 1U, l->items[i].byte_size, f) == l->items[i].byte_size,
+              "write payload");
+        rel += l->items[i].byte_size;
+    }
+    uint64_t aligned_end = (rel + 63ULL) & ~63ULL;
+    if (aligned_end > rel) {
+        CHECK(fwrite(zeros, 1U, (size_t)(aligned_end - rel), f) == (size_t)(aligned_end - rel),
+              "pad end");
+        rel = aligned_end;
+    }
+    uint64_t hdr_off = 64ULL + rel;
+
+    /* Emit JSON footer */
+    size_t cap = 65536U;
+    char *json = (char *)malloc(cap);
+    CHECK(json != nullptr, "malloc json");
+    size_t pos = 0U;
+    pos += (size_t)snprintf(json + pos, cap - pos, "{%s%s\"tensors\":{",
+                            extra_footer_kv ? extra_footer_kv : "",
+                            extra_footer_kv && extra_footer_kv[0] ? "," : "");
+    for (size_t i = 0U; i < l->count; ++i) {
+        pos += (size_t)snprintf(json + pos, cap - pos, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                                i ? "," : "", l->items[i].name, l->items[i].dtype_str);
+        for (uint32_t d = 0U; d < l->items[i].rank; ++d) {
+            pos += (size_t)snprintf(json + pos, cap - pos, "%s%zu", d ? "," : "",
+                                    l->items[i].dims[d]);
+        }
+        pos += (size_t)snprintf(json + pos, cap - pos, "],\"offset\":%llu}",
+                                (unsigned long long)offsets[i]);
+    }
+    pos += (size_t)snprintf(json + pos, cap - pos, "}}");
+    CHECK(fwrite(json, 1U, pos, f) == pos, "write json footer");
+
+    memcpy(prefix, "VTQ\0", 4U);
+    write_u32_le(prefix + 4U, 2U);
+    write_u64_le(prefix + 8U, hdr_off);
+    write_u64_le(prefix + 16U, (uint64_t)pos);
+    write_u64_le(prefix + 24U, 64ULL);
+    CHECK(fseek(f, 0, SEEK_SET) == 0, "seek 0");
+    CHECK(fwrite(prefix, 1U, 64U, f) == 64U, "write final prefix");
+    CHECK(fclose(f) == 0, "close vtq");
+    free(json);
+    free(offsets);
+}
+
+static void fill_det_f32(float *dst, size_t n, uint32_t seed, float scale) {
+    uint32_t s = seed ? seed : 1U;
+    for (size_t i = 0U; i < n; ++i) {
+        s = s * 1664525U + 1013904223U;
+        dst[i] = ((float)(int32_t)(s >> 16U) / 32768.0f - 1.0f) * scale;
+    }
+}
+
+typedef struct {
+    void **ptrs;
+    size_t count;
+} alloc_bag;
+
+static void *bag_alloc(alloc_bag *bag, size_t bytes) {
+    void *p = malloc(bytes);
+    CHECK(p != nullptr, "bag_alloc");
+    bag->ptrs = (void **)realloc(bag->ptrs, (bag->count + 1U) * sizeof(void *));
+    bag->ptrs[bag->count++] = p;
+    return p;
+}
+
+static void bag_free(alloc_bag *bag) {
+    for (size_t i = 0U; i < bag->count; ++i) free(bag->ptrs[i]);
+    free(bag->ptrs);
+    memset(bag, 0, sizeof(*bag));
+}
+
+static const char k_mini_tok_json[] =
+    "\"tokenizer\":{"
+    "\"model\":{\"type\":\"BPE\","
+    "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,\"hello\":7,"
+    "\"\\u0120\":8,\"w\":9,\"r\":10,\"d\":11,\"\\u0120w\":12,\"wo\":13,\"wor\":14,\"worl\":15,"
+    "\"world\":16,\"\\u0120world\":17,\"!\":18,\"<|endoftext|>\":19},"
+    "\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\",\"\\u0120 w\",\"\\u0120w o\","
+    "\"\\u0120wo r\",\"\\u0120wor l\",\"\\u0120worl d\"]},"
+    "\"added_tokens\":[{\"id\":19,\"content\":\"<|endoftext|>\",\"special\":true,"
+    "\"lstrip\":false,\"rstrip\":false}],"
+    "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},"
+    "\"decoder\":{\"type\":\"ByteLevel\"}"
+    "}";
+
+static void test_vtq_roundtrip_and_dtypes(const char *dir) {
+    enum {
+        VOCAB = 24, MAX_POS = 32, HIDDEN = 16, LAYERS = 2, HEADS = 2, KV_HEADS = 1, HD = 8, FF = 32
+    };
+    const velri_model_desc ref_desc = {
+        .arch = VELRI_ARCH_LLAMA,
+        .vocab_size = VOCAB,
+        .max_position_embeddings = MAX_POS,
+        .hidden_size = HIDDEN,
+        .num_hidden_layers = LAYERS,
+        .num_attention_heads = HEADS,
+        .num_key_value_heads = KV_HEADS,
+        .head_dim = HD,
+        .intermediate_size = FF,
+        .norm_eps = 1e-5f,
+        .hidden_act = VELRI_ACTIVATION_SILU,
+        .tie_word_embeddings = false,
+        .weight_type = VELRI_TYPE_F32,
+        .rope_theta = 10000.0f,
+        .rotary_dim = HD,
+        .rope_mode = VELRI_ROTARY_HALF,
+        .qkv_bias = false,
+    };
+
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "create ctx");
+    velri_model *ref_model = nullptr;
+    CHECK_RC(velri_model_create_synthetic(ctx, &ref_desc, &ref_model), "create ref model");
+
+    const char *formats[3] = {"f32", "f16", "bf16"};
+    float ref_logits[VOCAB] = {0};
+
+    for (int mode = 0; mode < 3; ++mode) {
+        alloc_bag bag = {0};
+        test_tensor_list list = {0};
+
+        struct { const char *name; uint32_t rank; size_t d0; size_t d1; uint32_t seed; bool norm; } specs[1 + LAYERS * 9 + 2];
+        size_t ns = 0U;
+        specs[ns++] = (typeof(specs[0])){"model.embed_tokens.weight", 2U, VOCAB, HIDDEN, 100U, false};
+        static const char *lnames[2][9] = {
+            {"model.layers.0.input_layernorm.weight", "model.layers.0.post_attention_layernorm.weight",
+             "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight",
+             "model.layers.0.self_attn.v_proj.weight", "model.layers.0.self_attn.o_proj.weight",
+             "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight",
+             "model.layers.0.mlp.down_proj.weight"},
+            {"model.layers.1.input_layernorm.weight", "model.layers.1.post_attention_layernorm.weight",
+             "model.layers.1.self_attn.q_proj.weight", "model.layers.1.self_attn.k_proj.weight",
+             "model.layers.1.self_attn.v_proj.weight", "model.layers.1.self_attn.o_proj.weight",
+             "model.layers.1.mlp.gate_proj.weight", "model.layers.1.mlp.up_proj.weight",
+             "model.layers.1.mlp.down_proj.weight"},
+        };
+        for (uint32_t l = 0U; l < LAYERS; ++l) {
+            specs[ns++] = (typeof(specs[0])){lnames[l][0], 1U, HIDDEN, 1U, 200U + l * 20U, true};
+            specs[ns++] = (typeof(specs[0])){lnames[l][1], 1U, HIDDEN, 1U, 201U + l * 20U, true};
+            specs[ns++] = (typeof(specs[0])){lnames[l][2], 2U, HEADS * HD, HIDDEN, 202U + l * 20U, false};
+            specs[ns++] = (typeof(specs[0])){lnames[l][3], 2U, KV_HEADS * HD, HIDDEN, 203U + l * 20U, false};
+            specs[ns++] = (typeof(specs[0])){lnames[l][4], 2U, KV_HEADS * HD, HIDDEN, 204U + l * 20U, false};
+            specs[ns++] = (typeof(specs[0])){lnames[l][5], 2U, HIDDEN, HEADS * HD, 205U + l * 20U, false};
+            specs[ns++] = (typeof(specs[0])){lnames[l][6], 2U, FF, HIDDEN, 206U + l * 20U, false};
+            specs[ns++] = (typeof(specs[0])){lnames[l][7], 2U, FF, HIDDEN, 207U + l * 20U, false};
+            specs[ns++] = (typeof(specs[0])){lnames[l][8], 2U, HIDDEN, FF, 208U + l * 20U, false};
+        }
+        specs[ns++] = (typeof(specs[0])){"model.norm.weight", 1U, HIDDEN, 1U, 900U, true};
+        specs[ns++] = (typeof(specs[0])){"lm_head.weight", 2U, VOCAB, HIDDEN, 901U, false};
+
+        for (size_t i = 0U; i < ns; ++i) {
+            size_t elems = specs[i].rank == 1U ? specs[i].d0 : specs[i].d0 * specs[i].d1;
+            float *fp = (float *)bag_alloc(&bag, elems * sizeof(float));
+            fill_det_f32(fp, elems, specs[i].seed, specs[i].norm ? 0.2f : 0.1f);
+            if (specs[i].norm) {
+                for (size_t k = 0U; k < elems; ++k) fp[k] += 1.0f;
+            }
+            if (mode == 0) {
+                CHECK_RC(velri_model_bind_weight(ref_model, specs[i].name, fp, elems * sizeof(float)),
+                         specs[i].name);
+            }
+            const void *payload = fp;
+            size_t pbytes = elems * sizeof(float);
+            if (mode != 0) {
+                uint16_t *u16 = (uint16_t *)bag_alloc(&bag, elems * sizeof(uint16_t));
+                for (size_t k = 0U; k < elems; ++k) {
+                    u16[k] = (mode == 1) ? f32_to_f16_bits(fp[k]) : f32_to_bf16_bits(fp[k]);
+                }
+                payload = u16;
+                pbytes = elems * sizeof(uint16_t);
+            }
+            size_t dims[2] = {specs[i].d0, specs[i].d1};
+            add_tensor(&list, specs[i].name, formats[mode], specs[i].rank, dims, payload, pbytes);
+        }
+
+        if (mode == 0) {
+            velri_program *rp = nullptr;
+            CHECK_RC(velri_program_prepare(ctx, ref_model, nullptr, &rp), "prepare ref");
+            velri_session *rs = nullptr;
+            CHECK_RC(velri_session_create(rp, nullptr, &rs), "session ref");
+            const int32_t ids[3] = {1, 2, 3};
+            const velri_sampling_params greedy = {.temperature = 0.0f};
+            velri_step_result res;
+            CHECK_RC(velri_session_step(rs, ids, 3U, &greedy, nullptr, &res), "step ref");
+            memcpy(ref_logits, res.logits, sizeof(ref_logits));
+            CHECK_RC(velri_session_destroy(rs), "destroy rs");
+            CHECK_RC(velri_program_destroy(rp), "destroy rp");
+        }
+
+        char footer[4096];
+        snprintf(footer, sizeof(footer),
+                 "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+                 "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+                 "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+                 "\"intermediate_size\":%d,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+                 "\"rope_theta\":10000.0,\"tie_word_embeddings\":false},"
+                 "\"generation_config\":{\"bos_token_id\":19,\"eos_token_id\":[19,18]},"
+                 "\"chat_template\":\"<|user|>\\n{{msg}}\",%s",
+                 VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF, k_mini_tok_json);
+
+        char vpath[512];
+        snprintf(vpath, sizeof(vpath), "%s/mini_%s.vtq", dir, formats[mode]);
+        write_vtq_v2(vpath, footer, &list);
+
+        velri_model *lm = nullptr;
+        CHECK_RC(velri_model_load_file(ctx, vpath, &lm), "load vtq model");
+        velri_program *lp = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, lm, nullptr, &lp), "prepare loaded");
+        velri_session *ls = nullptr;
+        CHECK_RC(velri_session_create(lp, nullptr, &ls), "session loaded");
+        const int32_t ids[3] = {1, 2, 3};
+        const velri_sampling_params greedy = {.temperature = 0.0f};
+        velri_step_result lres;
+        CHECK_RC(velri_session_step(ls, ids, 3U, &greedy, nullptr, &lres), "step loaded");
+
+        float max_diff = 0.0f;
+        for (int v = 0; v < VOCAB; ++v) {
+            float d = fabsf(lres.logits[v] - ref_logits[v]);
+            if (d > max_diff) max_diff = d;
+        }
+        float tol = (mode == 0) ? 1e-6f : (mode == 1) ? 5e-3f : 2e-2f;
+        CHECK(max_diff <= tol, "loaded vtq logits match reference within dtype tolerance");
+
+        /* Check tokenizer loading from live model on F32 pass */
+        if (mode == 0) {
+            velri_tokenizer *mtok = nullptr;
+            CHECK_RC(velri_tokenizer_load_from_model(lm, &mtok), "tokenizer from model");
+            CHECK(velri_tokenizer_vocab_size(mtok) == 20U, "vocab size");
+            CHECK(velri_tokenizer_bos_id(mtok) == 19, "bos id from generation_config");
+            CHECK(velri_tokenizer_eos_id(mtok) == 19, "eos id");
+            CHECK(velri_tokenizer_is_eos(mtok, 19) && velri_tokenizer_is_eos(mtok, 18), "multi eos");
+            CHECK(velri_tokenizer_chat_template(mtok) &&
+                  strcmp(velri_tokenizer_chat_template(mtok), "<|user|>\n{{msg}}") == 0,
+                  "chat template decoded");
+            velri_tokenizer_destroy(mtok);
+        }
+
+        CHECK_RC(velri_session_destroy(ls), "destroy ls");
+        CHECK_RC(velri_program_destroy(lp), "destroy lp");
+        CHECK_RC(velri_model_destroy(lm), "destroy lm");
+        free(list.items);
+        bag_free(&bag);
+        remove(vpath);
+    }
+
+    CHECK_RC(velri_model_destroy(ref_model), "destroy ref_model");
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy ctx");
+    printf("  [PASS] .vtq v2 load + inference round-trip (F32 zero-copy mmap, F16, BF16)\n");
+}
+
+static void test_vtq_validation_rejections(const char *dir) {
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "create ctx");
+
+    float w[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    test_tensor_list list = {0};
+    size_t dims[2] = {2, 2};
+    add_tensor(&list, "a.weight", "f32", 2U, dims, w, sizeof(w));
+
+    /* 1. Trellis VTQ quant_method must return UNSUPPORTED cleanly. */
+    char qpath[512];
+    snprintf(qpath, sizeof(qpath), "%s/quant.vtq", dir);
+    write_vtq_v2(qpath, "\"config\":{\"model_type\":\"llama\"},\"quantization\":{\"quant_method\":\"vtq\"}", &list);
+    velri_model *m = nullptr;
+    CHECK(velri_model_load_file(ctx, qpath, &m) == VELRI_RC_ERR_UNSUPPORTED && m == nullptr,
+          "reject trellis vtq as unsupported");
+    remove(qpath);
+
+    /* 2. Bad magic, bad version, non-zero reserved byte. */
+    char bpath[512];
+    snprintf(bpath, sizeof(bpath), "%s/bad.vtq", dir);
+    write_vtq_v2(bpath, "\"config\":{\"model_type\":\"llama\"}", &list);
+
+    FILE *f = fopen(bpath, "r+b");
+    CHECK(f != nullptr, "open bad.vtq");
+    uint8_t zero = 0x55U;
+    CHECK(fseek(f, 35, SEEK_SET) == 0 && fwrite(&zero, 1U, 1U, f) == 1U, "corrupt reserved");
+    fclose(f);
+    CHECK(velri_model_load_file(ctx, bpath, &m) == VELRI_RC_ERR_INVALID, "reject non-zero reserved");
+
+    f = fopen(bpath, "r+b");
+    uint8_t ver3[4] = {3U, 0U, 0U, 0U};
+    CHECK(fseek(f, 4, SEEK_SET) == 0 && fwrite(ver3, 1U, 4U, f) == 4U, "corrupt version");
+    fclose(f);
+    CHECK(velri_model_load_file(ctx, bpath, &m) == VELRI_RC_ERR_UNSUPPORTED, "reject version 3");
+    remove(bpath);
+
+    /* 3. Directory rejection and magic-byte format probing (not hardcoded extension). */
+    CHECK(velri_model_load_file(ctx, dir, &m) == VELRI_RC_ERR_INVALID && m == nullptr,
+          "reject directory path with INVALID");
+
+    char nopath[512];
+    snprintf(nopath, sizeof(nopath), "%s/unknown_magic.bin", dir);
+    f = fopen(nopath, "wb");
+    CHECK(f != nullptr, "create unknown_magic.bin");
+    const char bogus[16] = "NOT_A_MODEL_FMT";
+    CHECK(fwrite(bogus, 1U, sizeof(bogus), f) == sizeof(bogus), "write bogus magic");
+    fclose(f);
+    CHECK(velri_model_load_file(ctx, nopath, &m) == VELRI_RC_ERR_UNSUPPORTED && m == nullptr,
+          "reject unknown magic bytes as UNSUPPORTED");
+    remove(nopath);
+
+    /* 4. Multi-shard negative integrity checks. */
+    char s1[512], s2[512];
+    snprintf(s1, sizeof(s1), "%s/miss-00001-of-00002.vtq", dir);
+    write_vtq_v2(s1, "\"config\":{\"model_type\":\"llama\"},\"shard\":{\"index\":1,\"count\":2}", &list);
+    CHECK(velri_model_load_file(ctx, s1, &m) == VELRI_RC_ERR_IO && m == nullptr,
+          "missing sibling shard returns IO");
+    remove(s1);
+
+    snprintf(s1, sizeof(s1), "%s/dup-00001-of-00002.vtq", dir);
+    snprintf(s2, sizeof(s2), "%s/dup-00002-of-00002.vtq", dir);
+    write_vtq_v2(s1, "\"config\":{\"model_type\":\"llama\"},\"shard\":{\"index\":1,\"count\":2}", &list);
+    write_vtq_v2(s2, "\"shard\":{\"index\":2,\"count\":2}", &list);
+    CHECK(velri_model_load_file(ctx, s2, &m) == VELRI_RC_ERR_INVALID && m == nullptr,
+          "duplicate tensor across shards returns INVALID");
+    remove(s1);
+    remove(s2);
+
+    test_tensor_list list2 = {0};
+    add_tensor(&list2, "b.weight", "f32", 2U, dims, w, sizeof(w));
+    snprintf(s1, sizeof(s1), "%s/mm-00001-of-00002.vtq", dir);
+    snprintf(s2, sizeof(s2), "%s/mm-00002-of-00002.vtq", dir);
+    write_vtq_v2(s1, "\"config\":{\"model_type\":\"llama\"},\"shard\":{\"index\":2,\"count\":2}", &list);
+    write_vtq_v2(s2, "\"shard\":{\"index\":2,\"count\":2}", &list2);
+    CHECK(velri_model_load_file(ctx, s1, &m) == VELRI_RC_ERR_INVALID && m == nullptr,
+          "footer shard mismatch returns INVALID");
+    remove(s1);
+    remove(s2);
+
+    snprintf(s1, sizeof(s1), "%s/single_bad_shard.vtq", dir);
+    write_vtq_v2(s1, "\"config\":{\"model_type\":\"llama\"},\"shard\":{\"index\":1,\"count\":2}", &list);
+    CHECK(velri_model_load_file(ctx, s1, &m) == VELRI_RC_ERR_INVALID && m == nullptr,
+          "unsharded file declaring shard count 2 returns INVALID");
+    remove(s1);
+
+    snprintf(s1, sizeof(s1), "%s/badidx-00000-of-00002.vtq", dir);
+    write_vtq_v2(s1, "\"config\":{\"model_type\":\"llama\"}", &list);
+    CHECK(velri_model_load_file(ctx, s1, &m) == VELRI_RC_ERR_INVALID && m == nullptr,
+          "shard index 0 returns INVALID");
+    remove(s1);
+
+    snprintf(s1, sizeof(s1), "%s/badidx-00003-of-00002.vtq", dir);
+    write_vtq_v2(s1, "\"config\":{\"model_type\":\"llama\"}", &list);
+    CHECK(velri_model_load_file(ctx, s1, &m) == VELRI_RC_ERR_INVALID && m == nullptr,
+          "shard index > count returns INVALID");
+    remove(s1);
+
+    CHECK(velri_model_load_from_config(ctx, "{\"model\":{}}", 12U, &m) == VELRI_RC_ERR_INVALID &&
+              m == nullptr,
+          "load_from_config missing model.path returns INVALID");
+
+    free(list2.items);
+    free(list.items);
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy ctx");
+    printf("  [PASS] .vtq v2 validation rejections (trellis, prefix, .vtq-only, shard integrity)\n");
+}
+
+static void test_gpt2_sharded_and_config_placement(const char *dir) {
+    enum { VOCAB = 24, MAX_POS = 32, HIDDEN = 16, LAYERS = 2, HEADS = 2, FF = 64 };
+    const velri_model_desc desc = {
+        .arch = VELRI_ARCH_GPT2,
+        .vocab_size = VOCAB,
+        .max_position_embeddings = MAX_POS,
+        .hidden_size = HIDDEN,
+        .num_hidden_layers = LAYERS,
+        .num_attention_heads = HEADS,
+        .num_key_value_heads = HEADS,
+        .head_dim = HIDDEN / HEADS,
+        .intermediate_size = FF,
+        .norm_eps = 1e-5f,
+        .hidden_act = VELRI_ACTIVATION_GELU_TANH,
+        .tie_word_embeddings = true,
+        .weight_type = VELRI_TYPE_F32,
+        .qkv_bias = true,
+    };
+
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "create ctx");
+    velri_model *ref_model = nullptr;
+    CHECK_RC(velri_model_create_synthetic(ctx, &desc, &ref_model), "create gpt2 ref");
+
+    alloc_bag bag = {0};
+    test_tensor_list shards[3] = {0};
+
+    struct {
+        char name[96];
+        uint32_t rank;
+        size_t d0;
+        size_t d1;
+        uint32_t seed;
+        bool norm_w;
+        int shard;
+    } specs[2 + LAYERS * 12 + 2];
+    size_t ns = 0U;
+
+    snprintf(specs[ns].name, 96U, "transformer.wte.weight");
+    specs[ns].rank = 2U; specs[ns].d0 = VOCAB; specs[ns].d1 = HIDDEN; specs[ns].seed = 11U;
+    specs[ns].norm_w = false; specs[ns++].shard = 0;
+
+    snprintf(specs[ns].name, 96U, "transformer.wpe.weight");
+    specs[ns].rank = 2U; specs[ns].d0 = MAX_POS; specs[ns].d1 = HIDDEN; specs[ns].seed = 12U;
+    specs[ns].norm_w = false; specs[ns++].shard = 0;
+
+    for (uint32_t l = 0U; l < LAYERS; ++l) {
+        int s = (l == 0U) ? 1 : 2;
+        uint32_t b = 100U + l * 30U;
+        struct { const char *sfx; uint32_t rk; size_t d0; size_t d1; bool nw; } items[12] = {
+            {"ln_1.weight", 1U, HIDDEN, 1U, true},
+            {"ln_1.bias", 1U, HIDDEN, 1U, false},
+            {"attn.c_attn.weight", 2U, 3U * HIDDEN, HIDDEN, false},
+            {"attn.c_attn.bias", 1U, 3U * HIDDEN, 1U, false},
+            {"attn.c_proj.weight", 2U, HIDDEN, HIDDEN, false},
+            {"attn.c_proj.bias", 1U, HIDDEN, 1U, false},
+            {"ln_2.weight", 1U, HIDDEN, 1U, true},
+            {"ln_2.bias", 1U, HIDDEN, 1U, false},
+            {"mlp.c_fc.weight", 2U, FF, HIDDEN, false},
+            {"mlp.c_fc.bias", 1U, FF, 1U, false},
+            {"mlp.c_proj.weight", 2U, HIDDEN, FF, false},
+            {"mlp.c_proj.bias", 1U, HIDDEN, 1U, false},
+        };
+        for (int k = 0; k < 12; ++k) {
+            snprintf(specs[ns].name, 96U, "transformer.h.%u.%s", l, items[k].sfx);
+            specs[ns].rank = items[k].rk;
+            specs[ns].d0 = items[k].d0;
+            specs[ns].d1 = items[k].d1;
+            specs[ns].seed = b + (uint32_t)k;
+            specs[ns].norm_w = items[k].nw;
+            specs[ns++].shard = s;
+        }
+    }
+
+    snprintf(specs[ns].name, 96U, "transformer.ln_f.weight");
+    specs[ns].rank = 1U; specs[ns].d0 = HIDDEN; specs[ns].d1 = 1U; specs[ns].seed = 900U;
+    specs[ns].norm_w = true; specs[ns++].shard = 2;
+
+    snprintf(specs[ns].name, 96U, "transformer.ln_f.bias");
+    specs[ns].rank = 1U; specs[ns].d0 = HIDDEN; specs[ns].d1 = 1U; specs[ns].seed = 901U;
+    specs[ns].norm_w = false; specs[ns++].shard = 2;
+
+    for (size_t i = 0U; i < ns; ++i) {
+        size_t elems = (specs[i].rank == 1U) ? specs[i].d0 : (specs[i].d0 * specs[i].d1);
+        float *fp = (float *)bag_alloc(&bag, elems * sizeof(float));
+        fill_det_f32(fp, elems, specs[i].seed, specs[i].norm_w ? 0.1f : 0.08f);
+        if (specs[i].norm_w) {
+            for (size_t k = 0U; k < elems; ++k) fp[k] += 1.0f;
+        }
+        CHECK_RC(velri_model_bind_weight(ref_model, specs[i].name, fp, elems * sizeof(float)),
+                 specs[i].name);
+
+        uint16_t *h16 = (uint16_t *)bag_alloc(&bag, elems * sizeof(uint16_t));
+        for (size_t k = 0U; k < elems; ++k) {
+            h16[k] = f32_to_f16_bits(fp[k]);
+        }
+        size_t dims[2] = {specs[i].d0, specs[i].d1};
+        add_tensor(&shards[specs[i].shard], specs[i].name, "f16", specs[i].rank, dims, h16,
+                   elems * sizeof(uint16_t));
+    }
+
+    float ref_logits[VOCAB] = {0};
+    velri_program *rp = nullptr;
+    CHECK_RC(velri_program_prepare(ctx, ref_model, nullptr, &rp), "prepare gpt2 ref");
+    velri_session *rs = nullptr;
+    CHECK_RC(velri_session_create(rp, nullptr, &rs), "session gpt2 ref");
+    const int32_t ids[3] = {1, 2, 3};
+    const velri_sampling_params greedy = {.temperature = 0.0f};
+    velri_step_result rres;
+    CHECK_RC(velri_session_step(rs, ids, 3U, &greedy, nullptr, &rres), "step gpt2 ref");
+    memcpy(ref_logits, rres.logits, sizeof(ref_logits));
+    int32_t ref_tok = rres.sampled_token;
+    CHECK_RC(velri_session_destroy(rs), "destroy gpt2 rs");
+    CHECK_RC(velri_program_destroy(rp), "destroy gpt2 rp");
+
+    char spaths[3][512];
+    for (int s = 0; s < 3; ++s) {
+        snprintf(spaths[s], sizeof(spaths[s]), "%s/gpt2-%05d-of-%05d.vtq", dir, s + 1, 3);
+    }
+    char footer1[4096];
+    snprintf(footer1, sizeof(footer1),
+             "\"config\":{\"model_type\":\"gpt2\",\"vocab_size\":%d,\"n_positions\":%d,"
+             "\"n_embd\":%d,\"n_layer\":%d,\"n_head\":%d,\"n_inner\":%d,\"layer_norm_epsilon\":1e-5},"
+             "\"shard\":{\"index\":1,\"count\":3},%s",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, FF, k_mini_tok_json);
+    write_vtq_v2(spaths[0], footer1, &shards[0]);
+    write_vtq_v2(spaths[1], "\"shard\":{\"index\":2,\"count\":3}", &shards[1]);
+    write_vtq_v2(spaths[2], "\"shard\":{\"index\":3,\"count\":3}", &shards[2]);
+
+    /* Load via shard 1, via shard 3, and via config (pointing to shard 2). */
+    const char *load_targets[2] = {spaths[0], spaths[2]};
+    for (int t = 0; t < 2; ++t) {
+        velri_model *lm = nullptr;
+        CHECK_RC(velri_model_load_file(ctx, load_targets[t], &lm), "load sharded gpt2");
+        CHECK(velri_model_weight_count(lm) == (uint32_t)ns, "all tensors across 3 shards loaded");
+        velri_program *lp = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, lm, nullptr, &lp), "prepare sharded gpt2");
+        velri_session *ls = nullptr;
+        CHECK_RC(velri_session_create(lp, nullptr, &ls), "session sharded gpt2");
+        velri_step_result lres;
+        CHECK_RC(velri_session_step(ls, ids, 3U, &greedy, nullptr, &lres), "step sharded gpt2");
+        CHECK(lres.sampled_token == ref_tok, "sharded F16 greedy token matches F32 ref");
+        for (int v = 0; v < VOCAB; ++v) {
+            CHECK(fabsf(lres.logits[v] - ref_logits[v]) <= 5e-3f, "sharded F16 logits within tol");
+        }
+        CHECK_RC(velri_session_destroy(ls), "destroy ls");
+        CHECK_RC(velri_program_destroy(lp), "destroy lp");
+        CHECK_RC(velri_model_destroy(lm), "destroy lm");
+    }
+
+    /* Tokenizer loaded directly from shard 3 reads metadata bundled in shard 1. */
+    velri_tokenizer *tok3 = nullptr;
+    char terr[256] = {0};
+    CHECK_RC(velri_tokenizer_load_from_vtq(spaths[2], &tok3, terr, sizeof(terr)),
+             "load tokenizer from shard 3");
+    CHECK(velri_tokenizer_vocab_size(tok3) == 20U, "shard 3 tokenizer vocab size");
+    velri_tokenizer_destroy(tok3);
+
+    /* Load via velri_model_load_from_config pointing to shard 2 + optional hybrid Vulkan check. */
+    bool has_vk = false;
+    uint32_t ndev = velri_ctx_device_count(ctx);
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(ctx, d, &di) == VELRI_RC_OK &&
+            strcmp(di.backend_name, "vulkan") == 0) {
+            has_vk = true;
+            break;
+        }
+    }
+
+    char cfg_json[1024];
+    if (has_vk) {
+        snprintf(cfg_json, sizeof(cfg_json),
+                 "{\"model\":{\"path\":\"%s\",\"compute\":\"vulkan:0\",\"store\":\"vulkan:0\","
+                 "\"input-layer\":{\"store\":\"ram:0\"},\"hidden-layers\":{\"store\":\"vulkan:0\"},"
+                 "\"lm-head\":{\"store\":\"vulkan:0\"}}}",
+                 spaths[1]);
+    } else {
+        snprintf(cfg_json, sizeof(cfg_json),
+                 "{\"model\":{\"path\":\"%s\",\"compute\":\"cpu:0\",\"store\":\"ram:0\"}}",
+                 spaths[1]);
+    }
+    velri_model *cm = nullptr;
+    CHECK_RC(velri_model_load_from_config(ctx, cfg_json, strlen(cfg_json), &cm),
+             "load gpt2 from config shard 2");
+    velri_program *cp = nullptr;
+    const velri_program_options popts = {
+        .placement_json = cfg_json,
+        .placement_json_len = strlen(cfg_json),
+    };
+    CHECK_RC(velri_program_prepare(ctx, cm, &popts, &cp), "prepare gpt2 with placement config");
+    velri_session *cs = nullptr;
+    CHECK_RC(velri_session_create(cp, nullptr, &cs), "session gpt2 placement");
+    velri_step_result cres;
+    CHECK_RC(velri_session_step(cs, ids, 3U, &greedy, nullptr, &cres), "step gpt2 placement");
+    CHECK(cres.sampled_token == ref_tok, "config-placed sharded greedy token matches ref");
+    for (int v = 0; v < VOCAB; ++v) {
+        CHECK(fabsf(cres.logits[v] - ref_logits[v]) <= 5e-3f,
+              "config-placed sharded logits within tol");
+    }
+    CHECK_RC(velri_session_destroy(cs), "destroy cs");
+    CHECK_RC(velri_program_destroy(cp), "destroy cp");
+    CHECK_RC(velri_model_destroy(cm), "destroy cm");
+
+    for (int s = 0; s < 3; ++s) {
+        remove(spaths[s]);
+        free(shards[s].items);
+    }
+    bag_free(&bag);
+    CHECK_RC(velri_model_destroy(ref_model), "destroy ref_model");
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy ctx");
+    printf("  [PASS] multi-shard .vtq load (any shard), load_from_config & placement (%s)\n",
+           has_vk ? "hybrid RAM+Vulkan" : "CPU+RAM");
+}
+
+static void test_tokenizer_edge_cases(void) {
+    /* Mini Llama-3 style array merges + special tokens + ByteLevel encode/decode + two-call sizing */
+    const char *j =
+        "{"
+        "\"model\":{\"type\":\"BPE\","
+        "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,\"hello\":7,"
+        "\"\\u0120\":8,\"w\":9,\"r\":10,\"d\":11,\"wo\":12,\"wor\":13,\"worl\":14,\"world\":15,"
+        "\"\\u0120world\":16,\"!\":17},"
+        "\"merges\":[[\"h\",\"e\"],[\"he\",\"l\"],[\"hel\",\"l\"],[\"hell\",\"o\"],"
+        "[\"w\",\"o\"],[\"wo\",\"r\"],[\"wor\",\"l\"],[\"worl\",\"d\"],[\"\\u0120\",\"world\"]]},"
+        "\"added_tokens\":[{\"id\":18,\"content\":\"<|begin_of_text|>\",\"special\":true,"
+        "\"lstrip\":false,\"rstrip\":false}],"
+        "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\","
+        "\"pattern\":{\"Regex\":\"\\\\p{N}{1,3}\"}},{\"type\":\"ByteLevel\"}]},"
+        "\"decoder\":{\"type\":\"ByteLevel\"}"
+        "}";
+
+    velri_tokenizer *tok = nullptr;
+    char err[256] = {0};
+    CHECK_RC(velri_tokenizer_load_from_json(j, strlen(j), &tok, err, sizeof(err)), "load json tok");
+    CHECK(velri_tokenizer_bos_id(tok) == 18, "bos auto detected");
+
+    const char *text = "<|begin_of_text|>hello world!";
+    size_t needed = 0U;
+    CHECK_RC(velri_tokenizer_encode(tok, text, strlen(text), false, nullptr, 0U, &needed), "size encode");
+    CHECK(needed == 4U, "encoded len == 4 (<|begin_of_text|>, hello, ' world', !)");
+
+    int32_t small[2];
+    size_t got = 0U;
+    CHECK(velri_tokenizer_encode(tok, text, strlen(text), false, small, 2U, &got) == VELRI_RC_ERR_OVERFLOW,
+          "small encode overflows cleanly");
+    CHECK(got == 4U, "overflow reports required count");
+
+    int32_t ids[8];
+    CHECK_RC(velri_tokenizer_encode(tok, text, strlen(text), false, ids, 8U, &got), "encode full");
+    CHECK(ids[0] == 18 && ids[1] == 7 && ids[2] == 16 && ids[3] == 17, "exact merged IDs");
+
+    char out[64];
+    size_t dlen = 0U;
+    CHECK(velri_tokenizer_decode(tok, ids, got, true, out, 5U, &dlen) == VELRI_RC_ERR_OVERFLOW,
+          "small decode buffer overflows");
+    CHECK(dlen == 12U, "decode reports byte len");
+    CHECK_RC(velri_tokenizer_decode(tok, ids, got, true, out, sizeof(out), &dlen), "decode skip special");
+    CHECK(dlen == 12U && strcmp(out, "hello world!") == 0, "decoded matches input without special");
+
+    CHECK_RC(velri_tokenizer_decode(tok, ids, got, false, out, sizeof(out), &dlen), "decode with special");
+    CHECK(strcmp(out, text) == 0, "decoded matches input with special");
+
+    velri_tokenizer_destroy(tok);
+    printf("  [PASS] BPE tokenizer (array merges, added tokens, ByteLevel, two-call sizing)\n");
+}
+
+int main(void) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+#if !defined(_WIN32)
+    char cmd[300];
+    snprintf(cmd, sizeof(cmd), "mkdir -p %s", dir);
+    CHECK(system(cmd) == 0, "mkdir tmp");
+#endif
+
+    printf("Testing .vtq v2 weight loader and BPE tokenizer:\n");
+    test_vtq_roundtrip_and_dtypes(dir);
+    test_vtq_validation_rejections(dir);
+    test_gpt2_sharded_and_config_placement(dir);
+    test_tokenizer_edge_cases();
+
+#if !defined(_WIN32)
+    snprintf(cmd, sizeof(cmd), "rmdir %s", dir);
+    CHECK(system(cmd) == 0, "rmdir tmp");
+#endif
+    printf("ALL .vtq & tokenizer checks PASSED.\n");
+    return 0;
+}

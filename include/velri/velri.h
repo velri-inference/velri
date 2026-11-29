@@ -44,6 +44,7 @@ typedef struct velri_model velri_model;
 typedef struct velri_program velri_program;
 typedef struct velri_session velri_session;
 typedef struct velri_cancel velri_cancel;
+typedef struct velri_tokenizer velri_tokenizer;
 
 /* ---- Status Codes & Diagnostics ---- */
 
@@ -175,6 +176,14 @@ typedef struct {
 
 velri_rc velri_model_create_synthetic(velri_ctx *ctx, const velri_model_desc *desc,
                                       velri_model **out_model);
+
+/* Load a model container file (format detected by magic bytes; automatically loads all shards
+ * when given any shard path like `model-00001-of-00004.vtq`). Directories are rejected. */
+velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **out_model);
+
+/* Parse `model.path` from an engine JSON config and load the model container (including shards). */
+velri_rc velri_model_load_from_config(velri_ctx *ctx, const char *config_json,
+                                      size_t config_json_len, velri_model **out_model);
 
 /* Fails with `VELRI_RC_ERR_BUSY` (leaving `model` alive) if any Program still depends on it. */
 velri_rc velri_model_destroy(velri_model *model);
@@ -311,6 +320,31 @@ velri_rc velri_session_reset(velri_session *sess);
 bool velri_session_needs_reset(const velri_session *sess);
 uint32_t velri_session_kv_len(const velri_session *sess);
 uint32_t velri_session_max_ctx(const velri_session *sess);
+
+/* ---- Tokenizer (Zero-Dependency BPE from `.vtq` Metadata or HuggingFace `tokenizer.json`) ---- */
+
+velri_rc velri_tokenizer_load_from_model(const velri_model *model, velri_tokenizer **out_tok);
+velri_rc velri_tokenizer_load_from_vtq(const char *vtq_path, velri_tokenizer **out_tok,
+                                       char *err_msg, size_t err_cap);
+velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
+                                        velri_tokenizer **out_tok, char *err_msg, size_t err_cap);
+void velri_tokenizer_destroy(velri_tokenizer *tok);
+
+uint32_t velri_tokenizer_vocab_size(const velri_tokenizer *tok);
+int32_t velri_tokenizer_bos_id(const velri_tokenizer *tok);
+int32_t velri_tokenizer_eos_id(const velri_tokenizer *tok);
+bool velri_tokenizer_is_eos(const velri_tokenizer *tok, int32_t token_id);
+const char *velri_tokenizer_chat_template(const velri_tokenizer *tok);
+
+/* Two-call sizing: if `out_ids == nullptr` or `out_cap < needed`, writes required count to
+ * `*out_len` and returns `VELRI_RC_ERR_OVERFLOW` (or `VELRI_RC_OK` when `out_ids == nullptr`). */
+velri_rc velri_tokenizer_encode(const velri_tokenizer *tok, const char *text, size_t text_len,
+                                bool add_bos, int32_t *out_ids, size_t out_cap, size_t *out_len);
+
+/* Two-call sizing: writes decoded UTF-8 bytes (excluding NUL) and NUL-terminates `out_text`
+ * whenever `out_cap > *out_len`. Returns `VELRI_RC_ERR_OVERFLOW` if `out_cap <= *out_len`. */
+velri_rc velri_tokenizer_decode(const velri_tokenizer *tok, const int32_t *ids, size_t num_ids,
+                                bool skip_special, char *out_text, size_t out_cap, size_t *out_len);
 
 #ifdef __cplusplus
 }

@@ -2,6 +2,7 @@
 #define VELRI_RUNTIME_INTERNAL_H
 
 #include "config/placement.h"
+#include "formats/format.h"
 #include "models/arch_registry.h"
 #include "runtime/sampler.h"
 #include "velri/velri.h"
@@ -38,6 +39,7 @@ typedef struct {
     char name[VELRI_MANIFEST_NAME_MAX];
     const void *host_ptr;
     size_t byte_size;
+    velri_format_raw_dtype raw_dtype;
 } velri_rt_weight_entry;
 
 struct velri_model {
@@ -52,6 +54,9 @@ struct velri_model {
     _Atomic uint32_t num_weights;
     uint32_t cap_weights;
     _Atomic uint32_t live_programs; /* Programs; high bit = VELRI_EXCLUSIVE_BIT */
+
+    const velri_format_vtable *format_vt;
+    velri_format_reader *format_reader;
 };
 
 struct velri_program {
@@ -70,6 +75,10 @@ struct velri_program {
     float *auto_rope_cos;
     float *auto_rope_sin;
     size_t auto_rope_bytes;
+
+    void **owned_host_weights;
+    uint32_t num_owned_host_weights;
+    uint32_t cap_owned_host_weights;
 
     uint32_t max_ctx;
     uint32_t prefill_chunk_size;
@@ -166,5 +175,9 @@ velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
 void velri_rt_ctx_set_error(velri_ctx *ctx, const char *fmt, ...);
 void velri_rt_ctx_clear_tls_error(const velri_ctx *ctx);
 const velri_rt_weight_entry *velri_rt_model_find_weight(const velri_model *model, const char *name);
+velri_rc velri_rt_model_bind_weight_typed(velri_model *model, const char *name, const void *host_data,
+                                          size_t byte_size, velri_format_raw_dtype raw_dtype);
+void velri_rt_convert_f16_to_f32(const uint16_t *src, float *dst, size_t elems);
+void velri_rt_convert_bf16_to_f32(const uint16_t *src, float *dst, size_t elems);
 
 #endif /* VELRI_RUNTIME_INTERNAL_H */
