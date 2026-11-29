@@ -257,7 +257,7 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
                 if (d_row_f16) {
                     uint16_t bits = 0U;
                     memcpy(&bits, (const uint8_t *)d_row + (size_t)row_idx * 2U, sizeof(bits));
-                    dr_band[r] = vtq_f16_bits_to_f32(bits);
+                    dr_band[r] = velri_f16_to_f32(bits);
                 } else {
                     dr_band[r] = ((const float *)d_row)[row_idx];
                 }

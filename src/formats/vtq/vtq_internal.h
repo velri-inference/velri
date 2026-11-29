@@ -3,6 +3,9 @@
 
 #include "formats/format.h"
 #include "json/json.h"
+#include "platform/os.h"
+#include "util/bytes.h"
+#include "util/float16.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -125,33 +128,6 @@ typedef struct {
     char d_row_name[VELRI_MANIFEST_NAME_MAX];
     char codecs_name[VELRI_MANIFEST_NAME_MAX];
 } vtq_trellis_weight_info;
-
-static inline float vtq_f16_bits_to_f32(uint16_t h) {
-    uint32_t sign = (uint32_t)(h >> 15U) << 31U;
-    uint32_t exp = (uint32_t)((h >> 10U) & 0x1FU);
-    uint32_t mant = (uint32_t)(h & 0x3FFU);
-    uint32_t bits = 0U;
-    if (exp == 0U) {
-        if (mant == 0U) {
-            bits = sign;
-        } else {
-            exp = 1U;
-            while ((mant & 0x400U) == 0U) {
-                mant <<= 1U;
-                exp--;
-            }
-            mant &= 0x3FFU;
-            bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
-        }
-    } else if (exp == 0x1FU) {
-        bits = sign | 0x7F800000U | (mant << 13U);
-    } else {
-        bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
-    }
-    float out = 0.0f;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
-}
 
 static inline uint32_t vtq_trellis_lsb_bytes(uint8_t frac_kind) {
     switch (frac_kind) {
@@ -280,9 +256,9 @@ static inline bool vtq_trellis_slices_valid(const int32_t *slices, uint32_t num_
 }
 
 typedef struct {
+    velri_sys_mmap *map;
     const uint8_t *base;
     size_t file_size;
-    bool is_mmap;
     uint64_t data_off;
     uint64_t header_offset;
     uint64_t header_len;
