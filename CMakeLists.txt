@@ -81,6 +81,63 @@ function(velri_apply_warnings target)
     endif()
 endfunction()
 
+# Optional `.vtq` SPIR-V compute plugin shaders (compiled via slangc when available).
+set(VELRI_VTQ_HAS_SPIRV 0)
+set(VELRI_VTQ_SPV_HEADER "")
+find_program(VELRI_ENGINE_SLANGC NAMES slangc HINTS "$ENV{HOME}/.local/opt/slang/bin" "$ENV{SLANG_DIR}/bin")
+find_program(VELRI_ENGINE_SPIRV_VAL NAMES spirv-val)
+if(VELRI_ENGINE_SLANGC)
+    set(_vtq_spv_dir "${velri_generated_include_dir}/vtq_spv")
+    file(MAKE_DIRECTORY "${_vtq_spv_dir}")
+    set(_vtq_slang "${CMAKE_CURRENT_SOURCE_DIR}/src/formats/vtq/kernels/vtq_trellis.slang")
+    set(_vtq_entries vtq_trellis_linear_f32 vtq_trellis_dequant_f16 vtq_trellis_gather_f32)
+    set(_vtq_spvs "")
+    foreach(_e IN LISTS _vtq_entries)
+        set(_spv "${_vtq_spv_dir}/${_e}.spv")
+        set(_val_cmd)
+        if(VELRI_ENGINE_SPIRV_VAL)
+            set(_val_cmd COMMAND "${VELRI_ENGINE_SPIRV_VAL}" --target-env vulkan1.3 "${_spv}")
+        endif()
+        add_custom_command(
+            OUTPUT "${_spv}"
+            COMMAND "${VELRI_ENGINE_SLANGC}" "${_vtq_slang}"
+                -target spirv -profile spirv_1_6 -Wno-41012 -fvk-use-c-layout -O3
+                -entry "${_e}" -stage compute -o "${_spv}"
+            ${_val_cmd}
+            DEPENDS "${_vtq_slang}"
+            COMMENT "VTQ plugin Slang SPIR-V: ${_e}.spv"
+            VERBATIM
+        )
+        list(APPEND _vtq_spvs "${_spv}")
+    endforeach()
+    set(VELRI_VTQ_SPV_HEADER "${velri_generated_include_dir}/vtq_trellis_spv.h")
+    string(JOIN ";" _vtq_entry_arg ${_vtq_entries})
+    add_custom_command(
+        OUTPUT "${VELRI_VTQ_SPV_HEADER}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT_DIR=${_vtq_spv_dir}"
+            "-DOUTPUT_HEADER=${VELRI_VTQ_SPV_HEADER}"
+            "-DENTRY_LIST=${_vtq_entry_arg}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.cmake"
+        DEPENDS ${_vtq_spvs} "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.cmake"
+        COMMENT "Embedding VTQ SPIR-V plugin shaders -> ${VELRI_VTQ_SPV_HEADER}"
+        VERBATIM
+    )
+    set(VELRI_VTQ_HAS_SPIRV 1)
+endif()
+
+include(CheckCSourceCompiles)
+set(VELRI_VTQ_X86_AVX2 0)
+check_c_source_compiles("
+#if !defined(__x86_64__) && !defined(_M_X64)
+#error Not x86-64
+#endif
+int main(void) { return 0; }
+" _velri_engine_is_x86_64)
+if(_velri_engine_is_x86_64)
+    set(VELRI_VTQ_X86_AVX2 1)
+endif()
+
 # Velri engine: streaming JSON, cascading config/placement, pluggable weight formats,
 # model architectures, and public C23 runtime API.
 add_library(velri_engine STATIC
@@ -91,6 +148,13 @@ add_library(velri_engine STATIC
     src/config/placement_resolve.c
     src/config/placement_inspect.c
     src/formats/format_registry.c
+    src/formats/vtq/vtq.c
+    src/formats/vtq/vtq_codec.c
+    src/formats/vtq/vtq_trellis_host.c
+    src/formats/vtq/vtq_ext.c
+    ${VELRI_VTQ_SPV_HEADER}
+    src/tokenizer/pretok.c
+    src/tokenizer/tokenizer.c
     src/models/layers.c
     src/models/manifest.c
     ${velri_arch_modules}
@@ -101,6 +165,26 @@ add_library(velri_engine STATIC
     src/runtime/weights.c
     src/runtime/program.c
     src/runtime/session.c
+)
+if(VELRI_VTQ_X86_AVX2)
+    add_library(velri_vtq_trellis_avx2 OBJECT src/formats/vtq/vtq_trellis_avx2.c)
+    set_target_properties(velri_vtq_trellis_avx2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(velri_vtq_trellis_avx2 PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${velri_generated_include_dir}")
+    target_link_libraries(velri_vtq_trellis_avx2 PRIVATE VelriLib::velri)
+    velri_apply_warnings(velri_vtq_trellis_avx2)
+    if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_compile_options(velri_vtq_trellis_avx2 PRIVATE /arch:AVX2)
+    else()
+        target_compile_options(velri_vtq_trellis_avx2 PRIVATE -mavx2 -mfma)
+    endif()
+    target_sources(velri_engine PRIVATE $<TARGET_OBJECTS:velri_vtq_trellis_avx2>)
+endif()
+target_compile_definitions(velri_engine PRIVATE
+    VELRI_VTQ_HAS_SPIRV=${VELRI_VTQ_HAS_SPIRV}
+    VELRI_VTQ_X86_AVX2=${VELRI_VTQ_X86_AVX2}
 )
 target_include_directories(velri_engine
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -153,4 +237,16 @@ if(BUILD_TESTING)
     target_link_libraries(test_engine_runtime PRIVATE velri_engine)
     velri_apply_warnings(test_engine_runtime)
     add_test(NAME engine_runtime COMMAND test_engine_runtime)
+
+    add_executable(test_vtq_tokenizer tests/formats/test_vtq_tokenizer.c)
+    target_include_directories(test_vtq_tokenizer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_vtq_tokenizer PRIVATE velri_engine)
+    velri_apply_warnings(test_vtq_tokenizer)
+    add_test(NAME vtq_tokenizer COMMAND test_vtq_tokenizer)
+
+    add_executable(test_vtq_quant tests/formats/test_vtq_quant.c)
+    target_include_directories(test_vtq_quant PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_vtq_quant PRIVATE velri_engine VelriLib::velri)
+    velri_apply_warnings(test_vtq_quant)
+    add_test(NAME vtq_quant COMMAND test_vtq_quant)
 endif()

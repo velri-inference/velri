@@ -1,0 +1,966 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "formats/vtq/vtq_internal.h"
+#include "velri/velri.h"
+#include <velri_lib/velri_lib.h>
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
+#define CHECK(cond, msg)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));                      \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+
+#define CHECK_OK(st, msg)                                                                          \
+    do {                                                                                           \
+        velri_status _s = (st);                                                                    \
+        if (_s != VELRI_OK) {                                                                      \
+            fprintf(stderr, "FAIL [%s:%d]: %s (status=%d)\n", __FILE__, __LINE__, (msg), (int)_s); \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+
+#define CHECK_RC(rc, msg)                                                                          \
+    do {                                                                                           \
+        velri_rc _r = (rc);                                                                        \
+        if (_r != VELRI_RC_OK) {                                                                   \
+            fprintf(stderr, "FAIL [%s:%d]: %s (rc=%d: %s)\n", __FILE__, __LINE__, (msg), (int)_r,  \
+                    velri_rc_str(_r));                                                             \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+
+/* ---- Deterministic PRNG & Half Conversion ---- */
+
+static uint32_t rng_u32(uint64_t *st) {
+    *st = *st * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (uint32_t)(*st >> 32U);
+}
+
+static float rng_f32(uint64_t *st, float lo, float hi) {
+    float u = (float)(rng_u32(st) & 0xFFFFFFU) / (float)0x1000000U;
+    return lo + u * (hi - lo);
+}
+
+static uint16_t f32_to_f16(float v) {
+    uint32_t u = 0U;
+    memcpy(&u, &v, sizeof(u));
+    uint32_t sign = (u >> 16U) & 0x8000U;
+    int32_t exp = (int32_t)((u >> 23U) & 0xFFU) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFU;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00U);
+    return (uint16_t)(sign | ((uint32_t)exp << 10U) | (mant >> 13U));
+}
+
+static float f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15U) << 31U;
+    uint32_t exp = (uint32_t)((h >> 10U) & 0x1FU);
+    uint32_t mant = (uint32_t)(h & 0x3FFU);
+    uint32_t bits = 0U;
+    if (exp == 0U) {
+        if (mant == 0U) bits = sign;
+        else {
+            exp = 1U;
+            while ((mant & 0x400U) == 0U) { mant <<= 1U; exp--; }
+            mant &= 0x3FFU;
+            bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
+        }
+    } else if (exp == 0x1FU) {
+        bits = sign | 0x7F800000U | (mant << 13U);
+    } else {
+        bits = sign | ((exp + 112U) << 23U) | (mant << 13U);
+    }
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+/* ---- Independent Reference Inner-DCT FWHT ---- */
+
+static void ref_ortho_fwht(const float *x, size_t x_cols, const float *suh, float *y, size_t y_cols,
+                           size_t block_size, bool inverse) {
+    for (size_t c = 0U; c < x_cols; ++c) {
+        y[c] = (!inverse && suh) ? (x[c] * suh[c]) : x[c];
+    }
+    for (size_t c = x_cols; c < y_cols; ++c) {
+        y[c] = 0.0f;
+    }
+    if (block_size == 0U) {
+        size_t p2 = y_cols & (~y_cols + 1U);
+        size_t q = y_cols / p2;
+        if (q > 1U) {
+            double c0 = sqrt(1.0 / (double)q);
+            double c1 = sqrt(2.0 / (double)q);
+            double pi2q = 3.14159265358979323846 / (2.0 * (double)q);
+            float *tmp = (float *)malloc(q * sizeof(float));
+            CHECK(tmp != nullptr, "malloc");
+            for (size_t p = 0U; p < p2; ++p) {
+                for (size_t m = 0U; m < q; ++m) {
+                    double acc = 0.0;
+                    for (size_t n = 0U; n < q; ++n) {
+                        double w = !inverse
+                                       ? ((m == 0U ? c0 : c1) *
+                                          cos(pi2q * (double)m * (double)(2U * n + 1U)))
+                                       : ((n == 0U ? c0 : c1) *
+                                          cos(pi2q * (double)n * (double)(2U * m + 1U)));
+                        acc += w * (double)y[p * q + n];
+                    }
+                    tmp[m] = (float)acc;
+                }
+                memcpy(y + p * q, tmp, q * sizeof(float));
+            }
+            free(tmp);
+        }
+        for (size_t h = 1U; h < p2; h <<= 1U) {
+            for (size_t p = 0U; p < p2; p += 2U * h) {
+                for (size_t i = 0U; i < h; ++i) {
+                    for (size_t m = 0U; m < q; ++m) {
+                        float a = y[(p + i) * q + m];
+                        float b = y[(p + i + h) * q + m];
+                        y[(p + i) * q + m] = a + b;
+                        y[(p + i + h) * q + m] = a - b;
+                    }
+                }
+            }
+        }
+        float inv_sq = 1.0f / sqrtf((float)p2);
+        for (size_t c = 0U; c < y_cols; ++c) y[c] *= inv_sq;
+    } else if (block_size > 1U) {
+        float inv_sq = 1.0f / sqrtf((float)block_size);
+        for (size_t off = 0U; off < y_cols; off += block_size) {
+            for (size_t h = 1U; h < block_size; h <<= 1U) {
+                for (size_t p = 0U; p < block_size; p += 2U * h) {
+                    for (size_t i = 0U; i < h; ++i) {
+                        float a = y[off + p + i];
+                        float b = y[off + p + i + h];
+                        y[off + p + i] = a + b;
+                        y[off + p + i + h] = a - b;
+                    }
+                }
+            }
+            for (size_t i = 0U; i < block_size; ++i) y[off + i] *= inv_sq;
+        }
+    }
+    if (inverse && suh) {
+        for (size_t c = 0U; c < y_cols; ++c) y[c] *= suh[c];
+    }
+}
+
+static void add_store_view_1d(velri_graph *g, velri_device_id dev, velri_storage_kind kind,
+                              velri_dtype dt, size_t n, velri_storage_id *sid,
+                              velri_view_id *vid) {
+    velri_storage_desc sd = {
+        .kind = kind,
+        .dtype = dt,
+        .byte_size = n * velri_dtype_bytes(dt),
+        .align = 64U,
+        .device_id = dev,
+    };
+    CHECK_OK(velri_graph_add_storage(g, &sd, sid), "add_storage 1d");
+    velri_tensor_view tv;
+    size_t d[1] = {n};
+    CHECK_OK(velri_tensor_view_contiguous(*sid, dt, 1U, d, 0U, &tv), "view 1d");
+    CHECK_OK(velri_graph_add_view(g, &tv, vid), "add_view 1d");
+}
+
+static void add_store_view_2d(velri_graph *g, velri_device_id dev, velri_storage_kind kind,
+                              velri_dtype dt, size_t r, size_t c, velri_storage_id *sid,
+                              velri_view_id *vid) {
+    velri_storage_desc sd = {
+        .kind = kind,
+        .dtype = dt,
+        .byte_size = r * c * velri_dtype_bytes(dt),
+        .align = 64U,
+        .device_id = dev,
+    };
+    CHECK_OK(velri_graph_add_storage(g, &sd, sid), "add_storage 2d");
+    velri_tensor_view tv;
+    size_t d[2] = {r, c};
+    CHECK_OK(velri_tensor_view_contiguous(*sid, dt, 2U, d, 0U, &tv), "view 2d");
+    CHECK_OK(velri_graph_add_view(g, &tv, vid), "add_view 2d");
+}
+
+/* ---- Test 1: Generalized FWHT / Inner-DCT across CPU + Vulkan ---- */
+
+static void run_fwht_case(velri_context *ctx, velri_device_id dev, size_t rows, size_t x_cols,
+                          size_t y_cols, size_t bs, bool inverse, bool use_suh, bool suh_f16) {
+    velri_graph *g = nullptr;
+    CHECK_OK(velri_graph_create(&g), "graph_create");
+
+    velri_storage_id s_x, s_suh = VELRI_INVALID_ID, s_y;
+    velri_view_id v_x, v_suh = VELRI_INVALID_ID, v_y;
+    add_store_view_2d(g, dev, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows, x_cols, &s_x, &v_x);
+    if (use_suh) {
+        add_store_view_1d(g, dev, VELRI_STORAGE_INPUT, suh_f16 ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32,
+                          y_cols, &s_suh, &v_suh);
+    }
+    add_store_view_2d(g, dev, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows, y_cols, &s_y, &v_y);
+
+    velri_op_desc op;
+    memset(&op, 0, sizeof(op));
+    op.kind = VELRI_OP_FWHT;
+    op.num_inputs = use_suh ? 2U : 1U;
+    op.num_outputs = 1U;
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+    op.inputs[0] = v_x;
+    if (use_suh) {
+        op.inputs[1] = v_suh;
+        op.attr.fwht.suh_dtype = suh_f16 ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32;
+    }
+    op.outputs[0] = v_y;
+    op.attr.fwht.block_size = bs;
+    op.attr.fwht.inverse = inverse;
+    CHECK_OK(velri_graph_add_op(g, &op, dev, nullptr), "add fwht op");
+
+    velri_plan *plan = nullptr;
+    CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "fwht plan");
+    velri_slot *slot = nullptr;
+    CHECK_OK(velri_slot_create(plan, &slot), "fwht slot");
+
+    uint64_t seed = 0x12345678ULL ^ (uint64_t)y_cols ^ ((uint64_t)bs << 16U) ^ (inverse ? 1ULL : 0ULL);
+    float *hx = (float *)malloc(rows * x_cols * sizeof(float));
+    float *hy = (float *)calloc(rows * y_cols, sizeof(float));
+    float *ref = (float *)malloc(rows * y_cols * sizeof(float));
+    float *suh_f32 = use_suh ? (float *)malloc(y_cols * sizeof(float)) : nullptr;
+    uint16_t *suh_h = (use_suh && suh_f16) ? (uint16_t *)malloc(y_cols * sizeof(uint16_t)) : nullptr;
+
+    for (size_t i = 0U; i < rows * x_cols; ++i) hx[i] = rng_f32(&seed, -1.5f, 1.5f);
+    if (use_suh) {
+        for (size_t i = 0U; i < y_cols; ++i) {
+            float v = (rng_u32(&seed) & 1U) ? 0.75f : -1.25f;
+            if (suh_f16) {
+                suh_h[i] = f32_to_f16(v);
+                suh_f32[i] = f16_to_f32(suh_h[i]);
+            } else {
+                suh_f32[i] = v;
+            }
+        }
+    }
+
+    CHECK_OK(velri_slot_bind_host(slot, s_x, hx, rows * x_cols * sizeof(float)), "bind x");
+    if (use_suh) {
+        if (suh_f16) {
+            CHECK_OK(velri_slot_bind_host(slot, s_suh, suh_h, y_cols * sizeof(uint16_t)), "bind suh f16");
+        } else {
+            CHECK_OK(velri_slot_bind_host(slot, s_suh, suh_f32, y_cols * sizeof(float)), "bind suh f32");
+        }
+    }
+    CHECK_OK(velri_slot_bind_host(slot, s_y, hy, rows * y_cols * sizeof(float)), "bind y");
+    CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "run fwht");
+
+    float max_err = 0.0f;
+    for (size_t r = 0U; r < rows; ++r) {
+        ref_ortho_fwht(hx + r * x_cols, x_cols, suh_f32, ref + r * y_cols, y_cols, bs, inverse);
+        for (size_t c = 0U; c < y_cols; ++c) {
+            float e = fabsf(hy[r * y_cols + c] - ref[r * y_cols + c]);
+            if (e > max_err) max_err = e;
+        }
+    }
+    if (max_err > 1e-4f) {
+        fprintf(stderr, "FWHT mismatch dev=%u rows=%zu x=%zu y=%zu bs=%zu inv=%d err=%g\n",
+                dev, rows, x_cols, y_cols, bs, (int)inverse, max_err);
+        exit(1);
+    }
+
+    free(hx);
+    free(hy);
+    free(ref);
+    free(suh_f32);
+    free(suh_h);
+    velri_slot_destroy(slot);
+    velri_plan_destroy(plan);
+    velri_graph_destroy(g);
+}
+
+static void test_inner_dct_canonical_vector(velri_context *ctx, velri_device_id dev) {
+    velri_graph *g = nullptr;
+    CHECK_OK(velri_graph_create(&g), "graph");
+
+    velri_storage_id s_x, s_y;
+    velri_view_id v_x, v_y;
+    add_store_view_2d(g, dev, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, 1U, 768U, &s_x, &v_x);
+    add_store_view_2d(g, dev, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 1U, 768U, &s_y, &v_y);
+
+    velri_op_desc op;
+    memset(&op, 0, sizeof(op));
+    op.kind = VELRI_OP_FWHT;
+    op.num_inputs = 1U;
+    op.num_outputs = 1U;
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+    op.inputs[0] = v_x;
+    op.outputs[0] = v_y;
+    op.attr.fwht.block_size = 0U;
+    op.attr.fwht.inverse = true;
+    CHECK_OK(velri_graph_add_op(g, &op, dev, nullptr), "add canonical 768");
+
+    velri_plan *plan = nullptr;
+    CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "plan 768");
+    velri_slot *slot = nullptr;
+    CHECK_OK(velri_slot_create(plan, &slot), "slot 768");
+
+    float e1[768] = {0};
+    e1[1] = 1.0f;
+    float out[768] = {0};
+    CHECK_OK(velri_slot_bind_host(slot, s_x, e1, sizeof(e1)), "bind e1");
+    CHECK_OK(velri_slot_bind_host(slot, s_y, out, sizeof(out)), "bind out");
+    CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "run 768");
+
+    float ref0 = sqrtf(2.0f) / 32.0f;
+    CHECK(fabsf(out[0] - ref0) < 1e-6f, "K=768 e1[0] == sqrt(2)/32");
+    CHECK(fabsf(out[1] - 0.0f) < 1e-6f, "K=768 e1[1] == 0");
+    CHECK(fabsf(out[2] + ref0) < 1e-6f, "K=768 e1[2] == -sqrt(2)/32");
+
+    velri_slot_destroy(slot);
+    velri_plan_destroy(plan);
+    velri_graph_destroy(g);
+}
+
+/* ---- Test 2: VTQ Trellis 16x256 Plugin Parity (Portable, AVX2, Vulkan Decode & Prefill CoopMat) ---- */
+
+static vtq_trellis_codec_entry make_synth_codec(uint8_t k_bits, uint8_t frac, uint8_t nl,
+                                                uint8_t h_bits, uint8_t u_layout,
+                                                uint16_t st_bytes, uint64_t *seed) {
+    vtq_trellis_codec_entry c;
+    memset(&c, 0, sizeof(c));
+    c.k_bits = k_bits;
+    c.frac_kind = frac;
+    c.nl = nl;
+    c.h_bits = h_bits;
+    c.cb_kind = VTQ_TRELLIS_CB_U8;
+    c.u_layout = u_layout;
+    c.st_bytes = st_bytes;
+    c.hdr_offset = (uint16_t)(st_bytes - 16U - (uint32_t)h_bits * 32U);
+    c.tab_unit = 1.0f / 64.0f;
+    c.gain_unit = 1.0f / 64.0f;
+    c.usb_unit = 1.0f / 128.0f;
+    uint32_t ng = 1U << h_bits;
+    for (uint32_t g = 0U; g < ng; ++g) {
+        c.gain_u8[g] = (uint8_t)(24U + g * 19U);
+        c.gain_f32[g] = (float)c.gain_u8[g] * c.gain_unit;
+    }
+    uint32_t u_cnt = 1U << (k_bits - 1U);
+    for (uint32_t i = 0U; i < (uint32_t)nl * u_cnt; ++i) {
+        c.signed_lut[i] = (int8_t)((int32_t)(rng_u32(seed) % 255U) - 127);
+    }
+    CHECK(vtq_trellis_codec_valid(&c), "synth codec valid");
+    return c;
+}
+
+static void run_trellis_linear_on_dev(velri_context *ctx, velri_ext_op_id trellis_id,
+                                      velri_device_id dev, uint32_t rows, uint32_t orig_m,
+                                      uint32_t padded_m, uint32_t x_cols, uint32_t padded_k,
+                                      float *hx, const uint8_t *hw, size_t w_bytes,
+                                      const float *hbias, const void *hdrow, bool drow_f16,
+                                      const int32_t *hslices, uint32_t num_slices,
+                                      uint32_t slice_cols, const vtq_trellis_codec_entry *hcodecs,
+                                      uint32_t num_codecs, float *out_y) {
+    velri_graph *g = nullptr;
+    CHECK_OK(velri_graph_create(&g), "trellis graph");
+
+    velri_storage_id s_x, s_w, s_b = VELRI_INVALID_ID, s_dr, s_sl, s_cb, s_y;
+    velri_view_id v_x, v_w, v_b = VELRI_INVALID_ID, v_dr, v_sl, v_cb, v_y;
+    add_store_view_2d(g, dev, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows, x_cols, &s_x, &v_x);
+    add_store_view_1d(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, w_bytes, &s_w, &v_w);
+    if (hbias) {
+        add_store_view_1d(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, orig_m, &s_b, &v_b);
+    }
+    add_store_view_1d(g, dev, VELRI_STORAGE_WEIGHT, drow_f16 ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32,
+                      padded_m, &s_dr, &v_dr);
+    add_store_view_2d(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_I32, num_slices, slice_cols, &s_sl,
+                      &v_sl);
+    add_store_view_1d(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8,
+                      (size_t)num_codecs * sizeof(vtq_trellis_codec_entry), &s_cb, &v_cb);
+    add_store_view_2d(g, dev, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows, orig_m, &s_y, &v_y);
+
+    velri_op_desc op;
+    memset(&op, 0, sizeof(op));
+    op.kind = VELRI_OP_CUSTOM;
+    op.num_inputs = 6U;
+    op.num_outputs = 1U;
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+    op.inputs[0] = v_x;
+    op.inputs[1] = v_w;
+    op.inputs[2] = hbias ? v_b : VELRI_INVALID_ID;
+    op.inputs[3] = v_dr;
+    op.inputs[4] = v_sl;
+    op.inputs[5] = v_cb;
+    op.outputs[0] = v_y;
+    vtq_trellis_op_params tp = {.padded_m = padded_m, .padded_k = padded_k};
+    op.attr.custom.ext_op_id = trellis_id;
+    op.attr.custom.params_size = (uint32_t)sizeof(tp);
+    memcpy(op.attr.custom.params, &tp, sizeof(tp));
+    CHECK_OK(velri_graph_add_op(g, &op, dev, nullptr), "add trellis custom op");
+
+    velri_plan *plan = nullptr;
+    CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare trellis plan");
+    CHECK_OK(velri_plan_bind_weight_host(plan, s_w, hw, w_bytes), "bind w");
+    if (hbias) {
+        CHECK_OK(velri_plan_bind_weight_host(plan, s_b, hbias, (size_t)orig_m * sizeof(float)), "bind b");
+    }
+    CHECK_OK(velri_plan_bind_weight_host(plan, s_dr, hdrow,
+                                         (size_t)padded_m * (drow_f16 ? 2U : 4U)), "bind d_row");
+    CHECK_OK(velri_plan_bind_weight_host(plan, s_sl, hslices,
+                                         (size_t)num_slices * slice_cols * sizeof(int32_t)), "bind sl");
+    CHECK_OK(velri_plan_bind_weight_host(plan, s_cb, hcodecs,
+                                         (size_t)num_codecs * sizeof(vtq_trellis_codec_entry)), "bind cb");
+
+    velri_slot *slot = nullptr;
+    CHECK_OK(velri_slot_create(plan, &slot), "create slot");
+    CHECK_OK(velri_slot_bind_host(slot, s_x, hx, (size_t)rows * x_cols * sizeof(float)), "bind x");
+    CHECK_OK(velri_slot_bind_host(slot, s_y, out_y, (size_t)rows * orig_m * sizeof(float)), "bind y");
+    CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "run trellis");
+
+    velri_slot_destroy(slot);
+    velri_plan_destroy(plan);
+    velri_graph_destroy(g);
+}
+
+static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op_id trellis_id) {
+    uint32_t ndev = velri_context_device_count(ctx);
+    CHECK(ndev >= 1U, "at least one device");
+
+    /* Also create a forced portable-base host context to verify AVX2 vs Portable bit parity. */
+    velri_backend_option base_opt = {.backend_name = "cpu", .key = "variant", .value = "base"};
+    const char *only_cpu[1] = {"cpu"};
+    velri_context_config base_cfg = {
+        .options = &base_opt,
+        .num_options = 1U,
+        .enabled_backends = only_cpu,
+        .num_enabled_backends = 1U,
+    };
+    velri_context *base_ctx = nullptr;
+    velri_ext_op_id base_tid = VELRI_EXT_OP_INVALID_ID;
+    CHECK_OK(velri_context_create(&base_cfg, &base_ctx), "base host ctx");
+    CHECK_OK(velri_vtq_register_ext_ops(base_ctx, &base_tid), "register ext op on base ctx");
+
+    /* Build 10 codecs covering all 6 u_layout, all 4 frac_kind, nl in {4, 8, 16}, h in {1, 2, 3}. */
+    uint64_t seed = 0xCAFEBABE12345678ULL;
+    vtq_trellis_codec_entry codecs[10];
+    codecs[0] = make_synth_codec(2, VTQ_TRELLIS_FRAC_GOSSET84, 16, 1, VTQ_TRELLIS_U_LSB_ONLY, 816, &seed);
+    codecs[1] = make_synth_codec(2, VTQ_TRELLIS_FRAC_D4,       16, 1, VTQ_TRELLIS_U_LSB_ONLY, 944, &seed);
+    codecs[2] = make_synth_codec(2, VTQ_TRELLIS_FRAC_PLAIN,    16, 1, VTQ_TRELLIS_U_EO1, 1072, &seed);
+    codecs[3] = make_synth_codec(3, VTQ_TRELLIS_FRAC_D4_EQ,    16, 1, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1200, &seed);
+    codecs[4] = make_synth_codec(3, VTQ_TRELLIS_FRAC_GOSSET84, 16, 2, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1360, &seed);
+    codecs[5] = make_synth_codec(3, VTQ_TRELLIS_FRAC_PLAIN,     8, 2, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1616, &seed);
+    codecs[6] = make_synth_codec(4, VTQ_TRELLIS_FRAC_PLAIN,    16, 3, VTQ_TRELLIS_U_EO_U2, 2160, &seed);
+    codecs[7] = make_synth_codec(5, VTQ_TRELLIS_FRAC_PLAIN,     4, 3, VTQ_TRELLIS_U_EO_U2_EO, 2672, &seed);
+    codecs[8] = make_synth_codec(5, VTQ_TRELLIS_FRAC_D4,       16, 2, VTQ_TRELLIS_U_GENERAL_EO_LSB, 2512, &seed);
+    codecs[9] = make_synth_codec(6, VTQ_TRELLIS_FRAC_PLAIN,    16, 3, VTQ_TRELLIS_U_EO_U4, 3184, &seed);
+
+    /* 10 slices of 16 rows each = 160 padded_m, test orig_m = 155, padded_k = 512, x_cols = 500. */
+    const uint32_t padded_m = 160U;
+    const uint32_t orig_m = 155U;
+    const uint32_t padded_k = 512U;
+    const uint32_t x_cols = 500U;
+    const uint32_t nsb = padded_k / 256U;
+
+    int32_t slices[10 * 7];
+    size_t total_bytes = 0U;
+    for (uint32_t s = 0U; s < 10U; ++s) {
+        size_t sl_bytes = (size_t)nsb * codecs[s].st_bytes;
+        size_t padded_sl = (sl_bytes + 63U) & ~63U;
+        slices[s * 7U + 0U] = (int32_t)(s * 16U);
+        slices[s * 7U + 1U] = (int32_t)((s + 1U) * 16U);
+        slices[s * 7U + 2U] = (int32_t)s;
+        slices[s * 7U + 3U] = (int32_t)total_bytes;
+        slices[s * 7U + 4U] = -1;
+        slices[s * 7U + 5U] = (int32_t)orig_m;
+        slices[s * 7U + 6U] = (int32_t)x_cols;
+        total_bytes += padded_sl;
+    }
+
+    uint8_t *w_data = (uint8_t *)malloc(total_bytes);
+    CHECK(w_data != nullptr, "malloc w_data");
+    for (size_t i = 0U; i < total_bytes; ++i) w_data[i] = (uint8_t)(rng_u32(&seed) & 0xFFU);
+
+    uint16_t drow_f16[160];
+    float drow_f32[160];
+    float bias[155];
+    for (uint32_t r = 0U; r < padded_m; ++r) {
+        float v = rng_f32(&seed, 0.01f, 0.05f);
+        drow_f16[r] = f32_to_f16(v);
+        drow_f32[r] = f16_to_f32(drow_f16[r]);
+    }
+    for (uint32_t r = 0U; r < orig_m; ++r) bias[r] = rng_f32(&seed, -0.5f, 0.5f);
+
+    /* Cover T=1 (fused GEMV), T=4 (4-tok batch), T=17 (tail), T=64 & T=128 (CoopMat F16 prefill). */
+    const uint32_t test_rows[5] = {1U, 4U, 17U, 64U, 128U};
+    for (int ri = 0; ri < 5; ++ri) {
+        uint32_t rows = test_rows[ri];
+        float *hx = (float *)malloc((size_t)rows * x_cols * sizeof(float));
+        float *y_base = (float *)malloc((size_t)rows * orig_m * sizeof(float));
+        float *y_ref = (float *)malloc((size_t)rows * orig_m * sizeof(float));
+        float *y_cur = (float *)malloc((size_t)rows * orig_m * sizeof(float));
+        for (size_t i = 0U; i < (size_t)rows * x_cols; ++i) hx[i] = rng_f32(&seed, -1.0f, 1.0f);
+
+        for (int f16_mode = 0; f16_mode < 2; ++f16_mode) {
+            const void *dr = f16_mode ? (const void *)drow_f16 : (const void *)drow_f32;
+            const float *bi = f16_mode ? bias : nullptr;
+            run_trellis_linear_on_dev(base_ctx, base_tid, 0U, rows, orig_m, padded_m, x_cols,
+                                      padded_k, hx, w_data, total_bytes, bi, dr, f16_mode != 0,
+                                      slices, 10U, 7U, codecs, 10U, y_base);
+            run_trellis_linear_on_dev(ctx, trellis_id, 0U, rows, orig_m, padded_m, x_cols, padded_k,
+                                      hx, w_data, total_bytes, bi, dr, f16_mode != 0, slices, 10U,
+                                      7U, codecs, 10U, y_ref);
+            float sum_abs = 0.0f;
+            float base_vs_avx_err = 0.0f;
+            for (size_t i = 0U; i < (size_t)rows * orig_m; ++i) {
+                CHECK(isfinite(y_ref[i]), "trellis output finite");
+                sum_abs += fabsf(y_ref[i]);
+                float eb = fabsf(y_base[i] - y_ref[i]);
+                if (eb > base_vs_avx_err) base_vs_avx_err = eb;
+            }
+            CHECK(sum_abs > 1.0f, "trellis output non-zero");
+            if (base_vs_avx_err > 1e-4f) {
+                fprintf(stderr, "Trellis portable vs AVX2 mismatch (rows=%u f16=%d): err=%g\n",
+                        rows, f16_mode, base_vs_avx_err);
+                exit(1);
+            }
+
+            float tol = (rows >= 64U) ? 2e-2f : 1e-4f;
+            for (uint32_t d = 1U; d < ndev; ++d) {
+                run_trellis_linear_on_dev(ctx, trellis_id, d, rows, orig_m, padded_m, x_cols,
+                                          padded_k, hx, w_data, total_bytes, bi, dr, f16_mode != 0,
+                                          slices, 10U, 7U, codecs, 10U, y_cur);
+                float max_err = 0.0f;
+                for (size_t i = 0U; i < (size_t)rows * orig_m; ++i) {
+                    float e = fabsf(y_ref[i] - y_cur[i]);
+                    if (e > max_err) max_err = e;
+                }
+                if (max_err > tol) {
+                    fprintf(stderr, "Trellis dev0 vs dev%u mismatch (rows=%u f16=%d): max_err=%g (tol=%g)\n",
+                            d, rows, f16_mode, max_err, tol);
+                    exit(1);
+                }
+            }
+        }
+        free(hx);
+        free(y_base);
+        free(y_ref);
+        free(y_cur);
+    }
+    free(w_data);
+    velri_context_destroy(base_ctx);
+    printf("  [OK] VTQ Trellis plugin parity across %u device(s) (portable vs AVX2 vs SPIR-V decode & CoopMat prefill T=1,4,17,64,128)\n",
+           ndev);
+}
+
+/* ---- Optional CLI Mode: Verify Real Python-Generated `.vtq` Model Against Reference Logits ---- */
+
+static void verify_vtq_file_against_ref(const char *vtq_path, const char *ref_path) {
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "velri_ctx_create");
+
+    velri_model *model = nullptr;
+    velri_rc rc = velri_model_load_file(ctx, vtq_path, &model);
+    if (rc != VELRI_RC_OK) {
+        fprintf(stderr, "velri_model_load_file failed: %s\n", velri_ctx_last_error(ctx));
+        exit(1);
+    }
+
+    velri_model_desc desc;
+    CHECK_RC(velri_model_get_desc(model, &desc), "get_desc");
+    FILE *rf = fopen(ref_path, "rb");
+    CHECK(rf != nullptr, "open ref logits");
+    float *ref_logits = (float *)malloc((size_t)desc.vocab_size * sizeof(float));
+    CHECK(fread(ref_logits, sizeof(float), desc.vocab_size, rf) == desc.vocab_size, "read ref logits");
+    fclose(rf);
+
+    const char *placements[3] = {
+        "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}",
+        "{\"model\":{\"store\":\"vulkan:0\",\"compute\":\"vulkan:0\"}}",
+        ("{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+         "\"hidden-layers\":{\"0\":{\"store\":\"vulkan:0\",\"compute\":\"vulkan:0\"}}}}"),
+    };
+    const char *names[3] = {"CPU-only", "GPU-only", "Hybrid(CPU+GPU)"};
+
+    uint32_t dev_count = velri_ctx_device_count(ctx);
+    int max_p = (dev_count >= 2U) ? 3 : 1;
+
+    const int32_t tokens[4] = {3, 17, 5, 29};
+    for (int p = 0; p < max_p; ++p) {
+        velri_program_options popts = {
+            .placement_json = placements[p],
+            .placement_json_len = strlen(placements[p]),
+            .max_ctx = 16U,
+            .prefill_chunk_size = 8U,
+        };
+        velri_program *prog = nullptr;
+        rc = velri_program_prepare(ctx, model, &popts, &prog);
+        if (rc != VELRI_RC_OK) {
+            fprintf(stderr, "program_prepare (%s) failed: %s\n", names[p], velri_ctx_last_error(ctx));
+            exit(1);
+        }
+        velri_session *sess = nullptr;
+        CHECK_RC(velri_session_create(prog, nullptr, &sess), "session_create");
+
+        /* Test 1: Prefill all 4 tokens at once */
+        velri_step_result res;
+        memset(&res, 0, sizeof(res));
+        CHECK_RC(velri_session_step(sess, tokens, 4U, nullptr, nullptr, &res), "prefill step");
+        CHECK(res.logits != nullptr && res.vocab_size == desc.vocab_size, "prefill logits view");
+        CHECK(res.last_step_allocs == 0U, "zero hot-path allocs prefill");
+
+        float max_err = 0.0f;
+        for (uint32_t v = 0U; v < desc.vocab_size; ++v) {
+            float e = fabsf(res.logits[v] - ref_logits[v]);
+            if (e > max_err) max_err = e;
+        }
+        printf("  [%s prefill T=4] max_abs_err = %.3e (allocs=%llu)\n", names[p], max_err,
+               (unsigned long long)res.last_step_allocs);
+        CHECK(max_err < 1e-4f, "prefill logits match VtqFile.decode_matrix");
+
+        /* Test 2: Token-by-token decode (T=1 x 4) */
+        CHECK_RC(velri_session_reset(sess), "session_reset");
+        for (int t = 0; t < 4; ++t) {
+            memset(&res, 0, sizeof(res));
+            CHECK_RC(velri_session_step(sess, &tokens[t], 1U, nullptr, nullptr, &res), "decode step");
+            CHECK(res.last_step_allocs == 0U, "zero hot-path allocs decode");
+        }
+        CHECK(res.logits != nullptr && res.vocab_size == desc.vocab_size, "decode logits view");
+        float dec_err = 0.0f;
+        for (uint32_t v = 0U; v < desc.vocab_size; ++v) {
+            float e = fabsf(res.logits[v] - ref_logits[v]);
+            if (e > dec_err) dec_err = e;
+        }
+        printf("  [%s decode  T=1] max_abs_err = %.3e (replays=%llu)\n", names[p], dec_err,
+               (unsigned long long)res.last_step_graph_replays);
+        CHECK(dec_err < 1e-4f, "decode logits match VtqFile.decode_matrix");
+
+        CHECK_RC(velri_session_destroy(sess), "session_destroy");
+        CHECK_RC(velri_program_destroy(prog), "program_destroy");
+    }
+
+    free(ref_logits);
+    CHECK_RC(velri_model_destroy(model), "model_destroy");
+    CHECK_RC(velri_ctx_destroy(ctx), "ctx_destroy");
+}
+
+static void test_trellis_gather_cpu_vs_gpu(velri_context *ctx, velri_ext_op_id gather_id) {
+    uint32_t ndev = velri_context_device_count(ctx);
+    uint64_t seed = 0x9A73E115ULL;
+
+    const uint32_t orig_m = 45U;   /* Non-multiple of 16 across 2 slices */
+    const uint32_t padded_m = 48U;
+    const uint32_t padded_k = 512U;
+    const uint32_t nsb = padded_k / VTQ_TRELLIS_TILE_COLS;
+    const uint32_t max_t = 6U;
+
+    vtq_trellis_codec_entry cbs[2];
+    cbs[0] = make_synth_codec(3, VTQ_TRELLIS_FRAC_GOSSET84, 16, 2,
+                              VTQ_TRELLIS_U_GENERAL_EO_LSB, 1360, &seed);
+    cbs[1] = make_synth_codec(5, VTQ_TRELLIS_FRAC_D4, 16, 2,
+                              VTQ_TRELLIS_U_GENERAL_EO_LSB, 2512, &seed);
+
+    /* Slice 0: rows [0, 32) -> 2 bands; Slice 1: rows [32, 48) -> 1 band */
+    size_t s0_bytes = (size_t)2U * nsb * cbs[0].st_bytes;
+    size_t s0_aligned = (s0_bytes + 63U) & ~(size_t)63U;
+    size_t s1_bytes = (size_t)1U * nsb * cbs[1].st_bytes;
+    size_t total_bytes = s0_aligned + s1_bytes;
+
+    uint8_t *w_data = (uint8_t *)calloc(1U, total_bytes);
+    uint16_t *dr_f16 = (uint16_t *)calloc(padded_m, sizeof(uint16_t));
+    float *dr_f32 = (float *)calloc(padded_m, sizeof(float));
+    CHECK(w_data && dr_f16 && dr_f32, "alloc gather buffers");
+
+    for (size_t i = 0U; i < s0_bytes; ++i) w_data[i] = (uint8_t)(rng_u32(&seed) & 0xFFU);
+    for (size_t i = 0U; i < s1_bytes; ++i) w_data[s0_aligned + i] = (uint8_t)(rng_u32(&seed) & 0xFFU);
+    for (uint32_t m = 0U; m < padded_m; ++m) {
+        float v = rng_f32(&seed, 0.01f, 0.25f);
+        dr_f16[m] = f32_to_f16(v);
+        dr_f32[m] = f16_to_f32(dr_f16[m]);
+    }
+
+    int32_t slices[10] = {
+        0, 32, 0, 0, -1,
+        32, 48, 1, (int32_t)s0_aligned, -1,
+    };
+
+    /* Include valid rows from both slices, last valid row, and OOB rows (-1, orig_m, 999) */
+    int32_t ids[6] = {0, 17, 44, -1, (int32_t)orig_m, 33};
+    float *ref_y = (float *)calloc((size_t)max_t * padded_k, sizeof(float));
+    CHECK(ref_y != nullptr, "alloc gather ref");
+
+    /* Compute reference by decoding directly via portable host gather */
+    vtq_trellis_gather_host_f32(ids, w_data, dr_f16, true, slices, 2U, 5U, cbs, ref_y, padded_k,
+                                orig_m, padded_k, 0U, max_t);
+    /* Verify OOB rows are exact 0.0f and valid rows are non-zero */
+    for (uint32_t c = 0U; c < padded_k; ++c) {
+        CHECK(ref_y[3U * padded_k + c] == 0.0f, "negative id zeros row");
+        CHECK(ref_y[4U * padded_k + c] == 0.0f, "orig_m id zeros row");
+    }
+    float row2_norm = 0.0f;
+    for (uint32_t c = 0U; c < padded_k; ++c) row2_norm += fabsf(ref_y[2U * padded_k + c]);
+    CHECK(row2_norm > 1e-3f, "valid gathered row non-zero");
+
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        for (int dr_mode = 0; dr_mode < 2; ++dr_mode) {
+            bool is_f16 = (dr_mode == 0);
+            velri_graph *g = nullptr;
+            CHECK_OK(velri_graph_create(&g), "gather graph");
+            velri_storage_id s_ids, s_w, s_dr, s_sl, s_cb, s_y;
+            velri_view_id v_ids, v_w, v_dr, v_sl, v_cb, v_y;
+            add_store_view_1d(g, d, VELRI_STORAGE_INPUT, VELRI_DTYPE_I32, max_t, &s_ids, &v_ids);
+            add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, total_bytes, &s_w, &v_w);
+            add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT,
+                              is_f16 ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32, padded_m, &s_dr, &v_dr);
+            add_store_view_2d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_I32, 2U, 5U, &s_sl, &v_sl);
+            add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, sizeof(cbs), &s_cb, &v_cb);
+            add_store_view_2d(g, d, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, max_t, padded_k, &s_y, &v_y);
+
+            velri_op_desc op;
+            memset(&op, 0, sizeof(op));
+            op.kind = VELRI_OP_CUSTOM;
+            op.dynamic_seq = true;
+            op.num_inputs = 5U;
+            op.num_outputs = 1U;
+            for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+            op.inputs[0] = v_ids;
+            op.inputs[1] = v_w;
+            op.inputs[2] = v_dr;
+            op.inputs[3] = v_sl;
+            op.inputs[4] = v_cb;
+            op.outputs[0] = v_y;
+            vtq_trellis_gather_params gp = {
+                .orig_m = orig_m,
+                .padded_m = padded_m,
+                .padded_k = padded_k,
+            };
+            op.attr.custom.ext_op_id = gather_id;
+            op.attr.custom.params_size = (uint32_t)sizeof(gp);
+            memcpy(op.attr.custom.params, &gp, sizeof(gp));
+            CHECK_OK(velri_graph_add_op(g, &op, d, nullptr), "add gather op");
+
+            velri_plan *plan = nullptr;
+            CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare gather plan");
+            CHECK_OK(velri_plan_bind_weight_host(plan, s_w, w_data, total_bytes), "bind w");
+            if (is_f16) {
+                CHECK_OK(velri_plan_bind_weight_host(plan, s_dr, dr_f16,
+                                                     padded_m * sizeof(uint16_t)),
+                         "bind dr f16");
+            } else {
+                CHECK_OK(velri_plan_bind_weight_host(plan, s_dr, dr_f32,
+                                                     padded_m * sizeof(float)),
+                         "bind dr f32");
+            }
+            CHECK_OK(velri_plan_bind_weight_host(plan, s_cb, cbs, sizeof(cbs)), "bind cb");
+            CHECK_OK(velri_plan_bind_weight_host(plan, s_sl, slices, sizeof(slices)), "bind sl");
+
+            velri_slot *slot = nullptr;
+            CHECK_OK(velri_slot_create(plan, &slot), "slot create");
+            CHECK_OK(velri_slot_bind_host(slot, s_ids, ids, sizeof(ids)), "bind ids");
+            float *out_y = (float *)calloc((size_t)max_t * padded_k, sizeof(float));
+            CHECK(out_y != nullptr, "alloc out_y");
+            CHECK_OK(velri_slot_bind_host(slot, s_y, out_y,
+                                          (size_t)max_t * padded_k * sizeof(float)),
+                     "bind out_y");
+
+            /* Test both dynamic seq_len_override = 2 and full max_t = 6 */
+            velri_step_params sp = {.has_seq_len = true, .seq_len_override = 2U};
+            CHECK_OK(velri_slot_run(slot, &sp, nullptr), "run gather T=2");
+            float max_err_2 = 0.0f;
+            for (size_t i = 0U; i < 2U * padded_k; ++i) {
+                float e = fabsf(out_y[i] - ref_y[i]);
+                if (e > max_err_2) max_err_2 = e;
+            }
+            CHECK(max_err_2 < 1e-6f, "gather T=2 matches ref");
+
+            CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "run gather T=6");
+            float max_err_6 = 0.0f;
+            for (size_t i = 0U; i < (size_t)max_t * padded_k; ++i) {
+                float e = fabsf(out_y[i] - ref_y[i]);
+                if (e > max_err_6) max_err_6 = e;
+            }
+            CHECK(max_err_6 < 1e-6f, "gather T=6 (incl. OOB zeros) matches ref");
+
+            free(out_y);
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+        }
+    }
+    printf("  [OK] vtq.trellis_gather_16x256 (CPU + Vulkan, F16/F32 d_row, OOB, dynamic seq) on %u device(s)\n",
+           ndev);
+
+    free(ref_y);
+    free(dr_f32);
+    free(dr_f16);
+    free(w_data);
+}
+
+static void test_trellis_negative_validation(velri_context *ctx, velri_ext_op_id trellis_id,
+                                             velri_ext_op_id gather_id) {
+    uint32_t ndev = velri_context_device_count(ctx);
+    uint64_t seed = 0xBAD0C0DEULL;
+    vtq_trellis_codec_entry good_cb =
+        make_synth_codec(6, VTQ_TRELLIS_FRAC_PLAIN, 16, 3, VTQ_TRELLIS_U_EO_U4, 3184, &seed);
+
+    vtq_trellis_codec_entry bad_cb = good_cb;
+    bad_cb.st_bytes = 560U;
+    bad_cb.hdr_offset = 512U;
+    CHECK(!vtq_trellis_codec_valid(&bad_cb), "reject truncated st_bytes");
+
+    vtq_trellis_codec_entry bad_ul = good_cb;
+    bad_ul.k_bits = 2U;
+    CHECK(!vtq_trellis_codec_valid(&bad_ul), "reject mismatched u_layout/k_bits");
+
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "neg graph");
+        velri_storage_id s_x, s_w, s_dr, s_sl, s_cb, s_y;
+        velri_view_id v_x, v_w, v_dr, v_sl, v_cb, v_y;
+        add_store_view_2d(g, d, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, 1U, 256U, &s_x, &v_x);
+        add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 3184U * 2U, &s_w, &v_w);
+        add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, 32U, &s_dr, &v_dr);
+        add_store_view_2d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_I32, 2U, 5U, &s_sl, &v_sl);
+        add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8,
+                          sizeof(vtq_trellis_codec_entry), &s_cb, &v_cb);
+        add_store_view_2d(g, d, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 1U, 32U, &s_y, &v_y);
+
+        velri_op_desc op;
+        memset(&op, 0, sizeof(op));
+        op.kind = VELRI_OP_CUSTOM;
+        op.num_inputs = 6U;
+        op.num_outputs = 1U;
+        for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+        op.inputs[0] = v_x;
+        op.inputs[1] = v_w;
+        op.inputs[3] = v_dr;
+        op.inputs[4] = v_sl;
+        op.inputs[5] = v_cb;
+        op.outputs[0] = v_y;
+        vtq_trellis_op_params tp = {.padded_m = 32U, .padded_k = 256U};
+        op.attr.custom.ext_op_id = trellis_id;
+        op.attr.custom.params_size = (uint32_t)sizeof(tp);
+        memcpy(op.attr.custom.params, &tp, sizeof(tp));
+        CHECK_OK(velri_graph_add_op(g, &op, d, nullptr), "add neg op");
+
+        velri_plan *plan = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare neg plan");
+        CHECK(velri_plan_bind_weight_host(plan, s_cb, &bad_cb, sizeof(bad_cb)) == VELRI_ERR_INVALID,
+              "bind rejects bad codec");
+        CHECK_OK(velri_plan_bind_weight_host(plan, s_cb, &good_cb, sizeof(good_cb)),
+                 "bind good codec");
+        int32_t overlap_sl[10] = {0, 16, 0, 0, 0, 0, 16, 0, 3184, 0};
+        CHECK(velri_plan_bind_weight_host(plan, s_sl, overlap_sl, sizeof(overlap_sl)) ==
+                  VELRI_ERR_INVALID,
+              "bind rejects overlapping slices");
+        int32_t oob_sl[10] = {0, 16, 0, 0, 0, 16, 32, 0, 4096, 0};
+        CHECK(velri_plan_bind_weight_host(plan, s_sl, oob_sl, sizeof(oob_sl)) == VELRI_ERR_INVALID,
+              "bind rejects OOB slice");
+        int32_t ok_sl[10] = {0, 16, 0, 0, 0, 16, 32, 0, 3184, 0};
+        CHECK_OK(velri_plan_bind_weight_host(plan, s_sl, ok_sl, sizeof(ok_sl)),
+                 "bind accepts valid slices");
+
+        velri_plan_destroy(plan);
+        velri_graph_destroy(g);
+
+        /* Also test gather bind-time rejection + non-host UAF safety (free staging immediately after bind) */
+        velri_graph *gg = nullptr;
+        CHECK_OK(velri_graph_create(&gg), "neg gather graph");
+        velri_storage_id gs_ids, gs_w, gs_dr, gs_sl, gs_cb, gs_y;
+        velri_view_id gv_ids, gv_w, gv_dr, gv_sl, gv_cb, gv_y;
+        add_store_view_1d(gg, d, VELRI_STORAGE_INPUT, VELRI_DTYPE_I32, 2U, &gs_ids, &gv_ids);
+        add_store_view_1d(gg, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 3184U * 2U, &gs_w, &gv_w);
+        add_store_view_1d(gg, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, 32U, &gs_dr, &gv_dr);
+        add_store_view_2d(gg, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_I32, 2U, 5U, &gs_sl, &gv_sl);
+        add_store_view_1d(gg, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8,
+                          sizeof(vtq_trellis_codec_entry), &gs_cb, &gv_cb);
+        add_store_view_2d(gg, d, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 2U, 256U, &gs_y, &gv_y);
+
+        velri_op_desc gop;
+        memset(&gop, 0, sizeof(gop));
+        gop.kind = VELRI_OP_CUSTOM;
+        gop.dynamic_seq = true;
+        gop.num_inputs = 5U;
+        gop.num_outputs = 1U;
+        for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) gop.inputs[i] = VELRI_INVALID_ID;
+        gop.inputs[0] = gv_ids;
+        gop.inputs[1] = gv_w;
+        gop.inputs[2] = gv_dr;
+        gop.inputs[3] = gv_sl;
+        gop.inputs[4] = gv_cb;
+        gop.outputs[0] = gv_y;
+        vtq_trellis_gather_params gp = {.orig_m = 30U, .padded_m = 32U, .padded_k = 256U};
+        gop.attr.custom.ext_op_id = gather_id;
+        gop.attr.custom.params_size = (uint32_t)sizeof(gp);
+        memcpy(gop.attr.custom.params, &gp, sizeof(gp));
+        CHECK_OK(velri_graph_add_op(gg, &gop, d, nullptr), "add neg gather op");
+
+        velri_plan *gplan = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, gg, nullptr, &gplan), "prepare neg gather plan");
+        velri_device_caps dcaps;
+        CHECK_OK(velri_context_device_caps(ctx, d, &dcaps), "device caps");
+        if (!dcaps.is_host_memory) {
+            /* Bind codecs from a heap buffer and immediately free it to verify zero UAF on subsequent slice bind! */
+            vtq_trellis_codec_entry *tmp_cb = (vtq_trellis_codec_entry *)malloc(sizeof(good_cb));
+            CHECK(tmp_cb != nullptr, "malloc tmp_cb");
+            *tmp_cb = good_cb;
+            CHECK_OK(velri_plan_bind_weight_host(gplan, gs_cb, tmp_cb, sizeof(good_cb)),
+                     "bind temp heap codec on GPU");
+            memset(tmp_cb, 0xA5, sizeof(good_cb));
+            free(tmp_cb);
+        } else {
+            CHECK_OK(velri_plan_bind_weight_host(gplan, gs_cb, &good_cb, sizeof(good_cb)),
+                     "bind codec on CPU");
+        }
+        CHECK(velri_plan_bind_weight_host(gplan, gs_sl, oob_sl, sizeof(oob_sl)) == VELRI_ERR_INVALID,
+              "gather bind rejects OOB slice");
+        CHECK_OK(velri_plan_bind_weight_host(gplan, gs_sl, ok_sl, sizeof(ok_sl)),
+                 "gather bind accepts valid slices");
+        velri_plan_destroy(gplan);
+        velri_graph_destroy(gg);
+    }
+    printf("  [OK] Bind-time negative & GPU snapshot-lifetime validation on %u device(s)\n", ndev);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--verify-vtq") == 0) {
+        verify_vtq_file_against_ref(argv[2], argv[3]);
+        return 0;
+    }
+
+    velri_context *ctx = nullptr;
+    CHECK_OK(velri_context_create(nullptr, &ctx), "context_create");
+    velri_ext_op_id trellis_id = VELRI_EXT_OP_INVALID_ID;
+    velri_ext_op_id gather_id = VELRI_EXT_OP_INVALID_ID;
+    CHECK_OK(velri_vtq_register_ext_ops(ctx, &trellis_id), "register vtq ext ops");
+    CHECK_OK(velri_vtq_register_gather_ext_op(ctx, &gather_id), "register vtq gather ext op");
+    uint32_t ndev = velri_context_device_count(ctx);
+    printf("Testing VTQ plugin + pure FWHT quantization kernels on %u device(s)...\n", ndev);
+
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        test_inner_dct_canonical_vector(ctx, d);
+        run_fwht_case(ctx, d, 3U, 256U, 256U, 0U, false, true, true);
+        run_fwht_case(ctx, d, 3U, 256U, 256U, 0U, true, true, false);
+        run_fwht_case(ctx, d, 2U, 768U, 768U, 0U, false, true, true);
+        run_fwht_case(ctx, d, 2U, 768U, 768U, 0U, true, true, true);
+        run_fwht_case(ctx, d, 2U, 2560U, 2560U, 0U, false, true, true);
+        run_fwht_case(ctx, d, 2U, 300U, 512U, 0U, false, true, true);
+        run_fwht_case(ctx, d, 1U, 8192U, 8192U, 0U, false, true, true);
+        run_fwht_case(ctx, d, 1U, 8192U, 8192U, 0U, true, true, false);
+        run_fwht_case(ctx, d, 2U, 300U, 512U, 256U, false, true, true);
+        run_fwht_case(ctx, d, 2U, 300U, 512U, 1U, false, true, true);
+        printf("  [OK] Generalized FWHT / Inner-DCT on device %u\n", d);
+    }
+
+    test_trellis_cpu_vs_gpu_all_layouts(ctx, trellis_id);
+    test_trellis_gather_cpu_vs_gpu(ctx, gather_id);
+    test_trellis_negative_validation(ctx, trellis_id, gather_id);
+    velri_context_destroy(ctx);
+    printf("ALL Stage 1+2+3 VTQ plugin & quantization tests PASSED!\n");
+    return 0;
+}

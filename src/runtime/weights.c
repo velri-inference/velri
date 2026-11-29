@@ -51,7 +51,8 @@ static velri_rc grow_weights(velri_model *model) {
     return VELRI_RC_OK;
 }
 
-static velri_rc set_weight(velri_model *model, const char *name, const void *data, size_t bytes) {
+static velri_rc set_weight(velri_model *model, const char *name, const void *data, size_t bytes,
+                           velri_format_raw_dtype raw_dtype) {
     if (!name || !name[0] || !data || !bytes) {
         velri_rt_ctx_set_error(model->ctx,
                                "model_bind_weight: invalid weight name, pointer, or size");
@@ -79,11 +80,26 @@ static velri_rc set_weight(velri_model *model, const char *name, const void *dat
     }
     entry->host_ptr = data;
     entry->byte_size = bytes;
+    entry->raw_dtype = raw_dtype;
     return VELRI_RC_OK;
 }
 
-velri_rc velri_model_bind_weight(velri_model *model, const char *name, const void *host_data,
-                                 size_t byte_size) {
+static velri_format_raw_dtype map_raw_dtype_from_velri_type(velri_type t) {
+    switch (t) {
+    case VELRI_TYPE_F16:
+        return VELRI_FMT_DTYPE_F16;
+    case VELRI_TYPE_BF16:
+        return VELRI_FMT_DTYPE_BF16;
+    case VELRI_TYPE_W8A8:
+        return VELRI_FMT_DTYPE_I8;
+    case VELRI_TYPE_F32:
+    default:
+        return VELRI_FMT_DTYPE_F32;
+    }
+}
+
+velri_rc velri_rt_model_bind_weight_typed(velri_model *model, const char *name, const void *host_data,
+                                          size_t byte_size, velri_format_raw_dtype raw_dtype) {
     if (!model) {
         return VELRI_RC_ERR_INVALID;
     }
@@ -91,9 +107,18 @@ velri_rc velri_model_bind_weight(velri_model *model, const char *name, const voi
         velri_rt_ctx_set_error(model->ctx, "model_bind_weight: model is in use");
         return VELRI_RC_ERR_BUSY;
     }
-    velri_rc rc = set_weight(model, name, host_data, byte_size);
+    velri_rc rc = set_weight(model, name, host_data, byte_size, raw_dtype);
     atomic_store_explicit(&model->live_programs, 0U, memory_order_release);
     return rc;
+}
+
+velri_rc velri_model_bind_weight(velri_model *model, const char *name, const void *host_data,
+                                 size_t byte_size) {
+    if (!model) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    return velri_rt_model_bind_weight_typed(model, name, host_data, byte_size,
+                                            map_raw_dtype_from_velri_type(model->desc.weight_type));
 }
 
 uint32_t velri_model_weight_count(const velri_model *model) {

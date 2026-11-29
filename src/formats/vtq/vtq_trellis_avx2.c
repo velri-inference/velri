@@ -1,0 +1,424 @@
+#include "formats/vtq/vtq_internal.h"
+
+#include <immintrin.h>
+#include <string.h>
+
+/*
+ * x86_64 AVX2 + FMA High-Speed `.vtq` Trellis 16x256 Linear Kernel.
+ *
+ * Uses GF(2)-linear Galois-1024 LUTs (`lh9 ^ l0 ^ l1`), vectorized `u`-plane unpacking,
+ * `vpshufb` codebook lookups, fused `T=1` decode GEMV (zero `w_tile` traffic), and
+ * 4-token AVX2 FMA tiled GEMM for `T > 1`.
+ */
+
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+static inline __m128i unpack_eo_vec(const uint8_t *plane, uint32_t g, uint32_t r) {
+    const uint32_t odd = r & 1U;
+    const uint32_t p = r >> 1U;
+    __m128i raw = _mm_loadu_si128((const __m128i *)(plane + (g << 5U) + (odd << 4U)));
+    __m128i mask = _mm_set1_epi8((char)(1U << p));
+    __m128i bit = _mm_cmpeq_epi8(_mm_and_si128(raw, mask), mask);
+    return _mm_and_si128(bit, _mm_set1_epi8(1));
+}
+
+static inline __m128i unpack_u2_vec(const uint8_t *plane, uint32_t g, uint32_t r) {
+    const uint32_t hp = r >> 3U;
+    const uint32_t odd = r & 1U;
+    const uint32_t k2 = (r >> 1U) & 3U;
+    __m128i raw = _mm_loadu_si128((const __m128i *)(plane + (g << 6U) + (hp << 5U) + (odd << 4U)));
+    __m128i sh = _mm_srli_epi16(raw, (int)(k2 << 1U));
+    return _mm_and_si128(sh, _mm_set1_epi8(3));
+}
+
+static inline __m128i unpack_u4_vec(const uint8_t *plane, uint32_t g, uint32_t r) {
+    const uint32_t qp = r >> 2U;
+    const uint32_t odd = r & 1U;
+    const uint32_t k4 = (r >> 1U) & 1U;
+    __m128i raw = _mm_loadu_si128((const __m128i *)(plane + (g << 7U) + (qp << 5U) + (odd << 4U)));
+    __m128i sh = k4 ? _mm_srli_epi16(raw, 4) : raw;
+    return _mm_and_si128(sh, _mm_set1_epi8(15));
+}
+
+static inline __m128i unpack_lsb_vec(const uint8_t *plane, uint8_t frac_kind,
+                                     const vtq_trellis_luts *luts, uint32_t g, uint32_t r) {
+    if (frac_kind == VTQ_TRELLIS_FRAC_PLAIN) {
+        return unpack_eo_vec(plane, g, r);
+    }
+    if (frac_kind == VTQ_TRELLIS_FRAC_GOSSET84) {
+        return _mm_load_si128((const __m128i *)luts->ham_lut[plane[(g << 4U) + r]]);
+    }
+    alignas(16) uint8_t tmp[16];
+    const uint32_t byte_idx = (g << 3U) + (r >> 1U);
+    const uint32_t shift = (r & 1U) << 2U;
+    const uint8_t b0 = (uint8_t)(plane[byte_idx] >> shift);
+    if (frac_kind == VTQ_TRELLIS_FRAC_D4) {
+        const uint8_t b1 = (uint8_t)(plane[128U + byte_idx] >> shift);
+        const uint8_t b2 = (uint8_t)(plane[256U + byte_idx] >> shift);
+        const uint8_t b3 = (uint8_t)(b0 ^ b1 ^ b2);
+        for (uint32_t q = 0U; q < 4U; ++q) {
+            tmp[q * 4U + 0U] = (uint8_t)((b0 >> q) & 1U);
+            tmp[q * 4U + 1U] = (uint8_t)((b1 >> q) & 1U);
+            tmp[q * 4U + 2U] = (uint8_t)((b2 >> q) & 1U);
+            tmp[q * 4U + 3U] = (uint8_t)((b3 >> q) & 1U);
+        }
+    } else {
+        for (uint32_t q = 0U; q < 4U; ++q) {
+            uint8_t v = (uint8_t)((b0 >> q) & 1U);
+            tmp[q * 4U + 0U] = v;
+            tmp[q * 4U + 1U] = v;
+            tmp[q * 4U + 2U] = v;
+            tmp[q * 4U + 3U] = v;
+        }
+    }
+    return _mm_load_si128((const __m128i *)tmp);
+}
+
+static inline __m128i unpack_u_vec(const uint8_t *st, const vtq_trellis_codec_entry *codec,
+                                   const vtq_trellis_luts *luts, uint32_t g, uint32_t r) {
+    switch (codec->u_layout) {
+    case VTQ_TRELLIS_U_LSB_ONLY:
+        return unpack_lsb_vec(st + 512U, codec->frac_kind, luts, g, r);
+    case VTQ_TRELLIS_U_EO1:
+        return unpack_eo_vec(st + 512U, g, r);
+    case VTQ_TRELLIS_U_EO_U2: {
+        __m128i hi = _mm_slli_epi16(unpack_eo_vec(st + 512U, g, r), 2);
+        return _mm_or_si128(hi, unpack_u2_vec(st + 1024U, g, r));
+    }
+    case VTQ_TRELLIS_U_EO_U2_EO: {
+        __m128i b3 = _mm_slli_epi16(unpack_eo_vec(st + 512U, g, r), 3);
+        __m128i b2 = _mm_slli_epi16(unpack_eo_vec(st + 2048U, g, r), 2);
+        return _mm_or_si128(_mm_or_si128(b3, b2), unpack_u2_vec(st + 1024U, g, r));
+    }
+    case VTQ_TRELLIS_U_EO_U4: {
+        __m128i b4 = _mm_slli_epi16(unpack_eo_vec(st + 512U, g, r), 4);
+        return _mm_or_si128(b4, unpack_u4_vec(st + 1024U, g, r));
+    }
+    case VTQ_TRELLIS_U_GENERAL_EO_LSB: {
+        const uint32_t k_bits = codec->k_bits;
+        __m128i u = _mm_slli_epi16(unpack_eo_vec(st + 512U, g, r), (int)(k_bits - 2U));
+        uint32_t off = 1024U;
+        for (int bit = (int)k_bits - 3; bit >= 1; --bit) {
+            u = _mm_or_si128(u, _mm_slli_epi16(unpack_eo_vec(st + off, g, r), bit));
+            off += 512U;
+        }
+        return _mm_or_si128(u, unpack_lsb_vec(st + off, codec->frac_kind, luts, g, r));
+    }
+    default:
+        return _mm_setzero_si128();
+    }
+}
+
+static inline void decode_row16_avx2(const uint8_t *st, const vtq_trellis_codec_entry *codec,
+                                     const vtq_trellis_luts *luts, uint32_t nl_idx,
+                                     uint32_t u_shift, uint32_t lut_len, const uint8_t *cg,
+                                     uint32_t g, uint32_t r, __m256 *out_lo, __m256 *out_hi) {
+    const uint32_t prev_r = (r + 15U) & 15U;
+    const uint32_t w_prev = (uint32_t)cg[prev_r * 2U] | ((uint32_t)cg[prev_r * 2U + 1U] << 8U);
+    __m128i v_lb = _mm_xor_si128(
+        _mm_load_si128((const __m128i *)luts->lh9[nl_idx][w_prev & 0x1FFU]),
+        _mm_xor_si128(_mm_load_si128((const __m128i *)luts->l0[nl_idx][cg[r * 2U + 1U]]),
+                      _mm_load_si128((const __m128i *)luts->l1[nl_idx][cg[r * 2U + 0U]])));
+    __m128i v_u = unpack_u_vec(st, codec, luts, g, r);
+
+    __m128i w_i8;
+    if (lut_len <= 16U) {
+        __m128i idx = _mm_or_si128(_mm_slli_epi16(v_lb, (int)u_shift), v_u);
+        __m128i t0 = _mm_loadu_si128((const __m128i *)codec->signed_lut);
+        w_i8 = _mm_shuffle_epi8(t0, idx);
+    } else if (lut_len == 32U) {
+        __m128i idx = _mm_or_si128(_mm_slli_epi16(v_lb, (int)u_shift), v_u);
+        __m128i lo_idx = _mm_and_si128(idx, _mm_set1_epi8(0x0F));
+        __m128i t0 = _mm_loadu_si128((const __m128i *)(codec->signed_lut + 0));
+        __m128i t1 = _mm_loadu_si128((const __m128i *)(codec->signed_lut + 16));
+        __m128i r0 = _mm_shuffle_epi8(t0, lo_idx);
+        __m128i r1 = _mm_shuffle_epi8(t1, lo_idx);
+        __m128i sel = _mm_slli_epi16(idx, 3);
+        w_i8 = _mm_blendv_epi8(r0, r1, sel);
+    } else if (lut_len == 64U) {
+        __m128i idx = _mm_or_si128(_mm_slli_epi16(v_lb, (int)u_shift), v_u);
+        __m128i lo_idx = _mm_and_si128(idx, _mm_set1_epi8(0x0F));
+        __m128i r0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(codec->signed_lut + 0)), lo_idx);
+        __m128i r1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(codec->signed_lut + 16)), lo_idx);
+        __m128i r2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(codec->signed_lut + 32)), lo_idx);
+        __m128i r3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(codec->signed_lut + 48)), lo_idx);
+        __m128i sel4 = _mm_slli_epi16(idx, 3);
+        __m128i sel5 = _mm_slli_epi16(idx, 2);
+        w_i8 = _mm_blendv_epi8(_mm_blendv_epi8(r0, r1, sel4), _mm_blendv_epi8(r2, r3, sel4), sel5);
+    } else {
+        alignas(16) uint8_t lb_arr[16];
+        alignas(16) uint8_t u_arr[16];
+        alignas(16) int8_t w_arr[16];
+        _mm_store_si128((__m128i *)lb_arr, v_lb);
+        _mm_store_si128((__m128i *)u_arr, v_u);
+        for (uint32_t j = 0U; j < 16U; ++j) {
+            w_arr[j] = codec->signed_lut[((uint32_t)lb_arr[j] << u_shift) | (uint32_t)u_arr[j]];
+        }
+        w_i8 = _mm_load_si128((const __m128i *)w_arr);
+    }
+
+    *out_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_i8));
+    *out_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w_i8, 8)));
+}
+
+static void decode_supertile_rows_avx2(
+    const uint8_t *st, const vtq_trellis_codec_entry *codec, const vtq_trellis_luts *luts,
+    uint32_t n_rows, float w_tile[VTQ_TRELLIS_SUPER_ROWS][VTQ_TRELLIS_TILE_COLS]) {
+    const uint32_t nl = codec->nl;
+    const uint32_t nl_idx = (nl == 4U) ? 0U : ((nl == 8U) ? 1U : 2U);
+    const uint32_t u_shift = (uint32_t)(codec->k_bits - 1U);
+    const uint32_t lut_len = nl << u_shift;
+    const uint32_t h_bits = codec->h_bits;
+    const uint32_t hdr_off = codec->hdr_offset;
+    const uint8_t *usb = st + (uint32_t)codec->st_bytes - 16U;
+    const float unit_mul = codec->tab_unit * codec->usb_unit;
+
+    for (uint32_t g = 0U; g < 16U; ++g) {
+        const uint8_t *cg = st + (g << 5U);
+        uint16_t hdr_g[3] = {0U, 0U, 0U};
+        for (uint32_t hb = 0U; hb < h_bits; ++hb) {
+            uint32_t pos = hdr_off + (g * h_bits + hb) * 2U;
+            hdr_g[hb] = (uint16_t)((uint16_t)st[pos] | ((uint16_t)st[pos + 1U] << 8U));
+        }
+
+        for (uint32_t r = 0U; r < n_rows; ++r) {
+            uint32_t g_idx = 0U;
+            for (uint32_t hb = 0U; hb < h_bits; ++hb) {
+                g_idx |= (((uint32_t)hdr_g[hb] >> r) & 1U) << hb;
+            }
+            __m256 vscale = _mm256_set1_ps(codec->gain_f32[g_idx] * ((float)usb[r] * unit_mul));
+            __m256 w_lo, w_hi;
+            decode_row16_avx2(st, codec, luts, nl_idx, u_shift, lut_len, cg, g, r, &w_lo, &w_hi);
+            float *dst = w_tile[r] + (g << 4U);
+            _mm256_store_ps(dst + 0U, _mm256_mul_ps(w_lo, vscale));
+            _mm256_store_ps(dst + 8U, _mm256_mul_ps(w_hi, vscale));
+        }
+    }
+}
+
+void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
+                                 const uint8_t *w_data, const float *bias, const void *d_row,
+                                 bool d_row_f16, const int32_t *slices, uint32_t num_slices,
+                                 uint32_t slice_cols, const vtq_trellis_codec_entry *codecs,
+                                 float *y, uint32_t y_stride, uint32_t rows, uint32_t orig_m,
+                                 uint32_t padded_k, uint32_t bg_start, uint32_t bg_end) {
+    if (rows == 0U || orig_m == 0U || bg_start >= bg_end) {
+        return;
+    }
+    const vtq_trellis_luts *luts = vtq_trellis_get_luts();
+    const uint32_t nsb = padded_k / VTQ_TRELLIS_TILE_COLS;
+    alignas(64) float w_tile[VTQ_TRELLIS_SUPER_ROWS][VTQ_TRELLIS_TILE_COLS];
+
+    uint32_t global_bg = 0U;
+    for (uint32_t s = 0U; s < num_slices && global_bg < bg_end; ++s) {
+        const int32_t *srow = slices + (size_t)s * slice_cols;
+        uint32_t r0 = (uint32_t)srow[0];
+        uint32_t r1 = (uint32_t)srow[1];
+        uint32_t fi = (uint32_t)srow[2];
+        uint32_t slice_off = (uint32_t)srow[3];
+        const vtq_trellis_codec_entry *codec = &codecs[fi];
+        const uint32_t nl = codec->nl;
+        const uint32_t nl_idx = (nl == 4U) ? 0U : ((nl == 8U) ? 1U : 2U);
+        const uint32_t u_shift = (uint32_t)(codec->k_bits - 1U);
+        const uint32_t lut_len = nl << u_shift;
+        const uint32_t h_bits = codec->h_bits;
+        const uint32_t hdr_off = codec->hdr_offset;
+        const float unit_mul = codec->tab_unit * codec->usb_unit;
+        uint32_t nbg = (r1 - r0 + VTQ_TRELLIS_SUPER_ROWS - 1U) / VTQ_TRELLIS_SUPER_ROWS;
+
+        if (global_bg + nbg <= bg_start) {
+            global_bg += nbg;
+            continue;
+        }
+        uint32_t lb0 = (bg_start > global_bg) ? (bg_start - global_bg) : 0U;
+        uint32_t lb1 = (bg_end < global_bg + nbg) ? (bg_end - global_bg) : nbg;
+
+        for (uint32_t bg = lb0; bg < lb1; ++bg) {
+            uint32_t row_base = r0 + bg * VTQ_TRELLIS_SUPER_ROWS;
+            if (row_base >= orig_m) {
+                continue;
+            }
+            uint32_t row_lim = r1 < orig_m ? r1 : orig_m;
+            uint32_t n_rows = row_lim - row_base;
+            if (n_rows > VTQ_TRELLIS_SUPER_ROWS) {
+                n_rows = VTQ_TRELLIS_SUPER_ROWS;
+            }
+
+            float dr_band[VTQ_TRELLIS_SUPER_ROWS];
+            for (uint32_t r = 0U; r < n_rows; ++r) {
+                uint32_t row_idx = row_base + r;
+                if (d_row_f16) {
+                    uint16_t bits = 0U;
+                    memcpy(&bits, (const uint8_t *)d_row + (size_t)row_idx * 2U, sizeof(bits));
+                    dr_band[r] = vtq_f16_bits_to_f32(bits);
+                } else {
+                    dr_band[r] = ((const float *)d_row)[row_idx];
+                }
+            }
+
+            const uint8_t *bg_base =
+                w_data + (size_t)slice_off + (size_t)bg * (size_t)nsb * (size_t)codec->st_bytes;
+
+            if (rows == 1U) {
+                __m256 acc_v[VTQ_TRELLIS_SUPER_ROWS];
+                for (uint32_t r = 0U; r < n_rows; ++r) {
+                    acc_v[r] = _mm256_setzero_ps();
+                }
+                for (uint32_t sb = 0U; sb < nsb; ++sb) {
+                    uint32_t sb_col = sb * VTQ_TRELLIS_TILE_COLS;
+                    if (sb_col >= x_cols) {
+                        break;
+                    }
+                    const uint8_t *st = bg_base + (size_t)sb * (size_t)codec->st_bytes;
+                    const uint8_t *usb = st + (uint32_t)codec->st_bytes - 16U;
+
+                    for (uint32_t g = 0U; g < 16U; ++g) {
+                        uint32_t col_base = sb_col + (g << 4U);
+                        if (col_base >= x_cols) {
+                            break;
+                        }
+                        __m256 x_lo, x_hi;
+                        if (col_base + 16U <= x_cols) {
+                            x_lo = _mm256_loadu_ps(x + col_base);
+                            x_hi = _mm256_loadu_ps(x + col_base + 8U);
+                        } else {
+                            alignas(32) float x_tmp[16] = {0.0f};
+                            uint32_t rem = x_cols - col_base;
+                            memcpy(x_tmp, x + col_base, (size_t)rem * sizeof(float));
+                            x_lo = _mm256_load_ps(x_tmp + 0U);
+                            x_hi = _mm256_load_ps(x_tmp + 8U);
+                        }
+
+                        const uint8_t *cg = st + (g << 5U);
+                        uint16_t hdr_g[3] = {0U, 0U, 0U};
+                        for (uint32_t hb = 0U; hb < h_bits; ++hb) {
+                            uint32_t pos = hdr_off + (g * h_bits + hb) * 2U;
+                            hdr_g[hb] = (uint16_t)((uint16_t)st[pos] | ((uint16_t)st[pos + 1U] << 8U));
+                        }
+
+                        for (uint32_t r = 0U; r < n_rows; ++r) {
+                            uint32_t g_idx = 0U;
+                            for (uint32_t hb = 0U; hb < h_bits; ++hb) {
+                                g_idx |= (((uint32_t)hdr_g[hb] >> r) & 1U) << hb;
+                            }
+                            __m256 vscale =
+                                _mm256_set1_ps(codec->gain_f32[g_idx] * ((float)usb[r] * unit_mul));
+                            __m256 w_lo, w_hi;
+                            decode_row16_avx2(st, codec, luts, nl_idx, u_shift, lut_len, cg, g, r,
+                                              &w_lo, &w_hi);
+                            __m256 prod = _mm256_fmadd_ps(w_lo, x_lo, _mm256_mul_ps(w_hi, x_hi));
+                            acc_v[r] = _mm256_fmadd_ps(prod, vscale, acc_v[r]);
+                        }
+                    }
+                }
+                float *yt = y + row_base;
+                for (uint32_t r = 0U; r < n_rows; ++r) {
+                    float v = hsum256_ps(acc_v[r]) * dr_band[r];
+                    if (bias) {
+                        v += bias[row_base + r];
+                    }
+                    yt[r] = v;
+                }
+                continue;
+            }
+
+            for (uint32_t t = 0U; t < rows; ++t) {
+                float *yt = y + (size_t)t * y_stride + row_base;
+                for (uint32_t r = 0U; r < n_rows; ++r) {
+                    yt[r] = 0.0f;
+                }
+            }
+
+            for (uint32_t sb = 0U; sb < nsb; ++sb) {
+                uint32_t col_base = sb * VTQ_TRELLIS_TILE_COLS;
+                if (col_base >= x_cols) {
+                    break;
+                }
+                uint32_t active_k = x_cols - col_base;
+                if (active_k > VTQ_TRELLIS_TILE_COLS) {
+                    active_k = VTQ_TRELLIS_TILE_COLS;
+                }
+                uint32_t vec_k = active_k & ~7U;
+
+                decode_supertile_rows_avx2(bg_base + (size_t)sb * (size_t)codec->st_bytes, codec,
+                                           luts, n_rows, w_tile);
+
+                uint32_t t = 0U;
+                for (; t + 3U < rows; t += 4U) {
+                    const float *x0 = x + (size_t)(t + 0U) * x_stride + col_base;
+                    const float *x1 = x + (size_t)(t + 1U) * x_stride + col_base;
+                    const float *x2 = x + (size_t)(t + 2U) * x_stride + col_base;
+                    const float *x3 = x + (size_t)(t + 3U) * x_stride + col_base;
+                    float *y0 = y + (size_t)(t + 0U) * y_stride + row_base;
+                    float *y1 = y + (size_t)(t + 1U) * y_stride + row_base;
+                    float *y2 = y + (size_t)(t + 2U) * y_stride + row_base;
+                    float *y3 = y + (size_t)(t + 3U) * y_stride + row_base;
+                    for (uint32_t r = 0U; r < n_rows; ++r) {
+                        const float *wr = w_tile[r];
+                        __m256 a0 = _mm256_setzero_ps();
+                        __m256 a1 = _mm256_setzero_ps();
+                        __m256 a2 = _mm256_setzero_ps();
+                        __m256 a3 = _mm256_setzero_ps();
+                        for (uint32_t c = 0U; c < vec_k; c += 8U) {
+                            __m256 wv = _mm256_load_ps(wr + c);
+                            a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + c), a0);
+                            a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + c), a1);
+                            a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + c), a2);
+                            a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + c), a3);
+                        }
+                        float s0 = y0[r] + hsum256_ps(a0);
+                        float s1 = y1[r] + hsum256_ps(a1);
+                        float s2 = y2[r] + hsum256_ps(a2);
+                        float s3 = y3[r] + hsum256_ps(a3);
+                        for (uint32_t c = vec_k; c < active_k; ++c) {
+                            float wv = wr[c];
+                            s0 += wv * x0[c];
+                            s1 += wv * x1[c];
+                            s2 += wv * x2[c];
+                            s3 += wv * x3[c];
+                        }
+                        y0[r] = s0;
+                        y1[r] = s1;
+                        y2[r] = s2;
+                        y3[r] = s3;
+                    }
+                }
+                for (; t < rows; ++t) {
+                    const float *xt = x + (size_t)t * x_stride + col_base;
+                    float *yt = y + (size_t)t * y_stride + row_base;
+                    for (uint32_t r = 0U; r < n_rows; ++r) {
+                        const float *wr = w_tile[r];
+                        __m256 a0 = _mm256_setzero_ps();
+                        for (uint32_t c = 0U; c < vec_k; c += 8U) {
+                            a0 = _mm256_fmadd_ps(_mm256_load_ps(wr + c), _mm256_loadu_ps(xt + c), a0);
+                        }
+                        float s0 = yt[r] + hsum256_ps(a0);
+                        for (uint32_t c = vec_k; c < active_k; ++c) {
+                            s0 += wr[c] * xt[c];
+                        }
+                        yt[r] = s0;
+                    }
+                }
+            }
+
+            for (uint32_t t = 0U; t < rows; ++t) {
+                float *yt = y + (size_t)t * y_stride + row_base;
+                for (uint32_t r = 0U; r < n_rows; ++r) {
+                    float v = yt[r] * dr_band[r];
+                    if (bias) {
+                        v += bias[row_base + r];
+                    }
+                    yt[r] = v;
+                }
+            }
+        }
+        global_bg += nbg;
+    }
+}

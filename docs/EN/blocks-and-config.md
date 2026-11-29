@@ -104,7 +104,7 @@ Backend-specific options sit at the top level under `backends.<name>`, do not in
 ```json
 {
   "model": {
-    "path": "models/qwen3.8-flash-next",
+    "path": "models/qwen3.8-flash-next-00001-of-00004.vtq",
     "store": "vulkan:0",
     "compute": "vulkan:0",
     "hidden-layers": {

@@ -1,6 +1,6 @@
 {
   "model": {
-    "path": "models/qwen3.8-flash-next",
+    "path": "models/qwen3.8-flash-next/model-00001-of-00004.vtq",
     "compute": "vulkan:0",
     "store": "vulkan:0",
     "input-layer": {
