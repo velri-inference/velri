@@ -149,7 +149,8 @@ static velri_status vtq_trellis_validate_op(const velri_resolved_op *op, void *u
     if (sl->rank != 2U || sl->dtype != VELRI_DTYPE_I32 || sl->dims[0] == 0U ||
         sl->dims[0] > (size_t)p.padded_m || sl->dims[0] > (size_t)(UINT32_MAX / 7U) ||
         (sl->dims[1] != 5U && sl->dims[1] != 7U) || sl->strides[1] != 1U ||
-        sl->strides[0] != sl->dims[1] || sl->byte_offset != 0U) {
+        sl->strides[0] != sl->dims[1] || sl->byte_offset != 0U ||
+        sl->dims[0] * sl->dims[1] * sizeof(int32_t) > (size_t)VELRI_EXT_BIND_SNAPSHOT_MAX) {
         return VELRI_ERR_INVALID;
     }
     if (cb->rank != 1U || cb->dtype != VELRI_DTYPE_U8 || cb->strides[0] != 1U ||
@@ -508,7 +509,8 @@ static velri_status vtq_trellis_gather_validate_op(const velri_resolved_op *op, 
     if (sl->rank != 2U || sl->dtype != VELRI_DTYPE_I32 || sl->dims[0] == 0U ||
         sl->dims[0] > (size_t)p.padded_m || sl->dims[0] > (size_t)(UINT32_MAX / 7U) ||
         (sl->dims[1] != 5U && sl->dims[1] != 7U) || sl->strides[1] != 1U ||
-        sl->strides[0] != sl->dims[1] || sl->byte_offset != 0U) {
+        sl->strides[0] != sl->dims[1] || sl->byte_offset != 0U ||
+        sl->dims[0] * sl->dims[1] * sizeof(int32_t) > (size_t)VELRI_EXT_BIND_SNAPSHOT_MAX) {
         return VELRI_ERR_INVALID;
     }
     if (cb->rank != 1U || cb->dtype != VELRI_DTYPE_U8 || cb->strides[0] != 1U ||

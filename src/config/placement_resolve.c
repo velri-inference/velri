@@ -150,14 +150,44 @@ velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const vel
         .has_disk_rules = has_disk,
     };
 
-    velri_resolved_placement root_res;
-    if (velri_placement_resolve(out_plan, VELRI_SCOPE_ROOT, -1, &root_res, err_msg, err_cap) ==
-        VELRI_OK) {
-        if (!root_res.store_is_disk && root_res.store_dev != VELRI_INVALID_ID) {
-            out_plan->default_store_dev = root_res.store_dev;
+    /* Couple an omitted root `store` or `compute` to the explicitly specified root device so
+     * configs like `{"model":{"compute":"cpu:0"}}` or `{"model":{"store":"ram:0"}}` do not
+     * silently split storage and compute across GPU and CPU. */
+    const velri_placement_rule *root_rule = nullptr;
+    for (uint32_t i = 0U; i < cfg->num_rules; ++i) {
+        if (cfg->rules[i].selector_idx == -1 && cfg->rules[i].scope_path[0] == '\0') {
+            root_rule = &cfg->rules[i];
+            break;
         }
-        if (root_res.compute_dev != VELRI_INVALID_ID) {
-            out_plan->default_compute_dev = root_res.compute_dev;
+    }
+    bool root_has_store = (root_rule && root_rule->store.kind != VELRI_LOC_UNSET);
+    bool root_has_compute = (root_rule && root_rule->compute.kind != VELRI_LOC_UNSET);
+
+    velri_device_id root_store_dev = fallback_dev;
+    bool root_store_is_disk = false;
+    if (root_has_store &&
+        resolve_spec_to_dev(ctx, host_dev, has_host, &root_rule->store, root_rule->display_rule,
+                            "store", &root_store_dev, &root_store_is_disk, err_msg,
+                            err_cap) == VELRI_OK &&
+        !root_store_is_disk && root_store_dev != VELRI_INVALID_ID) {
+        out_plan->default_store_dev = root_store_dev;
+    }
+
+    velri_device_id root_comp_dev = fallback_dev;
+    if (root_has_compute &&
+        resolve_spec_to_dev(ctx, host_dev, has_host, &root_rule->compute, root_rule->display_rule,
+                            "compute", &root_comp_dev, nullptr, err_msg, err_cap) == VELRI_OK &&
+        root_comp_dev != VELRI_INVALID_ID) {
+        out_plan->default_compute_dev = root_comp_dev;
+    }
+
+    if (root_has_compute && !root_has_store) {
+        out_plan->default_store_dev = out_plan->default_compute_dev;
+    } else if (root_has_store && !root_has_compute) {
+        if (!root_store_is_disk) {
+            out_plan->default_compute_dev = out_plan->default_store_dev;
+        } else if (has_host) {
+            out_plan->default_compute_dev = host_dev;
         }
     }
     return VELRI_OK;
@@ -213,8 +243,8 @@ static void apply_rule_cascade(const velri_placement_rule *rule, velri_resolved_
     }
 }
 
-static void fill_default_spec(const velri_context *ctx, velri_device_id dev, bool is_store,
-                              velri_device_spec *spec, char *src, size_t src_cap) {
+static void fill_device_spec(const velri_context *ctx, velri_device_id dev, bool is_store,
+                             velri_device_spec *spec) {
     velri_device_caps caps;
     if (velri_context_device_caps(ctx, dev, &caps) == VELRI_OK) {
         if (is_store) {
@@ -239,6 +269,11 @@ static void fill_default_spec(const velri_context *ctx, velri_device_id dev, boo
             spec->local_index = caps.local_index;
         }
     }
+}
+
+static void fill_default_spec(const velri_context *ctx, velri_device_id dev, bool is_store,
+                              velri_device_spec *spec, char *src, size_t src_cap) {
+    fill_device_spec(ctx, dev, is_store, spec);
     snprintf(src, src_cap, "<default>");
 }
 
@@ -300,6 +335,20 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
         out->store_dev = plan->default_store_dev;
         fill_default_spec(plan->ctx, out->store_dev, true, &out->store_spec, out->store_source,
                           sizeof(out->store_source));
+    }
+
+    if (velri_cfg_scope_is_store_only(path)) {
+        out->compute_dev = out->store_is_disk
+                               ? (plan->has_host_ram_dev ? plan->host_ram_dev
+                                                         : plan->default_compute_dev)
+                               : out->store_dev;
+        out->prefill_dev = out->compute_dev;
+        fill_device_spec(plan->ctx, out->compute_dev, false, &out->compute_spec);
+        out->prefill_spec = out->compute_spec;
+        snprintf(out->compute_source, sizeof(out->compute_source), "%s",
+                 out->store_is_disk ? "host-fallback" : "store-local");
+        snprintf(out->prefill_source, sizeof(out->prefill_source), "%s", out->compute_source);
+        return VELRI_OK;
     }
 
     if (found.compute) {

@@ -269,11 +269,12 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
                  "bind dense plan");
 
         velri_resolved_placement r;
-        /* input-layer: store=ram:0 (cpu_dev), compute=vulkan:0, prefill=vulkan:0 (inherited) */
+        /* input-layer is store-only & store-local: store=ram:0 -> compute=cpu:0, prefill=cpu:0 */
         CHECK_OK(velri_placement_resolve(&plan, "input-layer", -1, &r, err, sizeof(err)),
                  "resolve input-layer");
-        CHECK(r.store_dev == cpu_dev && r.compute_dev == vk_dev && r.prefill_dev == vk_dev,
-              "input-layer devices");
+        CHECK(r.store_dev == cpu_dev && r.compute_dev == cpu_dev && r.prefill_dev == cpu_dev &&
+                  strcmp(r.compute_source, "store-local") == 0,
+              "input-layer executes locally on its store device");
 
         /* layer 0 dense-mlp: store=ram:0, compute=cpu:0, prefill=vulkan:0 */
         CHECK_OK(velri_placement_resolve(&plan, "hidden-layers/dense-mlp", 0, &r, err, sizeof(err)),
@@ -338,6 +339,39 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
                       er.store_dev == vk_dev && er.compute_spec.kind == VELRI_LOC_BACKEND &&
                       er.compute_dev == vk_dev,
                   "non-host fallback formats default store as vram:0");
+
+            /* Omitting root `store` or `compute` couples the omitted default to the set device. */
+            const char *only_comp = "{\"model\":{\"compute\":\"cpu:0\"}}";
+            velri_engine_config c1;
+            velri_engine_config_init(&c1);
+            CHECK_OK(velri_engine_config_parse(only_comp, strlen(only_comp), &c1, err, sizeof(err)),
+                     "parse compute-only model");
+            velri_placement_plan p1;
+            CHECK_OK(velri_placement_plan_bind(&c1, ctx, vk_dev, &p1, err, sizeof(err)),
+                     "bind compute-only model");
+            CHECK_OK(velri_placement_resolve(&p1, "input-layer", -1, &er, err, sizeof(err)),
+                     "resolve input-layer on compute-only cpu config");
+            CHECK(er.store_dev == cpu_dev && er.compute_dev == cpu_dev && er.prefill_dev == cpu_dev,
+                  "omitted root store couples to root compute (cpu:0 -> ram:0)");
+            CHECK_OK(velri_placement_resolve(&p1, "hidden-layers/dense-mlp", 0, &er, err, sizeof(err)),
+                     "resolve dense-mlp on compute-only cpu config");
+            CHECK(er.store_dev == cpu_dev && er.compute_dev == cpu_dev,
+                  "dense-mlp store couples to root compute");
+            velri_engine_config_destroy(&c1);
+
+            const char *only_store = "{\"model\":{\"store\":\"ram:0\"}}";
+            velri_engine_config c2;
+            velri_engine_config_init(&c2);
+            CHECK_OK(velri_engine_config_parse(only_store, strlen(only_store), &c2, err, sizeof(err)),
+                     "parse store-only model");
+            velri_placement_plan p2;
+            CHECK_OK(velri_placement_plan_bind(&c2, ctx, vk_dev, &p2, err, sizeof(err)),
+                     "bind store-only model");
+            CHECK_OK(velri_placement_resolve(&p2, "hidden-layers/dense-mlp", 0, &er, err, sizeof(err)),
+                     "resolve dense-mlp on store-only ram config");
+            CHECK(er.store_dev == cpu_dev && er.compute_dev == cpu_dev && er.prefill_dev == cpu_dev,
+                  "omitted root compute couples to root store (ram:0 -> cpu:0)");
+            velri_engine_config_destroy(&c2);
         }
         velri_engine_config_destroy(&ecfg);
     }
@@ -447,6 +481,15 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         {"{\"model\":{\"compute\":\"device:0\"}}", "ambiguous"},
         {"{\"model\":{\"compute\":\"ram:0\"}}", "store-only"},
         {"{\"model\":{\"prefill-compute\":\"disk\"}}", "store-only"},
+        {"{\"model\":{\"input-layer\":{\"compute\":\"cpu:0\"}}}", "store-only"},
+        {"{\"model\":{\"input-layer\":{\"prefill-compute\":\"vulkan:0\"}}}", "store-only"},
+        {"{\"model\":{\"ple\":{\"table\":{\"compute\":\"cpu:0\"}}}}", "store-only"},
+        {"{\"model\":{\"hidden-layers\":{\"attention\":{\"kv-cache\":{\"compute\":\"cpu:0\"}}}}}",
+         "store-only"},
+        {"{\"model\":{\"hidden-layers\":{\"attention\":{\"kv-cache\":{\"prefill-compute\":\"vulkan:0\"}}}}}",
+         "store-only"},
+        {"{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"compute\":\"cpu:0\"}}}}}}",
+         "store-only"},
         {"{\"model\":{\"store\":\"ram:1\"}}", "ram:0"},
         {"{\"model\":{\"store\":\"disk:0\"}}", "without a device index"},
         {"{\"model\":{\"compute\":\"cpu:0\\u0000evil\"}}", "NUL"},
@@ -779,6 +822,10 @@ static void test_json_driven_gpt2_hybrid(velri_context *ctx, velri_device_id cpu
         CHECK(dec_rep.devices[vk_dev].state_bytes == 0U &&
                   dec_rep.devices[cpu_dev].state_bytes > 0U,
               "kv-cache stored on ram:0 (cpu_dev)");
+        /* input-layer.store=ram:0 runs GATHER locally on cpu:0 — must NOT stage wte into VRAM scratch! */
+        const size_t wte_bytes = (size_t)meta.vocab_size * meta.hidden_size * sizeof(float);
+        CHECK(dec_rep.devices[vk_dev].scratch_packed_bytes < wte_bytes,
+              "store-local input-layer avoids staging wte table into Vulkan scratch");
 
         double max_dec = 0.0, max_pre = 0.0;
         for (uint32_t i = 0U; i < meta.vocab_size; ++i) {

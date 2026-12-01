@@ -88,6 +88,8 @@ Storage locations and compute backends are kept strictly separate — compute de
 
 Device and VRAM indices bind at runtime and are reported by `velri inspect`. Passing a backend name (e.g., `vulkan:0` or `cpu:0`) to `store`, passing a storage location (`vram:N`, `ram:0`, `disk`) to `compute`/`prefill-compute`, or using legacy `cuda:N` / ambiguous `device:0` is never silently rewritten — the parser returns an explicit error.
 
+Pure storage/lookup scopes — **`input-layer`**, **`kv-cache`**, **`ple.table`**, and **`attention.indexer.keys`** — accept only `store` (`compute` and `prefill-compute` are rejected at parse time). Embedding lookup (`input-layer`) always runs locally on its storage device (`store=ram:0` → `cpu:0`, `store=vram:0` → `vulkan:0`) so the embedding table is never staged across devices into another backend's `scratch` buffer.
+
 ### Cascading inheritance and layer selectors
 1. Only `store`, `compute`, and `prefill-compute` inherit down the model tree.
 2. Under `hidden-layers`, layer selectors `"N"` and `"N-M"` (or comma-separated lists) accept the same component subtree.

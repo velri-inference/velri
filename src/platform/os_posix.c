@@ -409,6 +409,14 @@ velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t of
             break;
         }
         total += (size_t)n;
+        /* Direct I/O requires sector/page-aligned offset and buffer on every syscall: do not
+         * retry from an unaligned short read (e.g. truncated file or FUSE partial read). */
+        if (file->direct_io && (size_t)n < req) {
+            size_t page = velri_sys_page_size();
+            if (((size_t)n & (page - 1U)) != 0U) {
+                break;
+            }
+        }
     }
     if (out_read) {
         *out_read = total;

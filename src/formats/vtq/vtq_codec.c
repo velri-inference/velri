@@ -599,7 +599,7 @@ bool velri_vtq_query_trellis_weight(const velri_format_reader *reader,
             s0_bytes = td_data.byte_size - (size_t)off0;
         }
         size_t denom = (size_t)nbg * (size_t)st_b;
-        if (denom == 0U) {
+        if (denom == 0U || (s0_bytes % denom) != 0U) {
             return false;
         }
         size_t nsb = s0_bytes / denom;

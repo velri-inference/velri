@@ -96,42 +96,83 @@ bool oai_buf_appendf(oai_buf *b, const char *fmt, ...) {
     return true;
 }
 
+static size_t valid_utf8_seq_len(const unsigned char *p, size_t rem) {
+    if (rem == 0U) return 0U;
+    unsigned char b0 = p[0];
+    if (b0 < 0x80U) return 1U;
+    if (b0 >= 0xC2U && b0 <= 0xDFU) {
+        if (rem >= 2U && (p[1] & 0xC0U) == 0x80U) return 2U;
+        return 0U;
+    }
+    if (b0 >= 0xE0U && b0 <= 0xEFU) {
+        if (rem < 3U) return 0U;
+        unsigned char b1 = p[1], b2 = p[2];
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return 0U;
+        if (b0 == 0xE0U && b1 < 0xA0U) return 0U; /* overlong */
+        if (b0 == 0xEDU && b1 >= 0xA0U) return 0U; /* UTF-16 surrogate */
+        return 3U;
+    }
+    if (b0 >= 0xF0U && b0 <= 0xF4U) {
+        if (rem < 4U) return 0U;
+        unsigned char b1 = p[1], b2 = p[2], b3 = p[3];
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) return 0U;
+        if (b0 == 0xF0U && b1 < 0x90U) return 0U; /* overlong */
+        if (b0 == 0xF4U && b1 > 0x8FU) return 0U; /* > U+10FFFF */
+        return 4U;
+    }
+    return 0U;
+}
+
 bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n) {
+    static const char k_fffd[3] = {'\xEF', '\xBF', '\xBD'};
     if (!oai_buf_append(b, "\"", 1U)) return false;
-    for (size_t i = 0U; i < n; ++i) {
+    for (size_t i = 0U; i < n;) {
         unsigned char c = (unsigned char)s[i];
-        switch (c) {
-        case '"':
-            if (!oai_buf_append(b, "\\\"", 2U)) return false;
-            break;
-        case '\\':
-            if (!oai_buf_append(b, "\\\\", 2U)) return false;
-            break;
-        case '\b':
-            if (!oai_buf_append(b, "\\b", 2U)) return false;
-            break;
-        case '\f':
-            if (!oai_buf_append(b, "\\f", 2U)) return false;
-            break;
-        case '\n':
-            if (!oai_buf_append(b, "\\n", 2U)) return false;
-            break;
-        case '\r':
-            if (!oai_buf_append(b, "\\r", 2U)) return false;
-            break;
-        case '\t':
-            if (!oai_buf_append(b, "\\t", 2U)) return false;
-            break;
-        default:
-            if (c < 0x20U) {
-                char esc[7];
-                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
-                if (!oai_buf_append(b, esc, 6U)) return false;
-            } else {
-                char ch = (char)c;
-                if (!oai_buf_append(b, &ch, 1U)) return false;
+        if (c < 0x80U) {
+            switch (c) {
+            case '"':
+                if (!oai_buf_append(b, "\\\"", 2U)) return false;
+                break;
+            case '\\':
+                if (!oai_buf_append(b, "\\\\", 2U)) return false;
+                break;
+            case '\b':
+                if (!oai_buf_append(b, "\\b", 2U)) return false;
+                break;
+            case '\f':
+                if (!oai_buf_append(b, "\\f", 2U)) return false;
+                break;
+            case '\n':
+                if (!oai_buf_append(b, "\\n", 2U)) return false;
+                break;
+            case '\r':
+                if (!oai_buf_append(b, "\\r", 2U)) return false;
+                break;
+            case '\t':
+                if (!oai_buf_append(b, "\\t", 2U)) return false;
+                break;
+            default:
+                if (c < 0x20U) {
+                    char esc[7];
+                    snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                    if (!oai_buf_append(b, esc, 6U)) return false;
+                } else {
+                    char ch = (char)c;
+                    if (!oai_buf_append(b, &ch, 1U)) return false;
+                }
+                break;
             }
-            break;
+            i++;
+        } else {
+            size_t ulen = valid_utf8_seq_len((const unsigned char *)(s + i), n - i);
+            if (ulen > 0U) {
+                if (!oai_buf_append(b, s + i, ulen)) return false;
+                i += ulen;
+            } else {
+                /* Replace any invalid/truncated UTF-8 byte sequence with U+FFFD (RFC 8259). */
+                if (!oai_buf_append(b, k_fffd, sizeof(k_fffd))) return false;
+                i++;
+            }
         }
     }
     return oai_buf_append(b, "\"", 1U);
@@ -538,12 +579,18 @@ void oai_gen_request_free(oai_gen_request *req) {
     memset(req, 0, sizeof(*req));
 }
 
-static bool add_stop_str(oai_gen_request *req, const char *s, size_t n) {
+static bool add_stop_str(jscan *j, oai_gen_request *req, const char *s, size_t n) {
     if (n == 0U) return true;
-    if (req->num_stops >= OAI_MAX_STOPS) return true;
-    size_t cp = (n < OAI_MAX_STOP_LEN - 1U) ? n : (OAI_MAX_STOP_LEN - 1U);
-    memcpy(req->stops[req->num_stops], s, cp);
-    req->stops[req->num_stops][cp] = '\0';
+    if (req->num_stops >= OAI_MAX_CLIENT_STOPS) {
+        j_err(j, "too many stop sequences (maximum 8)");
+        return false;
+    }
+    if (n >= OAI_MAX_STOP_LEN) {
+        j_err(j, "stop sequence exceeds maximum length (127 bytes)");
+        return false;
+    }
+    memcpy(req->stops[req->num_stops], s, n);
+    req->stops[req->num_stops][n] = '\0';
     req->num_stops++;
     return true;
 }
@@ -556,7 +603,7 @@ static bool parse_stop_field(jscan *j, oai_gen_request *req) {
     oai_buf_init(&tmp);
     if (c == '"') {
         bool ok = j_read_string(j, &tmp);
-        if (ok) add_stop_str(req, tmp.data ? tmp.data : "", tmp.len);
+        if (ok) ok = add_stop_str(j, req, tmp.data ? tmp.data : "", tmp.len);
         oai_buf_free(&tmp);
         return ok;
     }
@@ -568,11 +615,11 @@ static bool parse_stop_field(jscan *j, oai_gen_request *req) {
             return true;
         }
         for (;;) {
-            if (!j_read_string(j, &tmp)) {
+            if (!j_read_string(j, &tmp) ||
+                !add_stop_str(j, req, tmp.data ? tmp.data : "", tmp.len)) {
                 oai_buf_free(&tmp);
                 return false;
             }
-            add_stop_str(req, tmp.data ? tmp.data : "", tmp.len);
             if (!j_peek(j, &c)) {
                 oai_buf_free(&tmp);
                 j_err(j, "unterminated stop array");
@@ -871,12 +918,10 @@ static bool parse_prompt_field(jscan *j, oai_gen_request *req) {
             oai_buf_free(&tmp);
             return false;
         }
-        while (j_peek(j, &c) && c == ',') {
-            j->pos++;
-            if (!j_skip_value(j)) {
-                oai_buf_free(&tmp);
-                return false;
-            }
+        if (j_peek(j, &c) && c == ',') {
+            oai_buf_free(&tmp);
+            j_err(j, "only a single prompt is supported");
+            return false;
         }
         if (!j_peek(j, &c) || c != ']') {
             oai_buf_free(&tmp);
@@ -954,9 +999,10 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
             } else if (strcmp(ks, "temperature") == 0) {
                 if (!j_read_null(&j)) {
                     double v = 0.0;
-                    if (!j_read_double(&j, &v) || v < 0.0 || v > 100.0) {
+                    if (!j_read_double(&j, &v) || v < 0.0 || v > 100.0 ||
+                        (v > 0.0 && (float)v == 0.0f)) {
                         oai_buf_free(&key);
-                        j_err(&j, "temperature must be finite float in 0..100");
+                        j_err(&j, "temperature must be 0 or representable positive float in 0..100");
                         goto fail;
                     }
                     tmp.sampling.temperature = (float)v;
@@ -965,9 +1011,10 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
             } else if (strcmp(ks, "top_p") == 0) {
                 if (!j_read_null(&j)) {
                     double v = 0.0;
-                    if (!j_read_double(&j, &v) || v < 0.0 || v > 1.0) {
+                    if (!j_read_double(&j, &v) || v < 0.0 || v > 1.0 ||
+                        (v > 0.0 && (float)v == 0.0f)) {
                         oai_buf_free(&key);
-                        j_err(&j, "top_p must be finite float in 0..1");
+                        j_err(&j, "top_p must be 0 or representable positive float in 0..1");
                         goto fail;
                     }
                     tmp.sampling.top_p = (float)v;
@@ -987,9 +1034,10 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
             } else if (strcmp(ks, "min_p") == 0) {
                 if (!j_read_null(&j)) {
                     double v = 0.0;
-                    if (!j_read_double(&j, &v) || v < 0.0 || v > 1.0) {
+                    if (!j_read_double(&j, &v) || v < 0.0 || v > 1.0 ||
+                        (v > 0.0 && (float)v == 0.0f)) {
                         oai_buf_free(&key);
-                        j_err(&j, "min_p must be finite float in 0..1");
+                        j_err(&j, "min_p must be 0 or representable positive float in 0..1");
                         goto fail;
                     }
                     tmp.sampling.min_p = (float)v;

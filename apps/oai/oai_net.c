@@ -281,6 +281,17 @@ bool oai_net_peer_closed(oai_socket sock) {
 #endif
 }
 
+void oai_net_shutdown(oai_socket sock) {
+    if (sock == OAI_INVALID_SOCKET) {
+        return;
+    }
+#if defined(_WIN32)
+    (void)shutdown((SOCKET)sock, SD_BOTH);
+#else
+    (void)shutdown((int)sock, SHUT_RDWR);
+#endif
+}
+
 void oai_net_shutdown_close(oai_socket sock) {
     if (sock == OAI_INVALID_SOCKET) {
         return;
