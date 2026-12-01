@@ -2,9 +2,11 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "oai_internal.h"
 #include "velri_oai.h"
 #include <velri/velri.h>
 
+#include <ctype.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,23 +43,72 @@
         }                                                                                          \
     } while (0)
 
-static char *http_roundtrip_len(uint16_t port, const char *raw_req, size_t req_len,
-                                size_t *out_len) {
-    *out_len = 0U;
 #if defined(_WIN32)
-    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(s != INVALID_SOCKET, "client socket");
+typedef SOCKET test_sock_t;
+#define TEST_INVALID_SOCK INVALID_SOCKET
+static void test_close_sock(test_sock_t s) { closesocket(s); }
 #else
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(s >= 0, "client socket");
+typedef int test_sock_t;
+#define TEST_INVALID_SOCK (-1)
+static void test_close_sock(test_sock_t s) { close(s); }
 #endif
+
+static test_sock_t http_connect(uint16_t port) {
+    test_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(s != TEST_INVALID_SOCK, "client socket");
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     CHECK(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1, "inet_pton");
     CHECK(connect(s, (struct sockaddr *)&addr, sizeof(addr)) == 0, "connect to oai server");
+    return s;
+}
 
+static bool resp_is_complete(const char *resp, size_t len) {
+    const char *hend = nullptr;
+    for (size_t i = 0U; i + 3U < len; ++i) {
+        if (resp[i] == '\r' && resp[i + 1U] == '\n' && resp[i + 2U] == '\r' &&
+            resp[i + 3U] == '\n') {
+            hend = resp + i + 4U;
+            break;
+        }
+    }
+    if (!hend) return false;
+    size_t hlen = (size_t)(hend - resp);
+    /* 204 No Content has no body. */
+    if (hlen >= 12U && memcmp(resp + 9U, "204", 3U) == 0) {
+        return true;
+    }
+    /* Look for Content-Length (case-insensitive) in header block. */
+    const char *p = resp;
+    while (p < hend) {
+        const char *nl = strstr(p, "\r\n");
+        if (!nl || nl >= hend) break;
+        if ((size_t)(nl - p) > 15U) {
+            const char *cl_k = "content-length:";
+            bool match = true;
+            for (size_t i = 0U; i < 15U; ++i) {
+                if (tolower((unsigned char)p[i]) != cl_k[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                const char *v = p + 15U;
+                while (v < nl && (*v == ' ' || *v == '\t')) v++;
+                size_t cl = (size_t)strtoull(v, nullptr, 10);
+                return (len - hlen) >= cl;
+            }
+        }
+        p = nl + 2;
+    }
+    return false;
+}
+
+static char *http_send_recv_sock(test_sock_t s, const char *raw_req, size_t req_len,
+                                 size_t *out_len) {
+    *out_len = 0U;
     size_t sent = 0U;
     while (sent < req_len) {
         ptrdiff_t n = (ptrdiff_t)send(s, raw_req + sent, req_len - sent, 0);
@@ -78,14 +129,19 @@ static char *http_roundtrip_len(uint16_t port, const char *raw_req, size_t req_l
         ptrdiff_t n = (ptrdiff_t)recv(s, resp + len, cap - len - 1U, 0);
         if (n <= 0) break;
         len += (size_t)n;
+        resp[len] = '\0';
+        if (resp_is_complete(resp, len)) break;
     }
     resp[len] = '\0';
     *out_len = len;
-#if defined(_WIN32)
-    closesocket(s);
-#else
-    close(s);
-#endif
+    return resp;
+}
+
+static char *http_roundtrip_len(uint16_t port, const char *raw_req, size_t req_len,
+                                size_t *out_len) {
+    test_sock_t s = http_connect(port);
+    char *resp = http_send_recv_sock(s, raw_req, req_len, out_len);
+    test_close_sock(s);
     return resp;
 }
 
@@ -161,6 +217,24 @@ static void test_server_config_parser(void) {
     const char *j_bad = "{\"model\":{\"path\":\"m.vtq\"},\"server\":{\"port\":70000}}";
     CHECK(velri_config_parse_server(j_bad, strlen(j_bad), &sc, err, sizeof(err)) != VELRI_RC_OK,
           "reject out-of-range port");
+
+    /* Verify shared UTF-8-sanitizing JSON string writer and monotonic clock helper. */
+    uint64_t t0 = velri_oai_monotonic_ns();
+    FILE *tf = tmpfile();
+    CHECK(tf != nullptr, "tmpfile for json str");
+    if (tf) {
+        const char bad_utf8[] = {'a', '"', '\n', (char)0xFF, 'b', '\0'};
+        velri_oai_fput_json_str(tf, bad_utf8);
+        rewind(tf);
+        char buf[64] = {0};
+        size_t rn = fread(buf, 1U, sizeof(buf) - 1U, tf);
+        fclose(tf);
+        const char expect[] = "\"a\\\"\\n\xEF\xBF\xBD" "b\"";
+        CHECK(rn == strlen(expect) && memcmp(buf, expect, rn) == 0,
+              "velri_oai_fput_json_str escapes ASCII and replaces invalid UTF-8 with U+FFFD");
+    }
+    uint64_t t1 = velri_oai_monotonic_ns();
+    CHECK(t1 >= t0, "velri_oai_monotonic_ns is non-decreasing");
     printf("  [PASS] velri_config_parse_server defaults, overrides, and validation\n");
 }
 
@@ -175,9 +249,369 @@ static float *alloc_det(size_t n, uint32_t seed, float bias) {
     return p;
 }
 
+static void test_chat_templates(void) {
+    CHECK(oai_chat_template_valid(nullptr) && oai_chat_template_valid("") &&
+              oai_chat_template_valid("auto") && oai_chat_template_valid("chatml") &&
+              oai_chat_template_valid("llama3") && oai_chat_template_valid("llama2") &&
+              oai_chat_template_valid("mistral") && oai_chat_template_valid("gemma") &&
+              oai_chat_template_valid("phi3") && oai_chat_template_valid("deepseek") &&
+              oai_chat_template_valid("zephyr") && oai_chat_template_valid("raw"),
+          "valid chat template names accepted");
+    CHECK(!oai_chat_template_valid("unknown-template"), "invalid chat template rejected");
+
+    const oai_chat_message msgs[] = {
+        {.role = "system", .content = "Be brief.", .content_len = 9U},
+        {.role = "user", .content = "Hi", .content_len = 2U},
+    };
+    struct {
+        const char *tpl;
+        const char *must_contain;
+        const char *must_stop;
+    } cases[] = {
+        {"chatml", "<|im_start|>assistant\n", "<|im_end|>"},
+        {"llama3", "<|start_header_id|>assistant<|end_header_id|>\n\n", "<|eot_id|>"},
+        {"llama2", "<<SYS>>\nBe brief.\n<</SYS>>\n\nHi [/INST]", "</s>"},
+        {"mistral", "[INST] Be brief.\n\nHi [/INST]", "</s>"},
+        {"gemma", "<start_of_turn>model\n", "<end_of_turn>"},
+        {"phi3", "<|assistant|>\n", "<|end|>"},
+        {"deepseek", "Be brief.", "sentence"},
+        {"zephyr", "<|user|>\nHi</s>\n<|assistant|>\n", "</s>"},
+        {"raw", "System: Be brief.\nUser: Hi\nAssistant:", "\nUser:"},
+    };
+
+    oai_buf out;
+    oai_buf_init(&out);
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN];
+        uint32_t nstops = 0U;
+        bool add_bos = false;
+        CHECK(oai_format_chat_prompt(nullptr, cases[i].tpl, msgs, 2U, &out, stops, &nstops,
+                                     &add_bos),
+              cases[i].tpl);
+        CHECK(out.data && strstr(out.data, cases[i].must_contain) != nullptr, cases[i].tpl);
+        bool saw_stop = false;
+        for (uint32_t s = 0U; s < nstops; ++s) {
+            if (strstr(stops[s], cases[i].must_stop) != nullptr) saw_stop = true;
+        }
+        CHECK(saw_stop, cases[i].tpl);
+    }
+    oai_buf_free(&out);
+    printf("  [PASS] all 8 chat template families + raw + validation\n");
+}
+
+static void extract_json_text_field(const char *resp, char *out, size_t out_cap) {
+    const char *p = strstr(resp, "\"text\":\"");
+    CHECK(p != nullptr, "response has text field");
+    p += 8U;
+    size_t i = 0U;
+    while (p[i] != '\0' && p[i] != '"' && i + 1U < out_cap) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = '\0';
+}
+
+static void test_wave7a_hardening(velri_program *prog, const velri_tokenizer *tok) {
+    char err[256] = {0};
+
+    /* Reject unknown chat_template cleanly at server creation time. */
+    velri_oai_config bad_tpl_cfg = {
+        .host = "127.0.0.1",
+        .port = 0U,
+        .max_concurrent_requests = 1U,
+        .model_id = "w7a-model",
+        .chat_template = "nonexistent-family",
+    };
+    velri_oai_server *bad_srv = nullptr;
+    CHECK(velri_oai_server_create(prog, tok, &bad_tpl_cfg, &bad_srv, err, sizeof(err)) !=
+              VELRI_RC_OK,
+          "reject invalid chat_template");
+
+    test_req_rec rrec = {0};
+    velri_oai_config cfg = {
+        .host = "127.0.0.1",
+        .port = 0U,
+        .max_concurrent_requests = 2U,
+        .model_id = "w7a-model",
+        .chat_template = "chatml",
+        .on_request = test_req_cb,
+        .on_request_ctx = &rrec,
+    };
+    velri_oai_server *srv = nullptr;
+    CHECK_RC(velri_oai_server_create(prog, tok, &cfg, &srv, err, sizeof(err)), "create w7a srv");
+    CHECK_RC(velri_oai_server_start(srv, err, sizeof(err)), "start w7a srv");
+    uint16_t port = velri_oai_server_bound_port(srv);
+    size_t rlen = 0U;
+    char req_buf[1024];
+
+    /* 1. Strict model validation (404) & unsupported OpenAI params (400) + no-op defaults (200). */
+    {
+        const char *wrong_model =
+            "{\"model\":\"wrong-model\",\"prompt\":\"hello\",\"max_tokens\":2,\"temperature\":0.0}";
+        snprintf(req_buf, sizeof(req_buf),
+                 "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(wrong_model), wrong_model);
+        char *resp = http_roundtrip(port, req_buf, &rlen);
+        CHECK(strstr(resp, "404 Not Found") && strstr(resp, "not found"),
+              "unknown model -> 404 Not Found");
+        free(resp);
+
+        const char *unsupported[] = {
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello\",\"tools\":[{\"type\":\"function\"}]}",
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello\",\"response_format\":{\"type\":\"json_object\"}}",
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello\",\"presence_penalty\":0.5}",
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello\",\"frequency_penalty\":-0.25}",
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello\",\"logprobs\":true}",
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello\",\"echo\":true}",
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello\",\"best_of\":2}",
+        };
+        for (size_t i = 0U; i < sizeof(unsupported) / sizeof(unsupported[0]); ++i) {
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(unsupported[i]), unsupported[i]);
+            resp = http_roundtrip(port, req_buf, &rlen);
+            CHECK(strstr(resp, "400 Bad Request") != nullptr, "unsupported param -> 400");
+            free(resp);
+        }
+
+        const char *noop_ok =
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello\",\"max_tokens\":2,\"temperature\":0.0,"
+            "\"tools\":null,\"response_format\":{\"type\":\"text\"},\"presence_penalty\":0,"
+            "\"frequency_penalty\":0.0,\"logprobs\":false,\"echo\":false,\"best_of\":1}";
+        snprintf(req_buf, sizeof(req_buf),
+                 "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(noop_ok), noop_ok);
+        resp = http_roundtrip(port, req_buf, &rlen);
+        CHECK(strstr(resp, "200 OK") != nullptr, "harmless null/default params -> 200 OK");
+        free(resp);
+    }
+
+    /* 2. HTTP/1.1 Keep-Alive: 3 requests over ONE single TCP socket + KV prefix cache reuse! */
+    {
+        /* Reference output for long prompt from a fresh session (0 cached tokens). */
+        velri_session *ref_sess = nullptr;
+        CHECK_RC(velri_session_create(prog, nullptr, &ref_sess), "create ref sess");
+        const char *long_prompt = "hello hello hello world";
+        int32_t ref_ids[64];
+        size_t ref_n = 0U;
+        CHECK_RC(velri_tokenizer_encode(tok, long_prompt, strlen(long_prompt), false, ref_ids, 64U,
+                                        &ref_n),
+                 "encode ref prompt");
+        velri_sampling_params greedy = {.temperature = 0.0f, .skip_logits = true};
+        velri_step_result sres;
+        CHECK_RC(velri_session_step(ref_sess, ref_ids, (uint32_t)ref_n, &greedy, nullptr, &sres),
+                 "ref prefill");
+        int32_t ref_toks[4];
+        ref_toks[0] = sres.sampled_token;
+        for (int k = 1; k < 4; ++k) {
+            CHECK_RC(velri_session_step(ref_sess, &ref_toks[k - 1], 1U, &greedy, nullptr, &sres),
+                     "ref decode");
+            ref_toks[k] = sres.sampled_token;
+        }
+        char ref_text[128] = {0};
+        size_t ref_tlen = 0U;
+        CHECK_RC(velri_tokenizer_decode(tok, ref_toks, 4U, true, ref_text, sizeof(ref_text),
+                                        &ref_tlen),
+                 "decode ref");
+        CHECK_RC(velri_session_destroy(ref_sess), "destroy ref sess");
+
+        test_sock_t ka_sock = http_connect(port);
+        /* Req 1 on Keep-Alive socket: GET /health */
+        const char *hreq = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        char *r1 = http_send_recv_sock(ka_sock, hreq, strlen(hreq), &rlen);
+        CHECK(strstr(r1, "200 OK") && strstr(r1, "Connection: keep-alive"), "KA req 1 /health");
+        free(r1);
+
+        /* Req 2 on same socket: prime prefix "hello hello hello" */
+        const char *b_turn1 =
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello hello hello\",\"max_tokens\":2,"
+            "\"temperature\":0.0}";
+        snprintf(req_buf, sizeof(req_buf),
+                 "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(b_turn1), b_turn1);
+        char *r2 = http_send_recv_sock(ka_sock, req_buf, strlen(req_buf), &rlen);
+        CHECK(strstr(r2, "200 OK") && strstr(r2, "Connection: keep-alive"), "KA req 2 prime");
+        free(r2);
+
+        /* Req 3 on same socket: extend prefix "hello hello hello world" -> MUST hit KV cache AND
+         * produce bit-identical greedy output vs fresh ref session! */
+        const char *b_turn2 =
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello hello hello world\",\"max_tokens\":4,"
+            "\"temperature\":0.0}";
+        snprintf(req_buf, sizeof(req_buf),
+                 "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(b_turn2), b_turn2);
+        char *r3 = http_send_recv_sock(ka_sock, req_buf, strlen(req_buf), &rlen);
+        CHECK(strstr(r3, "200 OK") && strstr(r3, "\"cached_tokens\":") &&
+                  strstr(r3, "\"cached_tokens\":0") == nullptr,
+              "KV prefix cache hit reported cached_tokens > 0");
+        char got_text[128] = {0};
+        extract_json_text_field(r3, got_text, sizeof(got_text));
+        CHECK(strcmp(got_text, ref_text) == 0,
+              "prefix-cached completion matches fresh uncached session bit-for-bit");
+        free(r3);
+        test_close_sock(ka_sock);
+    }
+
+    /* 3. Slowloris resistance: 20 simultaneous idle partial sockets MUST NOT block live requests! */
+    {
+        test_sock_t slow[20];
+        const char partial[] = "POST /v1/completions HTTP/1.1\r\nHost: local";
+        for (int i = 0; i < 20; ++i) {
+            slow[i] = http_connect(port);
+            CHECK(send(slow[i], partial, sizeof(partial) - 1U, 0) > 0, "send slowloris partial");
+        }
+        char *hresp = http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &rlen);
+        CHECK(strstr(hresp, "200 OK") != nullptr, "/health succeeds under 20 Slowloris sockets");
+        free(hresp);
+
+        const char *live_body =
+            "{\"model\":\"w7a-model\",\"prompt\":\"hello\",\"max_tokens\":2,\"temperature\":0.0}";
+        snprintf(req_buf, sizeof(req_buf),
+                 "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(live_body), live_body);
+        char *lresp = http_roundtrip(port, req_buf, &rlen);
+        CHECK(strstr(lresp, "200 OK") != nullptr,
+              "/v1/completions succeeds under 20 Slowloris sockets");
+        free(lresp);
+
+        for (int i = 0; i < 20; ++i) {
+            test_close_sock(slow[i]);
+        }
+    }
+
+    /* 4. Mid-request disconnect cancellation leaves server healthy for subsequent requests. */
+    {
+        char p60[61];
+        memset(p60, '!', 60U);
+        p60[60] = '\0';
+        char cbody[256];
+        snprintf(cbody, sizeof(cbody),
+                 "{\"model\":\"w7a-model\",\"prompt\":\"%s\",\"max_tokens\":4,"
+                 "\"temperature\":0.0,\"stream\":true}",
+                 p60);
+        snprintf(req_buf, sizeof(req_buf),
+                 "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(cbody), cbody);
+        test_sock_t ds = http_connect(port);
+        CHECK(send(ds, req_buf, strlen(req_buf), 0) > 0, "send cancel req");
+        test_close_sock(ds);
+
+        char *after = http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &rlen);
+        CHECK(strstr(after, "200 OK") != nullptr, "server healthy after abrupt client disconnect");
+        free(after);
+    }
+
+    velri_oai_server_destroy(srv);
+    printf("  [PASS] Wave 7A: Keep-Alive, KV prefix cache parity, 20-conn Slowloris, strict 404/400 & disconnect cancel\n");
+
+    /* 5. Wave 7B: 4 concurrent in-flight OAI requests on continuous batching (`concurrency = 4`)
+     * MUST produce exact token-for-token parity vs B = 1 single-sequence sessions! */
+    {
+        const char *batch_prompts[4] = {
+            "hello world",
+            "hello hello world!",
+            "a b hello",
+            "hello world hello",
+        };
+        char ref_texts[4][128];
+        for (int i = 0; i < 4; ++i) {
+            velri_session *rs = nullptr;
+            CHECK_RC(velri_session_create(prog, nullptr, &rs), "w7b ref sess");
+            int32_t ids[64];
+            size_t n = 0U;
+            CHECK_RC(velri_tokenizer_encode(tok, batch_prompts[i], strlen(batch_prompts[i]), false,
+                                            ids, 64U, &n),
+                     "w7b encode ref");
+            velri_sampling_params greedy = {.temperature = 0.0f, .skip_logits = true};
+            velri_step_result sr;
+            CHECK_RC(velri_session_step(rs, ids, (uint32_t)n, &greedy, nullptr, &sr), "w7b ref p");
+            int32_t toks[4];
+            toks[0] = sr.sampled_token;
+            for (int k = 1; k < 4; ++k) {
+                CHECK_RC(velri_session_step(rs, &toks[k - 1], 1U, &greedy, nullptr, &sr),
+                         "w7b ref d");
+                toks[k] = sr.sampled_token;
+            }
+            size_t tlen = 0U;
+            CHECK_RC(velri_tokenizer_decode(tok, toks, 4U, true, ref_texts[i], sizeof(ref_texts[i]),
+                                            &tlen),
+                     "w7b decode ref");
+            CHECK_RC(velri_session_destroy(rs), "destroy w7b ref");
+        }
+
+        velri_oai_config bcfg = {
+            .host = "127.0.0.1",
+            .port = 0U,
+            .max_concurrent_requests = 4U,
+            .model_id = "w7b-batch",
+        };
+        velri_oai_server *bsrv = nullptr;
+        CHECK_RC(velri_oai_server_create(prog, tok, &bcfg, &bsrv, err, sizeof(err)), "create w7b");
+        CHECK_RC(velri_oai_server_start(bsrv, err, sizeof(err)), "start w7b");
+        uint16_t bport = velri_oai_server_bound_port(bsrv);
+
+        /* Fire all 4 TCP requests simultaneously before reading any response so the continuous
+         * batching scheduler packs them into shared B > 1 forward passes. */
+        test_sock_t socks[4];
+        for (int i = 0; i < 4; ++i) {
+            socks[i] = http_connect(bport);
+            char body[256];
+            snprintf(body, sizeof(body),
+                     "{\"model\":\"w7b-batch\",\"prompt\":\"%s\",\"max_tokens\":4,"
+                     "\"temperature\":0.0}",
+                     batch_prompts[i]);
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n%s",
+                     strlen(body), body);
+            size_t sent = 0U, req_len = strlen(req_buf);
+            while (sent < req_len) {
+                ptrdiff_t n = (ptrdiff_t)send(socks[i], req_buf + sent, req_len - sent, 0);
+                CHECK(n > 0, "send concurrent req");
+                sent += (size_t)n;
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            size_t cap = 4096U, len = 0U;
+            char *resp = (char *)malloc(cap);
+            CHECK(resp != nullptr, "alloc concurrent resp");
+            for (;;) {
+                if (len + 1024U >= cap) {
+                    cap *= 2U;
+                    resp = (char *)realloc(resp, cap);
+                    CHECK(resp != nullptr, "realloc concurrent resp");
+                }
+                ptrdiff_t n = (ptrdiff_t)recv(socks[i], resp + len, cap - len - 1U, 0);
+                if (n <= 0) break;
+                len += (size_t)n;
+            }
+            resp[len] = '\0';
+            test_close_sock(socks[i]);
+            CHECK(strstr(resp, "200 OK") != nullptr, "concurrent batched req -> 200 OK");
+            char got[128] = {0};
+            extract_json_text_field(resp, got, sizeof(got));
+            CHECK(strcmp(got, ref_texts[i]) == 0,
+                  "concurrent B=4 continuous-batching output matches B=1 ref bit-for-bit");
+            free(resp);
+        }
+        velri_oai_server_destroy(bsrv);
+        printf("  [PASS] Wave 7B: 4-way concurrent OAI continuous batching exact parity vs B=1\n");
+    }
+}
+
 int main(void) {
     printf("Testing Velri OpenAI-Compatible Server Module (`velri_oai`) & Progress API:\n");
     test_server_config_parser();
+    test_chat_templates();
 
     /* Build a tiny deterministic GPT-2 + BPE tokenizer for end-to-end HTTP/SSE testing. */
     enum { VOCAB = 16, MAX_POS = 64, HIDDEN = 32, LAYERS = 1, HEADS = 2, FF = 64 };
@@ -523,6 +957,8 @@ int main(void) {
     CHECK(atomic_load(&rrec.saw_prefill_speed) == 18U, "all 18 requests reported Prefill tok/s");
     CHECK(atomic_load(&rrec.saw_decode_speed) >= 1U, "requests reported Decode tok/s");
     printf("  [PASS] /health, /v1/models, /v1/completions, /v1/chat/completions, framing, RNG & prompt shutdown\n");
+
+    test_wave7a_hardening(prog, tok);
 
     velri_oai_server_destroy(srv);
     velri_tokenizer_destroy(tok);

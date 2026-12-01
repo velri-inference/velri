@@ -18,6 +18,10 @@
 /* An exclusive owner (destruction or weight binding) excludes all child readers. */
 enum { VELRI_EXCLUSIVE_BIT = 0x80000000U };
 
+struct velri_config {
+    velri_engine_config cfg;
+};
+
 struct velri_cancel {
     velri_cancel_token tok;
 };
@@ -69,6 +73,9 @@ struct velri_program {
     velri_plan *decode_plan;
 
     bool has_distinct_prefill;
+    bool dry_run;
+    bool latent_kv;
+    bool allow_cpu_fallback;
     velri_manifest prefill_manifest;
     velri_plan *prefill_plan;
 
@@ -99,6 +106,7 @@ struct velri_session {
     size_t token_ids_bytes;
     float *logits_buf;
     size_t logits_bytes;
+    int32_t *committed_tokens; /* [max_ctx] committed token history for O(delta) prefix reuse */
 
     velri_sampler sampler;
 
@@ -106,6 +114,7 @@ struct velri_session {
     uint32_t max_ctx;
     uint32_t prefill_chunk_size;
     uint32_t vocab_size;
+    uint32_t sliding_window;
     _Atomic bool needs_reset;
     _Atomic bool in_step;
 };
@@ -143,8 +152,11 @@ static inline size_t velri_rt_sat_add_size(size_t a, size_t b) {
     return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
 }
 
-/* Cross-TU runtime helpers (defined in context.c and weights.c). */
+/* Cross-TU runtime helpers (defined in context.c, weights.c, and program.c). */
 velri_rc velri_rt_rc_from_vl(velri_status st);
+velri_rc velri_rt_program_build_batch_plan(velri_program *prog, uint32_t max_batch_tokens,
+                                           uint32_t kv_cache_capacity, velri_manifest *out_manifest,
+                                           velri_plan **out_plan);
 velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
                                         const velri_cfg_backend_option *req_opts,
                                         uint32_t num_req_opts, char *err_msg, size_t err_cap);
@@ -157,5 +169,9 @@ velri_rc velri_rt_model_bind_weight_typed(velri_model *model, const char *name,
                                           uint32_t file_shard, uint64_t file_offset);
 void velri_rt_convert_f16_to_f32(const uint16_t *src, float *dst, size_t elems);
 void velri_rt_convert_bf16_to_f32(const uint16_t *src, float *dst, size_t elems);
+void velri_rt_convert_f32_to_f16(const float *src, uint16_t *dst, size_t elems);
+void velri_rt_convert_f32_to_bf16(const float *src, uint16_t *dst, size_t elems);
+void velri_rt_convert_f16_to_bf16(const uint16_t *src, uint16_t *dst, size_t elems);
+void velri_rt_convert_bf16_to_f16(const uint16_t *src, uint16_t *dst, size_t elems);
 
 #endif /* VELRI_RUNTIME_INTERNAL_H */

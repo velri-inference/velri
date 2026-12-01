@@ -11,10 +11,13 @@
 static bool map_type_to_vl(velri_type t, velri_dtype *out) {
     switch (t) {
     case VELRI_TYPE_F32:
-    case VELRI_TYPE_F16:
-    case VELRI_TYPE_BF16:
-        /* Dense F16/BF16 weights are stored in 16-bit and upcast to F32 during plan binding. */
         *out = VELRI_DTYPE_F32;
+        return true;
+    case VELRI_TYPE_F16:
+        *out = VELRI_DTYPE_F16;
+        return true;
+    case VELRI_TYPE_BF16:
+        *out = VELRI_DTYPE_BF16;
         return true;
     case VELRI_TYPE_W8A8:
         *out = VELRI_DTYPE_I8;
@@ -165,12 +168,66 @@ fail:
     return rc;
 }
 
+/* 65536-entry branch-free IEEE-754 F16 -> F32 bit LUT (256 KiB BSS, lazily initialized once). */
+static uint32_t g_f16_to_f32_lut[65536];
+static atomic_uint g_f16_lut_state = 0U; /* 0=uninit, 1=init-in-progress, 2=ready */
+
+static const uint32_t *get_f16_to_f32_lut(void) {
+    if (atomic_load_explicit(&g_f16_lut_state, memory_order_acquire) == 2U) {
+        return g_f16_to_f32_lut;
+    }
+    unsigned expected = 0U;
+    if (atomic_compare_exchange_strong_explicit(&g_f16_lut_state, &expected, 1U,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        for (uint32_t h = 0U; h < 65536U; ++h) {
+            float f = velri_f16_to_f32((uint16_t)h);
+            uint32_t bits = 0U;
+            memcpy(&bits, &f, sizeof(bits));
+            g_f16_to_f32_lut[h] = bits;
+        }
+        atomic_store_explicit(&g_f16_lut_state, 2U, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_f16_lut_state, memory_order_acquire) != 2U) {
+            velri_sys_cpu_relax();
+        }
+    }
+    return g_f16_to_f32_lut;
+}
+
 void velri_rt_convert_f16_to_f32(const uint16_t *src, float *dst, size_t elems) {
-    velri_f16_to_f32_bulk(src, dst, elems);
+    const uint32_t *lut = get_f16_to_f32_lut();
+    for (size_t i = 0U; i < elems; ++i) {
+        uint32_t bits = lut[src[i]];
+        memcpy(&dst[i], &bits, sizeof(bits));
+    }
 }
 
 void velri_rt_convert_bf16_to_f32(const uint16_t *src, float *dst, size_t elems) {
     velri_bf16_to_f32_bulk(src, dst, elems);
+}
+
+void velri_rt_convert_f32_to_f16(const float *src, uint16_t *dst, size_t elems) {
+    velri_f32_to_f16_bulk(src, dst, elems);
+}
+
+void velri_rt_convert_f32_to_bf16(const float *src, uint16_t *dst, size_t elems) {
+    velri_f32_to_bf16_bulk(src, dst, elems);
+}
+
+void velri_rt_convert_f16_to_bf16(const uint16_t *src, uint16_t *dst, size_t elems) {
+    const uint32_t *lut = get_f16_to_f32_lut();
+    for (size_t i = 0U; i < elems; ++i) {
+        uint32_t bits = lut[src[i]];
+        float f = 0.0f;
+        memcpy(&f, &bits, sizeof(f));
+        dst[i] = velri_f32_to_bf16(f);
+    }
+}
+
+void velri_rt_convert_bf16_to_f16(const uint16_t *src, uint16_t *dst, size_t elems) {
+    for (size_t i = 0U; i < elems; ++i) {
+        dst[i] = velri_f32_to_f16(velri_bf16_to_f32(src[i]));
+    }
 }
 
 velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **out_model) {

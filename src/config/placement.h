@@ -81,11 +81,12 @@ typedef struct {
 typedef struct {
     char model_path[VELRI_CFG_PATH_MAX];
     velri_sampling_config sampling;
-    uint32_t context_size;    /* 0 => unset */
-    uint32_t max_seq_len;     /* 0 => unset */
-    uint32_t kv_k_bits;       /* 0 => unset / full precision */
-    uint32_t kv_v_bits;       /* 0 => unset / full precision */
+    uint32_t context_size;       /* 0 => unset */
+    uint32_t prefill_chunk_size; /* 0 => unset */
+    uint32_t kv_k_bits;          /* 0 => unset / full precision */
+    uint32_t kv_v_bits;          /* 0 => unset / full precision */
     velri_attn_mechanism attn_mechanism;
+    bool has_chat_template;
 
     velri_cfg_backend_option *backend_options;
     uint32_t num_backend_options;
@@ -138,6 +139,7 @@ typedef struct {
     const velri_placement_plan *plan;
     bool is_prefill;
     bool distinct_compute;
+    bool prefill_transfers_host_weight;
     char err_msg[VELRI_CFG_ERR_MAX];
 } velri_placement_builder_adapter;
 
@@ -145,6 +147,7 @@ typedef struct {
 
 void velri_engine_config_init(velri_engine_config *cfg);
 void velri_engine_config_destroy(velri_engine_config *cfg);
+velri_status velri_engine_config_clone(const velri_engine_config *src, velri_engine_config *dst);
 
 /* Look up a backend option in a raw option slice or parsed config (nullptr if absent). */
 const char *velri_cfg_find_backend_opt_in(const velri_cfg_backend_option *opts, uint32_t count,

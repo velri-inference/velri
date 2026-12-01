@@ -400,5 +400,9 @@ velri_status velri_placement_builder_cb(const char *scope_path, int32_t layer_id
         *out_compute = ad->is_prefill ? res.prefill_dev : res.compute_dev;
         ad->distinct_compute |= res.prefill_dev != res.compute_dev;
     }
+    if (ad->plan->has_host_ram_dev && res.store_dev == ad->plan->host_ram_dev &&
+        res.prefill_dev != res.store_dev) {
+        ad->prefill_transfers_host_weight = true;
+    }
     return VELRI_OK;
 }

@@ -52,19 +52,7 @@ static void log_unlock(void) {
 #endif
 }
 
-uint64_t cli_monotonic_ns(void) {
-#if defined(_WIN32)
-    static LARGE_INTEGER s_freq = {0};
-    if (s_freq.QuadPart == 0) QueryPerformanceFrequency(&s_freq);
-    LARGE_INTEGER now = {0};
-    QueryPerformanceCounter(&now);
-    return (uint64_t)(((double)now.QuadPart * 1e9) / (double)s_freq.QuadPart);
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
-#endif
-}
+uint64_t cli_monotonic_ns(void) { return velri_oai_monotonic_ns(); }
 
 void cli_ui_init_term(bool no_color, bool *out_is_tty, bool *out_use_color) {
 #if defined(_WIN32)
@@ -108,28 +96,7 @@ static const char *dtype_name(velri_type t) {
     }
 }
 
-static void fput_json_str(FILE *out, const char *s) {
-    fputc('"', out);
-    if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
-            unsigned char c = *p;
-            switch (c) {
-            case '"':  fputs("\\\"", out); break;
-            case '\\': fputs("\\\\", out); break;
-            case '\b': fputs("\\b", out);  break;
-            case '\f': fputs("\\f", out);  break;
-            case '\n': fputs("\\n", out);  break;
-            case '\r': fputs("\\r", out);  break;
-            case '\t': fputs("\\t", out);  break;
-            default:
-                if (c < 0x20U) fprintf(out, "\\u%04x", (unsigned)c);
-                else fputc((int)c, out);
-                break;
-            }
-        }
-    }
-    fputc('"', out);
-}
+static void fput_json_str(FILE *out, const char *s) { velri_oai_fput_json_str(out, s); }
 
 void cli_ui_print_banner(const char *subcmd, const char *config_label, bool use_color) {
     const char *b = use_color ? C_BOLD C_CYAN : "";
@@ -225,18 +192,25 @@ void cli_prepare_progress_cb(void *user_ctx, velri_prepare_stage stage, uint64_t
     if (stage == VELRI_PREPARE_STAGE_DONE) {
         if (ps->weights_started && now >= ps->weights_start_ns) {
             ps->weights_ms = (double)(now - ps->weights_start_ns) * 1e-6;
+        } else if (ps->plan_start_ns > 0ULL && now >= ps->plan_start_ns) {
+            /* Dry-run mode skips the WEIGHTS stage and jumps straight from PLAN to DONE. */
+            ps->plan_ms = (double)(now - ps->plan_start_ns) * 1e-6;
         }
         ps->weight_bytes = bytes_total;
         ps->weight_tensors = tensors_total;
         if (!ps->quiet && ps->is_tty) {
-            char tot_s[32];
-            fmt_bytes(bytes_total, tot_s, sizeof(tot_s));
-            double gbps =
-                (ps->weights_ms > 0.1) ? ((double)bytes_total / (1e6 * ps->weights_ms)) : 0.0;
-            fputs("\r  Weights ", stderr);
-            draw_bar(stderr, 1.0, 30, ps->use_color, C_GREEN);
-            fprintf(stderr, " 100.0%%  %s  %5.2f GB/s  (%u tensors)\x1b[K\n", tot_s, gbps,
-                    tensors_total);
+            if (ps->weights_started) {
+                char tot_s[32];
+                fmt_bytes(bytes_total, tot_s, sizeof(tot_s));
+                double gbps =
+                    (ps->weights_ms > 0.1) ? ((double)bytes_total / (1e6 * ps->weights_ms)) : 0.0;
+                fputs("\r  Weights ", stderr);
+                draw_bar(stderr, 1.0, 30, ps->use_color, C_GREEN);
+                fprintf(stderr, " 100.0%%  %s  %5.2f GB/s  (%u tensors)\x1b[K\n", tot_s, gbps,
+                        tensors_total);
+            } else {
+                fprintf(stderr, " done (dry-run, %.1f ms)\n", ps->plan_ms);
+            }
             fflush(stderr);
         }
     }
@@ -425,21 +399,21 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
     }
     fputc('\n', stderr);
 
-    /* Surface any out-of-range layer selector notes reported by placement inspection. */
-    {
-        char *ibuf = (char *)malloc(8192U);
-        if (ibuf) {
-            size_t in = velri_program_inspect(prog, ibuf, 8192U);
-            if (in > 0U) {
-                const char *cur = ibuf;
-                while ((cur = strstr(cur, "[note] layer selector ")) != nullptr) {
-                    const char *eol = strchr(cur, '\n');
-                    size_t llen = eol ? (size_t)(eol - cur) : strlen(cur);
-                    fprintf(stderr, "\n%sWarning%s: %.*s\n", wrn, rst, (int)llen, cur);
-                    cur += llen;
-                }
-            }
-            free(ibuf);
+    /* Surface any out-of-range layer selector warnings from the structured memory report. */
+    if (mr.num_out_of_range_selectors > 0U) {
+        uint32_t shown = (mr.num_out_of_range_selectors < VELRI_PROGRAM_MAX_OUT_OF_RANGE_SELECTORS)
+                             ? mr.num_out_of_range_selectors
+                             : (uint32_t)VELRI_PROGRAM_MAX_OUT_OF_RANGE_SELECTORS;
+        for (uint32_t i = 0U; i < shown; ++i) {
+            const velri_out_of_range_selector_info *oi = &mr.out_of_range_selectors[i];
+            fprintf(stderr,
+                    "\n%sWarning%s: layer selector \"%s\" references layer %u (model has %u "
+                    "layers; out-of-range layers ignored)\n",
+                    wrn, rst, oi->raw_key, oi->max_layer, md.num_hidden_layers);
+        }
+        if (mr.num_out_of_range_selectors > shown) {
+            fprintf(stderr, "  ... (%u more out-of-range layer selector(s))\n",
+                    mr.num_out_of_range_selectors - shown);
         }
     }
 
@@ -689,6 +663,17 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
             fput_json_str(stdout, dst_s);
             fprintf(stdout, ",\"byte_size\":%zu}", ri->byte_size);
         }
+        fputs("],\"out_of_range_selectors\":[", stdout);
+        uint32_t o_shown = (mr.num_out_of_range_selectors < VELRI_PROGRAM_MAX_OUT_OF_RANGE_SELECTORS)
+                               ? mr.num_out_of_range_selectors
+                               : (uint32_t)VELRI_PROGRAM_MAX_OUT_OF_RANGE_SELECTORS;
+        for (uint32_t i = 0U; i < o_shown; ++i) {
+            const velri_out_of_range_selector_info *oi = &mr.out_of_range_selectors[i];
+            if (i > 0U) fputc(',', stdout);
+            fputs("{\"key\":", stdout);
+            fput_json_str(stdout, oi->raw_key);
+            fprintf(stdout, ",\"max_layer\":%u}", oi->max_layer);
+        }
         fputs("],\"per_device\":[", stdout);
         for (uint32_t i = 0U; i < mr.num_devices; ++i) {
             const velri_program_device_mem *dm = &mr.devices[i];
@@ -711,17 +696,23 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
         return;
     }
 
-    /* Human-readable inspect report on stdout (cleanly pipeable). */
-    size_t cap = 65536U;
-    char *ibuf = (char *)malloc(cap);
-    if (ibuf) {
-        size_t n = velri_program_inspect(prog, ibuf, cap);
-        if (n > 0U) {
-            fwrite(ibuf, 1U, n, stdout);
-            if (ibuf[n - 1U] != '\n') putchar('\n');
-        }
-        free(ibuf);
+    /* Human-readable inspect report on stdout (growable buffer prevents silent truncation). */
+    size_t cap = 16384U;
+    char *ibuf = nullptr;
+    size_t n = 0U;
+    for (;;) {
+        char *nb = (char *)realloc(ibuf, cap);
+        if (!nb) break;
+        ibuf = nb;
+        n = velri_program_inspect(prog, ibuf, cap);
+        if (n + 1U < cap || cap >= 4U * 1024U * 1024U) break;
+        cap *= 2U;
     }
+    if (ibuf && n > 0U) {
+        fwrite(ibuf, 1U, n, stdout);
+        if (ibuf[n - 1U] != '\n') putchar('\n');
+    }
+    free(ibuf);
     printf("Model Topology:\n");
     printf("  Path         : %s (%s, %s)\n", model_path ? model_path : "(unknown)",
            arch_name(md.arch), model_weight_label(&md));

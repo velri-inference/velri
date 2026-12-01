@@ -19,6 +19,26 @@ static velri_rc validate_desc(velri_model_desc *norm, char *err_buf, size_t err_
                  norm->rotary_dim, norm->head_dim);
         return VELRI_RC_ERR_INVALID;
     }
+    if (norm->rope_scaling_type == VELRI_ROPE_SCALING_LINEAR) {
+        if (!isfinite(norm->rope_scaling_factor) || norm->rope_scaling_factor <= 0.0f) {
+            snprintf(err_buf, err_cap, "linear rope_scaling requires finite factor > 0");
+            return VELRI_RC_ERR_INVALID;
+        }
+    } else if (norm->rope_scaling_type == VELRI_ROPE_SCALING_LLAMA3) {
+        if (norm->rope_low_freq_factor == 0.0f) norm->rope_low_freq_factor = 1.0f;
+        if (norm->rope_high_freq_factor == 0.0f) norm->rope_high_freq_factor = 4.0f;
+        if (!isfinite(norm->rope_scaling_factor) || norm->rope_scaling_factor <= 0.0f ||
+            !isfinite(norm->rope_low_freq_factor) || !isfinite(norm->rope_high_freq_factor) ||
+            norm->rope_low_freq_factor <= 0.0f ||
+            norm->rope_high_freq_factor <= norm->rope_low_freq_factor ||
+            norm->rope_original_max_pos == 0U) {
+            snprintf(err_buf, err_cap, "invalid llama3 rope_scaling parameters");
+            return VELRI_RC_ERR_INVALID;
+        }
+    } else if (norm->rope_scaling_type != VELRI_ROPE_SCALING_NONE) {
+        snprintf(err_buf, err_cap, "unsupported rope_scaling_type %d", (int)norm->rope_scaling_type);
+        return VELRI_RC_ERR_UNSUPPORTED;
+    }
     return VELRI_RC_OK;
 }
 

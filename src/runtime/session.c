@@ -15,6 +15,7 @@ static void session_cleanup_partial(velri_session *sess) {
     velri_sampler_destroy(&sess->sampler);
     velri_rt_aligned_free(sess->token_ids_buf);
     velri_rt_aligned_free(sess->logits_buf);
+    free(sess->committed_tokens);
     free(sess);
 }
 
@@ -66,7 +67,8 @@ static velri_rc session_validate_step(const velri_session *sess, uint32_t cur_kv
 
 static velri_rc session_execute_chunks(velri_session *sess, velri_slot *active_slot,
                                        const int32_t *token_ids, uint32_t num_tokens,
-                                       velri_cancel_token *vl_cancel, velri_step_result *out) {
+                                       velri_cancel_token *vl_cancel, int32_t *greedy_argmax_out,
+                                       velri_step_result *out) {
     bool any_chunk_committed = false;
 
     while (out->tokens_processed < num_tokens) {
@@ -81,6 +83,7 @@ static velri_rc session_execute_chunks(velri_session *sess, velri_slot *active_s
         uint32_t offset = out->tokens_processed;
         uint32_t rem = num_tokens - offset;
         uint32_t chunk = (rem > sess->prefill_chunk_size) ? sess->prefill_chunk_size : rem;
+        bool is_last_chunk = (offset + chunk >= num_tokens);
         memcpy(sess->token_ids_buf, token_ids + offset, (size_t)chunk * sizeof(int32_t));
 
         velri_step_params sp = {
@@ -90,6 +93,8 @@ static velri_rc session_execute_chunks(velri_session *sess, velri_slot *active_s
             .has_seq_len = true,
             .kv_len_override = (size_t)out->kv_len,
             .has_kv_len = true,
+            .skip_outputs = !is_last_chunk,
+            .output_argmax_out = is_last_chunk ? greedy_argmax_out : nullptr,
         };
         velri_status st = velri_slot_run(active_slot, &sp, vl_cancel);
         out->last_step_allocs += velri_slot_last_run_allocs(active_slot);
@@ -110,6 +115,10 @@ static velri_rc session_execute_chunks(velri_session *sess, velri_slot *active_s
             return rc;
         }
 
+        if (sess->committed_tokens && out->kv_len + chunk <= sess->max_ctx) {
+            memcpy(sess->committed_tokens + out->kv_len, token_ids + offset,
+                   (size_t)chunk * sizeof(int32_t));
+        }
         out->kv_len += chunk;
         atomic_store_explicit(&sess->kv_pos, out->kv_len, memory_order_release);
         out->tokens_processed += chunk;
@@ -130,6 +139,11 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
         return VELRI_RC_ERR_INVALID;
     }
     velri_rt_ctx_clear_tls_error(prog->ctx);
+    if (prog->dry_run) {
+        velri_rt_ctx_set_error(prog->ctx,
+                               "session_create: cannot create session from a dry-run program");
+        return VELRI_RC_ERR_INVALID;
+    }
 
     if (!velri_rt_try_acquire_child(&prog->live_sessions)) {
         velri_rt_ctx_set_error(prog->ctx, "session_create: program is being destroyed");
@@ -157,6 +171,7 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     sess->max_ctx = prog->max_ctx;
     sess->prefill_chunk_size = prog->prefill_chunk_size;
     sess->vocab_size = prog->vocab_size;
+    sess->sliding_window = prog->model ? prog->model->desc.sliding_window : 0U;
     sess->token_ids_bytes = chunk_sz * sizeof(int32_t);
     sess->logits_bytes = vocab_sz * sizeof(float);
     atomic_init(&sess->kv_pos, 0U);
@@ -165,7 +180,8 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
 
     sess->token_ids_buf = (int32_t *)velri_rt_aligned_alloc(64U, sess->token_ids_bytes);
     sess->logits_buf = (float *)velri_rt_aligned_alloc(64U, sess->logits_bytes);
-    if (!sess->token_ids_buf || !sess->logits_buf) {
+    sess->committed_tokens = (int32_t *)calloc((size_t)sess->max_ctx, sizeof(int32_t));
+    if (!sess->token_ids_buf || !sess->logits_buf || !sess->committed_tokens) {
         velri_rt_ctx_set_error(prog->ctx, "session_create: out of memory allocating IO buffers");
         fail_rc = VELRI_RC_ERR_NOMEM;
         goto fail;
@@ -197,8 +213,8 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     }
 
     if (prog->has_distinct_prefill && prog->prefill_plan) {
-        st = velri_slot_create_shared_state(prog->prefill_plan, sess->decode_slot,
-                                            &sess->prefill_slot);
+        st = velri_slot_create_ex(prog->prefill_plan, sess->decode_slot, VELRI_SLOT_NO_CAPTURE,
+                                  &sess->prefill_slot);
         if (st == VELRI_OK) {
             st = bind_slot_io(sess->prefill_slot, &prog->prefill_manifest, sess);
         }
@@ -278,24 +294,37 @@ velri_rc velri_session_step(velri_session *sess, const int32_t *token_ids, uint3
             : sess->decode_slot;
     velri_cancel_token *vl_cancel = cancel ? &cancel->tok : nullptr;
 
-    rc = session_execute_chunks(sess, active_slot, token_ids, num_tokens, vl_cancel, out_result);
+    int32_t gpu_argmax = -1;
+    bool want_gpu_argmax = (sampling != nullptr && sampling->temperature == 0.0f &&
+                            sampling->skip_logits);
+    rc = session_execute_chunks(sess, active_slot, token_ids, num_tokens, vl_cancel,
+                                want_gpu_argmax ? &gpu_argmax : nullptr, out_result);
     if (rc != VELRI_RC_OK) {
         goto done;
     }
 
     int32_t sampled = -1;
+    bool skipped_logits = false;
     if (sampling) {
-        rc = velri_sampler_sample(&sess->sampler, sess->logits_buf, sampling, &sampled);
-        if (rc != VELRI_RC_OK) {
-            atomic_store_explicit(&sess->needs_reset, true, memory_order_release);
-            velri_rt_ctx_set_error(sess->prog->ctx, "session_step: sampling failed (%s)",
-                                   velri_rc_str(rc));
-            goto done;
+        if (want_gpu_argmax && gpu_argmax >= 0) {
+            if (sampling->reseed) {
+                sess->sampler.rng_state = sampling->seed;
+            }
+            sampled = gpu_argmax;
+            skipped_logits = true;
+        } else {
+            rc = velri_sampler_sample(&sess->sampler, sess->logits_buf, sampling, &sampled);
+            if (rc != VELRI_RC_OK) {
+                atomic_store_explicit(&sess->needs_reset, true, memory_order_release);
+                velri_rt_ctx_set_error(sess->prog->ctx, "session_step: sampling failed (%s)",
+                                       velri_rc_str(rc));
+                goto done;
+            }
         }
     }
 
     out_result->stop_reason = VELRI_STEP_STOP_OK;
-    out_result->logits = sess->logits_buf;
+    out_result->logits = skipped_logits ? nullptr : sess->logits_buf;
     out_result->sampled_token = sampled;
 
 done:
@@ -335,6 +364,73 @@ velri_rc velri_session_reset(velri_session *sess) {
     }
     atomic_store_explicit(&sess->in_step, false, memory_order_release);
     return rc;
+}
+
+uint32_t velri_session_common_prefix(const velri_session *sess, const int32_t *token_ids,
+                                     uint32_t num_tokens) {
+    if (!sess || !token_ids || num_tokens == 0U || !sess->committed_tokens) {
+        return 0U;
+    }
+    if (atomic_load_explicit(&sess->needs_reset, memory_order_acquire) ||
+        atomic_load_explicit(&sess->in_step, memory_order_acquire)) {
+        return 0U;
+    }
+    uint32_t cur_kv = atomic_load_explicit(&sess->kv_pos, memory_order_acquire);
+    if (cur_kv == 0U) {
+        return 0U;
+    }
+    /* If ring-buffered sliding-window KV already wrapped past `sliding_window`, earlier slots were
+     * overwritten and cannot be rewound safely (only an exact extension at `cur_kv` is valid). */
+    if (sess->sliding_window > 0U && cur_kv > sess->sliding_window) {
+        if (num_tokens < cur_kv) {
+            return 0U;
+        }
+        for (uint32_t i = 0U; i < cur_kv; ++i) {
+            if (sess->committed_tokens[i] != token_ids[i]) {
+                return 0U;
+            }
+        }
+        return cur_kv;
+    }
+    uint32_t lim = (cur_kv < num_tokens) ? cur_kv : num_tokens;
+    uint32_t match = 0U;
+    while (match < lim && sess->committed_tokens[match] == token_ids[match]) {
+        match++;
+    }
+    return match;
+}
+
+velri_rc velri_session_rewind_to(velri_session *sess, uint32_t prefix_len) {
+    if (!sess) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (prefix_len == 0U || atomic_load_explicit(&sess->needs_reset, memory_order_acquire)) {
+        return velri_session_reset(sess);
+    }
+    bool expected = false;
+    if (!atomic_compare_exchange_strong_explicit(&sess->in_step, &expected, true,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        velri_rt_ctx_set_error(sess->prog->ctx,
+                               "session_rewind_to: concurrent call during active step");
+        return VELRI_RC_ERR_BUSY;
+    }
+    uint32_t cur_kv = atomic_load_explicit(&sess->kv_pos, memory_order_acquire);
+    if (prefix_len > cur_kv) {
+        atomic_store_explicit(&sess->in_step, false, memory_order_release);
+        velri_rt_ctx_set_error(sess->prog->ctx,
+                               "session_rewind_to: prefix_len (%u) exceeds live kv_len (%u)",
+                               prefix_len, cur_kv);
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (sess->sliding_window > 0U && cur_kv > sess->sliding_window && prefix_len < cur_kv) {
+        /* Wrapped ring buffer cannot rewind earlier than `cur_kv`; fall back to clean reset. */
+        atomic_store_explicit(&sess->in_step, false, memory_order_release);
+        return velri_session_reset(sess);
+    }
+    atomic_store_explicit(&sess->kv_pos, prefix_len, memory_order_release);
+    velri_sampler_reset(&sess->sampler);
+    atomic_store_explicit(&sess->in_step, false, memory_order_release);
+    return VELRI_RC_OK;
 }
 
 bool velri_session_needs_reset(const velri_session *sess) {

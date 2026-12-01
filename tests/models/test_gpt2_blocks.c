@@ -1399,11 +1399,11 @@ static void test_shared_manifest(void) {
     char err[192];
     CHECK(velri_model_check_shared_manifest(&owner, &peer, 2, err, sizeof(err)),
           "independent devices can interleave declarations differently");
-    strcpy(peer_entries[1].name, "prefill.alias");
-    strcpy(peer_entries[1].source_name, "key");
+    peer_entries[1].name = "prefill.alias";
+    peer_entries[1].source_name = "key";
     CHECK(velri_model_check_shared_manifest(&owner, &peer, 2, err, sizeof(err)),
           "two aliases for one binding can share the same weight slab");
-    strcpy(peer_entries[1].source_name, "wrong-tied-weight");
+    peer_entries[1].source_name = "wrong-tied-weight";
     CHECK(!velri_model_check_shared_manifest(&owner, &peer, 2, err, sizeof(err)),
           "tied weights must resolve to the same source in both plans");
     peer_entries[1] = entries[2];

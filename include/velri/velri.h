@@ -39,6 +39,7 @@ extern "C" {
  *     is atomic (`memory_order_release`).
  */
 
+typedef struct velri_config velri_config;
 typedef struct velri_ctx velri_ctx;
 typedef struct velri_model velri_model;
 typedef struct velri_program velri_program;
@@ -102,11 +103,18 @@ typedef struct {
 /* `opts` may be nullptr for defaults (all compiled-in backends with default options). */
 velri_rc velri_ctx_create(const velri_ctx_options *opts, velri_ctx **out_ctx);
 
+/* Parse and validate an engine JSON config once; reuse across context, model, and program setup. */
+velri_rc velri_config_parse(const char *json, size_t json_len, velri_config **out_cfg,
+                            char *err_msg, size_t err_cap);
+void velri_config_destroy(velri_config *cfg);
+
 /* Apply JSON `backends.*` options before opening backend devices. Accepts a full engine config or
  * a backend-only object. Explicit `opts->backend_options` and JSON options for the same
  * `(backend_name, key)` must agree. JSON is borrowed for the call; `err_msg` is optional. */
 velri_rc velri_ctx_create_from_json(const velri_ctx_options *opts, const char *json, size_t json_len,
                                     velri_ctx **out_ctx, char *err_msg, size_t err_cap);
+velri_rc velri_ctx_create_from_config(const velri_ctx_options *opts, const velri_config *cfg,
+                                      velri_ctx **out_ctx, char *err_msg, size_t err_cap);
 
 /* Fails with `VELRI_RC_ERR_BUSY` (leaving `ctx` alive) if any Model or Program still depends on it. */
 velri_rc velri_ctx_destroy(velri_ctx *ctx);
@@ -151,6 +159,12 @@ typedef enum {
     VELRI_ROTARY_INTERLEAVED = 1
 } velri_rotary_mode;
 
+typedef enum {
+    VELRI_ROPE_SCALING_NONE = 0,
+    VELRI_ROPE_SCALING_LINEAR = 1,
+    VELRI_ROPE_SCALING_LLAMA3 = 2
+} velri_rope_scaling_type;
+
 typedef struct {
     velri_arch arch;
     uint32_t vocab_size;
@@ -172,6 +186,11 @@ typedef struct {
     float rope_theta;             /* 0.0f => 10000.0f */
     uint32_t rotary_dim;          /* 0 => head_dim */
     velri_rotary_mode rope_mode;
+    velri_rope_scaling_type rope_scaling_type;
+    float rope_scaling_factor;       /* > 0 when scaling != NONE */
+    float rope_low_freq_factor;      /* Llama-3 scaling (default 1.0) */
+    float rope_high_freq_factor;     /* Llama-3 scaling (default 4.0) */
+    uint32_t rope_original_max_pos;  /* Llama-3 scaling (e.g. 8192) */
     bool qkv_bias;
 } velri_model_desc;
 
@@ -222,6 +241,8 @@ typedef struct {
     bool allow_cpu_fallback;     /* Default false: unsupported op on chosen device returns error */
     bool strict_layer_selectors; /* Default false: selectors beyond model layers are noted, not fatal */
     bool latent_kv;              /* Enable weight-absorbed single-cache latent KV attention */
+    bool dry_run;                /* True => compute placement & memory report with 0 B device allocs / weight I/O */
+    const velri_config *config;  /* Optional pre-parsed config (preferred over `placement_json`) */
     const char *placement_json;  /* Optional UTF-8 JSON config (borrowed during `prepare` only) */
     size_t placement_json_len;   /* Byte length of `placement_json` (0 when nullptr) */
     velri_prepare_progress_fn progress_cb; /* Optional preparation progress callback */
@@ -235,7 +256,8 @@ typedef struct {
     char model_path[512];             /* `model.path` from config (empty if omitted) */
 } velri_server_config;
 
-/* Validate an engine JSON config and extract its `server` and `model.path` settings. */
+/* Extract `server` and `model.path` settings from a pre-parsed config or raw JSON. */
+velri_rc velri_config_get_server(const velri_config *cfg, velri_server_config *out_cfg);
 velri_rc velri_config_parse_server(const char *json, size_t json_len, velri_server_config *out_cfg,
                                    char *err_msg, size_t err_cap);
 
@@ -250,7 +272,15 @@ typedef struct {
     size_t allocator_overhead_bytes;
 } velri_program_device_mem;
 
-enum { VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS = 8 };
+enum {
+    VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS = 8,
+    VELRI_PROGRAM_MAX_OUT_OF_RANGE_SELECTORS = 8
+};
+
+typedef struct {
+    char raw_key[64];   /* Layer selector text (e.g. "32-47") */
+    uint32_t max_layer; /* Highest referenced layer index (>= model num_hidden_layers) */
+} velri_out_of_range_selector_info;
 
 typedef struct {
     char name[128];        /* Replicated weight entry (e.g. "lm_head.weight") */
@@ -273,6 +303,9 @@ typedef struct {
     uint32_t num_replicated_weights; /* Cross-device tied/shared weight replicas in this program */
     size_t replicated_weight_bytes;  /* Extra physical bytes caused by cross-device replication */
     velri_replicated_weight_info replicated_weights[VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS];
+    uint32_t num_out_of_range_selectors; /* Layer selectors referencing indices >= num_hidden_layers */
+    velri_out_of_range_selector_info
+        out_of_range_selectors[VELRI_PROGRAM_MAX_OUT_OF_RANGE_SELECTORS];
 } velri_program_mem_report;
 
 typedef struct {
@@ -282,6 +315,7 @@ typedef struct {
     float min_p;       /* [0, 1]; 0.0f => disabled */
     uint64_t seed;     /* Applied only when `reseed == true` (otherwise advances session PRNG) */
     bool reseed;
+    bool skip_logits;  /* True => caller only needs `sampled_token` (enables 4B GPU greedy argmax) */
 } velri_sampling_params;
 
 /* `opts` may be nullptr for default placement & workload limits. */
@@ -354,9 +388,80 @@ velri_rc velri_session_step(velri_session *sess, const int32_t *token_ids, uint3
 /* Zero persistent sequence state (KV cache), clear `needs_reset`, and restore initial PRNG seed. */
 velri_rc velri_session_reset(velri_session *sess);
 
+/* Compute the longest common committed token prefix between `token_ids[0..num_tokens-1]` and
+ * `sess`'s live KV cache (returns 0 if `sess` needs reset, is invalid, or shares no prefix). */
+uint32_t velri_session_common_prefix(const velri_session *sess, const int32_t *token_ids,
+                                     uint32_t num_tokens);
+
+/* Rewind logical KV length to `prefix_len <= velri_session_kv_len(sess)` without clearing valid
+ * earlier KV cache entries, enabling O(delta) prefix-cached prefill. If the model uses a wrapped
+ * sliding-window ring KV (`kv_len > sliding_window`) and `prefix_len < kv_len`, falls back safely
+ * to a full `velri_session_reset` (leaving `velri_session_kv_len(sess) == 0`). */
+velri_rc velri_session_rewind_to(velri_session *sess, uint32_t prefix_len);
+
 bool velri_session_needs_reset(const velri_session *sess);
 uint32_t velri_session_kv_len(const velri_session *sess);
 uint32_t velri_session_max_ctx(const velri_session *sess);
+
+/* ---- Shared Paged KV Block Pool & Continuous Batching (`B > 1`) ---- */
+
+typedef struct velri_batch_engine velri_batch_engine;
+
+typedef struct {
+    uint32_t max_batch_seqs;   /* Max concurrent active sequences (0 => 4) */
+    uint32_t max_batch_tokens; /* Max packed tokens per step (0 => max(prefill_chunk, max_seqs)) */
+    uint32_t kv_block_size;    /* Tokens per KV block, power of 2 in 4..64 (0 => 16) */
+    uint32_t num_kv_blocks;    /* Total physical KV blocks in shared pool (0 => auto) */
+} velri_batch_options;
+
+typedef struct {
+    uint32_t total_blocks;      /* Total physical KV blocks in shared pool */
+    uint32_t active_blocks;     /* Blocks currently pinned by in-flight sequences */
+    uint32_t cached_blocks;     /* Unpinned full blocks retained in LRU prefix cache */
+    uint32_t free_blocks;       /* Completely unused blocks */
+    uint32_t kv_block_size;     /* Tokens per block */
+    uint32_t max_batch_tokens;  /* Max packed tokens per continuous-batch step */
+    uint32_t max_ctx;           /* Logical per-sequence max context length */
+    uint64_t prefix_hit_blocks; /* Cumulative full-block LRU prefix cache hits */
+} velri_batch_pool_stats;
+
+typedef struct {
+    uint32_t seq_id;
+    const int32_t *token_ids; /* Tokens to append for this sequence in this step (>= 1) */
+    uint32_t num_tokens;
+    const velri_sampling_params *sampling; /* Optional; nullptr skips sampling for this seq */
+    bool want_logits; /* True => sample / expose final-token logits for this sequence */
+} velri_batch_seq_step_in;
+
+typedef struct {
+    uint32_t seq_id;
+    int32_t sampled_token; /* Sampled token ID (>= 0) when want_logits && sampling, else -1 */
+    uint32_t kv_len;       /* Updated committed KV length for this sequence */
+    const float *logits;   /* Borrowed [vocab_size] when want_logits, valid until next step */
+} velri_batch_seq_step_out;
+
+/* Create a shared paged KV block pool and ragged batch execution engine sharing 100% of
+ * physical weight slabs with `prog`. Idle concurrent request slots consume 0 KV blocks. */
+velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_options *opts,
+                                   velri_batch_engine **out_eng);
+velri_rc velri_batch_engine_destroy(velri_batch_engine *eng);
+velri_rc velri_batch_engine_stats(const velri_batch_engine *eng,
+                                  velri_batch_pool_stats *out_stats);
+
+/* Allocate a logical sequence handle, immediately matching any full prefix blocks in the
+ * shared LRU prefix cache (always leaving at least the last prompt token for forward eval). */
+velri_rc velri_batch_seq_alloc(velri_batch_engine *eng, const int32_t *prompt_ids,
+                               uint32_t num_prompt_tokens, uint64_t prng_seed,
+                               uint32_t *out_seq_id, uint32_t *out_cached_tokens);
+
+/* Release a logical sequence handle, returning full blocks to the LRU prefix cache and
+ * partial tail blocks immediately to the free head. */
+velri_rc velri_batch_seq_free(velri_batch_engine *eng, uint32_t seq_id);
+
+/* Execute ONE ragged forward pass over `num_seqs` active sequences sharing all model weights. */
+velri_rc velri_batch_step(velri_batch_engine *eng, const velri_batch_seq_step_in *inputs,
+                          uint32_t num_seqs, velri_cancel *cancel,
+                          velri_batch_seq_step_out *outputs, uint64_t *out_allocs);
 
 /* ---- Tokenizer (Zero-Dependency BPE from `.vtq` Metadata or HuggingFace `tokenizer.json`) ---- */
 
@@ -382,6 +487,11 @@ velri_rc velri_tokenizer_encode(const velri_tokenizer *tok, const char *text, si
  * whenever `out_cap > *out_len`. Returns `VELRI_RC_ERR_OVERFLOW` if `out_cap <= *out_len`. */
 velri_rc velri_tokenizer_decode(const velri_tokenizer *tok, const int32_t *ids, size_t num_ids,
                                 bool skip_special, char *out_text, size_t out_cap, size_t *out_len);
+
+/* Streaming single-token decode: only strips a Metaspace dummy prefix space when `is_first`. */
+velri_rc velri_tokenizer_decode_piece(const velri_tokenizer *tok, int32_t id, bool skip_special,
+                                      bool is_first, char *out_text, size_t out_cap,
+                                      size_t *out_len);
 
 #ifdef __cplusplus
 }

@@ -183,24 +183,38 @@ velri_rc velri_sampler_sample(velri_sampler *s, const float *logits,
         return VELRI_RC_OK;
     }
 
-    /* Pass 2: collect finite candidates and apply exact `min_p` threshold in FP64. */
+    /* Pass 2: collect finite candidates and apply exact `min_p` threshold via hoisted log(min_p). */
     double inv_t = 1.0 / (double)params->temperature;
     double min_p = (double)params->min_p;
     bool use_min_p = (min_p > 0.0);
-    uint32_t n = 0U;
+    double min_logit_lo = -INFINITY;
+    double min_logit_hi = -INFINITY;
+    if (use_min_p) {
+        double thresh = (double)max_logit + (double)params->temperature * log(min_p);
+        double eps = fabs(thresh) * 1e-12 + 1e-9;
+        min_logit_lo = thresh - eps;
+        min_logit_hi = thresh + eps;
+    }
 
+    uint32_t n = 0U;
     for (uint32_t i = 0U; i < s->vocab_size; ++i) {
         float v = logits[i];
         if (!isfinite(v)) {
             continue;
         }
         if (use_min_p && v < max_logit) {
-            double rel_p = exp(((double)v - (double)max_logit) * inv_t);
-            if (rel_p < min_p) {
+            double vd = (double)v;
+            if (vd < min_logit_lo) {
                 continue;
             }
+            if (vd <= min_logit_hi) {
+                double rel_p = exp((vd - (double)max_logit) * inv_t);
+                if (rel_p < min_p) {
+                    continue;
+                }
+            }
         }
-        s->scratch[n++] = (velri_sampler_cand){.value = (double)v, .index = i};
+        s->scratch[n++] = (velri_sampler_cand){.value = v, .index = i};
     }
 
     if (n == 0U) {
@@ -210,6 +224,11 @@ velri_rc velri_sampler_sample(velri_sampler *s, const float *logits,
 
     bool use_top_k = (params->top_k > 0U && params->top_k < n);
     bool use_top_p = (params->top_p > 0.0f && params->top_p < 1.0f);
+    double max_d = (double)max_logit;
+    /* exp(-60) ~= 8.7e-27: negligible relative to total_w >= 1.0 even across 262k tokens. */
+    static const double k_neg_exp_skip = -60.0;
+    double total_w = 0.0;
+    uint32_t keep = n;
 
     if (use_top_k) {
         /* O(n log k) min-heap selection of top-k candidates (also feeds top_p when both active). */
@@ -225,31 +244,105 @@ velri_rc velri_sampler_sample(velri_sampler *s, const float *logits,
         }
         heapsort_desc(s->scratch, k);
         n = k;
+        keep = k;
+        for (uint32_t i = 0U; i < n; ++i) {
+            double scaled = ((double)s->scratch[i].value - max_d) * inv_t;
+            if (scaled >= k_neg_exp_skip) {
+                total_w += exp(scaled);
+            }
+        }
     } else if (use_top_p) {
-        heapsort_desc(s->scratch, n);
+        /* Avoid O(V log V) full-vocab sort: partition high-probability candidates first and
+         * sort only the head when it already covers `top_p * total_w`. */
+        uint32_t high_cnt = 0U;
+        if (n > 256U) {
+            static const double k_high_scaled = -16.0;
+            for (uint32_t i = 0U; i < n; ++i) {
+                double scaled = ((double)s->scratch[i].value - max_d) * inv_t;
+                if (scaled >= k_neg_exp_skip) {
+                    total_w += exp(scaled);
+                }
+                if (scaled >= k_high_scaled) {
+                    velri_sampler_cand tmp = s->scratch[high_cnt];
+                    s->scratch[high_cnt] = s->scratch[i];
+                    s->scratch[i] = tmp;
+                    high_cnt++;
+                }
+            }
+            heapsort_desc(s->scratch, high_cnt);
+        } else {
+            for (uint32_t i = 0U; i < n; ++i) {
+                double scaled = ((double)s->scratch[i].value - max_d) * inv_t;
+                if (scaled >= k_neg_exp_skip) {
+                    total_w += exp(scaled);
+                }
+            }
+            heapsort_desc(s->scratch, n);
+            high_cnt = n;
+        }
+        if (!(total_w > 0.0) || !isfinite(total_w)) {
+            *out_token = (int32_t)best_idx;
+            return VELRI_RC_OK;
+        }
+
+        double cutoff = (double)params->top_p * total_w;
+        double cum = 0.0;
+        double kept_w = 0.0;
+        keep = 0U;
+        for (uint32_t i = 0U; i < high_cnt; ++i) {
+            double scaled = ((double)s->scratch[i].value - max_d) * inv_t;
+            double w = (scaled >= k_neg_exp_skip) ? exp(scaled) : 0.0;
+            if (w <= 0.0 && keep > 0U) {
+                break;
+            }
+            cum += w;
+            kept_w += w;
+            keep = i + 1U;
+            if (cum >= cutoff) {
+                break;
+            }
+        }
+        if (cum < cutoff && high_cnt < n) {
+            /* Flat/high-entropy tail fallback: sort remaining candidates cleanly. */
+            heapsort_desc(s->scratch + high_cnt, n - high_cnt);
+            for (uint32_t i = high_cnt; i < n; ++i) {
+                double scaled = ((double)s->scratch[i].value - max_d) * inv_t;
+                double w = (scaled >= k_neg_exp_skip) ? exp(scaled) : 0.0;
+                if (w <= 0.0 && keep > 0U) {
+                    break;
+                }
+                cum += w;
+                kept_w += w;
+                keep = i + 1U;
+                if (cum >= cutoff) {
+                    break;
+                }
+            }
+        }
+        total_w = kept_w;
+    } else {
+        for (uint32_t i = 0U; i < n; ++i) {
+            double scaled = ((double)s->scratch[i].value - max_d) * inv_t;
+            if (scaled >= k_neg_exp_skip) {
+                total_w += exp(scaled);
+            }
+        }
     }
 
-    /* Pass 3: compute unnormalized softmax weights directly in FP64 (zero FP32 rounding drift). */
-    double total_w = 0.0;
-    for (uint32_t i = 0U; i < n; ++i) {
-        double w = exp((s->scratch[i].value - (double)max_logit) * inv_t);
-        s->scratch[i].value = w;
-        total_w += w;
-    }
     if (!(total_w > 0.0) || !isfinite(total_w)) {
         *out_token = (int32_t)best_idx;
         return VELRI_RC_OK;
     }
 
-    /* Pass 4: optional `top_p` nucleus cutoff on descending-sorted FP64 weights. */
-    uint32_t keep = n;
-    if (use_top_p) {
+    /* When both top_k and top_p are active, apply the nucleus cutoff over the sorted top-k prefix. */
+    if (use_top_k && use_top_p) {
         double cutoff = (double)params->top_p * total_w;
         double cum = 0.0;
         double kept_w = 0.0;
         keep = 0U;
         for (uint32_t i = 0U; i < n; ++i) {
-            double w = s->scratch[i].value;
+            double scaled = ((double)s->scratch[i].value - max_d) * inv_t;
+            double w = (scaled >= k_neg_exp_skip) ? exp(scaled) : 0.0;
             if (w <= 0.0 && keep > 0U) {
                 break;
             }
@@ -269,7 +362,8 @@ velri_rc velri_sampler_sample(velri_sampler *s, const float *logits,
     uint32_t chosen = UINT32_MAX;
     uint32_t last_nonzero = 0U;
     for (uint32_t i = 0U; i < keep; ++i) {
-        double w = s->scratch[i].value;
+        double scaled = ((double)s->scratch[i].value - max_d) * inv_t;
+        double w = (scaled >= k_neg_exp_skip) ? exp(scaled) : 0.0;
         if (w > 0.0) {
             last_nonzero = i;
         }

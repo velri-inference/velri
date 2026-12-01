@@ -153,15 +153,27 @@ static inline void decode_row16_avx2(const uint8_t *st, const vtq_trellis_codec_
         __m128i sel5 = _mm_slli_epi16(idx, 2);
         w_i8 = _mm_blendv_epi8(_mm_blendv_epi8(r0, r1, sel4), _mm_blendv_epi8(r2, r3, sel4), sel5);
     } else {
-        alignas(16) uint8_t lb_arr[16];
-        alignas(16) uint8_t u_arr[16];
-        alignas(16) int8_t w_arr[16];
-        _mm_store_si128((__m128i *)lb_arr, v_lb);
-        _mm_store_si128((__m128i *)u_arr, v_u);
-        for (uint32_t j = 0U; j < 16U; ++j) {
-            w_arr[j] = codec->signed_lut[((uint32_t)lb_arr[j] << u_shift) | (uint32_t)u_arr[j]];
-        }
-        w_i8 = _mm_load_si128((const __m128i *)w_arr);
+        /* Vectorized 128/256/512-entry codebook lookup via 4-byte-aligned AVX2 gather strictly
+         * inside signed_lut[0..511] (zero stack spills, zero OOB reads). */
+        const __m256i mask3 = _mm256_set1_epi32(3);
+        const int *lut_words = (const int *)(const void *)codec->signed_lut;
+
+        __m256i lb_lo = _mm256_cvtepu8_epi32(v_lb);
+        __m256i u_lo = _mm256_cvtepu8_epi32(v_u);
+        __m256i idx_lo = _mm256_or_si256(_mm256_slli_epi32(lb_lo, (int)u_shift), u_lo);
+        __m256i w_lo = _mm256_i32gather_epi32(lut_words, _mm256_srli_epi32(idx_lo, 2), 4);
+        __m256i sh_lo = _mm256_slli_epi32(_mm256_and_si256(idx_lo, mask3), 3);
+        __m256i s_lo = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_srlv_epi32(w_lo, sh_lo), 24), 24);
+        *out_lo = _mm256_cvtepi32_ps(s_lo);
+
+        __m256i lb_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(v_lb, 8));
+        __m256i u_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(v_u, 8));
+        __m256i idx_hi = _mm256_or_si256(_mm256_slli_epi32(lb_hi, (int)u_shift), u_hi);
+        __m256i w_hi = _mm256_i32gather_epi32(lut_words, _mm256_srli_epi32(idx_hi, 2), 4);
+        __m256i sh_hi = _mm256_slli_epi32(_mm256_and_si256(idx_hi, mask3), 3);
+        __m256i s_hi = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_srlv_epi32(w_hi, sh_hi), 24), 24);
+        *out_hi = _mm256_cvtepi32_ps(s_hi);
+        return;
     }
 
     *out_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w_i8));

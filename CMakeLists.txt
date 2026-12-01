@@ -174,6 +174,7 @@ add_library(velri_engine STATIC
     src/runtime/weights.c
     src/runtime/program.c
     src/runtime/session.c
+    src/runtime/batch.c
 )
 if(VELRI_VTQ_X86_AVX2)
     add_library(velri_vtq_trellis_avx2 OBJECT src/formats/vtq/vtq_trellis_avx2.c)

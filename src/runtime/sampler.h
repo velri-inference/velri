@@ -12,7 +12,7 @@
  */
 
 typedef struct {
-    double value;
+    float value;
     uint32_t index;
 } velri_sampler_cand;
 

@@ -22,10 +22,14 @@ static int check_linear_graph(velri_dtype dt, velri_linear_desc desc, const void
     }
 
     velri_storage_id sx = 0U, sw = 0U, sb = 0U, sy = 0U;
-    velri_storage_desc dx = {VELRI_STORAGE_INPUT, dt, x_bytes, 64U, cpu_dev};
-    velri_storage_desc dw = {VELRI_STORAGE_WEIGHT, dt, w_bytes, 64U, cpu_dev};
-    velri_storage_desc db = {VELRI_STORAGE_WEIGHT, dt, b_bytes, 64U, cpu_dev};
-    velri_storage_desc dy = {VELRI_STORAGE_OUTPUT, dt, y_bytes, 64U, cpu_dev};
+    velri_storage_desc dx = {
+        .kind = VELRI_STORAGE_INPUT, .dtype = dt, .byte_size = x_bytes, .align = 64U, .device_id = cpu_dev};
+    velri_storage_desc dw = {
+        .kind = VELRI_STORAGE_WEIGHT, .dtype = dt, .byte_size = w_bytes, .align = 64U, .device_id = cpu_dev};
+    velri_storage_desc db = {
+        .kind = VELRI_STORAGE_WEIGHT, .dtype = dt, .byte_size = b_bytes, .align = 64U, .device_id = cpu_dev};
+    velri_storage_desc dy = {
+        .kind = VELRI_STORAGE_OUTPUT, .dtype = dt, .byte_size = y_bytes, .align = 64U, .device_id = cpu_dev};
     if (velri_graph_add_storage(g, &dx, &sx) != VELRI_OK ||
         velri_graph_add_storage(g, &dw, &sw) != VELRI_OK ||
         velri_graph_add_storage(g, &dy, &sy) != VELRI_OK ||

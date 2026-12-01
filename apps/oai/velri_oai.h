@@ -5,6 +5,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,7 @@ typedef struct {
     bool stream;
     char finish_reason[32]; /* "stop", "length", "cancelled", "error", or "" */
     uint32_t prompt_tokens;
+    uint32_t cached_prompt_tokens; /* Prompt tokens satisfied from session KV prefix cache */
     uint32_t completion_tokens;
     uint32_t decode_steps;
     double prefill_ms;
@@ -49,6 +51,9 @@ typedef struct {
     uint16_t port;                    /* 0 => OS-assigned ephemeral port */
     uint32_t max_concurrent_requests; /* Default: 1 (pre-allocates N independent sessions) */
     const char *model_id;             /* Model ID reported in /v1/models and responses */
+    const char *chat_template;        /* Optional override: "auto" (default), "chatml", "llama3",
+                                       * "llama2", "mistral", "gemma", "phi3", "deepseek",
+                                       * "zephyr", or "raw" */
     velri_oai_request_cb on_request;  /* Optional per-request Prefill/Decode stats callback */
     void *on_request_ctx;             /* Borrowed user context passed to `on_request` */
 } velri_oai_config;
@@ -72,6 +77,10 @@ uint16_t velri_oai_server_bound_port(const velri_oai_server *srv);
 const char *velri_oai_server_host(const velri_oai_server *srv);
 const char *velri_oai_server_model_id(const velri_oai_server *srv);
 uint32_t velri_oai_server_concurrency(const velri_oai_server *srv);
+
+/* Shared app-layer helpers (RFC 8259 UTF-8-sanitizing JSON string writer & monotonic clock). */
+void velri_oai_fput_json_str(FILE *out, const char *s);
+uint64_t velri_oai_monotonic_ns(void);
 
 #ifdef __cplusplus
 }
