@@ -300,7 +300,8 @@ velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **o
         }
         if (td.raw_dtype == VELRI_FMT_DTYPE_F32 || td.raw_dtype == VELRI_FMT_DTYPE_U8 ||
             td.raw_dtype == VELRI_FMT_DTYPE_I32 || td.raw_dtype == VELRI_FMT_DTYPE_I8) {
-            rc = velri_rt_model_bind_weight_typed(m, td.name, data, td.byte_size, td.raw_dtype);
+            rc = velri_rt_model_bind_weight_typed(m, td.name, data, td.byte_size, td.raw_dtype,
+                                                  true, td.shard_index, td.byte_offset);
         } else if (td.raw_dtype == VELRI_FMT_DTYPE_F16 || td.raw_dtype == VELRI_FMT_DTYPE_BF16) {
             if ((td.byte_size % 2U) != 0U || td.byte_size == 0U) {
                 (void)velri_model_destroy(m);
@@ -312,7 +313,8 @@ velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **o
                 velri_rt_ctx_set_error(ctx, "model_load_file: tensor '%s' size overflow", td.name);
                 return VELRI_RC_ERR_OVERFLOW;
             }
-            rc = velri_rt_model_bind_weight_typed(m, td.name, data, td.byte_size, td.raw_dtype);
+            rc = velri_rt_model_bind_weight_typed(m, td.name, data, td.byte_size, td.raw_dtype,
+                                                  true, td.shard_index, td.byte_offset);
         } else {
             (void)velri_model_destroy(m);
             velri_rt_ctx_set_error(ctx, "model_load_file: unsupported tensor dtype for '%s'",
@@ -326,7 +328,7 @@ velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **o
     }
     if (has_codecs) {
         rc = velri_rt_model_bind_weight_typed(m, codecs_name, codecs_data, codecs_bytes,
-                                              VELRI_FMT_DTYPE_U8);
+                                              VELRI_FMT_DTYPE_U8, false, 0U, 0ULL);
         if (rc != VELRI_RC_OK) {
             (void)velri_model_destroy(m);
             return rc;

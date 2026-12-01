@@ -4,6 +4,7 @@
 #include "models/manifest.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 static_assert((uint32_t)VELRI_PROGRAM_MAX_DEVICES == (uint32_t)VELRI_MAX_REPORT_DEVICES,
@@ -363,7 +364,128 @@ static bool push_owned_host_weight(velri_program *prog, void *ptr) {
     return true;
 }
 
-static velri_rc bind_program_weights(velri_program *prog) {
+typedef struct {
+    uint32_t manifest_idx;
+    uint32_t file_shard;
+    uint64_t file_offset;
+    bool from_container;
+} weight_bind_item;
+
+static int compare_weight_bind_items(const void *pa, const void *pb) {
+    const weight_bind_item *a = (const weight_bind_item *)pa;
+    const weight_bind_item *b = (const weight_bind_item *)pb;
+    if (a->from_container != b->from_container) {
+        return a->from_container ? -1 : 1;
+    }
+    if (a->from_container) {
+        if (a->file_shard != b->file_shard) {
+            return (a->file_shard < b->file_shard) ? -1 : 1;
+        }
+        if (a->file_offset != b->file_offset) {
+            return (a->file_offset < b->file_offset) ? -1 : 1;
+        }
+    }
+    if (a->manifest_idx != b->manifest_idx) {
+        return (a->manifest_idx < b->manifest_idx) ? -1 : 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    const velri_format_vtable *fmt_vt;
+    void *fmt_stream;
+    const char *lookup;
+    velri_format_raw_dtype raw_dtype;
+    bool needs_16_to_f32;
+    float **tmp_conv;
+    size_t *tmp_conv_cap;
+    velri_weight_write_fn write_chunk;
+    void *write_ctx;
+    velri_status write_status;
+    velri_rc stream_rc;
+    velri_prepare_progress_fn progress_cb;
+    void *progress_ctx;
+    uint64_t *bytes_done;
+    uint64_t bytes_total;
+    uint32_t tensors_done;
+    uint32_t tensors_total;
+} program_weight_stream_ctx;
+
+static velri_rc program_weight_chunk_cb(void *raw_ctx, size_t src_offset, const void *data,
+                                        size_t bytes) {
+    program_weight_stream_ctx *sc = (program_weight_stream_ctx *)raw_ctx;
+    if (bytes == 0U) {
+        return VELRI_RC_OK;
+    }
+    const void *out_data = data;
+    size_t out_offset = src_offset;
+    size_t out_bytes = bytes;
+    if (sc->needs_16_to_f32) {
+        if ((src_offset % 2U) != 0U || (bytes % 2U) != 0U ||
+            ((uintptr_t)data % alignof(uint16_t)) != 0U ||
+            (bytes / 2U) > SIZE_MAX / sizeof(float) || src_offset > SIZE_MAX / 2U) {
+            sc->write_status = VELRI_ERR_OVERFLOW;
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        size_t elems = bytes / 2U;
+        size_t fbytes = elems * sizeof(float);
+        if (fbytes > *sc->tmp_conv_cap) {
+            velri_rt_aligned_free(*sc->tmp_conv);
+            *sc->tmp_conv = (float *)velri_rt_aligned_alloc(64U, fbytes);
+            if (!*sc->tmp_conv) {
+                *sc->tmp_conv_cap = 0U;
+                sc->write_status = VELRI_ERR_NOMEM;
+                return VELRI_RC_ERR_NOMEM;
+            }
+            *sc->tmp_conv_cap = fbytes;
+        }
+        if (sc->raw_dtype == VELRI_FMT_DTYPE_F16) {
+            velri_rt_convert_f16_to_f32((const uint16_t *)data, *sc->tmp_conv, elems);
+        } else {
+            velri_rt_convert_bf16_to_f32((const uint16_t *)data, *sc->tmp_conv, elems);
+        }
+        out_data = *sc->tmp_conv;
+        out_offset = src_offset * 2U;
+        out_bytes = fbytes;
+    }
+    velri_status wst = sc->write_chunk(sc->write_ctx, out_offset, out_data, out_bytes);
+    if (wst != VELRI_OK) {
+        sc->write_status = wst;
+        return velri_rt_rc_from_vl(wst);
+    }
+    if (sc->bytes_done) {
+        *sc->bytes_done += (uint64_t)out_bytes;
+        if (sc->progress_cb) {
+            sc->progress_cb(sc->progress_ctx, VELRI_PREPARE_STAGE_WEIGHTS, *sc->bytes_done,
+                            sc->bytes_total, sc->tensors_done, sc->tensors_total);
+        }
+    }
+    return VELRI_RC_OK;
+}
+
+static velri_status program_weight_stream_cb(void *raw_ctx, size_t total_bytes,
+                                             velri_weight_write_fn write_chunk, void *write_ctx) {
+    (void)total_bytes;
+    program_weight_stream_ctx *sc = (program_weight_stream_ctx *)raw_ctx;
+    sc->write_chunk = write_chunk;
+    sc->write_ctx = write_ctx;
+    sc->write_status = VELRI_OK;
+    sc->stream_rc =
+        sc->fmt_vt->stream_tensor(sc->fmt_stream, sc->lookup, program_weight_chunk_cb, sc);
+    if (sc->stream_rc != VELRI_RC_OK) {
+        if (sc->write_status != VELRI_OK) {
+            return sc->write_status;
+        }
+        return (sc->stream_rc == VELRI_RC_ERR_NOT_FOUND) ? VELRI_ERR_UNSUPPORTED : VELRI_ERR_EXEC;
+    }
+    return VELRI_OK;
+}
+
+static velri_rc bind_program_weights(velri_program *prog, velri_prepare_progress_fn progress_cb,
+                                     void *progress_ctx, uint64_t *out_total_bytes) {
+    if (out_total_bytes) {
+        *out_total_bytes = 0ULL;
+    }
     bool has_auto_rope = prog->model->arch_ops->policy->has_auto_rope;
     if (has_auto_rope) {
         bool has_cos = (velri_rt_model_find_weight(prog->model, VELRI_WEIGHT_ROPE_COS) != nullptr);
@@ -380,8 +502,14 @@ static velri_rc bind_program_weights(velri_program *prog) {
     velri_rc rc = VELRI_RC_OK;
     float *tmp_conv = nullptr;
     size_t tmp_conv_cap = 0U;
+    void *fmt_stream = nullptr;
+    weight_bind_item *order = nullptr;
     bool auto_rope_on_host = false;
     bool any_host_container_weight = false;
+    bool any_offhost_container = false;
+    uint64_t total_weight_bytes = 0ULL;
+    uint64_t bytes_done = 0ULL;
+    uint32_t tensors_done = 0U;
     /* Coalesce contiguous off-host container weight ranges before evicting OS page cache so
      * Linux large folios (up to 2 MiB) straddling neighboring GPU tensors are fully reclaimed,
      * while streaming eviction every 64 MiB caps peak page cache on huge models. */
@@ -390,7 +518,64 @@ static velri_rc bind_program_weights(velri_program *prog) {
     const uint8_t *evict_base = nullptr;
     size_t evict_len = 0U;
     const velri_manifest *m = &prog->decode_manifest;
-    for (uint32_t i = 0U; i < m->num_weights; ++i) {
+
+    /* Sort manifest bindings by ascending container (shard, byte_offset) so both direct-I/O
+     * double-buffered prefetching and mmap fallback read the model file strictly sequentially. */
+    if (m->num_weights > 0U) {
+        order = (weight_bind_item *)malloc((size_t)m->num_weights * sizeof(*order));
+        if (!order) {
+            velri_rt_ctx_set_error(prog->ctx, "program_prepare: out of memory sorting weights");
+            rc = VELRI_RC_ERR_NOMEM;
+            goto out;
+        }
+        uint64_t auto_rope_est = (uint64_t)prog->max_ctx *
+                                 (uint64_t)(prog->model->desc.rotary_dim / 2U) * sizeof(float);
+        for (uint32_t i = 0U; i < m->num_weights; ++i) {
+            const velri_manifest_entry *e = &m->weights[i];
+            const char *lookup = velri_manifest_weight_source(e);
+            const velri_rt_weight_entry *mw = velri_rt_model_find_weight(prog->model, lookup);
+            velri_device_caps caps;
+            bool is_host =
+                (velri_context_device_caps(prog->ctx->vl_ctx, e->device_id, &caps) != VELRI_OK ||
+                 caps.is_host_memory);
+            order[i] = (weight_bind_item){
+                .manifest_idx = i,
+                .file_shard = (mw && mw->from_container) ? mw->file_shard : 0U,
+                .file_offset = (mw && mw->from_container) ? mw->file_offset : 0ULL,
+                .from_container = (mw && mw->from_container),
+            };
+            if (mw) {
+                bool exp16 = (e->dtype == VELRI_DTYPE_F32 &&
+                              (mw->raw_dtype == VELRI_FMT_DTYPE_F16 ||
+                               mw->raw_dtype == VELRI_FMT_DTYPE_BF16));
+                total_weight_bytes += exp16 ? (uint64_t)mw->byte_size * 2ULL
+                                            : (uint64_t)mw->byte_size;
+            } else if (has_auto_rope) {
+                total_weight_bytes += auto_rope_est;
+            }
+            if (!is_host && mw && mw->from_container) {
+                any_offhost_container = true;
+            }
+        }
+        qsort(order, (size_t)m->num_weights, sizeof(*order), compare_weight_bind_items);
+    }
+
+    if (out_total_bytes) {
+        *out_total_bytes = total_weight_bytes;
+    }
+    if (progress_cb) {
+        progress_cb(progress_ctx, VELRI_PREPARE_STAGE_WEIGHTS, 0ULL, total_weight_bytes, 0U,
+                    m->num_weights);
+    }
+
+    if (any_offhost_container && prog->model->format_vt && prog->model->format_reader &&
+        prog->model->format_vt->stream_begin && prog->model->format_vt->stream_tensor &&
+        prog->model->format_vt->stream_end) {
+        fmt_stream = prog->model->format_vt->stream_begin(prog->model->format_reader);
+    }
+
+    for (uint32_t oi = 0U; oi < m->num_weights; ++oi) {
+        uint32_t i = order[oi].manifest_idx;
         const velri_manifest_entry *e = &m->weights[i];
         const char *lookup = velri_manifest_weight_source(e);
         const void *ptr = nullptr;
@@ -404,10 +589,11 @@ static velri_rc bind_program_weights(velri_program *prog) {
 
         const velri_rt_weight_entry *mw = velri_rt_model_find_weight(prog->model, lookup);
         if (mw) {
-            ptr = mw->host_ptr;
-            bytes = mw->byte_size;
-            if (e->dtype == VELRI_DTYPE_F32 &&
-                (mw->raw_dtype == VELRI_FMT_DTYPE_F16 || mw->raw_dtype == VELRI_FMT_DTYPE_BF16)) {
+            bool needs_16_to_f32 =
+                (e->dtype == VELRI_DTYPE_F32 &&
+                 (mw->raw_dtype == VELRI_FMT_DTYPE_F16 || mw->raw_dtype == VELRI_FMT_DTYPE_BF16));
+            size_t target_bytes = mw->byte_size;
+            if (needs_16_to_f32) {
                 if ((mw->byte_size % 2U) != 0U || mw->byte_size == 0U ||
                     (mw->byte_size / 2U) > SIZE_MAX / sizeof(float)) {
                     velri_rt_ctx_set_error(prog->ctx, "program_prepare: tensor '%s' size overflow",
@@ -415,8 +601,57 @@ static velri_rc bind_program_weights(velri_program *prog) {
                     rc = VELRI_RC_ERR_OVERFLOW;
                     goto out;
                 }
+                target_bytes = (mw->byte_size / 2U) * sizeof(float);
+            }
+
+            if (!is_host && mw->from_container && fmt_stream) {
+                uint64_t saved_done = bytes_done;
+                program_weight_stream_ctx sctx = {
+                    .fmt_vt = prog->model->format_vt,
+                    .fmt_stream = fmt_stream,
+                    .lookup = lookup,
+                    .raw_dtype = mw->raw_dtype,
+                    .needs_16_to_f32 = needs_16_to_f32,
+                    .tmp_conv = &tmp_conv,
+                    .tmp_conv_cap = &tmp_conv_cap,
+                    .write_status = VELRI_OK,
+                    .stream_rc = VELRI_RC_OK,
+                    .progress_cb = progress_cb,
+                    .progress_ctx = progress_ctx,
+                    .bytes_done = &bytes_done,
+                    .bytes_total = total_weight_bytes,
+                    .tensors_done = tensors_done,
+                    .tensors_total = m->num_weights,
+                };
+                velri_status sst = velri_plan_bind_weight_stream(
+                    prog->decode_plan, e->storage_id, target_bytes, program_weight_stream_cb,
+                    &sctx);
+                if (sst == VELRI_OK) {
+                    tensors_done++;
+                    if (progress_cb) {
+                        progress_cb(progress_ctx, VELRI_PREPARE_STAGE_WEIGHTS, bytes_done,
+                                    total_weight_bytes, tensors_done, m->num_weights);
+                    }
+                    continue;
+                }
+                bytes_done = saved_done;
+                if (sst != VELRI_ERR_UNSUPPORTED) {
+                    velri_rc err_rc = (sctx.stream_rc != VELRI_RC_OK) ? sctx.stream_rc
+                                                                      : velri_rt_rc_from_vl(sst);
+                    velri_rt_ctx_set_error(prog->ctx,
+                                           "program_prepare: failed streaming weight '%s' (%zu B): %s",
+                                           lookup, target_bytes, velri_rc_str(err_rc));
+                    rc = err_rc;
+                    goto out;
+                }
+                /* VELRI_ERR_UNSUPPORTED (e.g. bind-snapshot metadata tensor): fall back to mmap. */
+            }
+
+            ptr = mw->host_ptr;
+            bytes = mw->byte_size;
+            if (needs_16_to_f32) {
                 size_t elems = mw->byte_size / 2U;
-                size_t fbytes = elems * sizeof(float);
+                size_t fbytes = target_bytes;
                 float *dst = nullptr;
                 if (!is_host) {
                     /* Device-stored weight: convert in a single reusable aligned scratch buffer and
@@ -487,13 +722,13 @@ static velri_rc bind_program_weights(velri_program *prog) {
             goto out;
         }
 
-        if (is_host && mw) {
+        if (is_host && mw && mw->from_container) {
             any_host_container_weight = true;
         }
-        /* After copying a container-backed weight off-host (e.g. into discrete GPU VRAM),
+        /* After copying a container-backed weight off-host via mmap (e.g. into discrete GPU VRAM),
          * coalesce contiguous mmap ranges and evict clean file-backed pages from OS page cache
          * unless another manifest entry retains the same weight on a host device. */
-        if (!is_host && mw && prog->model->format_vt &&
+        if (!is_host && mw && mw->from_container && prog->model->format_vt &&
             prog->model->format_vt->release_host_pages) {
             bool also_on_host = false;
             for (uint32_t j = 0U; j < m->num_weights; ++j) {
@@ -544,6 +779,12 @@ static velri_rc bind_program_weights(velri_program *prog) {
         if (is_auto_rope && is_host) {
             auto_rope_on_host = true;
         }
+        bytes_done += (uint64_t)bytes;
+        tensors_done++;
+        if (progress_cb) {
+            progress_cb(progress_ctx, VELRI_PREPARE_STAGE_WEIGHTS, bytes_done, total_weight_bytes,
+                        tensors_done, m->num_weights);
+        }
     }
 
     if (prog->model->format_vt && prog->model->format_vt->release_host_pages) {
@@ -564,6 +805,10 @@ static velri_rc bind_program_weights(velri_program *prog) {
     }
 
 out:
+    if (fmt_stream) {
+        prog->model->format_vt->stream_end(fmt_stream);
+    }
+    free(order);
     velri_rt_aligned_free(tmp_conv);
     return rc;
 }
@@ -690,6 +935,40 @@ static void program_cleanup_partial(velri_program *prog) {
 
 /* ---- Program Public API ---- */
 
+velri_rc velri_config_parse_server(const char *json, size_t json_len, velri_server_config *out_cfg,
+                                   char *err_msg, size_t err_cap) {
+    if (err_msg && err_cap > 0U) {
+        err_msg[0] = '\0';
+    }
+    if (!json || json_len == 0U || !out_cfg) {
+        if (err_msg && err_cap > 0U) {
+            snprintf(err_msg, err_cap, "config_parse_server: invalid arguments");
+        }
+        return VELRI_RC_ERR_INVALID;
+    }
+    velri_engine_config cfg;
+    velri_engine_config_init(&cfg);
+    char parse_err[VELRI_CFG_ERR_MAX] = {0};
+    velri_status st =
+        velri_engine_config_parse(json, json_len, &cfg, parse_err, sizeof(parse_err));
+    if (st != VELRI_OK) {
+        if (err_msg && err_cap > 0U) {
+            snprintf(err_msg, err_cap, "%s", parse_err[0] ? parse_err : "invalid config JSON");
+        }
+        velri_engine_config_destroy(&cfg);
+        return velri_rt_rc_from_vl(st);
+    }
+    memset(out_cfg, 0, sizeof(*out_cfg));
+    snprintf(out_cfg->host, sizeof(out_cfg->host), "%s",
+             cfg.server_host[0] ? cfg.server_host : "127.0.0.1");
+    out_cfg->port = cfg.server_port ? cfg.server_port : 8080U;
+    out_cfg->max_concurrent_requests =
+        cfg.server_max_concurrent_requests ? cfg.server_max_concurrent_requests : 1U;
+    snprintf(out_cfg->model_path, sizeof(out_cfg->model_path), "%s", cfg.model_path);
+    velri_engine_config_destroy(&cfg);
+    return VELRI_RC_OK;
+}
+
 velri_rc velri_program_prepare(velri_ctx *ctx, velri_model *model,
                                const velri_program_options *opts, velri_program **out_prog) {
     if (!out_prog) {
@@ -752,12 +1031,18 @@ velri_rc velri_program_prepare(velri_ctx *ctx, velri_model *model,
     bool latent_kv =
         (opts && opts->latent_kv) || (prog->cfg.attn_mechanism == VELRI_ATTN_MECH_LATENT_KV);
     bool allow_cpu_fb = opts ? opts->allow_cpu_fallback : false;
+    velri_prepare_progress_fn progress_cb = opts ? opts->progress_cb : nullptr;
+    void *progress_ctx = opts ? opts->progress_ctx : nullptr;
+    if (progress_cb) {
+        progress_cb(progress_ctx, VELRI_PREPARE_STAGE_PLAN, 0ULL, 0ULL, 0U, 0U);
+    }
     fail_rc = prepare_program_plans(prog, latent_kv, allow_cpu_fb);
     if (fail_rc != VELRI_RC_OK) {
         goto fail;
     }
 
-    fail_rc = bind_program_weights(prog);
+    uint64_t total_weight_bytes = 0ULL;
+    fail_rc = bind_program_weights(prog, progress_cb, progress_ctx, &total_weight_bytes);
     if (fail_rc != VELRI_RC_OK) {
         goto fail;
     }
@@ -765,6 +1050,11 @@ velri_rc velri_program_prepare(velri_ctx *ctx, velri_model *model,
     if (fail_rc != VELRI_RC_OK) {
         velri_rt_ctx_set_error(ctx, "program_prepare: failed computing memory report");
         goto fail;
+    }
+
+    if (progress_cb) {
+        progress_cb(progress_ctx, VELRI_PREPARE_STAGE_DONE, total_weight_bytes, total_weight_bytes,
+                    prog->decode_manifest.num_weights, prog->decode_manifest.num_weights);
     }
 
     *out_prog = prog;

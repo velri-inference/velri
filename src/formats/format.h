@@ -41,6 +41,7 @@ typedef struct {
     velri_format_raw_dtype raw_dtype;
     uint32_t rank;
     size_t dims[VELRI_FORMAT_MAX_RANK];
+    uint32_t shard_index;
     uint64_t byte_offset;
     size_t byte_size;
 } velri_format_tensor_desc;
@@ -66,6 +67,10 @@ typedef struct {
     alignas(8) uint8_t storage[32];
 } velri_format_builder_ctx;
 
+/* Chunk callback invoked sequentially by `velri_format_vtable.stream_tensor`. */
+typedef velri_rc (*velri_format_chunk_fn)(void *ctx, size_t dst_offset, const void *data,
+                                          size_t bytes);
+
 typedef struct velri_format_vtable {
     const char *name;
     bool (*probe)(const uint8_t *magic, size_t magic_len);
@@ -90,6 +95,13 @@ typedef struct velri_format_vtable {
      * copying a tensor off-host (e.g. into discrete GPU VRAM). Passing `data == nullptr, bytes == 0`
      * evicts the entire tensor payload area of all shards while preserving container metadata. */
     void (*release_host_pages)(const velri_format_reader *reader, const void *data, size_t bytes);
+    /* Optional sequential streaming reader (e.g. double-buffered direct I/O) for uploading
+     * off-host tensors without faulting container payloads through the OS page cache.
+     * `stream_begin` may return nullptr when streaming is unavailable or not beneficial. */
+    void *(*stream_begin)(const velri_format_reader *reader);
+    velri_rc (*stream_tensor)(void *stream, const char *name, velri_format_chunk_fn cb,
+                              void *cb_ctx);
+    void (*stream_end)(void *stream);
 } velri_format_vtable;
 
 velri_rc velri_format_register(const velri_format_vtable *vtable);

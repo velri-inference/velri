@@ -277,9 +277,10 @@ static void test_file_pread_and_threads(void) {
     velri_sys_mutex_destroy(h.mtx);
     EXPECT(got_val == 42, "condvar handoff value == 42");
 
-    /* 2) Concurrent pread (both buffered and direct_io=true) */
+    /* 2) Concurrent pread (both buffered and direct_io=true) + unaligned EOF direct read */
     const size_t ps = velri_sys_page_size();
-    const size_t total = 16U * ps;
+    const size_t unaligned_tail = 123U;
+    const size_t total = 16U * ps + unaligned_tail;
     uint8_t *pattern = (uint8_t *)malloc(total);
     EXPECT(pattern != nullptr, "alloc pread pattern");
     if (!pattern) return;
@@ -315,6 +316,23 @@ static void test_file_pread_and_threads(void) {
             for (int t = 0; t < 4; ++t) {
                 velri_sys_thread_join(threads[t]);
                 EXPECT(args[t].ok, "concurrent pread slice matched");
+            }
+
+            /* Aligned over-read at unaligned EOF (required for O_DIRECT tail blocks). */
+            uint8_t *tail_buf = (uint8_t *)velri_sys_aligned_alloc(ps, 2U * ps);
+            EXPECT(tail_buf != nullptr, "alloc tail_buf");
+            if (tail_buf) {
+                size_t tail_got = 0U;
+                uint64_t tail_off = (uint64_t)(15U * ps);
+                size_t expect_tail = ps + unaligned_tail;
+                velri_sys_io_status tst =
+                    velri_sys_file_pread(sf, tail_off, tail_buf, 2U * ps, &tail_got);
+                EXPECT(tst == VELRI_SYS_IO_OK, "unaligned-EOF pread succeeds");
+                EXPECT(tail_got == expect_tail, "unaligned-EOF pread returns exact remaining bytes");
+                EXPECT(tail_got == expect_tail &&
+                           memcmp(tail_buf, pattern + tail_off, expect_tail) == 0,
+                       "unaligned-EOF pread payload matches");
+                velri_sys_aligned_free(tail_buf);
             }
             velri_sys_file_close(sf);
         }

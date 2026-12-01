@@ -266,7 +266,8 @@ static velri_status parse_u32_object(velri_json_reader *r, const char *obj_name,
     return st;
 }
 
-static velri_status parse_server_object(velri_json_reader *r, char *err_msg, size_t err_cap) {
+static velri_status parse_server_object(velri_json_reader *r, velri_engine_config *cfg,
+                                        char *err_msg, size_t err_cap) {
     enum {
         SRV_SEEN_HOST = 1U << 0,
         SRV_SEEN_PORT = 1U << 1,
@@ -286,22 +287,28 @@ static velri_status parse_server_object(velri_json_reader *r, char *err_msg, siz
             if (!velri_cfg_check_dup(&seen, SRV_SEEN_HOST, "server", "host", err_msg, err_cap)) {
                 return VELRI_ERR_INVALID;
             }
-            char host[256];
-            st = velri_cfg_read_cstr_buf(r, host, sizeof(host), "server.host", err_msg, err_cap);
+            st = velri_cfg_read_cstr_buf(r, cfg->server_host, sizeof(cfg->server_host),
+                                         "server.host", err_msg, err_cap);
+            if (st == VELRI_OK && cfg->server_host[0] == '\0') {
+                velri_cfg_set_errf(err_msg, err_cap, "server.host: must not be empty");
+                return VELRI_ERR_INVALID;
+            }
         } else if (velri_json_str_eq(key, "port")) {
             if (!velri_cfg_check_dup(&seen, SRV_SEEN_PORT, "server", "port", err_msg, err_cap)) {
                 return VELRI_ERR_INVALID;
             }
             uint32_t port = 0U;
             st = read_u32_range(r, &port, 1U, 65535U, "server.port", err_msg, err_cap);
+            if (st == VELRI_OK) {
+                cfg->server_port = (uint16_t)port;
+            }
         } else if (velri_json_str_eq(key, "max-concurrent-requests")) {
             if (!velri_cfg_check_dup(&seen, SRV_SEEN_MAX_CONC, "server", "max-concurrent-requests",
                                      err_msg, err_cap)) {
                 return VELRI_ERR_INVALID;
             }
-            uint32_t max_conc = 0U;
-            st = read_u32_range(r, &max_conc, 1U, UINT32_MAX, "server.max-concurrent-requests",
-                                err_msg, err_cap);
+            st = read_u32_range(r, &cfg->server_max_concurrent_requests, 1U, UINT32_MAX,
+                                "server.max-concurrent-requests", err_msg, err_cap);
         } else {
             return velri_cfg_fail_unknown_key(key, "server", err_msg, err_cap);
         }
@@ -566,6 +573,9 @@ void velri_engine_config_init(velri_engine_config *cfg) {
     }
     memset(cfg, 0, sizeof(*cfg));
     cfg->sampling.top_p = 1.0f;
+    snprintf(cfg->server_host, sizeof(cfg->server_host), "127.0.0.1");
+    cfg->server_port = 8080U;
+    cfg->server_max_concurrent_requests = 1U;
 }
 
 void velri_engine_config_destroy(velri_engine_config *cfg) {
@@ -705,7 +715,7 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
                                      err_cap)) {
                 st = VELRI_ERR_INVALID;
             } else {
-                st = parse_server_object(&r, err_msg, err_cap);
+                st = parse_server_object(&r, &tmp, err_msg, err_cap);
             }
         } else if (velri_json_str_eq(key, "attention-mechanism")) {
             if (!velri_cfg_check_dup(&seen_top, TOP_SEEN_ATTN_MECH, "root", "attention-mechanism",
