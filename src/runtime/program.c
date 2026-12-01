@@ -481,11 +481,33 @@ static velri_status program_weight_stream_cb(void *raw_ctx, size_t total_bytes,
     return VELRI_OK;
 }
 
-static velri_rc bind_program_weights(velri_program *prog, velri_prepare_progress_fn progress_cb,
-                                     void *progress_ctx, uint64_t *out_total_bytes) {
+static bool placement_has_offhost_store(const velri_program *prog) {
+    velri_device_caps caps;
+    if (velri_context_device_caps(prog->ctx->vl_ctx, prog->placement.default_store_dev, &caps) ==
+            VELRI_OK &&
+        !caps.is_host_memory) {
+        return true;
+    }
+    for (uint32_t i = 0U; i < prog->cfg.num_rules; ++i) {
+        if (prog->cfg.rules[i].store.kind == VELRI_LOC_VRAM) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
+                                     velri_prepare_progress_fn progress_cb, void *progress_ctx,
+                                     uint64_t *out_total_bytes) {
     if (out_total_bytes) {
         *out_total_bytes = 0ULL;
     }
+    velri_rc rc = VELRI_RC_OK;
+    float *tmp_conv = nullptr;
+    size_t tmp_conv_cap = 0U;
+    void *fmt_stream = early_stream;
+    weight_bind_item *order = nullptr;
+
     bool has_auto_rope = prog->model->arch_ops->policy->has_auto_rope;
     if (has_auto_rope) {
         bool has_cos = (velri_rt_model_find_weight(prog->model, VELRI_WEIGHT_ROPE_COS) != nullptr);
@@ -495,15 +517,10 @@ static velri_rc bind_program_weights(velri_program *prog, velri_prepare_progress
                 prog->ctx,
                 "program_prepare: must bind both '%s' and '%s' (or omit both for auto-generation)",
                 VELRI_WEIGHT_ROPE_COS, VELRI_WEIGHT_ROPE_SIN);
-            return VELRI_RC_ERR_INVALID;
+            rc = VELRI_RC_ERR_INVALID;
+            goto out;
         }
     }
-
-    velri_rc rc = VELRI_RC_OK;
-    float *tmp_conv = nullptr;
-    size_t tmp_conv_cap = 0U;
-    void *fmt_stream = nullptr;
-    weight_bind_item *order = nullptr;
     bool auto_rope_on_host = false;
     bool any_host_container_weight = false;
     bool any_offhost_container = false;
@@ -568,10 +585,15 @@ static velri_rc bind_program_weights(velri_program *prog, velri_prepare_progress
                     m->num_weights);
     }
 
-    if (any_offhost_container && prog->model->format_vt && prog->model->format_reader &&
-        prog->model->format_vt->stream_begin && prog->model->format_vt->stream_tensor &&
-        prog->model->format_vt->stream_end) {
-        fmt_stream = prog->model->format_vt->stream_begin(prog->model->format_reader);
+    if (any_offhost_container) {
+        if (!fmt_stream && prog->model->format_vt && prog->model->format_reader &&
+            prog->model->format_vt->stream_begin && prog->model->format_vt->stream_tensor &&
+            prog->model->format_vt->stream_end) {
+            fmt_stream = prog->model->format_vt->stream_begin(prog->model->format_reader);
+        }
+    } else if (fmt_stream) {
+        prog->model->format_vt->stream_end(fmt_stream);
+        fmt_stream = nullptr;
     }
 
     for (uint32_t oi = 0U; oi < m->num_weights; ++oi) {
@@ -1036,13 +1058,25 @@ velri_rc velri_program_prepare(velri_ctx *ctx, velri_model *model,
     if (progress_cb) {
         progress_cb(progress_ctx, VELRI_PREPARE_STAGE_PLAN, 0ULL, 0ULL, 0U, 0U);
     }
+    /* Start direct-I/O weight prefetch before graph/pipeline setup so NVMe fills the RAM ring
+     * in parallel with VRAM allocation and pipeline preparation. */
+    void *early_stream = nullptr;
+    if (prog->model->format_vt && prog->model->format_reader &&
+        prog->model->format_vt->stream_begin && prog->model->format_vt->stream_tensor &&
+        prog->model->format_vt->stream_end && placement_has_offhost_store(prog)) {
+        early_stream = prog->model->format_vt->stream_begin(prog->model->format_reader);
+    }
     fail_rc = prepare_program_plans(prog, latent_kv, allow_cpu_fb);
     if (fail_rc != VELRI_RC_OK) {
+        if (early_stream) {
+            prog->model->format_vt->stream_end(early_stream);
+        }
         goto fail;
     }
 
     uint64_t total_weight_bytes = 0ULL;
-    fail_rc = bind_program_weights(prog, progress_cb, progress_ctx, &total_weight_bytes);
+    fail_rc =
+        bind_program_weights(prog, early_stream, progress_cb, progress_ctx, &total_weight_bytes);
     if (fail_rc != VELRI_RC_OK) {
         goto fail;
     }

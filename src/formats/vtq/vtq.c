@@ -1029,19 +1029,22 @@ static void vtq_release_host_pages(const velri_format_reader *reader, const void
     }
 }
 
-/* ---- Double-Buffered Direct-I/O Sequential Weight Streamer ---- */
+/* ---- Multi-Worker Eager-Prefetch Direct-I/O Sequential Weight Streamer ---- */
 
 enum {
-    VTQ_STREAM_BLOCK_BYTES = 16U * 1024U * 1024U,
+    VTQ_STREAM_BLOCK_BYTES = 8U * 1024U * 1024U,
     VTQ_STREAM_MIN_BYTES = 4U * 1024U * 1024U,
-    VTQ_STREAM_SLOTS = 2U
+    VTQ_STREAM_SLOTS = 8U,
+    VTQ_STREAM_WORKERS = 2U,
+    VTQ_STREAM_PREFETCH_AHEAD = 6U
 };
 
 typedef enum {
     VTQ_SLOT_EMPTY = 0,
-    VTQ_SLOT_LOADING = 1,
-    VTQ_SLOT_READY = 2,
-    VTQ_SLOT_ERROR = 3
+    VTQ_SLOT_QUEUED = 1,
+    VTQ_SLOT_LOADING = 2,
+    VTQ_SLOT_READY = 3,
+    VTQ_SLOT_ERROR = 4
 } vtq_stream_slot_state;
 
 typedef struct {
@@ -1051,6 +1054,8 @@ typedef struct {
     uint64_t block_off;
     size_t valid_bytes;
     velri_rc err_rc;
+    uint64_t seq;
+    uint32_t priority;
     bool pinned;
 } vtq_stream_slot;
 
@@ -1059,17 +1064,18 @@ typedef struct {
     size_t page_size;
     size_t block_bytes;
 
-    velri_sys_file *open_file; /* Owned exclusively by worker thread while running */
-    uint32_t open_shard_idx;
+    velri_sys_file **shard_files; /* Opened on demand under `mtx`; `pread` is lock-free & thread-safe */
+    uint32_t num_shards;
 
     vtq_stream_slot slots[VTQ_STREAM_SLOTS];
-    uint32_t req_cursor;
+    uint64_t seq_gen;
     bool stop;
 
     velri_sys_mutex *mtx;
     velri_sys_cond *cv_worker;
     velri_sys_cond *cv_consumer;
-    velri_sys_thread *worker;
+    velri_sys_thread *workers[VTQ_STREAM_WORKERS];
+    uint32_t num_workers;
 } vtq_stream;
 
 static bool vtq_stream_next_block(const vtq_stream *st, uint32_t shard_idx, uint64_t block_off,
@@ -1094,6 +1100,26 @@ static bool vtq_stream_next_block(const vtq_stream *st, uint32_t shard_idx, uint
     return false;
 }
 
+static velri_sys_file *vtq_stream_get_shard_file(vtq_stream *st, uint32_t shard_idx) {
+    if (shard_idx >= st->num_shards) {
+        return nullptr;
+    }
+    velri_sys_mutex_lock(st->mtx);
+    velri_sys_file *f = st->shard_files[shard_idx];
+    if (!f) {
+        const vtq_shard *sh = &st->reader->shards[shard_idx];
+        if (sh->path && sh->path[0] != '\0') {
+            velri_sys_file *nf = nullptr;
+            if (velri_sys_file_open_ro(sh->path, true, &nf, nullptr, 0U) == VELRI_SYS_IO_OK && nf) {
+                st->shard_files[shard_idx] = nf;
+                f = nf;
+            }
+        }
+    }
+    velri_sys_mutex_unlock(st->mtx);
+    return f;
+}
+
 static velri_rc vtq_stream_read_block(vtq_stream *st, uint32_t shard_idx, uint64_t block_off,
                                       uint8_t *dst_buf, size_t *out_valid_bytes) {
     *out_valid_bytes = 0U;
@@ -1105,20 +1131,12 @@ static velri_rc vtq_stream_read_block(vtq_stream *st, uint32_t shard_idx, uint64
         return VELRI_RC_ERR_INVALID;
     }
 
-    if (!st->open_file || st->open_shard_idx != shard_idx) {
-        velri_sys_file_close(st->open_file);
-        st->open_file = nullptr;
-        st->open_shard_idx = UINT32_MAX;
-        velri_sys_file *nf = nullptr;
-        velri_sys_io_status ist = velri_sys_file_open_ro(sh->path, true, &nf, nullptr, 0U);
-        if (ist != VELRI_SYS_IO_OK || !nf) {
-            return VELRI_RC_ERR_IO;
-        }
-        st->open_file = nf;
-        st->open_shard_idx = shard_idx;
+    velri_sys_file *f = vtq_stream_get_shard_file(st, shard_idx);
+    if (!f) {
+        return VELRI_RC_ERR_IO;
     }
 
-    uint64_t file_sz = velri_sys_file_size(st->open_file);
+    uint64_t file_sz = velri_sys_file_size(f);
     if (block_off >= file_sz) {
         return VELRI_RC_ERR_IO;
     }
@@ -1129,7 +1147,7 @@ static velri_rc vtq_stream_read_block(vtq_stream *st, uint32_t shard_idx, uint64
      * up to `page_size` (capped at `block_bytes`) stays within `dst_buf`, and `velri_sys_file_pread`
      * stops cleanly at `file_sz` returning `got == expect`. */
     size_t req = expect;
-    if (velri_sys_file_is_direct(st->open_file)) {
+    if (velri_sys_file_is_direct(f)) {
         size_t mask = st->page_size - 1U;
         req = (expect + mask) & ~mask;
         if (req > st->block_bytes) {
@@ -1138,12 +1156,108 @@ static velri_rc vtq_stream_read_block(vtq_stream *st, uint32_t shard_idx, uint64
     }
 
     size_t got = 0U;
-    velri_sys_io_status ist = velri_sys_file_pread(st->open_file, block_off, dst_buf, req, &got);
+    velri_sys_io_status ist = velri_sys_file_pread(f, block_off, dst_buf, req, &got);
     if (ist != VELRI_SYS_IO_OK || got < expect) {
         return VELRI_RC_ERR_IO;
     }
     *out_valid_bytes = expect;
     return VELRI_RC_OK;
+}
+
+static bool slot_in_window(uint32_t s, uint64_t o, uint32_t cur_s, uint64_t cur_o,
+                           const uint32_t *ws, const uint64_t *wo, uint32_t wn) {
+    if (s == cur_s && o == cur_o) {
+        return true;
+    }
+    for (uint32_t i = 0U; i < wn; ++i) {
+        if (ws[i] == s && wo[i] == o) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void vtq_stream_enqueue_ahead_locked(vtq_stream *st, uint32_t cur_shard, uint64_t cur_off,
+                                            uint32_t max_blocks, bool include_cur) {
+    uint32_t ws[VTQ_STREAM_SLOTS];
+    uint64_t wo[VTQ_STREAM_SLOTS];
+    uint32_t wn = 0U;
+    uint32_t s = cur_shard;
+    uint64_t o = cur_off;
+
+    if (include_cur && max_blocks > 0U) {
+        if (s < st->reader->num_shards && o < st->reader->shards[s].header_offset) {
+            ws[wn] = s;
+            wo[wn] = o;
+            wn++;
+        }
+    }
+    while (wn < max_blocks && wn < VTQ_STREAM_SLOTS) {
+        uint32_t ns = 0U;
+        uint64_t no = 0ULL;
+        if (!vtq_stream_next_block(st, s, o, &ns, &no)) {
+            break;
+        }
+        ws[wn] = ns;
+        wo[wn] = no;
+        wn++;
+        s = ns;
+        o = no;
+    }
+
+    bool enqueued = false;
+    for (uint32_t w = 0U; w < wn; ++w) {
+        bool exists = false;
+        for (uint32_t i = 0U; i < VTQ_STREAM_SLOTS; ++i) {
+            if (st->slots[i].state != VTQ_SLOT_EMPTY && st->slots[i].shard_idx == ws[w] &&
+                st->slots[i].block_off == wo[w]) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) {
+            continue;
+        }
+
+        int victim = -1;
+        for (uint32_t i = 0U; i < VTQ_STREAM_SLOTS; ++i) {
+            const vtq_stream_slot *sl = &st->slots[i];
+            if (sl->pinned || sl->state == VTQ_SLOT_LOADING || sl->state == VTQ_SLOT_QUEUED) {
+                continue;
+            }
+            if (sl->state == VTQ_SLOT_READY &&
+                slot_in_window(sl->shard_idx, sl->block_off, cur_shard, cur_off, ws, wo, wn)) {
+                continue;
+            }
+            if (victim < 0) {
+                victim = (int)i;
+            } else {
+                const vtq_stream_slot *v = &st->slots[victim];
+                bool sl_free = (sl->state == VTQ_SLOT_EMPTY || sl->state == VTQ_SLOT_ERROR);
+                bool v_free = (v->state == VTQ_SLOT_EMPTY || v->state == VTQ_SLOT_ERROR);
+                if (sl_free && !v_free) {
+                    victim = (int)i;
+                } else if (sl_free == v_free && sl->seq < v->seq) {
+                    victim = (int)i;
+                }
+            }
+        }
+        if (victim < 0) {
+            break;
+        }
+        vtq_stream_slot *vs = &st->slots[victim];
+        vs->shard_idx = ws[w];
+        vs->block_off = wo[w];
+        vs->valid_bytes = 0U;
+        vs->err_rc = VELRI_RC_OK;
+        vs->priority = 0U;
+        vs->seq = ++st->seq_gen;
+        vs->state = VTQ_SLOT_QUEUED;
+        enqueued = true;
+    }
+    if (enqueued) {
+        velri_sys_cond_broadcast(st->cv_worker);
+    }
 }
 
 static void vtq_stream_worker(void *raw) {
@@ -1152,11 +1266,21 @@ static void vtq_stream_worker(void *raw) {
         velri_sys_mutex_lock(st->mtx);
         int pick = -1;
         while (!st->stop) {
-            for (uint32_t k = 0U; k < VTQ_STREAM_SLOTS; ++k) {
-                uint32_t idx = (st->req_cursor + k) % VTQ_STREAM_SLOTS;
-                if (st->slots[idx].state == VTQ_SLOT_LOADING) {
-                    pick = (int)idx;
-                    break;
+            for (uint32_t i = 0U; i < VTQ_STREAM_SLOTS; ++i) {
+                const vtq_stream_slot *sl = &st->slots[i];
+                if (sl->state != VTQ_SLOT_QUEUED) {
+                    continue;
+                }
+                if (pick < 0) {
+                    pick = (int)i;
+                } else {
+                    const vtq_stream_slot *p = &st->slots[pick];
+                    if (sl->priority > p->priority ||
+                        (sl->priority == p->priority &&
+                         (sl->shard_idx < p->shard_idx ||
+                          (sl->shard_idx == p->shard_idx && sl->block_off < p->block_off)))) {
+                        pick = (int)i;
+                    }
                 }
             }
             if (pick >= 0) {
@@ -1169,6 +1293,7 @@ static void vtq_stream_worker(void *raw) {
             break;
         }
         uint32_t sidx = (uint32_t)pick;
+        st->slots[sidx].state = VTQ_SLOT_LOADING;
         uint32_t shard_idx = st->slots[sidx].shard_idx;
         uint64_t block_off = st->slots[sidx].block_off;
         uint8_t *dst_buf = st->slots[sidx].buf;
@@ -1192,30 +1317,6 @@ static void vtq_stream_worker(void *raw) {
     }
 }
 
-static void vtq_stream_schedule_prefetch_locked(vtq_stream *st, uint32_t cur_slot,
-                                                uint32_t shard_idx, uint64_t block_off) {
-    uint32_t ns = 0U;
-    uint64_t no = 0ULL;
-    if (!vtq_stream_next_block(st, shard_idx, block_off, &ns, &no)) {
-        return;
-    }
-    uint32_t other = cur_slot ^ 1U;
-    vtq_stream_slot *os = &st->slots[other];
-    if (os->pinned || os->state == VTQ_SLOT_LOADING) {
-        return;
-    }
-    if ((os->state == VTQ_SLOT_READY || os->state == VTQ_SLOT_ERROR) && os->shard_idx == ns &&
-        os->block_off == no) {
-        return;
-    }
-    os->shard_idx = ns;
-    os->block_off = no;
-    os->valid_bytes = 0U;
-    os->err_rc = VELRI_RC_OK;
-    os->state = VTQ_SLOT_LOADING;
-    velri_sys_cond_signal(st->cv_worker);
-}
-
 static velri_rc vtq_stream_acquire_block(vtq_stream *st, uint32_t shard_idx, uint64_t block_off,
                                          uint32_t *out_slot, const uint8_t **out_buf,
                                          size_t *out_valid_bytes) {
@@ -1233,7 +1334,9 @@ static velri_rc vtq_stream_acquire_block(vtq_stream *st, uint32_t shard_idx, uin
             uint32_t i = (uint32_t)match;
             if (st->slots[i].state == VTQ_SLOT_READY) {
                 st->slots[i].pinned = true;
-                vtq_stream_schedule_prefetch_locked(st, i, shard_idx, block_off);
+                st->slots[i].seq = ++st->seq_gen;
+                vtq_stream_enqueue_ahead_locked(st, shard_idx, block_off,
+                                                VTQ_STREAM_PREFETCH_AHEAD, false);
                 *out_slot = i;
                 *out_buf = st->slots[i].buf;
                 *out_valid_bytes = st->slots[i].valid_bytes;
@@ -1246,30 +1349,42 @@ static velri_rc vtq_stream_acquire_block(vtq_stream *st, uint32_t shard_idx, uin
                 velri_sys_mutex_unlock(st->mtx);
                 return (rc != VELRI_RC_OK) ? rc : VELRI_RC_ERR_IO;
             }
-            st->req_cursor = i;
+            if (st->slots[i].state == VTQ_SLOT_QUEUED && st->slots[i].priority == 0U) {
+                st->slots[i].priority = 1U;
+                velri_sys_cond_broadcast(st->cv_worker);
+            }
             velri_sys_cond_wait(st->cv_consumer, st->mtx);
             continue;
         }
 
-        int free_slot = -1;
+        int victim = -1;
+        int victim_tier = 99;
         for (uint32_t i = 0U; i < VTQ_STREAM_SLOTS; ++i) {
-            if (!st->slots[i].pinned && st->slots[i].state != VTQ_SLOT_LOADING) {
-                if (free_slot < 0 || st->slots[i].state == VTQ_SLOT_EMPTY ||
-                    st->slots[i].state == VTQ_SLOT_ERROR) {
-                    free_slot = (int)i;
-                }
+            const vtq_stream_slot *sl = &st->slots[i];
+            if (sl->pinned || sl->state == VTQ_SLOT_LOADING) {
+                continue;
+            }
+            int tier = (sl->state == VTQ_SLOT_EMPTY || sl->state == VTQ_SLOT_ERROR) ? 0
+                       : (sl->state == VTQ_SLOT_READY)                              ? 1
+                                                                                    : 2;
+            if (victim < 0 || tier < victim_tier ||
+                (tier == victim_tier && sl->seq < st->slots[victim].seq)) {
+                victim = (int)i;
+                victim_tier = tier;
             }
         }
-        if (free_slot >= 0) {
-            uint32_t pick = (uint32_t)free_slot;
-            st->slots[pick].shard_idx = shard_idx;
-            st->slots[pick].block_off = block_off;
-            st->slots[pick].valid_bytes = 0U;
-            st->slots[pick].err_rc = VELRI_RC_OK;
-            st->slots[pick].state = VTQ_SLOT_LOADING;
-            st->req_cursor = pick;
-            vtq_stream_schedule_prefetch_locked(st, pick, shard_idx, block_off);
-            velri_sys_cond_signal(st->cv_worker);
+        if (victim >= 0) {
+            vtq_stream_slot *vs = &st->slots[victim];
+            vs->shard_idx = shard_idx;
+            vs->block_off = block_off;
+            vs->valid_bytes = 0U;
+            vs->err_rc = VELRI_RC_OK;
+            vs->priority = 1U;
+            vs->seq = ++st->seq_gen;
+            vs->state = VTQ_SLOT_QUEUED;
+            vtq_stream_enqueue_ahead_locked(st, shard_idx, block_off, VTQ_STREAM_PREFETCH_AHEAD,
+                                            false);
+            velri_sys_cond_broadcast(st->cv_worker);
         }
         velri_sys_cond_wait(st->cv_consumer, st->mtx);
     }
@@ -1286,16 +1401,24 @@ static void vtq_stream_end(void *stream_raw) {
     if (!st) {
         return;
     }
-    if (st->worker) {
+    if (st->num_workers > 0U) {
         velri_sys_mutex_lock(st->mtx);
         st->stop = true;
         velri_sys_cond_broadcast(st->cv_worker);
         velri_sys_mutex_unlock(st->mtx);
-        velri_sys_thread_join(st->worker);
-        st->worker = nullptr;
+        for (uint32_t w = 0U; w < st->num_workers; ++w) {
+            velri_sys_thread_join(st->workers[w]);
+            st->workers[w] = nullptr;
+        }
+        st->num_workers = 0U;
     }
-    velri_sys_file_close(st->open_file);
-    st->open_file = nullptr;
+    if (st->shard_files) {
+        for (uint32_t s = 0U; s < st->num_shards; ++s) {
+            velri_sys_file_close(st->shard_files[s]);
+        }
+        free(st->shard_files);
+        st->shard_files = nullptr;
+    }
     for (uint32_t i = 0U; i < VTQ_STREAM_SLOTS; ++i) {
         velri_sys_aligned_free(st->slots[i].buf);
         st->slots[i].buf = nullptr;
@@ -1348,24 +1471,50 @@ static void *vtq_stream_begin(const velri_format_reader *reader) {
         velri_sys_file_close(f0);
         return nullptr;
     }
+    st->shard_files = (velri_sys_file **)calloc(reader->num_shards, sizeof(*st->shard_files));
+    if (!st->shard_files) {
+        velri_sys_file_close(f0);
+        free(st);
+        return nullptr;
+    }
     st->reader = reader;
     st->page_size = page_size;
     st->block_bytes = (size_t)VTQ_STREAM_BLOCK_BYTES;
-    st->open_file = f0;
-    st->open_shard_idx = 0U;
+    st->num_shards = reader->num_shards;
+    st->shard_files[0] = f0;
 
     for (uint32_t i = 0U; i < VTQ_STREAM_SLOTS; ++i) {
-        st->slots[i].buf = (uint8_t *)velri_sys_aligned_alloc(page_size, st->block_bytes);
-        if (!st->slots[i].buf) {
+        uint8_t *buf = (uint8_t *)velri_sys_aligned_alloc(page_size, st->block_bytes);
+        if (!buf) {
             vtq_stream_end(st);
             return nullptr;
         }
+        /* Pre-fault every page upfront so direct-I/O `pread` hits zero minor page faults. */
+        for (size_t off = 0U; off < st->block_bytes; off += page_size) {
+            buf[off] = 0U;
+        }
+        st->slots[i].buf = buf;
     }
     if (!velri_sys_mutex_create(&st->mtx) || !velri_sys_cond_create(&st->cv_worker) ||
-        !velri_sys_cond_create(&st->cv_consumer) ||
-        !velri_sys_thread_spawn(&st->worker, vtq_stream_worker, st)) {
+        !velri_sys_cond_create(&st->cv_consumer)) {
         vtq_stream_end(st);
         return nullptr;
+    }
+
+    /* Queue the first `VTQ_STREAM_SLOTS` blocks immediately so workers saturate NVMe from t=0. */
+    velri_sys_mutex_lock(st->mtx);
+    vtq_stream_enqueue_ahead_locked(st, 0U, 0ULL, VTQ_STREAM_SLOTS, true);
+    velri_sys_mutex_unlock(st->mtx);
+
+    for (uint32_t w = 0U; w < VTQ_STREAM_WORKERS; ++w) {
+        if (!velri_sys_thread_spawn(&st->workers[w], vtq_stream_worker, st)) {
+            if (w == 0U) {
+                vtq_stream_end(st);
+                return nullptr;
+            }
+            break;
+        }
+        st->num_workers++;
     }
     return st;
 }
