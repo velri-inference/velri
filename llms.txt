@@ -7,6 +7,7 @@
 - **Implementation language:** C23 and C++23 with Khronos Slang (`slangc` AOT) kernels — **not** Rust and **not** CUDA.
 - **Backends:** Built-in CPU (portable base, x86-64 AVX2, AVX-512 / VNNI, ARM64, RISC-V 64 / RVV 1.0) and optional Vulkan 1.3 / SPIR-V 1.6 compute (`VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2`, FlashAttention, Split-KV).
 - **Runtime dependencies:** Zero runtime dependency on Python, PyTorch, LLVM, `libslang`, or CUDA; `slangc` is build-time only. Zero heap allocations per inference step after `prepare`.
+- **Container, I/O & Server:** Self-contained `.vtq` v2 container loader (multi-shard dense F32/F16/BF16 + `vtq.trellis_16x256` quantized ExtOp plugin), double-buffered `2×16 MiB` `O_DIRECT` streaming + Vulkan 4×16 MiB WC upload ring (`5.63 GB/s` cold NVMe on GPT-2 XL F32), zero-dependency BPE tokenizer, standalone OpenAI-compatible HTTP/1.1 + SSE server module (`apps/oai/` / `velri_oai`), and UNIX-style CLI (`apps/cli/` / `velri serve` & `velri inspect`).
 - **Quantization format:** **VTQ** (*Velri Trellis Quant*, `.vtq` v2, 1.5–6.0 bpw `16×256` supertiles), developed in [vtq-research](https://github.com/velri-inference/vtq-research). VTQ supersedes earlier `LTQ` and `.liqk` research prototypes.
 - **License:** GNU General Public License v3.0 (`GPL-3.0`).
 - **Author / Organization:** Vemloir / [velri-inference](https://github.com/velri-inference).
@@ -27,7 +28,7 @@
 - [Project Overview (README)](https://github.com/velri-inference/velri/blob/main/README.md): Build, benchmarks, design principles, and documentation index.
 - [Architecture & Stack (EN)](https://github.com/velri-inference/velri/blob/main/docs/EN/architecture.md): Engine pipeline (`Model`, `Program`, `Session`), `velri-lib` boundary, C23/C++23/Slang stack.
 - [Blocks & Configuration (EN)](https://github.com/velri-inference/velri/blob/main/docs/EN/blocks-and-config.md): Composable model blocks, K/V storage roles, cascading JSON placement schema.
-- [Public C23 API (EN)](https://github.com/velri-inference/velri/blob/main/docs/EN/api.md): `Context`, `Model`, `Program`, `Session`, cancellation, and planned CLI/HTTP surface.
+- [Public C23 API (EN)](https://github.com/velri-inference/velri/blob/main/docs/EN/api.md): `Context`, `Model`, `Program`, `Session`, cancellation, UNIX CLI (`velri serve` / `velri inspect`), and OpenAI-compatible HTTP/SSE server (`velri_oai`).
 - [Performance Methodology (EN)](https://github.com/velri-inference/velri/blob/main/docs/EN/performance.md): Measurement levels, hardware ceiling calibration, and reproducibility rules.
 - [TinyLlama W8A8 64-Token Decode Report (EN)](https://github.com/velri-inference/velri/blob/main/docs/performance/decode64/README.EN.md): Full CPU (9950X) and Vulkan (RTX 5070 Ti) decode benchmark and reproduction commands.
 - [Roadmap (EN)](https://github.com/velri-inference/velri/blob/main/docs/EN/roadmap.md): Implementation stages and acceptance criteria.
