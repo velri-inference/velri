@@ -37,6 +37,9 @@ typedef struct {
     const void *host_ptr;
     size_t byte_size;
     velri_format_raw_dtype raw_dtype;
+    uint32_t file_shard;
+    uint64_t file_offset;
+    bool from_container;
 } velri_rt_weight_entry;
 
 struct velri_model {
@@ -148,8 +151,10 @@ velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
 void velri_rt_ctx_set_error(velri_ctx *ctx, const char *fmt, ...);
 void velri_rt_ctx_clear_tls_error(const velri_ctx *ctx);
 const velri_rt_weight_entry *velri_rt_model_find_weight(const velri_model *model, const char *name);
-velri_rc velri_rt_model_bind_weight_typed(velri_model *model, const char *name, const void *host_data,
-                                          size_t byte_size, velri_format_raw_dtype raw_dtype);
+velri_rc velri_rt_model_bind_weight_typed(velri_model *model, const char *name,
+                                          const void *host_data, size_t byte_size,
+                                          velri_format_raw_dtype raw_dtype, bool from_container,
+                                          uint32_t file_shard, uint64_t file_offset);
 void velri_rt_convert_f16_to_f32(const uint16_t *src, float *dst, size_t elems);
 void velri_rt_convert_bf16_to_f32(const uint16_t *src, float *dst, size_t elems);
 

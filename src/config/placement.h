@@ -91,6 +91,10 @@ typedef struct {
 
     uint32_t disk_io_threads;
 
+    char server_host[256];
+    uint16_t server_port;
+    uint32_t server_max_concurrent_requests;
+
     velri_layer_selector *selectors;
     uint32_t num_selectors;
     uint32_t cap_selectors;

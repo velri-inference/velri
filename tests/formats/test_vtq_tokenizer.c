@@ -734,6 +734,144 @@ static void test_tokenizer_edge_cases(void) {
     printf("  [PASS] BPE tokenizer (array merges, added tokens, ByteLevel, two-call sizing)\n");
 }
 
+static void test_vtq_direct_stream_sharded(void) {
+    /* Large multi-shard F16 `.vtq` (> 16 MiB in shard 1 + shard 2) written in CWD (disk-backed on
+     * Linux, not tmpfs) to exercise the double-buffered O_DIRECT streamer across a 16 MiB block
+     * boundary, shard switch, unaligned EOF, manifest offset sorting, and chunked F16->F32 upload. */
+    enum { VOCAB = 33024, MAX_POS = 8, HIDDEN = 256, LAYERS = 1, HEADS = 4, FF = 1024 };
+
+    /* Exact IEEE binary16 bit patterns in [-0.0625, +0.0625] so generation is instant even in ASan. */
+    static const uint16_t k_f16_vals[16] = {
+        0xAC00U, 0xA800U, 0xA400U, 0xA000U, 0x9C00U, 0x9800U, 0x9400U, 0x0000U,
+        0x1400U, 0x1800U, 0x1C00U, 0x2000U, 0x2400U, 0x2800U, 0x2C00U, 0x3000U,
+    };
+    static const uint16_t k_f16_one = 0x3C00U;
+
+    alloc_bag bag = {0};
+    test_tensor_list shards[2] = {0};
+    struct {
+        const char *name;
+        uint32_t rank;
+        size_t d0;
+        size_t d1;
+        uint32_t seed;
+        bool norm_w;
+        int shard;
+    } specs[] = {
+        /* Intentionally mix order relative to manifest order to exercise file-offset sorting. */
+        {"transformer.h.0.mlp.c_fc.weight", 2U, FF, HIDDEN, 101U, false, 0},
+        {"transformer.wte.weight", 2U, VOCAB, HIDDEN, 102U, false, 0}, /* 16.125 MiB -> crosses 16 MiB */
+        {"transformer.h.0.mlp.c_proj.weight", 2U, HIDDEN, FF, 103U, false, 0},
+        {"transformer.wpe.weight", 2U, MAX_POS, HIDDEN, 104U, false, 1},
+        {"transformer.h.0.ln_1.weight", 1U, HIDDEN, 1U, 105U, true, 1},
+        {"transformer.h.0.ln_1.bias", 1U, HIDDEN, 1U, 106U, false, 1},
+        {"transformer.h.0.attn.c_attn.weight", 2U, 3U * HIDDEN, HIDDEN, 107U, false, 1},
+        {"transformer.h.0.attn.c_attn.bias", 1U, 3U * HIDDEN, 1U, 108U, false, 1},
+        {"transformer.h.0.attn.c_proj.weight", 2U, HIDDEN, HIDDEN, 109U, false, 1},
+        {"transformer.h.0.attn.c_proj.bias", 1U, HIDDEN, 1U, 110U, false, 1},
+        {"transformer.h.0.ln_2.weight", 1U, HIDDEN, 1U, 111U, true, 1},
+        {"transformer.h.0.ln_2.bias", 1U, HIDDEN, 1U, 112U, false, 1},
+        {"transformer.h.0.mlp.c_fc.bias", 1U, FF, 1U, 113U, false, 1},
+        {"transformer.h.0.mlp.c_proj.bias", 1U, HIDDEN, 1U, 114U, false, 1},
+        {"transformer.ln_f.weight", 1U, HIDDEN, 1U, 115U, true, 1},
+        {"transformer.ln_f.bias", 1U, HIDDEN, 1U, 116U, false, 1},
+    };
+    const size_t ns = sizeof(specs) / sizeof(specs[0]);
+    for (size_t i = 0U; i < ns; ++i) {
+        size_t elems = (specs[i].rank == 1U) ? specs[i].d0 : (specs[i].d0 * specs[i].d1);
+        uint16_t *h16 = (uint16_t *)bag_alloc(&bag, elems * sizeof(uint16_t));
+        if (specs[i].norm_w) {
+            for (size_t k = 0U; k < elems; ++k) h16[k] = k_f16_one;
+        } else {
+            uint32_t s = specs[i].seed;
+            for (size_t k = 0U; k < elems; ++k) {
+                s = s * 1664525U + 1013904223U;
+                h16[k] = k_f16_vals[(s >> 28U) & 15U];
+            }
+        }
+        size_t dims[2] = {specs[i].d0, specs[i].d1};
+        add_tensor(&shards[specs[i].shard], specs[i].name, "f16", specs[i].rank, dims, h16,
+                   elems * sizeof(uint16_t));
+    }
+
+    const char *spaths[2] = {
+        "velri_vtq_odirect_test-00001-of-00002.vtq",
+        "velri_vtq_odirect_test-00002-of-00002.vtq",
+    };
+    char footer1[4096];
+    snprintf(footer1, sizeof(footer1),
+             "\"config\":{\"model_type\":\"gpt2\",\"vocab_size\":%d,\"n_positions\":%d,"
+             "\"n_embd\":%d,\"n_layer\":%d,\"n_head\":%d,\"n_inner\":%d,\"layer_norm_epsilon\":1e-5},"
+             "\"shard\":{\"index\":1,\"count\":2},%s",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, FF, k_mini_tok_json);
+    write_vtq_v2(spaths[0], footer1, &shards[0]);
+    write_vtq_v2(spaths[1], "\"shard\":{\"index\":2,\"count\":2}", &shards[1]);
+
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "create ctx for direct stream");
+    velri_model *m = nullptr;
+    CHECK_RC(velri_model_load_file(ctx, spaths[0], &m), "load large 2-shard vtq");
+
+    const char *cpu_cfg = "{\"model\":{\"compute\":\"cpu:0\",\"store\":\"ram:0\"}}";
+    const velri_program_options cpu_opts = {
+        .placement_json = cpu_cfg,
+        .placement_json_len = strlen(cpu_cfg),
+    };
+    velri_program *cpu_prog = nullptr;
+    CHECK_RC(velri_program_prepare(ctx, m, &cpu_opts, &cpu_prog), "prepare cpu ref");
+    velri_session *cpu_sess = nullptr;
+    CHECK_RC(velri_session_create(cpu_prog, nullptr, &cpu_sess), "session cpu ref");
+    const int32_t ids[3] = {5, 1024, 33000};
+    const velri_sampling_params greedy = {.temperature = 0.0f};
+    velri_step_result cpu_res;
+    CHECK_RC(velri_session_step(cpu_sess, ids, 3U, &greedy, nullptr, &cpu_res), "step cpu ref");
+    float *cpu_logits = (float *)malloc((size_t)VOCAB * sizeof(float));
+    CHECK(cpu_logits != nullptr, "alloc cpu_logits");
+    memcpy(cpu_logits, cpu_res.logits, (size_t)VOCAB * sizeof(float));
+    int32_t cpu_tok = cpu_res.sampled_token;
+    CHECK_RC(velri_session_destroy(cpu_sess), "destroy cpu_sess");
+    CHECK_RC(velri_program_destroy(cpu_prog), "destroy cpu_prog");
+
+    bool tested_offhost = false;
+    uint32_t ndev = velri_ctx_device_count(ctx);
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(ctx, d, &di) == VELRI_RC_OK && !di.is_host_memory) {
+            tested_offhost = true;
+            break;
+        }
+    }
+    if (tested_offhost) {
+        velri_program *gpu_prog = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, m, nullptr, &gpu_prog), "prepare off-host O_DIRECT");
+        velri_session *gpu_sess = nullptr;
+        CHECK_RC(velri_session_create(gpu_prog, nullptr, &gpu_sess), "session off-host O_DIRECT");
+        velri_step_result gpu_res;
+        CHECK_RC(velri_session_step(gpu_sess, ids, 3U, &greedy, nullptr, &gpu_res),
+                 "step off-host O_DIRECT");
+        CHECK(gpu_res.sampled_token == cpu_tok, "O_DIRECT streamed greedy token matches CPU ref");
+        float max_diff = 0.0f;
+        for (int v = 0; v < VOCAB; ++v) {
+            float diff = fabsf(gpu_res.logits[v] - cpu_logits[v]);
+            if (diff > max_diff) max_diff = diff;
+        }
+        CHECK(max_diff <= 1e-3f, "O_DIRECT streamed logits match CPU ref within 1e-3");
+        CHECK_RC(velri_session_destroy(gpu_sess), "destroy gpu_sess");
+        CHECK_RC(velri_program_destroy(gpu_prog), "destroy gpu_prog");
+    }
+
+    free(cpu_logits);
+    CHECK_RC(velri_model_destroy(m), "destroy large vtq model");
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy ctx");
+    for (int s = 0; s < 2; ++s) {
+        remove(spaths[s]);
+        free(shards[s].items);
+    }
+    bag_free(&bag);
+    printf("  [PASS] multi-block multi-shard O_DIRECT stream + F16->F32 upload (%s)\n",
+           tested_offhost ? "off-host GPU verified vs CPU" : "CPU only");
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -753,6 +891,7 @@ int main(void) {
     test_vtq_roundtrip_and_dtypes(dir);
     test_vtq_validation_rejections(dir);
     test_gpt2_sharded_and_config_placement(dir);
+    test_vtq_direct_stream_sharded();
     test_tokenizer_edge_cases();
 
 #if !defined(_WIN32)

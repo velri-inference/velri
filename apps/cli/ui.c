@@ -1,0 +1,579 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "ui.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if defined(_WIN32)
+#include <io.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+#define C_RESET  "\x1b[0m"
+#define C_BOLD   "\x1b[1m"
+#define C_DIM    "\x1b[2m"
+#define C_CYAN   "\x1b[36m"
+#define C_GREEN  "\x1b[32m"
+#define C_YELLOW "\x1b[33m"
+#define C_RED    "\x1b[31m"
+#define C_BLUE   "\x1b[34m"
+
+#if !defined(_WIN32)
+static pthread_mutex_t g_log_mtx = PTHREAD_MUTEX_INITIALIZER;
+#else
+static SRWLOCK g_log_mtx = SRWLOCK_INIT;
+#endif
+
+static void log_lock(void) {
+#if !defined(_WIN32)
+    pthread_mutex_lock(&g_log_mtx);
+#else
+    AcquireSRWLockExclusive(&g_log_mtx);
+#endif
+}
+
+static void log_unlock(void) {
+#if !defined(_WIN32)
+    pthread_mutex_unlock(&g_log_mtx);
+#else
+    ReleaseSRWLockExclusive(&g_log_mtx);
+#endif
+}
+
+uint64_t cli_monotonic_ns(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER s_freq = {0};
+    if (s_freq.QuadPart == 0) QueryPerformanceFrequency(&s_freq);
+    LARGE_INTEGER now = {0};
+    QueryPerformanceCounter(&now);
+    return (uint64_t)(((double)now.QuadPart * 1e9) / (double)s_freq.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+void cli_ui_init_term(bool no_color, bool *out_is_tty, bool *out_use_color) {
+#if defined(_WIN32)
+    bool tty = (_isatty(_fileno(stderr)) != 0);
+#else
+    bool tty = (isatty(STDERR_FILENO) != 0);
+#endif
+    bool color = tty && !no_color && (getenv("NO_COLOR") == nullptr);
+    if (out_is_tty) *out_is_tty = tty;
+    if (out_use_color) *out_use_color = color;
+}
+
+static void fmt_bytes(uint64_t bytes, char *buf, size_t cap) {
+    const double d = (double)bytes;
+    if (bytes >= UINT64_C(1024) * 1024U * 1024U) {
+        snprintf(buf, cap, "%.2f GiB", d / (1024.0 * 1024.0 * 1024.0));
+    } else if (bytes >= UINT64_C(1024) * 1024U) {
+        snprintf(buf, cap, "%.1f MiB", d / (1024.0 * 1024.0));
+    } else if (bytes >= 1024U) {
+        snprintf(buf, cap, "%.1f KiB", d / 1024.0);
+    } else {
+        snprintf(buf, cap, "%" PRIu64 " B", bytes);
+    }
+}
+
+static const char *arch_name(velri_arch a) {
+    switch (a) {
+    case VELRI_ARCH_GPT2:  return "GPT-2";
+    case VELRI_ARCH_LLAMA: return "Llama/Qwen";
+    default:               return "Custom";
+    }
+}
+
+static const char *dtype_name(velri_type t) {
+    switch (t) {
+    case VELRI_TYPE_F32:  return "F32";
+    case VELRI_TYPE_F16:  return "F16";
+    case VELRI_TYPE_BF16: return "BF16";
+    case VELRI_TYPE_W8A8: return "W8A8";
+    default:              return "Unknown";
+    }
+}
+
+static void fput_json_str(FILE *out, const char *s) {
+    fputc('"', out);
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+            unsigned char c = *p;
+            switch (c) {
+            case '"':  fputs("\\\"", out); break;
+            case '\\': fputs("\\\\", out); break;
+            case '\b': fputs("\\b", out);  break;
+            case '\f': fputs("\\f", out);  break;
+            case '\n': fputs("\\n", out);  break;
+            case '\r': fputs("\\r", out);  break;
+            case '\t': fputs("\\t", out);  break;
+            default:
+                if (c < 0x20U) fprintf(out, "\\u%04x", (unsigned)c);
+                else fputc((int)c, out);
+                break;
+            }
+        }
+    }
+    fputc('"', out);
+}
+
+void cli_ui_print_banner(const char *subcmd, const char *config_label, bool use_color) {
+    const char *b = use_color ? C_BOLD C_CYAN : "";
+    const char *d = use_color ? C_DIM : "";
+    const char *r = use_color ? C_RESET : "";
+    fprintf(stderr, "\n%sVelri v0.2.0%s %s(%s) — Native C23 & Khronos Slang LLM Engine%s\n", b, r,
+            d, subcmd ? subcmd : "cli", r);
+    if (config_label && config_label[0]) {
+        fprintf(stderr, "Config: %s\n", config_label);
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static void draw_bar(FILE *out, double frac, int width, bool use_color, const char *bar_color) {
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    int filled = (int)(frac * (double)width + 0.5);
+    if (filled > width) filled = width;
+    if (use_color && bar_color) fputs(bar_color, out);
+    fputc('[', out);
+    for (int i = 0; i < width; ++i) {
+        fputs(i < filled ? "█" : "░", out);
+    }
+    fputc(']', out);
+    if (use_color && bar_color) fputs(C_RESET, out);
+}
+
+void cli_prepare_progress_cb(void *user_ctx, velri_prepare_stage stage, uint64_t bytes_done,
+                             uint64_t bytes_total, uint32_t tensors_done, uint32_t tensors_total) {
+    cli_progress_state *ps = (cli_progress_state *)user_ctx;
+    if (!ps) return;
+    uint64_t now = cli_monotonic_ns();
+
+    if (stage == VELRI_PREPARE_STAGE_PLAN) {
+        ps->plan_start_ns = now;
+        if (!ps->quiet && ps->is_tty) {
+            fprintf(stderr, "  Preparing graph & device pipelines...");
+            fflush(stderr);
+        }
+        return;
+    }
+
+    if (stage == VELRI_PREPARE_STAGE_WEIGHTS) {
+        if (!ps->weights_started) {
+            ps->weights_started = true;
+            ps->weights_start_ns = now;
+            if (ps->plan_start_ns > 0ULL && now >= ps->plan_start_ns) {
+                ps->plan_ms = (double)(now - ps->plan_start_ns) * 1e-6;
+            }
+            ps->last_draw_ns = 0ULL;
+            ps->last_pct_bucket = UINT32_MAX;
+        }
+        ps->weight_bytes = bytes_total;
+        ps->weight_tensors = tensors_total;
+        if (ps->quiet) return;
+
+        double frac = (bytes_total > 0ULL) ? ((double)bytes_done / (double)bytes_total) : 1.0;
+        if (frac > 1.0) frac = 1.0;
+        double elapsed_s = (double)(now - ps->weights_start_ns) * 1e-9;
+        double gbps = (elapsed_s > 1e-4) ? ((double)bytes_done / (1e9 * elapsed_s)) : 0.0;
+
+        bool is_end = (bytes_done >= bytes_total && tensors_done >= tensors_total);
+        if (ps->is_tty) {
+            if (!is_end && ps->last_draw_ns != 0ULL && (now - ps->last_draw_ns) < 25000000ULL) {
+                return;
+            }
+            ps->last_draw_ns = now;
+            char done_s[32], tot_s[32];
+            fmt_bytes(bytes_done, done_s, sizeof(done_s));
+            fmt_bytes(bytes_total, tot_s, sizeof(tot_s));
+            fputs("\r  Weights ", stderr);
+            draw_bar(stderr, frac, 30, ps->use_color, C_CYAN);
+            fprintf(stderr, " %5.1f%%  %s / %s  %5.2f GB/s  (%u/%u tensors)   ", frac * 100.0,
+                    done_s, tot_s, gbps, tensors_done, tensors_total);
+            fflush(stderr);
+        } else {
+            uint32_t bucket = (uint32_t)(frac * 4.0);
+            if ((bucket < 4U && bucket != ps->last_pct_bucket) ||
+                (is_end && ps->last_pct_bucket != 4U)) {
+                ps->last_pct_bucket = is_end ? 4U : bucket;
+                char done_s[32], tot_s[32];
+                fmt_bytes(bytes_done, done_s, sizeof(done_s));
+                fmt_bytes(bytes_total, tot_s, sizeof(tot_s));
+                fprintf(stderr, "  Weights: %5.1f%%  %s / %s  (%.2f GB/s, %u/%u tensors)\n",
+                        frac * 100.0, done_s, tot_s, gbps, tensors_done, tensors_total);
+                fflush(stderr);
+            }
+        }
+        return;
+    }
+
+    if (stage == VELRI_PREPARE_STAGE_DONE) {
+        if (ps->weights_started && now >= ps->weights_start_ns) {
+            ps->weights_ms = (double)(now - ps->weights_start_ns) * 1e-6;
+        }
+        ps->weight_bytes = bytes_total;
+        ps->weight_tensors = tensors_total;
+        if (!ps->quiet && ps->is_tty) {
+            char tot_s[32];
+            fmt_bytes(bytes_total, tot_s, sizeof(tot_s));
+            double gbps =
+                (ps->weights_ms > 0.1) ? ((double)bytes_total / (1e6 * ps->weights_ms)) : 0.0;
+            fputs("\r  Weights ", stderr);
+            draw_bar(stderr, 1.0, 30, ps->use_color, C_GREEN);
+            fprintf(stderr, " 100.0%%  %s  %5.2f GB/s  (%u tensors)          \n", tot_s, gbps,
+                    tensors_total);
+            fflush(stderr);
+        }
+    }
+}
+
+void cli_ui_print_load_graph(const cli_load_timings *t, uint32_t concurrency, bool use_color) {
+    const char *hdr = use_color ? C_BOLD C_CYAN : "";
+    const char *dim = use_color ? C_DIM : "";
+    const char *rst = use_color ? C_RESET : "";
+
+    double denom = (t->total_ms > 1e-3) ? t->total_ms : 1.0;
+    char sess_lbl[32];
+    snprintf(sess_lbl, sizeof(sess_lbl), "Session pool (x%u)", concurrency);
+
+    struct {
+        const char *label;
+        double ms;
+        const char *color;
+    } rows[] = {
+        {"Context init", t->ctx_ms, C_BLUE},
+        {"Container (.vtq)", t->model_ms, C_BLUE},
+        {"Tokenizer", t->tokenizer_ms, C_BLUE},
+        {"Plan & Pipelines", t->plan_ms, C_YELLOW},
+        {"Weights -> Device", t->weights_ms, C_GREEN},
+        {sess_lbl, t->session_ms, C_CYAN},
+    };
+
+    fprintf(stderr, "\n%sModel Load Graph%s %s(total %.1f ms)%s\n", hdr, rst, dim, t->total_ms,
+            rst);
+    for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+        double pct = (rows[i].ms / denom) * 100.0;
+        fprintf(stderr, "  %-18s ", rows[i].label);
+        draw_bar(stderr, rows[i].ms / denom, 28, use_color, rows[i].color);
+        fprintf(stderr, " %8.2f ms (%5.1f%%)", rows[i].ms, pct);
+        if (i == 4U && t->weight_bytes > 0ULL && t->weights_ms > 0.1) {
+            double gbps = (double)t->weight_bytes / (1e6 * t->weights_ms);
+            char sz[32];
+            fmt_bytes(t->weight_bytes, sz, sizeof(sz));
+            fprintf(stderr, "  %s @ %.2f GB/s", sz, gbps);
+        }
+        fputc('\n', stderr);
+    }
+    fflush(stderr);
+}
+
+void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
+                              const velri_program *prog, const velri_oai_server *srv,
+                              const char *model_path, bool use_color) {
+    const char *hdr = use_color ? C_BOLD C_CYAN : "";
+    const char *grn = use_color ? C_BOLD C_GREEN : "";
+    const char *dim = use_color ? C_DIM : "";
+    const char *rst = use_color ? C_RESET : "";
+
+    velri_model_desc md;
+    memset(&md, 0, sizeof(md));
+    (void)velri_model_get_desc(model, &md);
+
+    velri_program_mem_report mr;
+    memset(&mr, 0, sizeof(mr));
+    (void)velri_program_memory_report(prog, &mr);
+
+    velri_sampling_params sp;
+    memset(&sp, 0, sizeof(sp));
+    (void)velri_program_default_sampling(prog, &sp);
+
+    fprintf(stderr, "\n%sModel & Hardware%s\n", hdr, rst);
+    fprintf(stderr, "  Model          : %s (%s, %s)\n", model_path ? model_path : "(unknown)",
+            arch_name(md.arch), dtype_name(md.weight_type));
+    fprintf(stderr,
+            "  Architecture   : layers=%u, hidden=%u, heads=%u/%u (head_dim=%u), ffn=%u, vocab=%u\n",
+            md.num_hidden_layers, md.hidden_size, md.num_attention_heads, md.num_key_value_heads,
+            md.head_dim, md.intermediate_size, md.vocab_size);
+    fprintf(stderr, "  Context        : max_ctx=%u, prefill_chunk=%u%s\n", mr.max_ctx,
+            mr.prefill_chunk_size, mr.has_distinct_prefill_plan ? " (dual prefill/decode plans)" : "");
+    fprintf(stderr, "  Default sample : temp=%.2f, top_p=%.2f, top_k=%u, min_p=%.2f\n",
+            (double)sp.temperature, (double)sp.top_p, sp.top_k, (double)sp.min_p);
+
+    uint32_t ndev = velri_ctx_device_count(ctx);
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
+        char mem_s[32];
+        if (di.total_memory_bytes > 0ULL) {
+            fmt_bytes(di.total_memory_bytes, mem_s, sizeof(mem_s));
+        } else {
+            snprintf(mem_s, sizeof(mem_s), "shared/host");
+        }
+        if (di.worker_count > 0U) {
+            fprintf(stderr, "  Device [%u]     : %s:%u — %s (%s, workers=%u)\n", di.device_id,
+                    di.backend_name, di.local_index, di.device_name, mem_s, di.worker_count);
+        } else {
+            fprintf(stderr, "  Device [%u]     : %s:%u — %s (%s)\n", di.device_id,
+                    di.backend_name, di.local_index, di.device_name, mem_s);
+        }
+    }
+
+    char tot_s[32];
+    fmt_bytes((uint64_t)mr.total_physical_bytes, tot_s, sizeof(tot_s));
+    fprintf(stderr, "  Memory Plan    : total=%s", tot_s);
+    for (uint32_t i = 0U; i < mr.num_devices; ++i) {
+        const velri_program_device_mem *dm = &mr.devices[i];
+        if (dm->weight_bytes == 0U && dm->state_bytes == 0U && dm->scratch_packed_bytes == 0U &&
+            dm->input_output_bytes == 0U) {
+            continue;
+        }
+        velri_device_info di;
+        const char *bname = "dev";
+        uint32_t lidx = dm->device_id;
+        if (velri_ctx_device_info(ctx, dm->device_id, &di) == VELRI_RC_OK) {
+            bname = di.backend_name;
+            lidx = di.local_index;
+        }
+        char ws[32], ss[32], scs[32];
+        fmt_bytes((uint64_t)dm->weight_bytes, ws, sizeof(ws));
+        fmt_bytes((uint64_t)dm->state_bytes, ss, sizeof(ss));
+        fmt_bytes((uint64_t)dm->scratch_packed_bytes, scs, sizeof(scs));
+        fprintf(stderr, " | %s:%u(w=%s, kv=%s, scratch=%s)", bname, lidx, ws, ss, scs);
+    }
+    fputc('\n', stderr);
+
+    const char *host = velri_oai_server_host(srv);
+    uint16_t port = velri_oai_server_bound_port(srv);
+    fprintf(stderr, "\n%sOpenAI-Compatible Server Ready%s\n", grn, rst);
+    fprintf(stderr, "  Listen URL     : http://%s:%u\n", host, (unsigned)port);
+    fprintf(stderr, "  Model ID       : %s\n", velri_oai_server_model_id(srv));
+    fprintf(stderr, "  Concurrency    : %u session slot(s)\n", velri_oai_server_concurrency(srv));
+    fprintf(stderr, "  Endpoints      : POST /v1/chat/completions\n");
+    fprintf(stderr, "                   POST /v1/completions\n");
+    fprintf(stderr, "                   GET  /v1/models\n");
+    fprintf(stderr, "                   GET  /health\n");
+    fprintf(stderr, "\n%sWaiting for requests (Ctrl+C to stop)...%s\n\n", dim, rst);
+    fflush(stderr);
+}
+
+void cli_oai_request_log_cb(void *user_ctx, const velri_oai_request_stats *st) {
+    if (!st) return;
+    bool use_color = user_ctx ? *(const bool *)user_ctx : false;
+
+    time_t now = time(nullptr);
+    struct tm lt;
+    memset(&lt, 0, sizeof(lt));
+#if defined(_WIN32)
+    localtime_s(&lt, &now);
+#else
+    localtime_r(&now, &lt);
+#endif
+    char tbuf[16];
+    snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+
+    const char *st_col = "";
+    if (use_color) {
+        st_col = (st->http_status >= 200 && st->http_status < 300) ? C_GREEN
+                 : (st->http_status >= 400 && st->http_status < 500) ? C_YELLOW
+                                                                      : C_RED;
+    }
+    const char *cyn = use_color ? C_CYAN : "";
+    const char *dim = use_color ? C_DIM : "";
+    const char *rst = use_color ? C_RESET : "";
+
+    log_lock();
+    fprintf(stderr, "%s[%s]%s #%" PRIu64 " %s %s [%s] %s%d%s (%s)\n", dim, tbuf, rst,
+            st->request_id, st->method, st->endpoint, st->stream ? "stream" : "sync", st_col,
+            st->http_status, rst, st->finish_reason[0] ? st->finish_reason : "-");
+    if (st->prompt_tokens > 0U || st->completion_tokens > 0U) {
+        fprintf(stderr, "           %sPrefill%s: %5u tok | %8.2f ms | %8.2f tok/s | TTFT: %.2f ms\n",
+                cyn, rst, st->prompt_tokens, st->prefill_ms, st->prefill_tok_s, st->ttft_ms);
+        if (st->decode_steps > 0U) {
+            fprintf(stderr,
+                    "           %sDecode %s: %5u tok | %8.2f ms | %8.2f tok/s | Total: %.2f ms\n",
+                    cyn, rst, st->decode_steps, st->decode_ms, st->decode_tok_s, st->total_ms);
+        } else {
+            fprintf(stderr,
+                    "           %sDecode %s: %5u tok |      n/a    |        n/a     | Total: %.2f ms\n",
+                    cyn, rst, st->completion_tokens, st->total_ms);
+        }
+    }
+    fflush(stderr);
+    log_unlock();
+}
+
+/* ---- Pure Data Output for `velri inspect` (stdout only) ---- */
+
+void cli_ui_print_inspect_devices(const velri_ctx *ctx, bool as_json) {
+    uint32_t ndev = velri_ctx_device_count(ctx);
+    if (as_json) {
+        fputs("{\"devices\":[", stdout);
+        for (uint32_t d = 0U; d < ndev; ++d) {
+            velri_device_info di;
+            if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
+            if (d > 0U) fputc(',', stdout);
+            fprintf(stdout, "{\"device_id\":%u,\"spec\":", di.device_id);
+            char spec[64];
+            snprintf(spec, sizeof(spec), "%s:%u", di.backend_name, di.local_index);
+            fput_json_str(stdout, spec);
+            fputs(",\"backend\":", stdout);
+            fput_json_str(stdout, di.backend_name);
+            fprintf(stdout, ",\"local_index\":%u,\"name\":", di.local_index);
+            fput_json_str(stdout, di.device_name);
+            fprintf(stdout,
+                    ",\"is_host_memory\":%s,\"is_uma\":%s,\"total_memory_bytes\":%" PRIu64
+                    ",\"worker_count\":%u}",
+                    di.is_host_memory ? "true" : "false", di.is_uma ? "true" : "false",
+                    di.total_memory_bytes, di.worker_count);
+        }
+        fputs("]}\n", stdout);
+        fflush(stdout);
+        return;
+    }
+
+    printf("Velri Devices (%u):\n", ndev);
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
+        char mem_s[32];
+        if (di.total_memory_bytes > 0ULL) {
+            fmt_bytes(di.total_memory_bytes, mem_s, sizeof(mem_s));
+        } else {
+            snprintf(mem_s, sizeof(mem_s), "shared/host");
+        }
+        printf("  [%u] %-10s %s (mem=%s, host=%s, uma=%s", di.device_id, di.backend_name,
+               di.device_name, mem_s, di.is_host_memory ? "yes" : "no", di.is_uma ? "yes" : "no");
+        if (di.worker_count > 0U) {
+            printf(", workers=%u", di.worker_count);
+        }
+        printf(")\n");
+    }
+    fflush(stdout);
+}
+
+void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model,
+                                  const velri_program *prog, const velri_server_config *srv_cfg,
+                                  const char *model_path, const cli_load_timings *timings,
+                                  bool as_json) {
+    velri_model_desc md;
+    memset(&md, 0, sizeof(md));
+    (void)velri_model_get_desc(model, &md);
+
+    velri_program_mem_report mr;
+    memset(&mr, 0, sizeof(mr));
+    (void)velri_program_memory_report(prog, &mr);
+
+    velri_sampling_params sp;
+    memset(&sp, 0, sizeof(sp));
+    (void)velri_program_default_sampling(prog, &sp);
+
+    if (as_json) {
+        fputs("{\"model\":{\"path\":", stdout);
+        fput_json_str(stdout, model_path ? model_path : "");
+        fputs(",\"arch\":", stdout);
+        fput_json_str(stdout, arch_name(md.arch));
+        fputs(",\"weight_type\":", stdout);
+        fput_json_str(stdout, dtype_name(md.weight_type));
+        fprintf(stdout,
+                ",\"layers\":%u,\"hidden_size\":%u,\"attention_heads\":%u,\"kv_heads\":%u,"
+                "\"head_dim\":%u,\"intermediate_size\":%u,\"vocab_size\":%u,"
+                "\"max_position_embeddings\":%u,\"tie_word_embeddings\":%s},"
+                "\"context\":{\"max_ctx\":%u,\"prefill_chunk_size\":%u,"
+                "\"distinct_prefill_plan\":%s},"
+                "\"sampling\":{\"temperature\":%.4f,\"top_p\":%.4f,\"top_k\":%u,\"min_p\":%.4f},"
+                "\"server\":{\"host\":",
+                md.num_hidden_layers, md.hidden_size, md.num_attention_heads,
+                md.num_key_value_heads, md.head_dim, md.intermediate_size, md.vocab_size,
+                md.max_position_embeddings, md.tie_word_embeddings ? "true" : "false", mr.max_ctx,
+                mr.prefill_chunk_size, mr.has_distinct_prefill_plan ? "true" : "false",
+                (double)sp.temperature, (double)sp.top_p, sp.top_k, (double)sp.min_p);
+        fput_json_str(stdout, srv_cfg ? srv_cfg->host : "127.0.0.1");
+        fprintf(stdout, ",\"port\":%u,\"max_concurrent_requests\":%u},\"devices\":[",
+                srv_cfg ? (unsigned)srv_cfg->port : 8080U,
+                srv_cfg ? srv_cfg->max_concurrent_requests : 1U);
+
+        uint32_t ndev = velri_ctx_device_count(ctx);
+        for (uint32_t d = 0U; d < ndev; ++d) {
+            velri_device_info di;
+            if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
+            if (d > 0U) fputc(',', stdout);
+            fprintf(stdout, "{\"device_id\":%u,\"backend\":", di.device_id);
+            fput_json_str(stdout, di.backend_name);
+            fprintf(stdout, ",\"local_index\":%u,\"name\":", di.local_index);
+            fput_json_str(stdout, di.device_name);
+            fprintf(stdout,
+                    ",\"is_host_memory\":%s,\"is_uma\":%s,\"total_memory_bytes\":%" PRIu64
+                    ",\"worker_count\":%u}",
+                    di.is_host_memory ? "true" : "false", di.is_uma ? "true" : "false",
+                    di.total_memory_bytes, di.worker_count);
+        }
+
+        fprintf(stdout,
+                "],\"memory\":{\"total_physical_bytes\":%zu,\"ram_staging_bytes\":%zu,"
+                "\"ram_transfers_decode\":%u,\"ram_transfers_prefill\":%u,\"per_device\":[",
+                mr.total_physical_bytes, mr.ram_staging_bytes, mr.num_ram_transfers_decode,
+                mr.num_ram_transfers_prefill);
+        for (uint32_t i = 0U; i < mr.num_devices; ++i) {
+            const velri_program_device_mem *dm = &mr.devices[i];
+            if (i > 0U) fputc(',', stdout);
+            fprintf(stdout,
+                    "{\"device_id\":%u,\"is_uma\":%s,\"weight_bytes\":%zu,\"state_bytes\":%zu,"
+                    "\"input_output_bytes\":%zu,\"scratch_packed_bytes\":%zu,"
+                    "\"allocator_overhead_bytes\":%zu}",
+                    dm->device_id, dm->is_uma ? "true" : "false", dm->weight_bytes, dm->state_bytes,
+                    dm->input_output_bytes, dm->scratch_packed_bytes,
+                    dm->allocator_overhead_bytes);
+        }
+        fprintf(stdout,
+                "]},\"load_ms\":{\"context\":%.2f,\"container\":%.2f,\"plan\":%.2f,"
+                "\"weights\":%.2f,\"total\":%.2f}}\n",
+                timings ? timings->ctx_ms : 0.0, timings ? timings->model_ms : 0.0,
+                timings ? timings->plan_ms : 0.0, timings ? timings->weights_ms : 0.0,
+                timings ? timings->total_ms : 0.0);
+        fflush(stdout);
+        return;
+    }
+
+    /* Human-readable inspect report on stdout (cleanly pipeable). */
+    size_t cap = 65536U;
+    char *ibuf = (char *)malloc(cap);
+    if (ibuf) {
+        size_t n = velri_program_inspect(prog, ibuf, cap);
+        if (n > 0U) {
+            fwrite(ibuf, 1U, n, stdout);
+            if (ibuf[n - 1U] != '\n') putchar('\n');
+        }
+        free(ibuf);
+    }
+    printf("Model Topology:\n");
+    printf("  Path         : %s (%s, %s)\n", model_path ? model_path : "(unknown)",
+           arch_name(md.arch), dtype_name(md.weight_type));
+    printf("  Shape        : layers=%u, hidden=%u, heads=%u/%u (head_dim=%u), ffn=%u, vocab=%u\n",
+           md.num_hidden_layers, md.hidden_size, md.num_attention_heads, md.num_key_value_heads,
+           md.head_dim, md.intermediate_size, md.vocab_size);
+    printf("  Context      : max_ctx=%u, prefill_chunk=%u, distinct_prefill=%s\n", mr.max_ctx,
+           mr.prefill_chunk_size, mr.has_distinct_prefill_plan ? "yes" : "no");
+    printf("  Sampling     : temp=%.2f, top_p=%.2f, top_k=%u, min_p=%.2f\n",
+           (double)sp.temperature, (double)sp.top_p, sp.top_k, (double)sp.min_p);
+    if (srv_cfg) {
+        printf("Server Config:\n");
+        printf("  Listen       : http://%s:%u (max_concurrent_requests=%u)\n", srv_cfg->host,
+               (unsigned)srv_cfg->port, srv_cfg->max_concurrent_requests);
+    }
+    fflush(stdout);
+}

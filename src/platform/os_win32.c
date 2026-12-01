@@ -383,7 +383,7 @@ velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t of
     }
     size_t total = 0U;
     uint8_t *out = (uint8_t *)dst;
-    while (total < bytes) {
+    while (total < bytes && offset + (uint64_t)total < file->size) {
         uint64_t cur_off = offset + (uint64_t)total;
         size_t rem = bytes - total;
         DWORD chunk = (rem > (size_t)0x7FFFFFFFU) ? (DWORD)0x7FFFFFFFU : (DWORD)rem;

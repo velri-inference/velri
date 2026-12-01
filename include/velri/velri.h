@@ -205,6 +205,16 @@ velri_rc velri_model_get_desc(const velri_model *model, velri_model_desc *out_de
 
 enum { VELRI_PROGRAM_MAX_DEVICES = 16 };
 
+typedef enum {
+    VELRI_PREPARE_STAGE_PLAN = 0,    /* Graph build, plan lowering & backend pipelines */
+    VELRI_PREPARE_STAGE_WEIGHTS = 1, /* Streaming/uploading weights to target devices */
+    VELRI_PREPARE_STAGE_DONE = 2     /* Program preparation finished */
+} velri_prepare_stage;
+
+typedef void (*velri_prepare_progress_fn)(void *user_ctx, velri_prepare_stage stage,
+                                          uint64_t bytes_done, uint64_t bytes_total,
+                                          uint32_t tensors_done, uint32_t tensors_total);
+
 typedef struct {
     uint32_t max_ctx;            /* 0 => from JSON config or model `max_position_embeddings` */
     uint32_t prefill_chunk_size; /* 0 => from JSON config or default `min(max_ctx, 64)` */
@@ -213,7 +223,20 @@ typedef struct {
     bool latent_kv;              /* Enable weight-absorbed single-cache latent KV attention */
     const char *placement_json;  /* Optional UTF-8 JSON config (borrowed during `prepare` only) */
     size_t placement_json_len;   /* Byte length of `placement_json` (0 when nullptr) */
+    velri_prepare_progress_fn progress_cb; /* Optional preparation progress callback */
+    void *progress_ctx;                    /* Borrowed user context passed to `progress_cb` */
 } velri_program_options;
+
+typedef struct {
+    char host[256];                   /* Default: "127.0.0.1" */
+    uint16_t port;                    /* Default: 8080 */
+    uint32_t max_concurrent_requests; /* Default: 1 */
+    char model_path[512];             /* `model.path` from config (empty if omitted) */
+} velri_server_config;
+
+/* Validate an engine JSON config and extract its `server` and `model.path` settings. */
+velri_rc velri_config_parse_server(const char *json, size_t json_len, velri_server_config *out_cfg,
+                                   char *err_msg, size_t err_cap);
 
 typedef struct {
     uint32_t device_id;

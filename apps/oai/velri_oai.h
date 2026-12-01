@@ -1,0 +1,80 @@
+#ifndef VELRI_OAI_H
+#define VELRI_OAI_H
+
+#include <velri/velri.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Standalone OpenAI-Compatible HTTP/1.1 + SSE Server Module (`velri_oai`).
+ *
+ * Talks strictly to the public Velri C23 API (`<velri/velri.h>`) with zero external
+ * dependencies. Exposes:
+ *   - GET  /health
+ *   - GET  /v1/models
+ *   - GET  /v1/models/<id>
+ *   - POST /v1/completions      (sync JSON and streaming SSE)
+ *   - POST /v1/chat/completions (sync JSON and streaming SSE)
+ */
+
+typedef struct velri_oai_server velri_oai_server;
+
+typedef struct {
+    uint64_t request_id;
+    char method[16];
+    char endpoint[64];
+    int http_status;
+    bool stream;
+    char finish_reason[32]; /* "stop", "length", "cancelled", "error", or "" */
+    uint32_t prompt_tokens;
+    uint32_t completion_tokens;
+    uint32_t decode_steps;
+    double prefill_ms;
+    double prefill_tok_s;
+    double decode_ms;
+    double decode_tok_s;
+    double ttft_ms;
+    double total_ms;
+} velri_oai_request_stats;
+
+typedef void (*velri_oai_request_cb)(void *user_ctx, const velri_oai_request_stats *stats);
+
+typedef struct {
+    const char *host;                 /* Default: "127.0.0.1" */
+    uint16_t port;                    /* 0 => OS-assigned ephemeral port */
+    uint32_t max_concurrent_requests; /* Default: 1 (pre-allocates N independent sessions) */
+    const char *model_id;             /* Model ID reported in /v1/models and responses */
+    velri_oai_request_cb on_request;  /* Optional per-request Prefill/Decode stats callback */
+    void *on_request_ctx;             /* Borrowed user context passed to `on_request` */
+} velri_oai_config;
+
+/* Pre-create session pool and initialize server state (does not bind socket yet).
+ * `prog` and `tok` are borrowed and must outlive the server. */
+velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok,
+                                 const velri_oai_config *cfg, velri_oai_server **out_srv,
+                                 char *err_msg, size_t err_cap);
+
+/* Bind TCP listener socket and launch accept/worker threads. Non-blocking. */
+velri_rc velri_oai_server_start(velri_oai_server *srv, char *err_msg, size_t err_cap);
+
+/* Signal shutdown, cancel active generations, join all threads, and close listening socket. */
+void velri_oai_server_stop(velri_oai_server *srv);
+
+/* Stop (if running) and free all server resources including pre-created `velri_session`s. */
+void velri_oai_server_destroy(velri_oai_server *srv);
+
+uint16_t velri_oai_server_bound_port(const velri_oai_server *srv);
+const char *velri_oai_server_host(const velri_oai_server *srv);
+const char *velri_oai_server_model_id(const velri_oai_server *srv);
+uint32_t velri_oai_server_concurrency(const velri_oai_server *srv);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VELRI_OAI_H */

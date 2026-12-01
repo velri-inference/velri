@@ -256,6 +256,7 @@ static inline bool vtq_trellis_slices_valid(const int32_t *slices, uint32_t num_
 }
 
 typedef struct {
+    char *path;
     velri_sys_mmap *map;
     const uint8_t *base;
     size_t file_size;

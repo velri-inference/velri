@@ -1,0 +1,127 @@
+#ifndef VELRI_OAI_INTERNAL_H
+#define VELRI_OAI_INTERNAL_H
+
+#include "velri_oai.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    OAI_MAX_CONCURRENCY = 64U,
+    OAI_MAX_STOPS = 8U,
+    OAI_MAX_STOP_LEN = 64U,
+    OAI_MAX_HEADER_BYTES = 64U * 1024U,
+    OAI_MAX_BODY_BYTES = 16U * 1024U * 1024U,
+    OAI_DEFAULT_MAX_TOKENS = 256U,
+    OAI_RECV_TIMEOUT_MS = 30000
+};
+
+/* ---- Dynamic Growable Byte Buffer ---- */
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} oai_buf;
+
+void oai_buf_init(oai_buf *b);
+void oai_buf_free(oai_buf *b);
+void oai_buf_clear(oai_buf *b);
+bool oai_buf_reserve(oai_buf *b, size_t extra);
+bool oai_buf_append(oai_buf *b, const char *s, size_t n);
+bool oai_buf_append_cstr(oai_buf *b, const char *s);
+bool oai_buf_appendf(oai_buf *b, const char *fmt, ...);
+bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n);
+
+/* ---- Portable Sockets, Clock & Threading (`oai_net.c`) ---- */
+
+typedef intptr_t oai_socket;
+#define OAI_INVALID_SOCKET ((oai_socket)-1)
+
+typedef struct oai_thread oai_thread;
+typedef struct oai_mutex oai_mutex;
+typedef struct oai_cond oai_cond;
+typedef void (*oai_thread_fn)(void *arg);
+
+bool oai_net_global_init(void);
+bool oai_net_listen(const char *host, uint16_t port, oai_socket *out_sock,
+                    uint16_t *out_bound_port, char *err_msg, size_t err_cap);
+/* Returns 1 if accepted, 0 on timeout, -1 on error/closed. */
+int oai_net_accept_poll(oai_socket listen_sock, int timeout_ms, oai_socket *out_client);
+void oai_net_configure_client(oai_socket sock, int recv_timeout_ms);
+/* Returns bytes read (> 0), 0 on orderly EOF, -1 on error/timeout. */
+ptrdiff_t oai_net_recv(oai_socket sock, void *dst, size_t cap);
+bool oai_net_send_all(oai_socket sock, const void *src, size_t len);
+bool oai_net_peer_closed(oai_socket sock);
+void oai_net_shutdown_close(oai_socket sock);
+
+uint64_t oai_monotonic_ns(void);
+int64_t oai_unix_time_sec(void);
+
+bool oai_thread_spawn(oai_thread **out_t, oai_thread_fn fn, void *arg);
+void oai_thread_join(oai_thread *t);
+bool oai_mutex_create(oai_mutex **out_m);
+void oai_mutex_destroy(oai_mutex *m);
+void oai_mutex_lock(oai_mutex *m);
+void oai_mutex_unlock(oai_mutex *m);
+bool oai_cond_create(oai_cond **out_c);
+void oai_cond_destroy(oai_cond *c);
+void oai_cond_wait(oai_cond *c, oai_mutex *m);
+void oai_cond_signal(oai_cond *c);
+void oai_cond_broadcast(oai_cond *c);
+
+/* ---- OpenAI Request Parsing (`oai_json.c`) ---- */
+
+typedef struct {
+    char role[32];
+    char *content;
+    size_t content_len;
+} oai_chat_message;
+
+typedef struct {
+    bool is_chat;
+    char *prompt; /* Used for /v1/completions */
+    size_t prompt_len;
+    oai_chat_message *messages; /* Used for /v1/chat/completions */
+    size_t num_messages;
+    size_t cap_messages;
+
+    velri_sampling_params sampling;
+    bool has_temperature;
+    bool has_top_p;
+    bool has_top_k;
+    bool has_min_p;
+    bool has_seed;
+
+    uint32_t max_tokens;
+    bool has_max_tokens;
+    bool stream;
+    bool include_usage;
+
+    char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN];
+    uint32_t num_stops;
+} oai_gen_request;
+
+void oai_gen_request_init(oai_gen_request *req, bool is_chat,
+                          const velri_sampling_params *defaults);
+void oai_gen_request_free(oai_gen_request *req);
+bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
+                           const velri_sampling_params *defaults, oai_gen_request *out_req,
+                           char *err_msg, size_t err_cap);
+
+/* ---- Chat Formatting, UTF-8 Streaming & Stop Matching (`oai_chat.c`) ---- */
+
+bool oai_format_chat_prompt(const velri_tokenizer *tok, const oai_chat_message *msgs,
+                            size_t num_msgs, oai_buf *out_prompt,
+                            char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
+                            uint32_t *io_num_stops, bool *out_add_bos);
+
+/* Return largest prefix length <= `len` ending on a complete UTF-8 codepoint boundary. */
+size_t oai_utf8_complete_prefix(const char *s, size_t len);
+
+/* Find earliest occurrence of any stop string in `s[0..len)`. Returns true if matched and writes
+ * match offset to `*out_pos`. Also computes max partial-match holdback length into `*out_hold`. */
+bool oai_match_stop(const char *s, size_t len, const char stops[][OAI_MAX_STOP_LEN],
+                    uint32_t num_stops, size_t *out_pos, size_t *out_hold);
+
+#endif /* VELRI_OAI_INTERNAL_H */
