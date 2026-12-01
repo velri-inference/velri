@@ -10,8 +10,9 @@ Computation, kernel launch graphs, and device backends live in **`velri-lib/`** 
 
 ## What Works Today
 
-- The engine builds GPT-2 and Llama/Qwen2 from model descriptors and caller-bound weights. It supports prefill, decode, sampling, and independent sessions. Model file loading and tokenization are planned. [Runtime API](api.md)
-- Consumers link `VelriLib::velri` and include `<velri_lib/velri_lib.h>`. The library provides reusable blocks, graph and memory planning, Slang AOT CPU kernels and an optional Vulkan backend. The integration test uses the same public API with an in-tree or installed library. [Architecture and build](architecture.md)
+- **Velri Engine (`velri_engine`):** loads single- and multi-shard `.vtq` v2 containers (dense F32/F16/BF16 and quantized `vtq.trellis_16x256` via the format-agnostic ExtOp ABI), streams weights off disk via double-buffered `O_DIRECT` with sequential offset sorting and page-cache eviction, tokenizes with a built-in zero-dependency BPE tokenizer, and executes GPT-2 and Llama/Qwen2 across CPU, Vulkan, and hybrid CPU+GPU placements with chunked prefill, decode, sampling, and independent concurrent sessions. [Runtime API](api.md)
+- **Standalone Server & UNIX CLI (`apps/oai/`, `apps/cli/`):** `velri_oai` provides a zero-dependency OpenAI-compatible HTTP/1.1 + SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, client-disconnect cancellation, per-request Prefill/Decode timings); `velri` provides `velri serve` (live weight-load progress bar, Model Load Graph, server dashboard, per-request speed logs on `stderr`) and `velri inspect` (hardware/placement/memory reports on `stdout`, plain text or `--json`).
+- **Computation Library (`VelriLib::velri`):** consumers link `VelriLib::velri` and include `<velri_lib/velri_lib.h>` for pure MatOps, backend-agnostic blocks, liveness scratch planning, Slang AOT CPU kernels, and the modular Vulkan 1.3 backend (4×16 MiB WC upload ring, `CoopMat`, FlashAttention, Split-KV). [Architecture and build](architecture.md)
 
 ---
 
@@ -20,9 +21,9 @@ Computation, kernel launch graphs, and device backends live in **`velri-lib/`** 
 ### Velri Engine (`docs/EN/`)
 | Document | Contents |
 | :--- | :--- |
-| [Architecture & Stack](architecture.md) | Engine pipeline, `velri-lib` boundary, build instructions, and dependencies (C23/C++23, Slang AOT, Vulkan, VMA, yyjson) |
+| [Architecture & Stack](architecture.md) | Engine pipeline, `velri-lib` boundary, build instructions, and dependencies (C23/C++23, Slang AOT, Vulkan, VMA, zero-dep JSON) |
 | [Blocks & Configuration](blocks-and-config.md) | Model composition from reusable blocks, K/V roles, and target JSON placement schema |
-| [Public C API & Applications](api.md) | `Context`, `Model`, `Program`, `Session`, errors/cancellation, CLI, and HTTP/SSE |
+| [Public C API & Server](api.md) | `Context`, `Model`, `Program`, `Session`, errors/cancellation, UNIX CLI (`serve`/`inspect`), and OpenAI-compatible HTTP/SSE server (`velri_oai`) |
 | [Performance Methodology](performance.md) | How we measure speed (TFLOPS/TOPS, GB/s), ceiling references, and comparison tables |
 | [Roadmap](roadmap.md) | Milestones from `VelriLib::cpu` and Slang PoC to hybrid CPU+Vulkan and apps |
 | [Glossary](glossary.md) | Terminology specific to Velri, `velri-lib`, Slang, and target model architectures |

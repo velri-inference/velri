@@ -46,10 +46,15 @@ Measured via `bench_slang_cpu --workers 16` (`1024×4096×4096` GEMM and cold-DR
 ## Current Status
 
 - **`VelriLib::velri` (alias `VelriLib::core`, v0.7.0) is implemented and verified in [`velri-lib/`](velri-lib/):**
-  - Single consolidated C23 library (`<velri_lib/velri_lib.h>` — public headers for types, backends, graphs, and reusable blocks): `Storage` / `TensorView`, operation registry, graph builder, liveness scratch memory planner, UMA-aware memory report, plan-shared weights (`velri_plan_bind_weight_host`), device-resident state with explicit host sync, refcounted lifetimes, 6-group Backend Contract v2 with command-buffer batching, cross-backend RAM transfer bus, and independent concurrent execution slots (`core_contract` passes).
-  - MatOps kernels: 23 modular CPU kernels (`GEMV`/`GEMM` incl. FP64, norms, RoPE, activations, `GatedMLP`, `Softmax`, `FWHT`, `QuantRow`) compiled AOT from shared Slang modules (`common/` + `ops/`) alongside 29 `spirv-val`-verified modular Vulkan 1.3 / SPIR-V 1.6 shaders (`src/kernels/slang/vk/`, `CoopMat`, FlashAttention, `Split-K`, `Split-KV`), verified across every CPU ISA and Vulkan GPU by `test_kernels` ([Kernels](velri-lib/docs/EN/kernels.md)).
-- The earlier handwritten C23/SIMD CPU backend and deprecated `VelriLib::cpu_linear` target are preserved for reference on branch `archive/c23-cpu-legacy`.
-- The public runtime builds GPT-2 and Llama/Qwen2 from descriptors and caller-bound weights, supporting chunked prefill, decode, sampling, and independent concurrent sessions. `.vtq` weight loading, tokenizers, and CLI/HTTP apps follow in [Roadmap](docs/EN/roadmap.md).
+  - Modular Lego-brick architecture (`-DVELRI_BACKENDS="cpu;vulkan"`, verified down to zero-backend builds by `tools/check_architecture.py` and `test_core_contract`): pure MatOps (`ops/`), backend-agnostic blocks (`blocks/`, `layers/`), liveness scratch planner, UMA-aware memory report, plan-shared weights (`velri_plan_bind_weight_host` and `velri_plan_bind_weight_stream`), `velri_ext_op_desc` custom-op plugin ABI, device-resident state with explicit host sync, and independent concurrent execution slots.
+  - Slang-first AOT kernels compiled at build time for CPU (portable base, x86-64 AVX2/AVX-512, ARM64, RISC-V 64) and Vulkan 1.3 / SPIR-V 1.6 (`spirv-val`-verified shaders with `CoopMat`, FlashAttention, Split-K/Split-KV, and a 4×16 MiB write-combined async upload ring), verified by `test_kernels` ([Kernels](velri-lib/docs/EN/kernels.md)).
+- **Velri Engine (`velri_engine`) is implemented and verified:**
+  - Public C23 runtime ([`include/velri/velri.h`](include/velri/velri.h)): `Context`, `Model`, single- and dual-plan `Program` (with live prepare progress callbacks and `inspect`), `Session`, lock-free `Cancel`, zero-alloc sampler, and cascading JSON placement configs (`examples/example-dense.json`).
+  - Self-contained `.vtq` v2 container reader (multi-shard dense F32/F16/BF16 + `vtq.trellis_16x256` AVX2/SPIR-V quantized ExtOp plugin), double-buffered `2×16 MiB` `O_DIRECT` disk-to-VRAM weight streaming with sequential offset sorting and page-cache eviction (`~5.6 GB/s` cold NVMe on GPT-2 XL F32), zero-dependency BPE tokenizer, and GPT-2 / Llama / Qwen2 models.
+- **Standalone Apps (`apps/`) are implemented and verified:**
+  - **`apps/oai/` (`velri_oai`):** zero-dependency OpenAI-compatible HTTP/1.1 + SSE server library (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, CORS, UTF-8 safe streaming, stop sequences, pre-allocated session pool, client-disconnect cancellation, and per-request Prefill/Decode timings).
+  - **`apps/cli/` (`velri`):** UNIX-style CLI with `velri serve` and `velri inspect` (`stdout`/`stderr` separation, `-c -` stdin config, live weight-load progress bar, Model Load Graph, server/hardware dashboard, `inspect --json`, and per-request Prefill/Decode speed logs).
+- The earlier handwritten C23/SIMD CPU backend and deprecated `VelriLib::cpu_linear` target are preserved for reference on branch `archive/c23-cpu-legacy`. Next architecture and serving milestones live in [Roadmap](docs/EN/roadmap.md).
 
 ---
 
@@ -58,12 +63,20 @@ Measured via `bench_slang_cpu --workers 16` (`1024×4096×4096` GEMM and cold-DR
 Requires CMake 3.21+, Ninja, Clang 18+ or GCC 14+ (C23 mode), and **Khronos Slang (`slangc`)** on `PATH` (or `-DVELRI_SLANGC=/path/to/slangc`):
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang
-cmake --build build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DVELRI_BACKENDS="cpu;vulkan"
+cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-`slangc` is a build-time AOT tool only (no Slang or LLVM runtime dependency). Default CPU builds require no Vulkan SDK or network access; pass `-DVELRI_ENABLE_VULKAN=ON` to enable the built-in Vulkan 1.3 backend and `-DVELRI_BUILD_BENCHMARKS=ON` to build `bench_session`, `bench_slang_cpu`, and `bench_vulkan`. For standalone library builds, cross-compilation (Android, Windows, ARM64, RISC-V 64), and package installation, see [velri-lib/README.md](velri-lib/README.md).
+`slangc` is a build-time AOT tool only (no Slang or LLVM runtime dependency). Omit `vulkan` from `-DVELRI_BACKENDS="cpu"` for a CPU-only build with zero Vulkan SDK dependency, or pass `-DVELRI_BUILD_BENCHMARKS=ON` to build `bench_session`, `bench_slang_cpu`, and `bench_vulkan`. For standalone library builds, cross-compilation (Android, Windows, ARM64, RISC-V 64), and package installation, see [velri-lib/README.md](velri-lib/README.md).
+
+Run the UNIX CLI and OpenAI-compatible server directly after building:
+
+```sh
+./build/velri inspect                          # list devices (or --json)
+./build/velri inspect -c config.json --json    # inspect placement & memory plan
+./build/velri serve -c config.json             # start OpenAI HTTP/SSE server
+```
 
 With benchmarks enabled, `build/bench_session cpu 16` or `build/bench_session vulkan` times 64 consecutive greedy decode steps on one synthetic FP32 Llama session following a 128-token prompt. To benchmark a real checkpoint, convert a plain-RoPE Llama safetensors snapshot with `python3 tools/prepare_session_weights.py SNAPSHOT weights.w8` (NumPy required), then run `build/bench_session cpu 16 --isa avx2 --weights weights.w8` or `build/bench_session vulkan 1 --weights weights.w8`. See the [measurement protocol](tools/decode64-method.md) and the 9950X / RTX 5070 Ti results ([English](docs/performance/decode64/README.EN.md) · [Русский](docs/performance/decode64/README.md)).
 
@@ -88,7 +101,7 @@ English and Russian pages stay in 1:1 sync with reciprocal links on every page.
 | [Reading Guide](docs/EN/README.md) | [Карта документации](docs/RU/README.md) | Overview and navigation |
 | [Architecture & Stack](docs/EN/architecture.md) | [Архитектура и стек](docs/RU/architecture.md) | Engine pipeline, build, and dependencies |
 | [Blocks & Configuration](docs/EN/blocks-and-config.md) | [Блоки и конфигурация](docs/RU/blocks-and-config.md) | Model composition and JSON placement schema |
-| [Public C API](docs/EN/api.md) | [Внешний C API](docs/RU/api.md) | `Context`, `Model`, `Program`, `Session`, CLI/HTTP |
+| [Public C API](docs/EN/api.md) | [Внешний C API](docs/RU/api.md) | `Context`, `Model`, `Program`, `Session`, OpenAI-compatible HTTP/SSE API |
 | [Performance Methodology](docs/EN/performance.md) | [Методика измерений](docs/RU/performance.md) | TFLOPS/TOPS, GB/s, ceilings, and tables |
 | [TinyLlama Decode64 Report](docs/performance/decode64/README.EN.md) | [Отчёт Decode64](docs/performance/decode64/README.md) | 9950X CPU & RTX 5070 Ti Vulkan W8A8 decode results |
 | [Roadmap](docs/EN/roadmap.md) | [План работ](docs/RU/roadmap.md) | Stages and acceptance criteria |
