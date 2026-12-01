@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
         populate_llama_weights(model, &desc, &pool);
     }
     CHECK(desc.max_position_embeddings >= PROMPT + DECODE, "checkpoint context too short");
-    const char *placement = gpu ? "{\"model\":{\"store\":\"vulkan:0\",\"compute\":\"vulkan:0\"}}"
+    const char *placement = gpu ? "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}"
                                 : "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
     velri_program_options opts = {.max_ctx = weights ? PROMPT + DECODE : desc.max_position_embeddings,
                                   .prefill_chunk_size = weights ? PROMPT : 512U,

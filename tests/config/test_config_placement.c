@@ -281,12 +281,14 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
         CHECK(r.store_dev == cpu_dev && r.compute_dev == cpu_dev && r.prefill_dev == vk_dev,
               "l0 dense-mlp split prefill/decode");
 
-        /* layer 36 dense-mlp: selector 36-63 overrides compute=vulkan:0 -> prefill inherits vulkan:0 */
+        /* layer 36 dense-mlp: selector 36-63 overrides store=vram:0, compute=vulkan:0 */
         CHECK_OK(
             velri_placement_resolve(&plan, "hidden-layers/dense-mlp", 36, &r, err, sizeof(err)),
             "resolve l36 mlp");
-        CHECK(r.store_dev == vk_dev && r.compute_dev == vk_dev && r.prefill_dev == vk_dev,
-              "l36 dense-mlp selector wins");
+        CHECK(r.store_dev == vk_dev && r.store_spec.kind == VELRI_LOC_VRAM &&
+                  r.store_spec.local_index == 0U && r.compute_dev == vk_dev &&
+                  r.prefill_dev == vk_dev,
+              "l36 dense-mlp selector wins with vram:0 store");
         CHECK(strstr(r.compute_source, "[36-63]") != nullptr, "provenance records [36-63]");
 
         /* MoE plan with disk rule: bind succeeds, builder cb rejects disk cleanly. */
@@ -302,11 +304,42 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
         char moe_inspect[8192];
         size_t mlen = velri_placement_format_inspect(&moe_plan, 48U, nullptr, moe_inspect,
                                                      sizeof(moe_inspect));
-        CHECK(mlen > 0U && strstr(moe_inspect, "ple.table") != nullptr &&
+        CHECK(mlen > 0U && strstr(moe_inspect, "store=vram:0") != nullptr &&
+                  strstr(moe_inspect, "ple.table") != nullptr &&
                   strstr(moe_inspect, "attention.indexer.keys") != nullptr &&
                   strstr(moe_inspect, "layers[0..31].moe.routed-experts") != nullptr &&
                   strstr(moe_inspect, "layers[32..47].moe.routed-experts") != nullptr,
-              "inspect displays PLE, indexer, and MoE selector groups");
+              "inspect displays vram:0, PLE, indexer, and MoE selector groups");
+    }
+
+    /* Default store spec formatting when omitted: ram:0 on host fallback, vram:0 on GPU fallback. */
+    {
+        const char *empty_json = "{\"model\":{}}";
+        velri_engine_config ecfg;
+        velri_engine_config_init(&ecfg);
+        CHECK_OK(velri_engine_config_parse(empty_json, strlen(empty_json), &ecfg, err, sizeof(err)),
+                 "parse empty model config");
+        velri_placement_plan eplan;
+        CHECK_OK(velri_placement_plan_bind(&ecfg, ctx, cpu_dev, &eplan, err, sizeof(err)),
+                 "bind default cpu fallback");
+        velri_resolved_placement er;
+        CHECK_OK(velri_placement_resolve(&eplan, "input-layer", -1, &er, err, sizeof(err)),
+                 "resolve default cpu store");
+        CHECK(er.store_spec.kind == VELRI_LOC_RAM && er.store_dev == cpu_dev &&
+                  er.compute_spec.kind == VELRI_LOC_BACKEND && er.compute_dev == cpu_dev,
+              "host fallback formats default store as ram:0");
+        if (has_vk) {
+            velri_placement_plan vplan;
+            CHECK_OK(velri_placement_plan_bind(&ecfg, ctx, vk_dev, &vplan, err, sizeof(err)),
+                     "bind default vk fallback");
+            CHECK_OK(velri_placement_resolve(&vplan, "input-layer", -1, &er, err, sizeof(err)),
+                     "resolve default vk store");
+            CHECK(er.store_spec.kind == VELRI_LOC_VRAM && er.store_spec.local_index == 0U &&
+                      er.store_dev == vk_dev && er.compute_spec.kind == VELRI_LOC_BACKEND &&
+                      er.compute_dev == vk_dev,
+                  "non-host fallback formats default store as vram:0");
+        }
+        velri_engine_config_destroy(&ecfg);
     }
 
     /* A storage-only resolver failure aborts the builder even without a back pointer. */
@@ -334,31 +367,32 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
         velri_engine_config_destroy(&cfg);
     }
 
-    /* Inspect grouping must NOT merge ram:0 vs cpu:0 or differing provenance/compute. */
+    /* Inspect grouping must NOT merge differing storage specs or provenance. */
     {
         const char *split_json =
             "{"
             "  \"model\": {"
-            "    \"store\": \"cpu:0\","
+            "    \"store\": \"ram:0\","
             "    \"compute\": \"cpu:0\","
             "    \"hidden-layers\": {"
-            "      \"0\": { \"dense-mlp\": { \"store\": \"cpu:0\" } },"
-            "      \"1\": { \"dense-mlp\": { \"store\": \"ram:0\" } }"
+            "      \"0\": { \"dense-mlp\": { \"store\": \"ram:0\" } },"
+            "      \"1\": { \"dense-mlp\": { \"store\": \"disk\" } }"
             "    }"
             "  }"
             "}";
         velri_engine_config scfg;
         velri_engine_config_init(&scfg);
         CHECK_OK(velri_engine_config_parse(split_json, strlen(split_json), &scfg, err, sizeof(err)),
-                 "parse ram vs cpu inspect test");
+                 "parse split inspect test");
         velri_placement_plan splan;
         CHECK_OK(velri_placement_plan_bind(&scfg, ctx, cpu_dev, &splan, err, sizeof(err)),
-                 "bind ram vs cpu");
+                 "bind split inspect test");
         char ibuf[4096];
-        velri_placement_format_inspect(&splan, 2U, nullptr, ibuf, sizeof(ibuf));
+        velri_placement_format_inspect(&splan, 3U, nullptr, ibuf, sizeof(ibuf));
         CHECK(strstr(ibuf, "layers[0..0].dense-mlp") != nullptr &&
-                  strstr(ibuf, "layers[1..1].dense-mlp") != nullptr,
-              "inspect must not falsely merge ram:0 and cpu:0 layers");
+                  strstr(ibuf, "layers[1..1].dense-mlp") != nullptr &&
+                  strstr(ibuf, "layers[2..2].dense-mlp") != nullptr,
+              "inspect must not falsely merge differing store specs or rule provenance");
         velri_engine_config_destroy(&scfg);
     }
 
@@ -370,7 +404,7 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
             "    \"store\": \"ram:0\","
             "    \"compute\": \"cpu:0\","
             "    \"hidden-layers\": {"
-            "      \"0,2-3\": { \"dense-mlp\": { \"store\": \"cpu:0\" } }"
+            "      \"0,2-3\": { \"dense-mlp\": { \"store\": \"ram:0\" } }"
             "    }"
             "  }"
             "}";
@@ -404,7 +438,12 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         const char *expected_substr;
     } cases[] = {
         {"{\"model\":{\"compute\":\"cuda:0\"}}", "migrate"},
-        {"{\"model\":{\"store\":\"vram:0\"}}", "migrate"},
+        {"{\"model\":{\"compute\":\"vram:0\"}}", "store-only"},
+        {"{\"model\":{\"prefill-compute\":\"vram:0\"}}", "store-only"},
+        {"{\"model\":{\"store\":\"vulkan:0\"}}", "storage location"},
+        {"{\"model\":{\"store\":\"cpu:0\"}}", "storage location"},
+        {"{\"model\":{\"store\":\"vram\"}}", "vram:<index>"},
+        {"{\"model\":{\"store\":\"vram:00\"}}", "leading zero"},
         {"{\"model\":{\"compute\":\"device:0\"}}", "ambiguous"},
         {"{\"model\":{\"compute\":\"ram:0\"}}", "store-only"},
         {"{\"model\":{\"prefill-compute\":\"disk\"}}", "store-only"},
@@ -422,7 +461,7 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         {"{\"model\":{\"hidden-layers\":{\"1,1-2\":{}}}}", "duplicated"},
         {"{\"model\":{\"hidden-layers\":{\"5-2\":{}}}}", "invalid layer range"},
         {"{\"model\":{\"dense-mlpp\":{}}}", "unknown key"},
-        {"{\"model\":{\"store\":\"cpu:0\",\"store\":\"ram:0\"}}", "duplicate"},
+        {"{\"model\":{\"store\":\"vram:0\",\"store\":\"ram:0\"}}", "duplicate"},
         {"{\"unknown-top\":{}}", "unknown top-level"},
         {"{}", "missing required"},
     };
@@ -510,6 +549,20 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
                   VELRI_ERR_NOT_FOUND,
               "out-of-range device index fails at bind time");
         CHECK(strstr(err, "cpu:99") != nullptr, "bad index diagnostic");
+        velri_engine_config_destroy(&cfg);
+    }
+    {
+        const char *bad_vram = "{\"model\":{\"store\":\"vram:99\"}}";
+        velri_engine_config cfg;
+        velri_engine_config_init(&cfg);
+        char err[VELRI_CFG_ERR_MAX] = {0};
+        CHECK_OK(velri_engine_config_parse(bad_vram, strlen(bad_vram), &cfg, err, sizeof(err)),
+                 "parse out-of-range vram index");
+        velri_placement_plan plan;
+        CHECK(velri_placement_plan_bind(&cfg, ctx, cpu_dev, &plan, err, sizeof(err)) ==
+                  VELRI_ERR_NOT_FOUND,
+              "out-of-range vram index fails at bind time");
+        CHECK(strstr(err, "vram:99") != nullptr, "bad vram index diagnostic");
         velri_engine_config_destroy(&cfg);
     }
 
@@ -687,7 +740,7 @@ static void test_json_driven_gpt2_hybrid(velri_context *ctx, velri_device_id cpu
         const char *hyb_json =
             "{"
             "  \"model\": {"
-            "    \"store\": \"vulkan:0\","
+            "    \"store\": \"vram:0\","
             "    \"compute\": \"vulkan:0\","
             "    \"input-layer\": { \"store\": \"ram:0\" },"
             "    \"hidden-layers\": {"

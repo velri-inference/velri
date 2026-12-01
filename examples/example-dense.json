@@ -2,7 +2,7 @@
   "model": {
     "path": "models/qwen3.8-27b/model.vtq",
     "compute": "vulkan:0",
-    "store": "vulkan:0",
+    "store": "vram:0",
     "input-layer": {
       "store": "ram:0"
     },
@@ -15,7 +15,7 @@
       "36-63": {
         "dense-mlp": {
           "compute": "vulkan:0",
-          "store": "vulkan:0"
+          "store": "vram:0"
         }
       }
     },

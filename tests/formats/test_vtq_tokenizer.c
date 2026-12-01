@@ -640,9 +640,9 @@ static void test_gpt2_sharded_and_config_placement(const char *dir) {
     char cfg_json[1024];
     if (has_vk) {
         snprintf(cfg_json, sizeof(cfg_json),
-                 "{\"model\":{\"path\":\"%s\",\"compute\":\"vulkan:0\",\"store\":\"vulkan:0\","
-                 "\"input-layer\":{\"store\":\"ram:0\"},\"hidden-layers\":{\"store\":\"vulkan:0\"},"
-                 "\"lm-head\":{\"store\":\"vulkan:0\"}}}",
+                 "{\"model\":{\"path\":\"%s\",\"compute\":\"vulkan:0\",\"store\":\"vram:0\","
+                 "\"input-layer\":{\"store\":\"ram:0\"},\"hidden-layers\":{\"store\":\"vram:0\"},"
+                 "\"lm-head\":{\"store\":\"vram:0\"}}}",
                  spaths[1]);
     } else {
         snprintf(cfg_json, sizeof(cfg_json),

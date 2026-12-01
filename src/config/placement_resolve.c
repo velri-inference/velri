@@ -37,6 +37,26 @@ static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_i
         }
         return VELRI_OK;
     }
+    if (spec->kind == VELRI_LOC_VRAM) {
+        uint32_t n_dev = velri_context_device_count(ctx);
+        uint32_t vram_cnt = 0U;
+        for (uint32_t d = 0U; d < n_dev; ++d) {
+            velri_device_caps caps;
+            if (velri_context_device_caps(ctx, d, &caps) == VELRI_OK && !caps.is_host_memory) {
+                if (vram_cnt == spec->local_index) {
+                    if (out_dev) {
+                        *out_dev = d;
+                    }
+                    return VELRI_OK;
+                }
+                vram_cnt++;
+            }
+        }
+        velri_cfg_set_errf(err_msg, err_cap,
+                           "%s.%s: 'vram:%u' not found (%u VRAM device(s) available)",
+                           rule_label, field_name, spec->local_index, vram_cnt);
+        return VELRI_ERR_NOT_FOUND;
+    }
 
     velri_device_id dev_id = VELRI_INVALID_ID;
     if (velri_context_find_device(ctx, spec->backend_name, spec->local_index, &dev_id) != VELRI_OK) {
@@ -193,13 +213,31 @@ static void apply_rule_cascade(const velri_placement_rule *rule, velri_resolved_
     }
 }
 
-static void fill_default_spec(const velri_context *ctx, velri_device_id dev,
+static void fill_default_spec(const velri_context *ctx, velri_device_id dev, bool is_store,
                               velri_device_spec *spec, char *src, size_t src_cap) {
     velri_device_caps caps;
     if (velri_context_device_caps(ctx, dev, &caps) == VELRI_OK) {
-        spec->kind = VELRI_LOC_BACKEND;
-        snprintf(spec->backend_name, sizeof(spec->backend_name), "%s", caps.backend_name);
-        spec->local_index = caps.local_index;
+        if (is_store) {
+            if (caps.is_host_memory) {
+                spec->kind = VELRI_LOC_RAM;
+                spec->local_index = 0U;
+            } else {
+                uint32_t vram_idx = 0U;
+                uint32_t n_dev = velri_context_device_count(ctx);
+                for (uint32_t d = 0U; d < dev && d < n_dev; ++d) {
+                    velri_device_caps dc;
+                    if (velri_context_device_caps(ctx, d, &dc) == VELRI_OK && !dc.is_host_memory) {
+                        vram_idx++;
+                    }
+                }
+                spec->kind = VELRI_LOC_VRAM;
+                spec->local_index = vram_idx;
+            }
+        } else {
+            spec->kind = VELRI_LOC_BACKEND;
+            snprintf(spec->backend_name, sizeof(spec->backend_name), "%s", caps.backend_name);
+            spec->local_index = caps.local_index;
+        }
     }
     snprintf(src, src_cap, "<default>");
 }
@@ -260,7 +298,7 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
         }
     } else {
         out->store_dev = plan->default_store_dev;
-        fill_default_spec(plan->ctx, out->store_dev, &out->store_spec, out->store_source,
+        fill_default_spec(plan->ctx, out->store_dev, true, &out->store_spec, out->store_source,
                           sizeof(out->store_source));
     }
 
@@ -273,8 +311,8 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
         }
     } else {
         out->compute_dev = plan->default_compute_dev;
-        fill_default_spec(plan->ctx, out->compute_dev, &out->compute_spec, out->compute_source,
-                          sizeof(out->compute_source));
+        fill_default_spec(plan->ctx, out->compute_dev, false, &out->compute_spec,
+                          out->compute_source, sizeof(out->compute_source));
     }
 
     if (found.prefill) {

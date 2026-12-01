@@ -60,7 +60,7 @@ Integrate `Vulkan-Headers`, `volk`, `VMA`, and Slang SPIR-V kernels (Vulkan 1.1 
 ### Stage 7 — Hybrid CPU + Vulkan Execution
 Implement mixed CPU + GPU plans over RAM staging, explicit layout conversions, cross-queue/pool dependencies ([velri-lib/docs/EN/execution.md](../../velri-lib/docs/EN/execution.md)), followed by disk-backed tables (PLE).
 
-**Acceptance:** changing placement (`vulkan:0` / `cpu:0` / `ram:0` / `disk`) preserves accuracy within tolerances; peak memory (including UMA), cancellation, errors, and transfer p50/p99 latencies are verified.
+**Acceptance:** changing placement (`vulkan:0` / `cpu:0` compute; `vram:0` / `ram:0` / `disk` storage) preserves accuracy within tolerances; peak memory (including UMA), cancellation, errors, and transfer p50/p99 latencies are verified.
 
 ---
 

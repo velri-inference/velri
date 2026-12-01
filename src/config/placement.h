@@ -7,8 +7,9 @@
  * Velri Engine Configuration & Cascading Device Placement.
  *
  * Parses JSON configs (via `src/json/json.{h,c}` with 0 external dependencies), validates
- * schema keys, device specs (`<backend>:<index>`, `ram:0`, `disk`, migration errors for
- * legacy `cuda:N`/`vram:N`/`device:N`), non-overlapping layer selectors (`"N"`, `"N-M"`),
+ * schema keys, placement locations (`store`: `vram:<index>` | `ram:0` | `disk`;
+ * `compute`/`prefill-compute`: `<backend>:<index>`, with explicit diagnostics for legacy
+ * `cuda:N` and ambiguous `device:N`), non-overlapping layer selectors (`"N"`, `"N-M"`),
  * and generic `backends.<name>.*` options validated by each owning backend brick.
  */
 
@@ -24,9 +25,10 @@ enum {
 
 typedef enum {
     VELRI_LOC_UNSET = 0,
-    VELRI_LOC_BACKEND = 1, /* "<backend>:<index>" */
-    VELRI_LOC_RAM = 2,     /* "ram:0" (store-only; maps to host-memory device) */
-    VELRI_LOC_DISK = 3     /* "disk"  (store-only; streaming storage) */
+    VELRI_LOC_BACKEND = 1, /* "<backend>:<index>" (compute / prefill-compute only) */
+    VELRI_LOC_RAM = 2,     /* "ram:0"             (store-only; maps to host-memory device) */
+    VELRI_LOC_VRAM = 3,    /* "vram:<index>"      (store-only; maps to N-th non-host device) */
+    VELRI_LOC_DISK = 4     /* "disk"              (store-only; streaming storage) */
 } velri_loc_kind;
 
 typedef struct {
@@ -161,8 +163,10 @@ velri_status velri_engine_config_parse_backends(const char *json_data, size_t js
                                                 velri_engine_config *out_cfg, char *err_msg,
                                                 size_t err_cap);
 
-/* Parse a device spec string (`<backend>:<index>`, `ram:0`, `disk`). */
-velri_status velri_device_spec_parse(const char *text, bool allow_store_only,
+/* Parse a placement location string:
+ * - `is_store == true`  (`store`):                     `vram:<index>`, `ram:0`, or `disk`.
+ * - `is_store == false` (`compute`/`prefill-compute`): `<backend>:<index>`. */
+velri_status velri_device_spec_parse(const char *text, bool is_store,
                                      velri_device_spec *out_spec, char *err_msg, size_t err_cap);
 
 /* Format a device spec into a human-readable string. */

@@ -72,20 +72,21 @@ Configuration is parsed once at load time via the built-in zero-dependency C23 s
 
 ### Placement fields and devices
 Any node in the model tree accepts three inheritable placement keys:
-- **`store`** — persistent storage location;
-- **`compute`** — compute device for decode (and default for prefill);
-- **`prefill-compute`** *(optional)* — separate compute device for prefill.
+- **`store`** — persistent storage location (`vram:<index>`, `ram:0`, or `disk`);
+- **`compute`** — compute backend device for decode (and default for prefill), formatted as `<backend>:<index>`;
+- **`prefill-compute`** *(optional)* — separate compute backend device for prefill (`<backend>:<index>`).
 
-Compute devices use `<backend>:<index>` validated against the [backend registry](../../velri-lib/docs/EN/architecture.md#5-backend-registry-and-shared-contract) with no hardcoded backend list in the parser:
+Storage locations and compute backends are kept strictly separate — compute devices use `<backend>:<index>` validated against the [backend registry](../../velri-lib/docs/EN/architecture.md#5-backend-registry-and-shared-contract) with no hardcoded backend list in the parser, while `store` accepts physical storage locations only:
 
-| Value | Meaning |
-| :--- | :--- |
-| `cpu:0` | CPU compute context |
-| `vulkan:0` | Compute (`compute`) or device storage (`store`) on the selected Vulkan device |
-| `ram:0` | Host RAM storage (`store` only; not a compute backend) |
-| `disk` | File-backed storage with explicit loading and staging buffers (`store` only) |
+| Field | Value | Meaning |
+| :--- | :--- | :--- |
+| `store` | `vram:0` | Device memory (VRAM) of the 0-th non-host accelerator device in context (`vram:<index>`) |
+| `store` | `ram:0` | Host RAM storage (`store` only; maps to the host-memory device) |
+| `store` | `disk` | File-backed storage with explicit loading and staging buffers (`store` only) |
+| `compute` / `prefill-compute` | `cpu:0` | CPU compute context |
+| `compute` / `prefill-compute` | `vulkan:0` | Compute execution on the selected Vulkan device |
 
-Device indices bind at runtime and are reported by `inspect`. Legacy `cuda:N` / `vram:N` values and ambiguous `device:0` are never silently rewritten — the parser returns an explicit migration error.
+Device and VRAM indices bind at runtime and are reported by `velri inspect`. Passing a backend name (e.g., `vulkan:0` or `cpu:0`) to `store`, passing a storage location (`vram:N`, `ram:0`, `disk`) to `compute`/`prefill-compute`, or using legacy `cuda:N` / ambiguous `device:0` is never silently rewritten — the parser returns an explicit error.
 
 ### Cascading inheritance and layer selectors
 1. Only `store`, `compute`, and `prefill-compute` inherit down the model tree.
@@ -105,7 +106,7 @@ Backend-specific options sit at the top level under `backends.<name>`, do not in
 {
   "model": {
     "path": "models/qwen3.8-flash-next-00001-of-00004.vtq",
-    "store": "vulkan:0",
+    "store": "vram:0",
     "compute": "vulkan:0",
     "hidden-layers": {
       "moe": {
