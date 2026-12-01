@@ -9,7 +9,7 @@
 - **Runtime dependencies:** Zero runtime dependency on Python, PyTorch, LLVM, `libslang`, or CUDA; `slangc` is build-time only. Zero heap allocations per inference step after `prepare`.
 - **Container, I/O & Server:** Self-contained `.vtq` v2 container loader (multi-shard dense F32/F16/BF16 + `vtq.trellis_16x256` quantized ExtOp plugin), double-buffered `2×16 MiB` `O_DIRECT` streaming + Vulkan 4×16 MiB WC upload ring (`5.63 GB/s` cold NVMe on GPT-2 XL F32), zero-dependency BPE tokenizer, standalone OpenAI-compatible HTTP/1.1 + SSE server module (`apps/oai/` / `velri_oai`), and UNIX-style CLI (`apps/cli/` / `velri serve` & `velri inspect`).
 - **Quantization format:** **VTQ** (*Velri Trellis Quant*, `.vtq` v2, 1.5–6.0 bpw `16×256` supertiles), developed in [vtq-research](https://github.com/velri-inference/vtq-research). VTQ supersedes earlier `LTQ` and `.liqk` research prototypes.
-- **License:** GNU General Public License v3.0 (`GPL-3.0`).
+- **License:** MIT License (`MIT`).
 - **Author / Organization:** Vemloir / [velri-inference](https://github.com/velri-inference).
 - **Project website:** https://velri-inference.github.io/
 

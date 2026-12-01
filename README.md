@@ -1,6 +1,6 @@
 # Velri — Native C23 & Khronos Slang LLM Inference Engine
 
-**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/README.md)** · **[Русский](docs/RU/README.md)** · **[Velri-lib](https://github.com/velri-inference/velri-lib)** · **[VTQ Quantization](https://github.com/velri-inference/vtq-research)** · **[llms.txt](llms.txt)** · **License: [GPL-3.0](LICENSE)**
+**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/README.md)** · **[Русский](docs/RU/README.md)** · **[Velri-lib](https://github.com/velri-inference/velri-lib)** · **[VTQ Quantization](https://github.com/velri-inference/vtq-research)** · **[llms.txt](llms.txt)** · **License: [MIT](LICENSE)**
 
 **Velri** is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large models whose weights exceed GPU VRAM through explicit memory planning and CPU+GPU offloading. Written in **C23 and C++23** behind a public **C23 API**, Velri compiles composable **Khronos Slang (`slangc`)** kernels ahead of time (AOT) for both **CPU** (x86-64 AVX2, AVX-512 VNNI, ARM64, RISC-V 64) and **Vulkan 1.3 / SPIR-V 1.6** — with **zero Python, PyTorch, CUDA, LLVM, or Slang compiler dependencies at runtime**.
 
@@ -124,4 +124,4 @@ English and Russian pages stay in 1:1 sync with reciprocal links on every page.
 
 ## License & Citation
 
-Licensed under the **[GNU General Public License v3.0](LICENSE)**. If you reference Velri in code, benchmarks, or papers, see [`CITATION.cff`](CITATION.cff).
+Licensed under the **[MIT License](LICENSE)**. If you reference Velri in code, benchmarks, or papers, see [`CITATION.cff`](CITATION.cff).
