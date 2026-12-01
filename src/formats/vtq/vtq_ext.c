@@ -437,23 +437,42 @@ static const velri_ext_op_desc k_vtq_trellis_ext_op = {
     .validate_bind_mask = (1U << 4U) | (1U << 5U),
     .validate_op = vtq_trellis_validate_op,
     .validate_bind = vtq_trellis_validate_bind,
-    .host_query = nullptr,
-    .host_exec = vtq_trellis_host_exec,
-#if VELRI_VTQ_HAS_SPIRV
-    .spirv_shaders = k_vtq_trellis_shaders,
-    .num_spirv_shaders = 2U,
-    .spirv_query = vtq_trellis_spirv_query,
-    .spirv_encode = vtq_trellis_spirv_encode,
-#else
-    .spirv_shaders = nullptr,
-    .num_spirv_shaders = 0U,
-    .spirv_query = nullptr,
-    .spirv_encode = nullptr,
-#endif
 };
 
+static const velri_ext_host_provider_v1 k_vtq_trellis_host_provider = {
+    .query = nullptr,
+    .exec = vtq_trellis_host_exec,
+};
+
+#if VELRI_VTQ_HAS_SPIRV
+static const velri_ext_spirv_provider_v1 k_vtq_trellis_spirv_provider = {
+    .shaders = k_vtq_trellis_shaders,
+    .num_shaders = 2U,
+    .query = vtq_trellis_spirv_query,
+    .encode = vtq_trellis_spirv_encode,
+};
+#endif
+
 velri_status velri_vtq_register_ext_ops(velri_context *vl_ctx, velri_ext_op_id *out_trellis_id) {
-    return velri_context_register_ext_op(vl_ctx, &k_vtq_trellis_ext_op, out_trellis_id);
+    velri_ext_op_id id = VELRI_EXT_OP_INVALID_ID;
+    velri_status st = velri_context_register_ext_op(vl_ctx, &k_vtq_trellis_ext_op, &id);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    st = velri_context_register_ext_op_provider(vl_ctx, id, VELRI_EXT_ABI_HOST_V1,
+                                                &k_vtq_trellis_host_provider,
+                                                sizeof(k_vtq_trellis_host_provider));
+#if VELRI_VTQ_HAS_SPIRV
+    if (st == VELRI_OK) {
+        st = velri_context_register_ext_op_provider(vl_ctx, id, VELRI_EXT_ABI_SPIRV_BDA_V1,
+                                                    &k_vtq_trellis_spirv_provider,
+                                                    sizeof(k_vtq_trellis_spirv_provider));
+    }
+#endif
+    if (st == VELRI_OK && out_trellis_id) {
+        *out_trellis_id = id;
+    }
+    return st;
 }
 
 /* ---- Trellis Gather External Operation (`vtq.trellis_gather_16x256`) ---- */
@@ -673,24 +692,43 @@ static const velri_ext_op_desc k_vtq_trellis_gather_ext_op = {
     .validate_bind_mask = (1U << 3U) | (1U << 4U),
     .validate_op = vtq_trellis_gather_validate_op,
     .validate_bind = vtq_trellis_gather_validate_bind,
-    .host_query = nullptr,
-    .host_exec = vtq_trellis_gather_host_exec,
-#if VELRI_VTQ_HAS_SPIRV
-    .spirv_shaders = k_vtq_trellis_gather_shaders,
-    .num_spirv_shaders = 1U,
-    .spirv_query = vtq_trellis_gather_spirv_query,
-    .spirv_encode = vtq_trellis_gather_spirv_encode,
-#else
-    .spirv_shaders = nullptr,
-    .num_spirv_shaders = 0U,
-    .spirv_query = nullptr,
-    .spirv_encode = nullptr,
-#endif
 };
+
+static const velri_ext_host_provider_v1 k_vtq_trellis_gather_host_provider = {
+    .query = nullptr,
+    .exec = vtq_trellis_gather_host_exec,
+};
+
+#if VELRI_VTQ_HAS_SPIRV
+static const velri_ext_spirv_provider_v1 k_vtq_trellis_gather_spirv_provider = {
+    .shaders = k_vtq_trellis_gather_shaders,
+    .num_shaders = 1U,
+    .query = vtq_trellis_gather_spirv_query,
+    .encode = vtq_trellis_gather_spirv_encode,
+};
+#endif
 
 velri_status velri_vtq_register_gather_ext_op(velri_context *vl_ctx,
                                               velri_ext_op_id *out_gather_id) {
-    return velri_context_register_ext_op(vl_ctx, &k_vtq_trellis_gather_ext_op, out_gather_id);
+    velri_ext_op_id id = VELRI_EXT_OP_INVALID_ID;
+    velri_status st = velri_context_register_ext_op(vl_ctx, &k_vtq_trellis_gather_ext_op, &id);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    st = velri_context_register_ext_op_provider(vl_ctx, id, VELRI_EXT_ABI_HOST_V1,
+                                                &k_vtq_trellis_gather_host_provider,
+                                                sizeof(k_vtq_trellis_gather_host_provider));
+#if VELRI_VTQ_HAS_SPIRV
+    if (st == VELRI_OK) {
+        st = velri_context_register_ext_op_provider(vl_ctx, id, VELRI_EXT_ABI_SPIRV_BDA_V1,
+                                                    &k_vtq_trellis_gather_spirv_provider,
+                                                    sizeof(k_vtq_trellis_gather_spirv_provider));
+    }
+#endif
+    if (st == VELRI_OK && out_gather_id) {
+        *out_gather_id = id;
+    }
+    return st;
 }
 
 typedef struct {

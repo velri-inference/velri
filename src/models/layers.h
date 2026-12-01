@@ -40,6 +40,9 @@ typedef struct {
     /* Runtime execution & memory-policy knobs (from placement/session config). */
     uint32_t max_seq_len;
     uint32_t max_ctx;
+    uint32_t kv_cache_capacity;   /* Optional explicit physical KV rows for paged pool (0 => max_ctx) */
+    uint32_t kv_ring_step_tokens; /* Optional step-size hint for ring-KV sizing (0 => max_seq_len) */
+    bool full_seq_logits;         /* True => emit [max_seq_len, vocab] logits for ragged batches */
     bool latent_kv; /* Cache single latent input H_cache + exact W_K/W_V absorption (no RoPE, d_lat <= 2048). */
     bool f16_kv;
 } velri_model_params;
@@ -91,8 +94,19 @@ velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
 velri_tensor velri_layer_lm_head(velri_builder *b, velri_tensor x, const velri_model_params *p,
                                  const velri_lm_head_desc *desc);
 
+typedef struct {
+    uint32_t type; /* 0=none, 1=linear, 2=llama3 (matches velri_rope_scaling_type) */
+    float factor;
+    float low_freq_factor;
+    float high_freq_factor;
+    uint32_t original_max_pos;
+} velri_rope_scaling_cfg;
+
 /* Populate precomputed RoPE cos/sin tables (`[max_ctx, rotary_dim / 2]` F32) in FP64 precision. */
 velri_status velri_fill_rope_tables(float *cos_out, float *sin_out, uint32_t max_ctx,
                                     uint32_t rotary_dim, float theta);
+velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t max_ctx,
+                                       uint32_t rotary_dim, float theta,
+                                       const velri_rope_scaling_cfg *scaling);
 
 #endif /* VELRI_MODEL_LAYERS_H */

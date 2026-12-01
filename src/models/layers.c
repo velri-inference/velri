@@ -2,6 +2,7 @@
 #include "config/placement_scopes.h"
 
 #include <math.h>
+#include <stdlib.h>
 
 velri_tensor velri_layer_embedding(velri_builder *b, const velri_model_params *p,
                                    const char *token_weight, const char *pos_weight) {
@@ -69,7 +70,9 @@ velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
             .n_kv_heads = p->num_key_value_heads,
             .head_dim = p->head_dim,
             .max_ctx = p->max_ctx,
+            .kv_cache_capacity = p->kv_cache_capacity,
             .sliding_window = p->sliding_window,
+            .kv_ring_step_tokens = p->kv_ring_step_tokens,
             .causal = true,
             .fused_qkv = desc->fused_qkv,
             .qkv_bias = desc->qkv_bias,
@@ -100,7 +103,8 @@ velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
     };
 
     for (uint32_t i = 0U; i < p->num_hidden_layers; ++i) {
-        spec.last_row_only = last_row_only && i + 1U == p->num_hidden_layers && p->max_seq_len > 1U;
+        spec.last_row_only = last_row_only && !p->full_seq_logits &&
+                             i + 1U == p->num_hidden_layers && p->max_seq_len > 1U;
         x = velri_layer_pre_norm(b, x, desc->prefix, i, &spec);
         if (b->err != VELRI_OK) {
             return VELRI_TENSOR_NONE;
@@ -132,33 +136,93 @@ velri_tensor velri_layer_lm_head(velri_builder *b, velri_tensor x, const velri_m
         .vocab_size = p->vocab_size,
         .dim = p->hidden_size,
         .dtype = p->tie_word_embeddings && p->dtype == VELRI_DTYPE_I8 ? VELRI_DTYPE_F32 : p->dtype,
-        .full_seq_logits = desc->full_seq_logits,
+        .full_seq_logits = desc->full_seq_logits || p->full_seq_logits,
         .has_bias = desc->has_bias,
     };
     return velri_block_lm_head(b, x, &spec);
 }
 
-velri_status velri_fill_rope_tables(float *cos_out, float *sin_out, uint32_t max_ctx,
-                                    uint32_t rotary_dim, float theta) {
+velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t max_ctx,
+                                       uint32_t rotary_dim, float theta,
+                                       const velri_rope_scaling_cfg *scaling) {
     if (!cos_out || !sin_out || max_ctx == 0U || rotary_dim == 0U || (rotary_dim & 1U) != 0U) {
         return VELRI_ERR_INVALID;
     }
     if (theta != 0.0f && (!(theta > 0.0f) || !isfinite(theta))) {
         return VELRI_ERR_INVALID;
     }
+    uint32_t sc_type = scaling ? scaling->type : 0U;
+    double sc_factor = scaling ? (double)scaling->factor : 1.0;
+    double sc_low = (scaling && scaling->low_freq_factor > 0.0f) ? (double)scaling->low_freq_factor
+                                                                  : 1.0;
+    double sc_high = (scaling && scaling->high_freq_factor > 0.0f) ? (double)scaling->high_freq_factor
+                                                                    : 4.0;
+    double sc_orig = scaling ? (double)scaling->original_max_pos : 0.0;
+    if (sc_type != 0U) {
+        if (!isfinite(sc_factor) || sc_factor <= 0.0) {
+            return VELRI_ERR_INVALID;
+        }
+        if (sc_type == 2U) {
+            if (!isfinite(sc_low) || !isfinite(sc_high) || sc_low <= 0.0 || sc_high <= sc_low ||
+                sc_orig <= 0.0) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (sc_type != 1U) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+    }
+
     double base = (theta == 0.0f) ? 10000.0 : (double)theta;
     uint32_t half = rotary_dim / 2U;
     if ((size_t)max_ctx > SIZE_MAX / (size_t)half) {
         return VELRI_ERR_OVERFLOW;
     }
+
+    /* Hoist inv_freq[0..half-1] out of the position loop (O(rotary_dim) pow() calls instead of
+     * O(max_ctx * rotary_dim), avoiding ~8.4M pow() calls at 128k context). */
+    double stack_inv[256];
+    double *inv_freq = stack_inv;
+    if (half > (uint32_t)(sizeof(stack_inv) / sizeof(stack_inv[0]))) {
+        inv_freq = (double *)malloc((size_t)half * sizeof(double));
+        if (!inv_freq) {
+            return VELRI_ERR_NOMEM;
+        }
+    }
+    const double two_pi = 6.283185307179586476925286766559;
+    const double low_wavelen = (sc_type == 2U) ? (sc_orig / sc_low) : 0.0;
+    const double high_wavelen = (sc_type == 2U) ? (sc_orig / sc_high) : 0.0;
+    for (uint32_t i = 0U; i < half; ++i) {
+        double f = pow(base, -2.0 * (double)i / (double)rotary_dim);
+        if (sc_type == 1U) {
+            f /= sc_factor;
+        } else if (sc_type == 2U) {
+            double wavelen = two_pi / f;
+            if (wavelen > low_wavelen) {
+                f /= sc_factor;
+            } else if (wavelen >= high_wavelen) {
+                double smooth = (sc_orig / wavelen - sc_low) / (sc_high - sc_low);
+                f = (1.0 - smooth) * (f / sc_factor) + smooth * f;
+            }
+        }
+        inv_freq[i] = f;
+    }
+
     for (uint32_t pos = 0U; pos < max_ctx; ++pos) {
         size_t row = (size_t)pos * (size_t)half;
+        double dpos = (double)pos;
         for (uint32_t i = 0U; i < half; ++i) {
-            double inv_freq = pow(base, -2.0 * (double)i / (double)rotary_dim);
-            double angle = (double)pos * inv_freq;
+            double angle = dpos * inv_freq[i];
             cos_out[row + i] = (float)cos(angle);
             sin_out[row + i] = (float)sin(angle);
         }
     }
+    if (inv_freq != stack_inv) {
+        free(inv_freq);
+    }
     return VELRI_OK;
+}
+
+velri_status velri_fill_rope_tables(float *cos_out, float *sin_out, uint32_t max_ctx,
+                                    uint32_t rotary_dim, float theta) {
+    return velri_fill_rope_tables_ex(cos_out, sin_out, max_ctx, rotary_dim, theta, nullptr);
 }

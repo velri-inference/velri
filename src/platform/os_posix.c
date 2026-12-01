@@ -22,19 +22,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
-
-#if defined(__linux__)
-#include <sys/sysinfo.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <sys/sysctl.h>
-#endif
-
-#if defined(__x86_64__) || defined(__i386__)
-#include <cpuid.h>
-#endif
 
 static void set_errf(char *err_msg, size_t err_cap, const char *fmt, ...) {
     if (!err_msg || err_cap == 0U || err_msg[0] != '\0') {
@@ -63,7 +51,7 @@ void *velri_sys_aligned_alloc(size_t align, size_t bytes) {
 
 void velri_sys_aligned_free(void *ptr) { free(ptr); }
 
-/* ---- System Page Size, Host RAM, Monotonic Clock ---- */
+/* ---- System Page Size & CPU Pause Hint ---- */
 
 size_t velri_sys_page_size(void) {
     static _Atomic size_t g_page_size = 0U;
@@ -80,83 +68,6 @@ size_t velri_sys_page_size(void) {
     return ps;
 }
 
-bool velri_sys_query_ram(velri_sys_ram_info *out_info) {
-    if (!out_info) {
-        return false;
-    }
-    memset(out_info, 0, sizeof(*out_info));
-#if defined(__linux__)
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (f) {
-        char line[256];
-        uint64_t total_kb = 0U, avail_kb = 0U;
-        bool has_total = false, has_avail = false;
-        while (fgets(line, sizeof(line), f)) {
-            unsigned long long val = 0ULL;
-            if (!has_total && sscanf(line, "MemTotal: %llu kB", &val) == 1) {
-                total_kb = (uint64_t)val;
-                has_total = true;
-            } else if (!has_avail && sscanf(line, "MemAvailable: %llu kB", &val) == 1) {
-                avail_kb = (uint64_t)val;
-                has_avail = true;
-            }
-            if (has_total && has_avail) {
-                break;
-            }
-        }
-        fclose(f);
-        if (has_total && total_kb > 0U) {
-            out_info->total_bytes = total_kb * UINT64_C(1024);
-            out_info->available_bytes = has_avail ? (avail_kb * UINT64_C(1024)) : 0U;
-            return true;
-        }
-    }
-    struct sysinfo si;
-    if (sysinfo(&si) == 0 && si.totalram > 0U) {
-        uint64_t unit = si.mem_unit ? (uint64_t)si.mem_unit : UINT64_C(1);
-        out_info->total_bytes = (uint64_t)si.totalram * unit;
-        out_info->available_bytes = (uint64_t)si.freeram * unit;
-        return true;
-    }
-    return false;
-#elif defined(__APPLE__)
-    uint64_t memsize = 0U;
-    size_t sz = sizeof(memsize);
-    if (sysctlbyname("hw.memsize", &memsize, &sz, nullptr, 0U) != 0 || memsize == 0U) {
-        return false;
-    }
-    out_info->total_bytes = memsize;
-    vm_statistics64_data_t vm;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) ==
-        KERN_SUCCESS) {
-        uint64_t ps = (uint64_t)velri_sys_page_size();
-        out_info->available_bytes =
-            ((uint64_t)vm.free_count + (uint64_t)vm.inactive_count) * ps;
-    }
-    return true;
-#else
-    long pages = sysconf(_SC_PHYS_PAGES);
-    if (pages <= 0L) {
-        return false;
-    }
-    out_info->total_bytes = (uint64_t)pages * (uint64_t)velri_sys_page_size();
-    long avail = sysconf(_SC_AVPHYS_PAGES);
-    if (avail > 0L) {
-        out_info->available_bytes = (uint64_t)avail * (uint64_t)velri_sys_page_size();
-    }
-    return true;
-#endif
-}
-
-uint64_t velri_sys_monotonic_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
-}
-
-/* ---- CPU Hints & Runtime ISA Capabilities ---- */
-
 void velri_sys_cpu_relax(void) {
 #if defined(__x86_64__) || defined(__i386__)
     __asm__ volatile("pause" ::: "memory");
@@ -165,78 +76,7 @@ void velri_sys_cpu_relax(void) {
 #endif
 }
 
-#if defined(__x86_64__) || defined(__i386__)
-static uint64_t x86_xgetbv0(void) {
-    uint32_t eax = 0U, edx = 0U;
-    __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0U));
-    return ((uint64_t)edx << 32U) | (uint64_t)eax;
-}
-#endif
-
-uint32_t velri_sys_cpu_isa_mask(void) {
-    static _Atomic uint32_t g_isa_cached = UINT32_MAX;
-    uint32_t cached = atomic_load_explicit(&g_isa_cached, memory_order_relaxed);
-    if (cached != UINT32_MAX) {
-        return cached;
-    }
-
-    uint32_t mask = VELRI_SYS_CPU_NONE;
-#if defined(__x86_64__) || defined(__i386__)
-    unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
-    unsigned int max_leaf = __get_cpuid_max(0U, nullptr);
-    if (max_leaf >= 1U && __get_cpuid(1U, &eax, &ebx, &ecx, &edx)) {
-        bool has_osxsave = (ecx & (1U << 27U)) != 0U;
-        bool has_fma = (ecx & (1U << 12U)) != 0U;
-        if (has_osxsave) {
-            uint64_t xcr0 = x86_xgetbv0();
-            bool os_avx = (xcr0 & 0x6ULL) == 0x6ULL;
-            bool os_avx512 = os_avx && ((xcr0 & 0xE0ULL) == 0xE0ULL);
-            if (max_leaf >= 7U && __get_cpuid_count(7U, 0U, &eax, &ebx, &ecx, &edx)) {
-                if (os_avx && (ebx & (1U << 5U)) != 0U) {
-                    mask |= VELRI_SYS_CPU_AVX2;
-                    if (has_fma) {
-                        mask |= VELRI_SYS_CPU_FMA;
-                    }
-                }
-                if (os_avx512 && (ebx & (1U << 16U)) != 0U) {
-                    mask |= VELRI_SYS_CPU_AVX512F;
-                    if ((ecx & (1U << 11U)) != 0U) {
-                        mask |= VELRI_SYS_CPU_AVX512_VNNI;
-                    }
-                }
-            }
-        }
-    }
-#elif defined(__aarch64__) || defined(__ARM_NEON)
-    mask |= VELRI_SYS_CPU_NEON;
-#endif
-    atomic_store_explicit(&g_isa_cached, mask, memory_order_relaxed);
-    return mask;
-}
-
-uint32_t velri_sys_hardware_threads(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return (n > 0L && n <= (long)UINT32_MAX) ? (uint32_t)n : 1U;
-}
-
-/* ---- Filesystem Path Queries & Prefix Reading ---- */
-
-velri_sys_path_kind velri_sys_path_stat(const char *path) {
-    if (!path || path[0] == '\0') {
-        return VELRI_SYS_PATH_MISSING;
-    }
-    struct stat st;
-    if (stat(path, &st) != 0) {
-        return VELRI_SYS_PATH_MISSING;
-    }
-    if (S_ISDIR(st.st_mode)) {
-        return VELRI_SYS_PATH_DIR;
-    }
-    if (S_ISREG(st.st_mode)) {
-        return VELRI_SYS_PATH_FILE;
-    }
-    return VELRI_SYS_PATH_OTHER;
-}
+/* ---- Filesystem Prefix Reading ---- */
 
 velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size_t max_bytes,
                                                size_t *out_read, char *err_msg, size_t err_cap) {
@@ -542,25 +382,6 @@ static bool inward_page_range(size_t map_size, size_t offset, size_t bytes, size
     *out_start = start;
     *out_len = end - start;
     return true;
-}
-
-void velri_sys_mmap_advise_sequential(const velri_sys_mmap *map, size_t offset, size_t bytes) {
-    if (!map || !map->base || map->size == 0U) {
-        return;
-    }
-    size_t start = 0U, len = 0U;
-    if (!inward_page_range(map->size, offset, bytes, &start, &len)) {
-        return;
-    }
-#if defined(MADV_SEQUENTIAL)
-    (void)madvise((void *)(map->base + start), len, MADV_SEQUENTIAL);
-#endif
-#if defined(POSIX_FADV_SEQUENTIAL)
-    if (map->fd >= 0 && (uint64_t)start <= (uint64_t)INT64_MAX &&
-        (uint64_t)len <= (uint64_t)INT64_MAX) {
-        (void)posix_fadvise(map->fd, (off_t)start, (off_t)len, POSIX_FADV_SEQUENTIAL);
-    }
-#endif
 }
 
 void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes) {

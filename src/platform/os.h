@@ -36,47 +36,14 @@ static inline bool velri_sys_aligned_size(size_t align, size_t bytes, size_t *ou
 void *velri_sys_aligned_alloc(size_t align, size_t bytes);
 void velri_sys_aligned_free(void *ptr);
 
-/* ---- System Page Size, Host RAM, Monotonic Clock ---- */
+/* ---- System Page Size & CPU Pause Hint ---- */
 
 /* Returns the OS virtual memory page size in bytes (power of two, >= 4096). */
 size_t velri_sys_page_size(void);
 
-typedef struct {
-    uint64_t total_bytes;
-    uint64_t available_bytes; /* 0 when unknown */
-} velri_sys_ram_info;
-
-/* Query total and currently available physical host RAM. Returns false if unavailable. */
-bool velri_sys_query_ram(velri_sys_ram_info *out_info);
-
-/* Monotonic steady clock in nanoseconds (suitable for elapsed-time measurement). */
-uint64_t velri_sys_monotonic_ns(void);
-
-/* ---- CPU Hints & Runtime ISA Capabilities ---- */
-
-enum {
-    VELRI_SYS_CPU_NONE        = 0U,
-    VELRI_SYS_CPU_AVX2        = 1U << 0,
-    VELRI_SYS_CPU_FMA         = 1U << 1,
-    VELRI_SYS_CPU_AVX512F     = 1U << 2,
-    VELRI_SYS_CPU_AVX512_VNNI = 1U << 3,
-    VELRI_SYS_CPU_NEON        = 1U << 4
-};
-
 void velri_sys_cpu_relax(void);
-uint32_t velri_sys_cpu_isa_mask(void);
-uint32_t velri_sys_hardware_threads(void);
 
-/* ---- Filesystem Path Queries & Prefix Reading (UTF-8 paths on all OSes) ---- */
-
-typedef enum {
-    VELRI_SYS_PATH_MISSING = 0,
-    VELRI_SYS_PATH_FILE = 1,
-    VELRI_SYS_PATH_DIR = 2,
-    VELRI_SYS_PATH_OTHER = 3
-} velri_sys_path_kind;
-
-velri_sys_path_kind velri_sys_path_stat(const char *path);
+/* ---- Filesystem Path Helpers & Prefix Reading (UTF-8 paths on all OSes) ---- */
 
 /* Return pointer to filename component after the last '/' or '\' (or `path` itself). */
 static inline const char *velri_sys_path_basename(const char *path) {
@@ -146,10 +113,6 @@ void velri_sys_mmap_close(velri_sys_mmap *map);
 
 const uint8_t *velri_sys_mmap_data(const velri_sys_mmap *map);
 size_t velri_sys_mmap_size(const velri_sys_mmap *map);
-
-/* Hint that `[offset, offset + bytes)` will be read sequentially. Best-effort; safe no-op
- * when unsupported or out of range. */
-void velri_sys_mmap_advise_sequential(const velri_sys_mmap *map, size_t offset, size_t bytes);
 
 /* Evict clean file-backed pages within `[offset, offset + bytes)` from both process working set
  * and OS page cache. Aligns strictly INWARD to full page boundaries so partial boundary pages

@@ -136,23 +136,55 @@ static bool is_cp_space(uint32_t cp) {
            cp == 0x2028U || cp == 0x2029U || cp == 0x202FU || cp == 0x205FU || cp == 0x3000U;
 }
 
-static bool is_cp_letter(uint32_t cp) {
-    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
-    if (cp < 0x80U) return false;
-    if (cp >= 0x00C0U && cp <= 0x02AFU) return cp != 0x00D7U && cp != 0x00F7U; /* Latin */
-    if (cp >= 0x0370U && cp <= 0x052FU) return true; /* Greek, Cyrillic, Armenian, ... */
-    if (cp >= 0x0590U && cp <= 0x06FFU) return true; /* Hebrew, Arabic */
-    if (cp >= 0x0900U && cp <= 0x137FU) return true; /* Indic, Thai, Tibetan, Ethiopic */
-    if (cp >= 0x1E00U && cp <= 0x1FFFU) return true; /* Latin Extended Additional / Greek Ext */
-    if (cp >= 0x3040U && cp <= 0x30FFU) return true; /* Hiragana & Katakana */
-    if (cp >= 0x3400U && cp <= 0x9FFFU) return true; /* CJK Unified Ideographs */
-    if (cp >= 0xAC00U && cp <= 0xD7AFU) return true; /* Hangul Syllables */
-    return false;
+static bool is_cp_digit(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp < 0x0660U) return false;
+    return (cp >= 0x0660U && cp <= 0x0669U) || /* Arabic-Indic */
+           (cp >= 0x06F0U && cp <= 0x06F9U) || /* Extended Arabic-Indic */
+           (cp >= 0x0966U && cp <= 0x096FU) || /* Devanagari */
+           (cp >= 0x09E6U && cp <= 0x09EFU) || /* Bengali */
+           (cp >= 0x0A66U && cp <= 0x0A6FU) || /* Gurmukhi */
+           (cp >= 0x0AE6U && cp <= 0x0AEFU) || /* Gujarati */
+           (cp >= 0x0B66U && cp <= 0x0B6FU) || /* Oriya */
+           (cp >= 0x0BE6U && cp <= 0x0BEFU) || /* Tamil */
+           (cp >= 0x0C66U && cp <= 0x0C6FU) || /* Telugu */
+           (cp >= 0x0CE6U && cp <= 0x0CEFU) || /* Kannada */
+           (cp >= 0x0D66U && cp <= 0x0D6FU) || /* Malayalam */
+           (cp >= 0x0E50U && cp <= 0x0E59U) || /* Thai */
+           (cp >= 0x0ED0U && cp <= 0x0ED9U) || /* Lao */
+           (cp >= 0x0F20U && cp <= 0x0F29U) || /* Tibetan */
+           (cp >= 0x1040U && cp <= 0x1049U) || /* Myanmar */
+           (cp >= 0xFF10U && cp <= 0xFF19U);   /* Fullwidth digits */
 }
 
-static bool is_cp_digit(uint32_t cp) {
-    return (cp >= '0' && cp <= '9') || (cp >= 0x0660U && cp <= 0x0669U) ||
-           (cp >= 0x06F0U && cp <= 0x06F9U);
+static bool is_cp_letter(uint32_t cp) {
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+    if (cp < 0x80U || is_cp_digit(cp)) return false;
+    if (cp >= 0x00C0U && cp <= 0x02FFU) return cp != 0x00D7U && cp != 0x00F7U; /* Latin + Ext */
+    if (cp >= 0x0370U && cp <= 0x052FU) return true; /* Greek, Cyrillic, Armenian */
+    if (cp >= 0x0531U && cp <= 0x0587U) return true; /* Armenian letters */
+    if (cp >= 0x0590U && cp <= 0x06FFU) return cp != 0x060CU && cp != 0x061BU && cp != 0x061FU;
+    if (cp >= 0x0900U && cp <= 0x137FU) {
+        /* Exclude common Indic/Thai/Tibetan punctuation (danda, currency, section marks). */
+        if (cp == 0x0964U || cp == 0x0965U || cp == 0x0E3FU || cp == 0x0E4FU ||
+            cp == 0x0E5AU || cp == 0x0E5BU || (cp >= 0x0F04U && cp <= 0x0F12U)) {
+            return false;
+        }
+        return true;
+    }
+    if (cp >= 0x1E00U && cp <= 0x1FFFU) return true; /* Latin Ext Additional / Greek Ext */
+    if (cp >= 0x2C60U && cp <= 0x2C7FU) return true; /* Latin Ext-C */
+    if (cp >= 0x2DE0U && cp <= 0x2DFFU) return true; /* Cyrillic Ext-A */
+    if (cp >= 0x3040U && cp <= 0x30FFU) return cp != 0x30FBU; /* Hiragana & Katakana */
+    if (cp >= 0x3400U && cp <= 0x9FFFU) return true; /* CJK Unified Ideographs */
+    if (cp >= 0xA640U && cp <= 0xA69FU) return true; /* Cyrillic Ext-B */
+    if (cp >= 0xA720U && cp <= 0xA7FFU) return true; /* Latin Ext-D */
+    if (cp >= 0xAC00U && cp <= 0xD7AFU) return true; /* Hangul Syllables */
+    if (cp >= 0xF900U && cp <= 0xFAFFU) return true; /* CJK Compatibility Ideographs */
+    if ((cp >= 0xFF21U && cp <= 0xFF3AU) || (cp >= 0xFF41U && cp <= 0xFF5AU)) return true; /* Fullwidth Latin */
+    if (cp >= 0xFF66U && cp <= 0xFF9FU) return true; /* Halfwidth Katakana */
+    if (cp >= 0x20000U && cp <= 0x2FA1FU) return true; /* CJK Ext-B..F + Compat Supp */
+    return false;
 }
 
 static size_t match_contraction(const char *s, size_t rem, bool case_insensitive) {

@@ -97,8 +97,9 @@ typedef struct velri_format_vtable {
     void (*release_host_pages)(const velri_format_reader *reader, const void *data, size_t bytes);
     /* Optional sequential streaming reader (e.g. double-buffered direct I/O) for uploading
      * off-host tensors without faulting container payloads through the OS page cache.
+     * `io_threads == 0` selects the format's default worker count.
      * `stream_begin` may return nullptr when streaming is unavailable or not beneficial. */
-    void *(*stream_begin)(const velri_format_reader *reader);
+    void *(*stream_begin)(const velri_format_reader *reader, uint32_t io_threads);
     velri_rc (*stream_tensor)(void *stream, const char *name, velri_format_chunk_fn cb,
                               void *cb_ctx);
     void (*stream_end)(void *stream);

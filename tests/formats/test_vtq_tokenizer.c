@@ -225,6 +225,7 @@ static void test_vtq_roundtrip_and_dtypes(const char *dir) {
 
     const char *formats[3] = {"f32", "f16", "bf16"};
     float ref_logits[VOCAB] = {0};
+    size_t f32_weight_bytes = 0U;
 
     for (int mode = 0; mode < 3; ++mode) {
         alloc_bag bag = {0};
@@ -322,6 +323,16 @@ static void test_vtq_roundtrip_and_dtypes(const char *dir) {
               "loaded vtq preserves container weight_type metadata");
         velri_program *lp = nullptr;
         CHECK_RC(velri_program_prepare(ctx, lm, nullptr, &lp), "prepare loaded");
+        velri_program_mem_report lmr;
+        CHECK_RC(velri_program_memory_report(lp, &lmr), "loaded mem report");
+        size_t tot_w = 0U;
+        for (uint32_t d = 0U; d < lmr.num_devices; ++d) tot_w += lmr.devices[d].weight_bytes;
+        if (mode == 0) {
+            f32_weight_bytes = tot_w;
+        } else {
+            CHECK(tot_w * 10U < f32_weight_bytes * 7U,
+                  "native F16/BF16 .vtq program must allocate strictly less weight memory than F32");
+        }
         velri_session *ls = nullptr;
         CHECK_RC(velri_session_create(lp, nullptr, &ls), "session loaded");
         const int32_t ids[3] = {1, 2, 3};
@@ -785,7 +796,75 @@ static void test_tokenizer_edge_cases(void) {
         size_t mlen = 0U;
         CHECK_RC(velri_tokenizer_encode(mtok, "hi", 2U, false, mids, 4U, &mlen), "encode meta hi");
         CHECK(mlen == 1U && mids[0] == 4, "Metaspace prepend_scheme=always prepends ▁ -> ▁hi (id 4)");
+        /* Metaspace decode strips dummy leading space on full decode and is_first=true streaming,
+         * while preserving leading space for subsequent streamed pieces (is_first=false). */
+        char mout[32];
+        size_t mdlen = 0U;
+        CHECK_RC(velri_tokenizer_decode(mtok, mids, mlen, true, mout, sizeof(mout), &mdlen),
+                 "decode meta hi");
+        CHECK(mdlen == 2U && strcmp(mout, "hi") == 0,
+              "Metaspace full decode strips leading prefix space");
+        CHECK_RC(velri_tokenizer_decode_piece(mtok, 4, true, true, mout, sizeof(mout), &mdlen),
+                 "decode_piece meta is_first=true");
+        CHECK(mdlen == 2U && strcmp(mout, "hi") == 0,
+              "Metaspace decode_piece(is_first=true) strips prefix space");
+        CHECK_RC(velri_tokenizer_decode_piece(mtok, 4, true, false, mout, sizeof(mout), &mdlen),
+                 "decode_piece meta is_first=false");
+        CHECK(mdlen == 3U && strcmp(mout, " hi") == 0,
+              "Metaspace decode_piece(is_first=false) preserves word boundary space");
         velri_tokenizer_destroy(mtok);
+
+        /* unk_token parsing, overlapping added_tokens prefix bucket index, and 32 KB O(N log N) BPE! */
+        const char *uj =
+            "{"
+            "\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\","
+            "\"vocab\":{\"<unk>\":0,\"a\":1,\"b\":2,\"ab\":3,\"abab\":4,\"\\u2581\":5},"
+            "\"merges\":[\"a b\",\"ab ab\"]},"
+            "\"added_tokens\":["
+            "{\"id\":6,\"content\":\"<|s|>\",\"special\":true},"
+            "{\"id\":7,\"content\":\"<|s|>sys\",\"special\":true}"
+            "],"
+            "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"add_prefix_space\":false},"
+            "\"decoder\":{\"type\":\"Sequence\",\"decoders\":["
+            "{\"type\":\"Metaspace\"},{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0}]}"
+            "}";
+        velri_tokenizer *utok = nullptr;
+        CHECK_RC(velri_tokenizer_load_from_json(uj, strlen(uj), &utok, err, sizeof(err)),
+                 "load unk+added+seq tok");
+        int32_t uids[16];
+        size_t ulen = 0U;
+        const char *usrc = "<|s|>sys<|s|>?abab";
+        CHECK_RC(velri_tokenizer_encode(utok, usrc, strlen(usrc), false, uids, 16U, &ulen),
+                 "encode unk+added");
+        CHECK(ulen == 4U && uids[0] == 7 && uids[1] == 6 && uids[2] == 0 && uids[3] == 4,
+              "added_tokens longest-first + unk_id + BPE merge");
+
+        /* 32 KB single-piece Metaspace stress test: O(N^2) would do ~2e8 ops, heap is instant! */
+        enum { STRESS_BYTES = 32768 };
+        char *big_in = (char *)malloc(STRESS_BYTES + 1U);
+        int32_t *big_out = (int32_t *)malloc(STRESS_BYTES * sizeof(int32_t));
+        CHECK(big_in != nullptr && big_out != nullptr, "alloc 32KB stress buf");
+        for (size_t k = 0U; k < STRESS_BYTES; k += 2U) {
+            big_in[k] = 'a';
+            big_in[k + 1U] = 'b';
+        }
+        big_in[STRESS_BYTES] = '\0';
+        size_t big_n = 0U;
+        CHECK_RC(velri_tokenizer_encode(utok, big_in, STRESS_BYTES, false, big_out, STRESS_BYTES,
+                                        &big_n),
+                 "32KB single-piece Metaspace BPE encode");
+        CHECK(big_n == STRESS_BYTES / 4U, "32KB 'ab'*16384 merges to 8192 'abab' tokens");
+        bool all_abab = true;
+        for (size_t k = 0U; k < big_n; ++k) {
+            if (big_out[k] != 4) {
+                all_abab = false;
+                break;
+            }
+        }
+        CHECK(all_abab, "all 8192 merged tokens are 'abab' (id 4)");
+        free(big_in);
+        free(big_out);
+        velri_tokenizer_destroy(utok);
 
         const char *mj_no =
             "{"
@@ -927,8 +1006,13 @@ static void test_vtq_direct_stream_sharded(void) {
         }
     }
     if (tested_offhost) {
+        const char *gpu_cfg = "{\"model\":{},\"disk\":{\"io-threads\":4}}";
+        const velri_program_options gpu_opts = {
+            .placement_json = gpu_cfg,
+            .placement_json_len = strlen(gpu_cfg),
+        };
         velri_program *gpu_prog = nullptr;
-        CHECK_RC(velri_program_prepare(ctx, m, nullptr, &gpu_prog), "prepare off-host O_DIRECT");
+        CHECK_RC(velri_program_prepare(ctx, m, &gpu_opts, &gpu_prog), "prepare off-host O_DIRECT");
         velri_session *gpu_sess = nullptr;
         CHECK_RC(velri_session_create(gpu_prog, nullptr, &gpu_sess), "session off-host O_DIRECT");
         velri_step_result gpu_res;
@@ -955,6 +1039,124 @@ static void test_vtq_direct_stream_sharded(void) {
     bag_free(&bag);
     printf("  [PASS] multi-block multi-shard O_DIRECT stream + F16->F32 upload (%s)\n",
            tested_offhost ? "off-host GPU verified vs CPU" : "CPU only");
+}
+
+static void test_wave2_vtq_metadata_and_mixed_dtypes(const char *dir) {
+    enum { VOCAB = 16, MAX_POS = 32, HIDDEN = 16, LAYERS = 1, HEADS = 2, KV_HEADS = 2, HD = 8, FF = 32 };
+    alloc_bag bag = {0};
+    test_tensor_list list = {0};
+
+    float *emb_f32 = (float *)bag_alloc(&bag, (size_t)VOCAB * HIDDEN * sizeof(float));
+    float *mat_f32 = (float *)bag_alloc(&bag, (size_t)HIDDEN * HIDDEN * sizeof(float));
+    float *ff_f32 = (float *)bag_alloc(&bag, (size_t)FF * HIDDEN * sizeof(float));
+    float *norm_f32 = (float *)bag_alloc(&bag, (size_t)HIDDEN * sizeof(float));
+    fill_det_f32(emb_f32, (size_t)VOCAB * HIDDEN, 701U, 0.1f);
+    fill_det_f32(mat_f32, (size_t)HIDDEN * HIDDEN, 702U, 0.08f);
+    fill_det_f32(ff_f32, (size_t)FF * HIDDEN, 703U, 0.08f);
+    for (int i = 0; i < HIDDEN; ++i) norm_f32[i] = 1.0f;
+
+    uint16_t *mat_f16 = (uint16_t *)bag_alloc(&bag, (size_t)HIDDEN * HIDDEN * sizeof(uint16_t));
+    uint16_t *ff_f16 = (uint16_t *)bag_alloc(&bag, (size_t)FF * HIDDEN * sizeof(uint16_t));
+    uint16_t *norm_f16 = (uint16_t *)bag_alloc(&bag, (size_t)HIDDEN * sizeof(uint16_t));
+    for (size_t i = 0U; i < (size_t)HIDDEN * HIDDEN; ++i) mat_f16[i] = f32_to_f16_bits(mat_f32[i]);
+    for (size_t i = 0U; i < (size_t)FF * HIDDEN; ++i) ff_f16[i] = f32_to_f16_bits(ff_f32[i]);
+    for (size_t i = 0U; i < (size_t)HIDDEN; ++i) norm_f16[i] = f32_to_f16_bits(norm_f32[i]);
+
+    /* Intentionally put F32 lm_head & embed FIRST and F16 projections AFTER to test deterministic
+     * weight_type detection (must pick F16 from canonical layer projections, NOT JSON order)
+     * AND mixed-dtype chunked conversion (F32->F16 embed/lm_head, F16->F32 norms)! */
+    size_t d_emb[2] = {VOCAB, HIDDEN};
+    size_t d_1d[2] = {HIDDEN, 1U};
+    size_t d_sq[2] = {HIDDEN, HIDDEN};
+    size_t d_fu[2] = {FF, HIDDEN};
+    size_t d_fd[2] = {HIDDEN, FF};
+    add_tensor(&list, "lm_head.weight", "f32", 2U, d_emb, emb_f32, (size_t)VOCAB * HIDDEN * sizeof(float));
+    add_tensor(&list, "model.embed_tokens.weight", "f32", 2U, d_emb, emb_f32,
+               (size_t)VOCAB * HIDDEN * sizeof(float));
+    add_tensor(&list, "model.norm.weight", "f16", 1U, d_1d, norm_f16, (size_t)HIDDEN * sizeof(uint16_t));
+    add_tensor(&list, "model.layers.0.input_layernorm.weight", "f16", 1U, d_1d, norm_f16,
+               (size_t)HIDDEN * sizeof(uint16_t));
+    add_tensor(&list, "model.layers.0.post_attention_layernorm.weight", "f16", 1U, d_1d, norm_f16,
+               (size_t)HIDDEN * sizeof(uint16_t));
+    add_tensor(&list, "model.layers.0.self_attn.q_proj.weight", "f16", 2U, d_sq, mat_f16,
+               (size_t)HIDDEN * HIDDEN * sizeof(uint16_t));
+    add_tensor(&list, "model.layers.0.self_attn.k_proj.weight", "f16", 2U, d_sq, mat_f16,
+               (size_t)HIDDEN * HIDDEN * sizeof(uint16_t));
+    add_tensor(&list, "model.layers.0.self_attn.v_proj.weight", "f16", 2U, d_sq, mat_f16,
+               (size_t)HIDDEN * HIDDEN * sizeof(uint16_t));
+    add_tensor(&list, "model.layers.0.self_attn.o_proj.weight", "f16", 2U, d_sq, mat_f16,
+               (size_t)HIDDEN * HIDDEN * sizeof(uint16_t));
+    add_tensor(&list, "model.layers.0.mlp.gate_proj.weight", "f16", 2U, d_fu, ff_f16,
+               (size_t)FF * HIDDEN * sizeof(uint16_t));
+    add_tensor(&list, "model.layers.0.mlp.up_proj.weight", "f16", 2U, d_fu, ff_f16,
+               (size_t)FF * HIDDEN * sizeof(uint16_t));
+    add_tensor(&list, "model.layers.0.mlp.down_proj.weight", "f16", 2U, d_fd, ff_f16,
+               (size_t)HIDDEN * FF * sizeof(uint16_t));
+
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "wave2 vtq ctx");
+
+    /* 1. Mistral alias + partial_rotary_factor=0.5 + llama3 rope_scaling + mixed F32/F16 tensors. */
+    char footer[4096];
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"mistral\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+             "\"rope_theta\":500000.0,\"partial_rotary_factor\":0.5,"
+             "\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,\"low_freq_factor\":1.0,"
+             "\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192},"
+             "\"tie_word_embeddings\":false},%s",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF, k_mini_tok_json);
+    char mpath[512];
+    snprintf(mpath, sizeof(mpath), "%s/mistral_mixed.vtq", dir);
+    write_vtq_v2(mpath, footer, &list);
+
+    velri_model *mm = nullptr;
+    CHECK_RC(velri_model_load_file(ctx, mpath, &mm), "load mistral mixed vtq");
+    velri_model_desc md;
+    CHECK_RC(velri_model_get_desc(mm, &md), "get mistral desc");
+    CHECK(md.arch == VELRI_ARCH_LLAMA, "mistral maps to VELRI_ARCH_LLAMA");
+    CHECK(md.weight_type == VELRI_TYPE_F16,
+          "deterministic weight_type detects F16 regardless of F32 lm_head appearing first");
+    CHECK(md.rotary_dim == HD / 2, "partial_rotary_factor=0.5 sets rotary_dim=head_dim/2");
+    CHECK(md.rope_scaling_type == VELRI_ROPE_SCALING_LLAMA3 &&
+              fabsf(md.rope_scaling_factor - 8.0f) < 1e-5f &&
+              md.rope_original_max_pos == 8192U,
+          "llama3 rope_scaling parsed cleanly");
+
+    velri_program *mp = nullptr;
+    CHECK_RC(velri_program_prepare(ctx, mm, nullptr, &mp), "prepare mistral mixed");
+    velri_session *ms = nullptr;
+    CHECK_RC(velri_session_create(mp, nullptr, &ms), "session mistral mixed");
+    int32_t tids[3] = {1, 2, 3};
+    velri_sampling_params gr = {.temperature = 0.0f};
+    velri_step_result mres;
+    CHECK_RC(velri_session_step(ms, tids, 3U, &gr, nullptr, &mres), "step mistral mixed");
+    for (int v = 0; v < VOCAB; ++v) CHECK(isfinite(mres.logits[v]), "mistral mixed logits finite");
+    CHECK_RC(velri_session_destroy(ms), "destroy ms");
+    CHECK_RC(velri_program_destroy(mp), "destroy mp");
+    CHECK_RC(velri_model_destroy(mm), "destroy mm");
+    remove(mpath);
+
+    /* 2. Unsupported rope_scaling type ("yarn") must fail loudly with VELRI_RC_ERR_UNSUPPORTED. */
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0}}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+    snprintf(mpath, sizeof(mpath), "%s/yarn_bad.vtq", dir);
+    write_vtq_v2(mpath, footer, &list);
+    velri_model *ym = nullptr;
+    CHECK(velri_model_load_file(ctx, mpath, &ym) == VELRI_RC_ERR_UNSUPPORTED && ym == nullptr,
+          "unsupported rope_scaling yarn rejected with VELRI_RC_ERR_UNSUPPORTED");
+    remove(mpath);
+
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy wave2 vtq ctx");
+    free(list.items);
+    bag_free(&bag);
+    printf("  [PASS] Wave 2: mistral alias, partial_rotary_factor, rope_scaling & mixed-dtype VTQ\n");
 }
 
 int main(void) {
@@ -1057,6 +1259,7 @@ int main(void) {
     test_vtq_validation_rejections(dir);
     test_gpt2_sharded_and_config_placement(dir);
     test_vtq_direct_stream_sharded();
+    test_wave2_vtq_metadata_and_mixed_dtypes(dir);
     test_tokenizer_edge_cases();
 
 #if !defined(_WIN32)

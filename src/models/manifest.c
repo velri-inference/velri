@@ -5,9 +5,13 @@
 
 static bool entries_match(const velri_manifest_entry *a, const velri_manifest_entry *b,
                           bool is_weight) {
+    const char *an = a->name ? a->name : "";
+    const char *bn = b->name ? b->name : "";
+    const char *as = a->source_name ? a->source_name : "";
+    const char *bs = b->source_name ? b->source_name : "";
     bool same_binding = is_weight
         ? strcmp(velri_manifest_weight_source(a), velri_manifest_weight_source(b)) == 0
-        : strcmp(a->name, b->name) == 0 && strcmp(a->source_name, b->source_name) == 0;
+        : strcmp(an, bn) == 0 && strcmp(as, bs) == 0;
     return same_binding && a->dtype == b->dtype && a->rank == b->rank && a->rank <= VELRI_MAX_RANK &&
            memcmp(a->dims, b->dims, a->rank * sizeof(a->dims[0])) == 0;
 }

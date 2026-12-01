@@ -127,6 +127,17 @@ bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n) {
     static const char k_fffd[3] = {'\xEF', '\xBF', '\xBD'};
     if (!oai_buf_append(b, "\"", 1U)) return false;
     for (size_t i = 0U; i < n;) {
+        size_t run = i;
+        while (run < n) {
+            unsigned char ch = (unsigned char)s[run];
+            if (ch < 0x20U || ch >= 0x80U || ch == '"' || ch == '\\') break;
+            run++;
+        }
+        if (run > i) {
+            if (!oai_buf_append(b, s + i, run - i)) return false;
+            i = run;
+            continue;
+        }
         unsigned char c = (unsigned char)s[i];
         if (c < 0x80U) {
             switch (c) {
@@ -151,16 +162,12 @@ bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n) {
             case '\t':
                 if (!oai_buf_append(b, "\\t", 2U)) return false;
                 break;
-            default:
-                if (c < 0x20U) {
-                    char esc[7];
-                    snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
-                    if (!oai_buf_append(b, esc, 6U)) return false;
-                } else {
-                    char ch = (char)c;
-                    if (!oai_buf_append(b, &ch, 1U)) return false;
-                }
+            default: {
+                char esc[7];
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                if (!oai_buf_append(b, esc, 6U)) return false;
                 break;
+            }
             }
             i++;
         } else {
@@ -176,6 +183,52 @@ bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n) {
         }
     }
     return oai_buf_append(b, "\"", 1U);
+}
+
+void velri_oai_fput_json_str(FILE *out, const char *s) {
+    if (!out) return;
+    static const char k_fffd[3] = {'\xEF', '\xBF', '\xBD'};
+    fputc('"', out);
+    if (s) {
+        size_t n = strlen(s);
+        for (size_t i = 0U; i < n;) {
+            size_t run = i;
+            while (run < n) {
+                unsigned char ch = (unsigned char)s[run];
+                if (ch < 0x20U || ch >= 0x80U || ch == '"' || ch == '\\') break;
+                run++;
+            }
+            if (run > i) {
+                fwrite(s + i, 1U, run - i, out);
+                i = run;
+                continue;
+            }
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x80U) {
+                switch (c) {
+                case '"':  fputs("\\\"", out); break;
+                case '\\': fputs("\\\\", out); break;
+                case '\b': fputs("\\b", out);  break;
+                case '\f': fputs("\\f", out);  break;
+                case '\n': fputs("\\n", out);  break;
+                case '\r': fputs("\\r", out);  break;
+                case '\t': fputs("\\t", out);  break;
+                default:   fprintf(out, "\\u%04x", (unsigned)c); break;
+                }
+                i++;
+            } else {
+                size_t ulen = valid_utf8_seq_len((const unsigned char *)(s + i), n - i);
+                if (ulen > 0U) {
+                    fwrite(s + i, 1U, ulen, out);
+                    i += ulen;
+                } else {
+                    fwrite(k_fffd, 1U, sizeof(k_fffd), out);
+                    i++;
+                }
+            }
+        }
+    }
+    fputc('"', out);
 }
 
 /* ---- Minimal Zero-Dependency RFC 8259 JSON Scanner ---- */
@@ -255,7 +308,7 @@ static bool j_append_utf8(oai_buf *out, uint32_t cp) {
 }
 
 static bool j_read_string(jscan *j, oai_buf *out) {
-    oai_buf_clear(out);
+    if (out) oai_buf_clear(out);
     j_ws(j);
     if (j->pos >= j->len || j->s[j->pos] != '"') {
         j_err(j, "expected JSON string");
@@ -263,22 +316,28 @@ static bool j_read_string(jscan *j, oai_buf *out) {
     }
     j->pos++;
     while (j->pos < j->len) {
+        size_t run = j->pos;
+        while (run < j->len) {
+            unsigned char ch = (unsigned char)j->s[run];
+            if (ch == '"' || ch == '\\' || ch < 0x20U) break;
+            run++;
+        }
+        if (run > j->pos) {
+            if (out && !oai_buf_append(out, j->s + j->pos, run - j->pos)) {
+                j_err(j, "out of memory");
+                return false;
+            }
+            j->pos = run;
+            if (j->pos >= j->len) break;
+        }
         unsigned char c = (unsigned char)j->s[j->pos++];
         if (c == '"') {
-            if (!out->data) (void)oai_buf_append(out, "", 0U);
+            if (out && !out->data) (void)oai_buf_append(out, "", 0U);
             return true;
         }
         if (c < 0x20U) {
             j_err(j, "unescaped control character in string");
             return false;
-        }
-        if (c != '\\') {
-            char ch = (char)c;
-            if (!oai_buf_append(out, &ch, 1U)) {
-                j_err(j, "out of memory");
-                return false;
-            }
-            continue;
         }
         if (j->pos >= j->len) {
             j_err(j, "unterminated escape in string");
@@ -289,22 +348,22 @@ static bool j_read_string(jscan *j, oai_buf *out) {
         case '"':
         case '\\':
         case '/':
-            if (!oai_buf_append(out, &esc, 1U)) return false;
+            if (out && !oai_buf_append(out, &esc, 1U)) return false;
             break;
         case 'b':
-            if (!oai_buf_append(out, "\b", 1U)) return false;
+            if (out && !oai_buf_append(out, "\b", 1U)) return false;
             break;
         case 'f':
-            if (!oai_buf_append(out, "\f", 1U)) return false;
+            if (out && !oai_buf_append(out, "\f", 1U)) return false;
             break;
         case 'n':
-            if (!oai_buf_append(out, "\n", 1U)) return false;
+            if (out && !oai_buf_append(out, "\n", 1U)) return false;
             break;
         case 'r':
-            if (!oai_buf_append(out, "\r", 1U)) return false;
+            if (out && !oai_buf_append(out, "\r", 1U)) return false;
             break;
         case 't':
-            if (!oai_buf_append(out, "\t", 1U)) return false;
+            if (out && !oai_buf_append(out, "\t", 1U)) return false;
             break;
         case 'u': {
             if (j->pos + 4U > j->len) {
@@ -334,7 +393,7 @@ static bool j_read_string(jscan *j, oai_buf *out) {
                 j_err(j, "unexpected UTF-16 low surrogate");
                 return false;
             }
-            if (!j_append_utf8(out, cp)) {
+            if (out && !j_append_utf8(out, cp)) {
                 j_err(j, "out of memory");
                 return false;
             }
@@ -414,13 +473,86 @@ static bool j_read_number_token(jscan *j, char *buf, size_t cap) {
     return true;
 }
 
+/* Locale-independent ASCII decimal-to-IEEE-754 double parser (immune to LC_NUMERIC). */
+static bool j_parse_ascii_f64(const char *s, size_t nlen, double *out) {
+    size_t i = 0U;
+    bool neg = (i < nlen && s[i] == '-');
+    if (neg) i++;
+
+    uint64_t sig = 0U;
+    uint32_t sig_digits = 0U;
+    int64_t exp10 = 0;
+    bool in_frac = false;
+
+    while (i < nlen) {
+        char c = s[i];
+        if (c == '.') {
+            in_frac = true;
+            i++;
+            continue;
+        }
+        if (c < '0' || c > '9') break;
+        uint32_t d = (uint32_t)(c - '0');
+        i++;
+        if (sig == 0U && d == 0U) {
+            if (in_frac && exp10 > -1000000) exp10--;
+            continue;
+        }
+        if (sig_digits < 19U) {
+            sig = sig * 10U + (uint64_t)d;
+            sig_digits++;
+            if (in_frac && exp10 > -1000000) exp10--;
+        } else if (!in_frac && exp10 < 1000000) {
+            exp10++;
+        }
+    }
+
+    if (i < nlen && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        bool eneg = (i < nlen && s[i] == '-');
+        if (i < nlen && (s[i] == '+' || s[i] == '-')) i++;
+        int64_t eval = 0;
+        while (i < nlen && s[i] >= '0' && s[i] <= '9') {
+            if (eval < 1000000) eval = eval * 10 + (int64_t)(s[i] - '0');
+            i++;
+        }
+        exp10 += eneg ? -eval : eval;
+    }
+
+    if (sig == 0U) {
+        *out = neg ? -0.0 : 0.0;
+        return true;
+    }
+    int64_t sci_exp = exp10 + (int64_t)sig_digits - 1;
+    if (sci_exp > 309) return false;
+    if (sci_exp < -326) {
+        *out = neg ? -0.0 : 0.0;
+        return true;
+    }
+
+    double v = (double)sig;
+    if (exp10 > 300) {
+        v = v * pow(10.0, (double)(exp10 - 300)) * 1e300;
+    } else if (exp10 > 0) {
+        v *= pow(10.0, (double)exp10);
+    } else if (exp10 >= -22) {
+        v /= pow(10.0, (double)(-exp10));
+    } else if (exp10 < -300) {
+        v = v * pow(10.0, (double)(exp10 + 300)) * 1e-300;
+    } else {
+        v *= pow(10.0, (double)exp10);
+    }
+
+    if (!isfinite(v)) return false;
+    *out = neg ? -v : v;
+    return true;
+}
+
 static bool j_read_double(jscan *j, double *out) {
     char tok[96];
     if (!j_read_number_token(j, tok, sizeof(tok))) return false;
-    errno = 0;
-    char *end = nullptr;
-    double v = strtod(tok, &end);
-    if (errno != 0 || !end || *end != '\0' || !isfinite(v)) {
+    double v = 0.0;
+    if (!j_parse_ascii_f64(tok, strlen(tok), &v)) {
         j_err(j, "invalid finite number");
         return false;
     }
@@ -457,11 +589,7 @@ static bool j_skip_value(jscan *j) {
         return false;
     }
     if (c == '"') {
-        oai_buf tmp;
-        oai_buf_init(&tmp);
-        bool ok = j_read_string(j, &tmp);
-        oai_buf_free(&tmp);
-        return ok;
+        return j_read_string(j, nullptr);
     }
     if (c == 't' || c == 'f') {
         bool b = false;
@@ -513,25 +641,19 @@ static bool j_skip_value(jscan *j) {
             j->depth--;
             return true;
         }
-        oai_buf ktmp;
-        oai_buf_init(&ktmp);
         for (;;) {
-            if (!j_read_string(j, &ktmp)) {
-                oai_buf_free(&ktmp);
+            if (!j_read_string(j, nullptr)) {
                 return false;
             }
             if (!j_peek(j, &c) || c != ':') {
-                oai_buf_free(&ktmp);
                 j_err(j, "expected ':' in object");
                 return false;
             }
             j->pos++;
             if (!j_skip_value(j)) {
-                oai_buf_free(&ktmp);
                 return false;
             }
             if (!j_peek(j, &c)) {
-                oai_buf_free(&ktmp);
                 j_err(j, "unterminated object");
                 return false;
             }
@@ -542,10 +664,8 @@ static bool j_skip_value(jscan *j) {
             if (c == '}') {
                 j->pos++;
                 j->depth--;
-                oai_buf_free(&ktmp);
                 return true;
             }
-            oai_buf_free(&ktmp);
             j_err(j, "expected ',' or '}' in object");
             return false;
         }
@@ -975,7 +1095,27 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
             j.pos++;
             const char *ks = key.data ? key.data : "";
 
-            if (!is_chat && strcmp(ks, "prompt") == 0) {
+            if (strcmp(ks, "model") == 0) {
+                if (!j_read_null(&j)) {
+                    oai_buf mb;
+                    oai_buf_init(&mb);
+                    if (!j_read_string(&j, &mb)) {
+                        oai_buf_free(&mb);
+                        oai_buf_free(&key);
+                        goto fail;
+                    }
+                    if (mb.len == 0U || mb.len >= sizeof(tmp.model)) {
+                        oai_buf_free(&mb);
+                        oai_buf_free(&key);
+                        j_err(&j, "'model' must be a non-empty string under 256 bytes");
+                        goto fail;
+                    }
+                    memcpy(tmp.model, mb.data, mb.len);
+                    tmp.model[mb.len] = '\0';
+                    tmp.has_model = true;
+                    oai_buf_free(&mb);
+                }
+            } else if (!is_chat && strcmp(ks, "prompt") == 0) {
                 if (!parse_prompt_field(&j, &tmp)) {
                     oai_buf_free(&key);
                     goto fail;
@@ -1077,6 +1217,125 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
                         j_err(&j, "only n=1 is supported");
                         goto fail;
                     }
+                }
+            } else if (strcmp(ks, "best_of") == 0) {
+                if (!j_read_null(&j)) {
+                    int64_t v = 1;
+                    if (!j_read_i64(&j, &v) || v != 1) {
+                        oai_buf_free(&key);
+                        j_err(&j, "only best_of=1 is supported");
+                        goto fail;
+                    }
+                }
+            } else if (strcmp(ks, "presence_penalty") == 0 ||
+                       strcmp(ks, "frequency_penalty") == 0) {
+                if (!j_read_null(&j)) {
+                    double v = 0.0;
+                    if (!j_read_double(&j, &v)) {
+                        oai_buf_free(&key);
+                        goto fail;
+                    }
+                    if (v != 0.0) {
+                        char ebuf[128];
+                        snprintf(ebuf, sizeof(ebuf),
+                                 "unsupported non-zero parameter '%s'", ks);
+                        oai_buf_free(&key);
+                        j_err(&j, ebuf);
+                        goto fail;
+                    }
+                }
+            } else if (strcmp(ks, "logprobs") == 0) {
+                if (!j_read_null(&j)) {
+                    char pc = '\0';
+                    bool ok_noop = false;
+                    if (j_peek(&j, &pc)) {
+                        if (pc == 'f') {
+                            bool bv = false;
+                            if (j_read_bool(&j, &bv) && !bv) ok_noop = true;
+                        } else if (pc == '0') {
+                            int64_t iv = -1;
+                            if (j_read_i64(&j, &iv) && iv == 0) ok_noop = true;
+                        }
+                    }
+                    if (!ok_noop) {
+                        oai_buf_free(&key);
+                        j_err(&j, "unsupported parameter 'logprobs'");
+                        goto fail;
+                    }
+                }
+            } else if (strcmp(ks, "echo") == 0) {
+                if (!j_read_null(&j)) {
+                    bool bv = false;
+                    if (!j_read_bool(&j, &bv) || bv) {
+                        oai_buf_free(&key);
+                        j_err(&j, "unsupported parameter 'echo'");
+                        goto fail;
+                    }
+                }
+            } else if (strcmp(ks, "response_format") == 0) {
+                if (!j_read_null(&j)) {
+                    /* Allow default {"type":"text"}; reject json_object / json_schema explicitly. */
+                    char pc = '\0';
+                    if (!j_peek(&j, &pc) || pc != '{') {
+                        oai_buf_free(&key);
+                        j_err(&j, "'response_format' must be an object or null");
+                        goto fail;
+                    }
+                    j.pos++;
+                    oai_buf rk, rv;
+                    oai_buf_init(&rk);
+                    oai_buf_init(&rv);
+                    bool is_plain_text = false;
+                    bool ok_obj = true;
+                    if (!(j_peek(&j, &pc) && pc == '}')) {
+                        for (;;) {
+                            if (!j_read_string(&j, &rk) || !j_peek(&j, &pc) || pc != ':') {
+                                ok_obj = false;
+                                break;
+                            }
+                            j.pos++;
+                            if (rk.data && strcmp(rk.data, "type") == 0) {
+                                if (!j_read_string(&j, &rv)) {
+                                    ok_obj = false;
+                                    break;
+                                }
+                                is_plain_text = (rv.data && strcmp(rv.data, "text") == 0);
+                            } else if (!j_skip_value(&j)) {
+                                ok_obj = false;
+                                break;
+                            }
+                            if (!j_peek(&j, &pc)) {
+                                ok_obj = false;
+                                break;
+                            }
+                            if (pc == ',') {
+                                j.pos++;
+                                continue;
+                            }
+                            if (pc == '}') break;
+                            ok_obj = false;
+                            break;
+                        }
+                    }
+                    if (ok_obj) j.pos++;
+                    oai_buf_free(&rk);
+                    oai_buf_free(&rv);
+                    if (!ok_obj || !is_plain_text) {
+                        oai_buf_free(&key);
+                        j_err(&j, "unsupported 'response_format' (only type=\"text\" is supported)");
+                        goto fail;
+                    }
+                }
+            } else if (strcmp(ks, "tools") == 0 || strcmp(ks, "tool_choice") == 0 ||
+                       strcmp(ks, "functions") == 0 || strcmp(ks, "function_call") == 0 ||
+                       strcmp(ks, "top_logprobs") == 0 || strcmp(ks, "logit_bias") == 0 ||
+                       strcmp(ks, "suffix") == 0) {
+                if (!j_read_null(&j)) {
+                    char ebuf[128];
+                    snprintf(ebuf, sizeof(ebuf), "unsupported parameter '%s'", ks);
+                    oai_buf_free(&key);
+                    j_err(&j, ebuf);
+                    goto fail;
                 }
             } else {
                 if (!j_skip_value(&j)) {

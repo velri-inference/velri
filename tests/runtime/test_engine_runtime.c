@@ -254,9 +254,86 @@ static void test_sampler_unit(void) {
         CHECK(a == seq[i], "reset reproduces exact stream");
     }
 
+    /* Large-vocab (16384) min_p & top_p fast-path + uniform tail-fallback verification. */
+    {
+        enum { BIG_V = 16384 };
+        velri_sampler big_s;
+        CHECK_RC(velri_sampler_init(&big_s, BIG_V, 424242ULL), "big sampler init");
+        float *big_l = (float *)malloc((size_t)BIG_V * sizeof(float));
+        CHECK(big_l != nullptr, "alloc big logits");
+        for (uint32_t i = 0U; i < BIG_V; ++i) big_l[i] = -30.0f;
+        big_l[100] = 10.0f;
+        big_l[5000] = 9.0f;   /* exp(-1 / 0.8) = 0.2865 >= 0.25 */
+        big_l[12000] = 8.0f;  /* exp(-2 / 0.8) = 0.0821 < 0.25 */
+        velri_sampling_params bp_minp = {.temperature = 0.8f, .min_p = 0.25f};
+        for (int i = 0; i < 64; ++i) {
+            CHECK_RC(velri_sampler_sample(&big_s, big_l, &bp_minp, &tok), "big min_p");
+            CHECK(tok == 100 || tok == 5000, "big min_p keeps only {100, 5000}");
+        }
+        /* Peaked top_p (fast high-prob partition path). */
+        velri_sampling_params bp_topp = {.temperature = 1.0f, .top_p = 0.80f};
+        for (int i = 0; i < 64; ++i) {
+            CHECK_RC(velri_sampler_sample(&big_s, big_l, &bp_topp, &tok), "big peaked top_p");
+            CHECK(tok == 100 || tok == 5000, "big peaked top_p fast-path stays in nucleus");
+        }
+        /* Uniform logits with top_p=0.5 (all logits equal -> high_cnt == BIG_V -> exact sort). */
+        for (uint32_t i = 0U; i < BIG_V; ++i) big_l[i] = 1.0f;
+        velri_sampling_params bp_unif = {.temperature = 1.0f, .top_p = 0.5f};
+        for (int i = 0; i < 32; ++i) {
+            CHECK_RC(velri_sampler_sample(&big_s, big_l, &bp_unif, &tok), "big uniform top_p");
+            CHECK(tok >= 0 && tok < (int32_t)(BIG_V / 2U + 1U),
+                  "uniform top_p=0.5 draws from first half deterministically");
+        }
+        /* Extreme high temperature where scaled < -16 isn't hit, plus low-mass tail fallback. */
+        for (uint32_t i = 0U; i < BIG_V; ++i) big_l[i] = -17.0f;
+        big_l[7] = 0.0f;
+        velri_sampling_params bp_tail = {.temperature = 1.0f, .top_p = 0.9999999f};
+        CHECK_RC(velri_sampler_sample(&big_s, big_l, &bp_tail, &tok), "big tail fallback top_p");
+        CHECK(tok >= 0 && tok < (int32_t)BIG_V, "big tail fallback succeeds");
+        free(big_l);
+        velri_sampler_destroy(&big_s);
+    }
+
     velri_sampler_destroy(&s1);
     velri_sampler_destroy(&s2);
-    printf("  [PASS] Zero-alloc deterministic sampler (greedy, top_k, top_p, min_p, NaN/Inf, seed).\n");
+
+    /* Wave 1: 8-byte candidate struct, hoisted min_p & fast top_p parity on 152k vocab! */
+    CHECK(sizeof(velri_sampler_cand) == 8U, "velri_sampler_cand shrunk to 8 bytes");
+    {
+        const uint32_t V = 151936U;
+        float *big_logits = (float *)malloc((size_t)V * sizeof(float));
+        CHECK(big_logits != nullptr, "alloc 152k logits");
+        /* Peaked distribution: 3 high tokens + 151,933 deep tail tokens. */
+        for (uint32_t i = 0U; i < V; ++i) {
+            big_logits[i] = -30.0f - (float)(i & 15U);
+        }
+        big_logits[42] = 10.0f;
+        big_logits[1337] = 9.0f;  /* exp(-1.0) = 0.3679 */
+        big_logits[99999] = 7.0f; /* exp(-3.0) = 0.0498 */
+        velri_sampler sb;
+        CHECK_RC(velri_sampler_init(&sb, V, 777ULL), "init 152k sampler");
+        velri_sampling_params p_mp = {.temperature = 1.0f, .min_p = 0.10f};
+        for (int i = 0; i < 64; ++i) {
+            CHECK_RC(velri_sampler_sample(&sb, big_logits, &p_mp, &tok), "152k min_p sample");
+            CHECK(tok == 42 || tok == 1337, "152k min_p=0.10 keeps only {42, 1337}");
+        }
+        velri_sampling_params p_tp = {.temperature = 1.0f, .top_p = 0.70f};
+        for (int i = 0; i < 64; ++i) {
+            CHECK_RC(velri_sampler_sample(&sb, big_logits, &p_tp, &tok), "152k peaked top_p");
+            CHECK(tok == 42, "152k peaked top_p=0.70 keeps top-1 (prob ~0.705)");
+        }
+        /* Completely flat distribution exercises the top_p exact tail fallback! */
+        for (uint32_t i = 0U; i < 4096U; ++i) big_logits[i] = 1.0f;
+        for (uint32_t i = 4096U; i < V; ++i) big_logits[i] = -100.0f;
+        velri_sampling_params p_flat = {.temperature = 1.0f, .top_p = 0.50f};
+        for (int i = 0; i < 32; ++i) {
+            CHECK_RC(velri_sampler_sample(&sb, big_logits, &p_flat, &tok), "152k flat top_p");
+            CHECK(tok >= 0 && tok < 2048, "152k flat top_p=0.50 draws from first 2048 tied tokens");
+        }
+        velri_sampler_destroy(&sb);
+        free(big_logits);
+    }
+    printf("  [PASS] Zero-alloc deterministic sampler (greedy, top_k, top_p, min_p, 152k vocab, NaN/Inf, seed).\n");
 }
 
 /* ---- Test 2: Parent-Before-Child Lifecycle & Diagnostic Errors ---- */
@@ -264,7 +341,8 @@ static void test_sampler_unit(void) {
 static void test_cpu_pool_configuration(void) {
     const char fixed[] = "{\"model\":{},\"backends\":{\"cpu\":{\"threads\":2,\"variant\":\"base\",\"affinity\":\"none\"}}}";
     const char automatic[] = "{\"backends\":{\"cpu\":{\"threads\":0,\"reserve-cores\":4294967295}}}";
-    const char required[] = "{\"backends\":{\"cpu\":{\"affinity\":\"required\"}}}";
+    const char req_oversub[] = "{\"backends\":{\"cpu\":{\"threads\":256,\"affinity\":\"required\"}}}";
+    const char req_ok[] = "{\"backends\":{\"cpu\":{\"threads\":2,\"affinity\":\"required\"}}}";
     const char *cpu_only[] = {"cpu"};
     const velri_ctx_options cpu_only_opts = {.backends = cpu_only, .num_backends = 1U};
     char err[256];
@@ -287,9 +365,19 @@ static void test_cpu_pool_configuration(void) {
     velri_ctx_options empty_allow = {.backends = empty_allowlist, .num_backends = 1U};
     CHECK(velri_ctx_create(&empty_allow, &ctx) == VELRI_RC_ERR_INVALID && !ctx,
           "reject empty backend name in allowlist");
-    CHECK(velri_ctx_create_from_json(&cpu_only_opts, required, sizeof(required) - 1U, &ctx, err, sizeof(err)) ==
-              VELRI_RC_ERR_UNSUPPORTED && !ctx && strstr(err, "pinning"),
-          "required affinity rejected before pool creation");
+    CHECK(velri_ctx_create_from_json(&cpu_only_opts, req_oversub, sizeof(req_oversub) - 1U, &ctx,
+                                     err, sizeof(err)) == VELRI_RC_ERR_UNSUPPORTED && !ctx,
+          "oversubscribed required affinity rejected cleanly");
+    {
+        velri_rc rrc = velri_ctx_create_from_json(&cpu_only_opts, req_ok, sizeof(req_ok) - 1U, &ctx,
+                                                  err, sizeof(err));
+        CHECK(rrc == VELRI_RC_OK || rrc == VELRI_RC_ERR_UNSUPPORTED,
+              "required affinity either pins workers or reports UNSUPPORTED");
+        if (rrc == VELRI_RC_OK) {
+            CHECK_RC(velri_ctx_destroy(ctx), "destroy required-affinity context");
+            ctx = nullptr;
+        }
+    }
     CHECK(velri_ctx_create_from_json(&cpu_only_opts, "{", 1U, &ctx, err, sizeof(err)) ==
               VELRI_RC_ERR_INVALID && !ctx && err[0],
           "return JSON diagnostic before context exists");
@@ -364,7 +452,7 @@ static void test_cpu_pool_configuration(void) {
     populate_gpt2_weights(model, &md, &def_pool);
     const char def_json[] =
         "{\"model\":{},\"backends\":{\"cpu\":{\"threads\":0,\"reserve-cores\":1,"
-        "\"use-physical-cores\":true,\"variant\":\"auto\",\"affinity\":\"none\"}}}";
+        "\"use-physical-cores\":true,\"variant\":\"auto\",\"affinity\":\"auto\"}}}";
     velri_program_options def_opts = {
         .placement_json = def_json,
         .placement_json_len = sizeof(def_json) - 1U,
@@ -819,9 +907,10 @@ static void test_llama_auto_rope_and_cancellation(void) {
             "{\"model\":{\"compute\":\"cpu:0\"},\"kv-quantization\":{\"k-bits\":16,\"v-bits\":16}}";
         kvq_opts.placement_json = cpu_f16_kv;
         kvq_opts.placement_json_len = strlen(cpu_f16_kv);
-        CHECK(velri_program_prepare(ctx, model, &kvq_opts, &bad_p) == VELRI_RC_ERR_UNSUPPORTED &&
-                  bad_p == nullptr,
-              "CPU attention rejects a half-precision cache before session creation");
+        velri_program *cpu_f16_p = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, model, &kvq_opts, &cpu_f16_p),
+                 "CPU attention supports native F16 KV cache");
+        CHECK_RC(velri_program_destroy(cpu_f16_p), "destroy CPU F16 KV program");
         const char *partial_kv = "{\"model\":{},\"kv-quantization\":{\"k-bits\":16}}";
         kvq_opts.placement_json = partial_kv;
         kvq_opts.placement_json_len = strlen(partial_kv);
@@ -833,8 +922,9 @@ static void test_llama_auto_rope_and_cancellation(void) {
             " \"backends\": {\"cpu\": {\"affinity\": \"required\"}}}";
         velri_program_options aff_opts = {.placement_json = aff_json,
                                           .placement_json_len = strlen(aff_json)};
-        CHECK(velri_program_prepare(ctx, model, &aff_opts, &bad_p) == VELRI_RC_ERR_UNSUPPORTED,
-              "unsupported cpu affinity='required' rejected explicitly");
+        velri_rc aff_rc = velri_program_prepare(ctx, model, &aff_opts, &bad_p);
+        CHECK((aff_rc == VELRI_RC_ERR_INVALID || aff_rc == VELRI_RC_ERR_UNSUPPORTED) && !bad_p,
+              "mismatched cpu affinity='required' on default context rejected");
 
         /* Partial custom RoPE binding (only cos, missing sin) must fail with INVALID. */
         velri_model *partial_m = nullptr;
@@ -1289,10 +1379,9 @@ static void test_dual_plan_prefill_compute_and_vulkan(void) {
             .placement_json = moe_only_json,
             .placement_json_len = strlen(moe_only_json),
         };
-        CHECK_RC(velri_program_prepare(ctx, model, &moe_opts, &u2), "moe_only prog");
-        CHECK(!velri_program_has_distinct_prefill(u2),
-              "dense Llama ignores unused moe.routed-experts prefill-compute");
-        CHECK_RC(velri_program_destroy(u2), "destroy u2");
+        CHECK(velri_program_prepare(ctx, model, &moe_opts, &u2) == VELRI_RC_ERR_UNSUPPORTED &&
+                  u2 == nullptr,
+              "dense Llama explicitly rejects unimplemented moe.routed-experts scope");
 
         /* Store-only scopes reject compute/prefill-compute explicitly at parse time. */
         {
@@ -1457,6 +1546,7 @@ static void test_synthetic_f16_bf16_and_prefill_chunk_override(void) {
     for (int i = 0; i < HIDDEN; ++i) norm_f32[i] = 1.0f;
 
     float ref_logits[VOCAB] = {0};
+    size_t f32_weight_bytes = 0U;
     const int32_t ids[2] = {1, 3};
     const velri_sampling_params greedy = {.temperature = 0.0f};
     const velri_type types[3] = {VELRI_TYPE_F32, VELRI_TYPE_F16, VELRI_TYPE_BF16};
@@ -1503,6 +1593,14 @@ static void test_synthetic_f16_bf16_and_prefill_chunk_override(void) {
 
         velri_program *p = nullptr;
         CHECK_RC(velri_program_prepare(ctx, m, nullptr, &p), "prepare synthetic f32/f16/bf16");
+        velri_program_mem_report mr;
+        CHECK_RC(velri_program_memory_report(p, &mr), "synthetic mem report");
+        if (ti == 0) {
+            f32_weight_bytes = mr.devices[0].weight_bytes;
+        } else {
+            CHECK(mr.devices[0].weight_bytes < f32_weight_bytes,
+                  "native F16/BF16 weights must allocate strictly less memory than F32");
+        }
         velri_session *s = nullptr;
         CHECK_RC(velri_session_create(p, nullptr, &s), "session synthetic f32/f16/bf16");
         velri_step_result res;
@@ -1519,6 +1617,169 @@ static void test_synthetic_f16_bf16_and_prefill_chunk_override(void) {
     }
     CHECK_RC(velri_ctx_destroy(ctx), "destroy synthetic ctx");
 
+    /* Verify native F16 & BF16 weights on Vulkan (2x smaller VRAM + matching logits) and RoPE scaling. */
+    velri_ctx *probe_ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &probe_ctx), "probe ctx");
+    bool has_vk = false;
+    uint32_t vk_dev_idx = 0U;
+    for (uint32_t d = 0U; d < velri_ctx_device_count(probe_ctx); ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(probe_ctx, d, &di) == VELRI_RC_OK &&
+            strcmp(di.backend_name, "vulkan") == 0) {
+            has_vk = true;
+            vk_dev_idx = d;
+            break;
+        }
+    }
+    if (has_vk) {
+        enum { BIG_V = 64, BIG_D = 64, BIG_FF = 128 };
+        velri_model_desc bmd = base_md;
+        bmd.vocab_size = BIG_V;
+        bmd.max_position_embeddings = 32U;
+        bmd.hidden_size = BIG_D;
+        bmd.num_attention_heads = 4U;
+        bmd.num_key_value_heads = 2U;
+        bmd.head_dim = 16U;
+        bmd.rotary_dim = 16U;
+        bmd.intermediate_size = BIG_FF;
+        bmd.tie_word_embeddings = false;
+        bmd.rope_scaling_type = VELRI_ROPE_SCALING_LLAMA3;
+        bmd.rope_scaling_factor = 8.0f;
+        bmd.rope_low_freq_factor = 1.0f;
+        bmd.rope_high_freq_factor = 4.0f;
+        bmd.rope_original_max_pos = 8192U;
+
+        float *b_emb = (float *)malloc(BIG_V * BIG_D * sizeof(float));
+        float *b_qkvo = (float *)malloc(BIG_D * BIG_D * sizeof(float));
+        float *b_kv = (float *)malloc((BIG_D / 2U) * BIG_D * sizeof(float));
+        float *b_ff_u = (float *)malloc(BIG_FF * BIG_D * sizeof(float));
+        float *b_ff_d = (float *)malloc(BIG_D * BIG_FF * sizeof(float));
+        float b_norm[BIG_D];
+        CHECK(b_emb && b_qkvo && b_kv && b_ff_u && b_ff_d, "alloc big synth");
+        for (size_t i = 0; i < BIG_V * BIG_D; ++i) b_emb[i] = 0.04f * sinf((float)i * 0.23f);
+        for (size_t i = 0; i < BIG_D * BIG_D; ++i) b_qkvo[i] = 0.03f * cosf((float)i * 0.17f);
+        for (size_t i = 0; i < (BIG_D / 2U) * BIG_D; ++i) b_kv[i] = 0.03f * sinf((float)i * 0.19f);
+        for (size_t i = 0; i < BIG_FF * BIG_D; ++i) {
+            b_ff_u[i] = 0.02f * sinf((float)i * 0.11f);
+            b_ff_d[i] = 0.02f * cosf((float)i * 0.13f);
+        }
+        for (size_t i = 0; i < BIG_D; ++i) b_norm[i] = 1.0f;
+
+        uint16_t *b_emb16 = (uint16_t *)malloc(BIG_V * BIG_D * sizeof(uint16_t));
+        uint16_t *b_qkvo16 = (uint16_t *)malloc(BIG_D * BIG_D * sizeof(uint16_t));
+        uint16_t *b_kv16 = (uint16_t *)malloc((BIG_D / 2U) * BIG_D * sizeof(uint16_t));
+        uint16_t *b_ff_u16 = (uint16_t *)malloc(BIG_FF * BIG_D * sizeof(uint16_t));
+        uint16_t *b_ff_d16 = (uint16_t *)malloc(BIG_D * BIG_FF * sizeof(uint16_t));
+        CHECK(b_emb16 && b_qkvo16 && b_kv16 && b_ff_u16 && b_ff_d16, "alloc big16");
+
+        const char *vk_json = "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}";
+        const char *cpu_json = "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
+        float vk_ref_logits[BIG_V] = {0};
+        size_t vk_f32_wbytes = 0U;
+        const int32_t b_ids[5] = {1, 5, 9, 13, 17};
+
+        for (int ti = 0; ti < 3; ++ti) {
+            velri_model_desc md = bmd;
+            md.weight_type = types[ti];
+            velri_model *m = nullptr;
+            CHECK_RC(velri_model_create_synthetic(probe_ctx, &md, &m), "big synth");
+            if (ti > 0) {
+                for (size_t i = 0; i < BIG_V * BIG_D; ++i)
+                    b_emb16[i] = (ti == 1) ? rt_f32_to_f16(b_emb[i]) : rt_f32_to_bf16(b_emb[i]);
+                for (size_t i = 0; i < BIG_D * BIG_D; ++i)
+                    b_qkvo16[i] = (ti == 1) ? rt_f32_to_f16(b_qkvo[i]) : rt_f32_to_bf16(b_qkvo[i]);
+                for (size_t i = 0; i < (BIG_D / 2U) * BIG_D; ++i)
+                    b_kv16[i] = (ti == 1) ? rt_f32_to_f16(b_kv[i]) : rt_f32_to_bf16(b_kv[i]);
+                for (size_t i = 0; i < BIG_FF * BIG_D; ++i) {
+                    b_ff_u16[i] = (ti == 1) ? rt_f32_to_f16(b_ff_u[i]) : rt_f32_to_bf16(b_ff_u[i]);
+                    b_ff_d16[i] = (ti == 1) ? rt_f32_to_f16(b_ff_d[i]) : rt_f32_to_bf16(b_ff_d[i]);
+                }
+            }
+            size_t esz = (ti == 0) ? sizeof(float) : sizeof(uint16_t);
+            CHECK_RC(velri_model_bind_weight(m, "model.embed_tokens.weight",
+                                             ti == 0 ? (const void *)b_emb : b_emb16,
+                                             BIG_V * BIG_D * esz), "emb");
+            CHECK_RC(velri_model_bind_weight(m, "lm_head.weight",
+                                             ti == 0 ? (const void *)b_emb : b_emb16,
+                                             BIG_V * BIG_D * esz), "lmh");
+            CHECK_RC(velri_model_bind_weight(m, "model.layers.0.input_layernorm.weight",
+                                             b_norm, sizeof(b_norm)), "ln1");
+            CHECK_RC(velri_model_bind_weight(m, "model.layers.0.post_attention_layernorm.weight",
+                                             b_norm, sizeof(b_norm)), "ln2");
+            CHECK_RC(velri_model_bind_weight(m, "model.norm.weight", b_norm, sizeof(b_norm)), "lnf");
+            CHECK_RC(velri_model_bind_weight(m, "model.layers.0.self_attn.q_proj.weight",
+                                             ti == 0 ? (const void *)b_qkvo : b_qkvo16,
+                                             BIG_D * BIG_D * esz), "q");
+            CHECK_RC(velri_model_bind_weight(m, "model.layers.0.self_attn.k_proj.weight",
+                                             ti == 0 ? (const void *)b_kv : b_kv16,
+                                             (BIG_D / 2U) * BIG_D * esz), "k");
+            CHECK_RC(velri_model_bind_weight(m, "model.layers.0.self_attn.v_proj.weight",
+                                             ti == 0 ? (const void *)b_kv : b_kv16,
+                                             (BIG_D / 2U) * BIG_D * esz), "v");
+            CHECK_RC(velri_model_bind_weight(m, "model.layers.0.self_attn.o_proj.weight",
+                                             ti == 0 ? (const void *)b_qkvo : b_qkvo16,
+                                             BIG_D * BIG_D * esz), "o");
+            CHECK_RC(velri_model_bind_weight(m, "model.layers.0.mlp.gate_proj.weight",
+                                             ti == 0 ? (const void *)b_ff_u : b_ff_u16,
+                                             BIG_FF * BIG_D * esz), "gate");
+            CHECK_RC(velri_model_bind_weight(m, "model.layers.0.mlp.up_proj.weight",
+                                             ti == 0 ? (const void *)b_ff_u : b_ff_u16,
+                                             BIG_FF * BIG_D * esz), "up");
+            CHECK_RC(velri_model_bind_weight(m, "model.layers.0.mlp.down_proj.weight",
+                                             ti == 0 ? (const void *)b_ff_d : b_ff_d16,
+                                             BIG_D * BIG_FF * esz), "down");
+
+            velri_program_options vk_opts = {
+                .placement_json = vk_json, .placement_json_len = strlen(vk_json),
+                .max_ctx = 32U, .prefill_chunk_size = 8U,
+            };
+            velri_program *vp = nullptr;
+            CHECK_RC(velri_program_prepare(probe_ctx, m, &vk_opts, &vp), "vk big synth prep");
+            velri_program_mem_report vmr;
+            CHECK_RC(velri_program_memory_report(vp, &vmr), "vk big synth mr");
+            if (ti == 0) {
+                vk_f32_wbytes = vmr.devices[vk_dev_idx].weight_bytes;
+            } else {
+                CHECK(vmr.devices[vk_dev_idx].weight_bytes * 10U < vk_f32_wbytes * 6U,
+                      "Vulkan native F16/BF16 weights must use < 60% of F32 VRAM");
+            }
+            velri_session *vs = nullptr;
+            CHECK_RC(velri_session_create(vp, nullptr, &vs), "vk big synth sess");
+            velri_step_result vres;
+            CHECK_RC(velri_session_step(vs, b_ids, 5U, &greedy, nullptr, &vres), "vk prefill");
+            int32_t next_id = 3;
+            CHECK_RC(velri_session_step(vs, &next_id, 1U, &greedy, nullptr, &vres), "vk decode");
+            if (ti == 0) {
+                memcpy(vk_ref_logits, vres.logits, sizeof(vk_ref_logits));
+            } else {
+                float vdiff = max_abs_diff(vk_ref_logits, vres.logits, BIG_V);
+                CHECK(vdiff < 3e-2f, "Vulkan native F16/BF16 logits match F32 reference");
+                /* Cross-check CPU vs Vulkan parity on native F16/BF16 + Llama-3 RoPE scaling! */
+                velri_program_options cpu_opts = {
+                    .placement_json = cpu_json, .placement_json_len = strlen(cpu_json),
+                    .max_ctx = 32U, .prefill_chunk_size = 8U,
+                };
+                velri_program *cp = nullptr;
+                velri_session *cs = nullptr;
+                CHECK_RC(velri_program_prepare(probe_ctx, m, &cpu_opts, &cp), "cpu big synth prep");
+                CHECK_RC(velri_session_create(cp, nullptr, &cs), "cpu big synth sess");
+                velri_step_result cres;
+                CHECK_RC(velri_session_step(cs, b_ids, 5U, &greedy, nullptr, &cres), "cpu prefill");
+                CHECK_RC(velri_session_step(cs, &next_id, 1U, &greedy, nullptr, &cres), "cpu decode");
+                CHECK(max_abs_diff(vres.logits, cres.logits, BIG_V) < 5e-3f,
+                      "CPU and Vulkan native F16/BF16 + Llama3 RoPE match");
+                CHECK_RC(velri_session_destroy(cs), "destroy cs");
+                CHECK_RC(velri_program_destroy(cp), "destroy cp");
+            }
+            CHECK_RC(velri_session_destroy(vs), "destroy vs");
+            CHECK_RC(velri_program_destroy(vp), "destroy vp");
+            CHECK_RC(velri_model_destroy(m), "destroy big m");
+        }
+        free(b_emb); free(b_qkvo); free(b_kv); free(b_ff_u); free(b_ff_d);
+        free(b_emb16); free(b_qkvo16); free(b_kv16); free(b_ff_u16); free(b_ff_d16);
+    }
+    CHECK_RC(velri_ctx_destroy(probe_ctx), "destroy probe ctx");
+
     /* Verify per-scope `prefill-compute` backend honors `backends.<name>.prefill-chunk-size`. */
     velri_ctx *all_ctx = nullptr;
     const char *chunk_cfg =
@@ -1534,18 +1795,6 @@ static void test_synthetic_f16_bf16_and_prefill_chunk_override(void) {
         "    \"vulkan\": { \"prefill-chunk-size\": 5 }"
         "  }"
         "}";
-    velri_ctx *probe_ctx = nullptr;
-    CHECK_RC(velri_ctx_create(nullptr, &probe_ctx), "probe ctx");
-    bool has_vk = false;
-    for (uint32_t d = 0U; d < velri_ctx_device_count(probe_ctx); ++d) {
-        velri_device_info di;
-        if (velri_ctx_device_info(probe_ctx, d, &di) == VELRI_RC_OK &&
-            strcmp(di.backend_name, "vulkan") == 0) {
-            has_vk = true;
-            break;
-        }
-    }
-    CHECK_RC(velri_ctx_destroy(probe_ctx), "destroy probe ctx");
     if (has_vk) {
         char cerr[256] = {0};
         CHECK_RC(velri_ctx_create_from_json(nullptr, chunk_cfg, strlen(chunk_cfg), &all_ctx, cerr,
@@ -1589,6 +1838,606 @@ static void test_synthetic_f16_bf16_and_prefill_chunk_override(void) {
     printf("  [PASS] Synthetic F16/BF16 models & per-scope prefill-chunk-size override.\n");
 }
 
+static void test_wave1_prefill_dryrun_and_config_strictness(void) {
+    /* 1) Config strictness: renamed context.max-seq-len -> context.prefill-chunk-size. */
+    {
+        char err[256] = {0};
+        velri_config *bad_cfg = nullptr;
+        const char *old_key = "{\"context\":{\"max-seq-len\":128}}";
+        CHECK(velri_config_parse(old_key, strlen(old_key), &bad_cfg, err, sizeof(err)) ==
+                      VELRI_RC_ERR_INVALID &&
+                  bad_cfg == nullptr && strstr(err, "prefill-chunk-size") != nullptr,
+              "context.max-seq-len rejected with rename hint");
+
+        const char *good_cfg_json =
+            "{\"model\":{\"path\":\"m.vtq\",\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+            "\"hidden-layers\":{\"32-47\":{\"dense-mlp\":{\"store\":\"ram:0\"}}}},"
+            "\"context\":{\"size\":32,\"prefill-chunk-size\":2},"
+            "\"server\":{\"host\":\"127.0.0.1\",\"port\":8123,\"max-concurrent-requests\":2}}";
+        velri_config *vcfg = nullptr;
+        err[0] = '\0';
+        CHECK_RC(velri_config_parse(good_cfg_json, strlen(good_cfg_json), &vcfg, err, sizeof(err)),
+                 "parse valid vcfg once");
+        velri_server_config sc;
+        CHECK_RC(velri_config_get_server(vcfg, &sc), "get server cfg from vcfg");
+        CHECK(sc.port == 8123U && sc.max_concurrent_requests == 2U &&
+                  strcmp(sc.model_path, "m.vtq") == 0,
+              "single-parsed vcfg server fields match");
+
+        const char *only_cpu[] = {"cpu"};
+        velri_ctx_options copts = {.backends = only_cpu, .num_backends = 1U};
+        velri_ctx *ctx = nullptr;
+        CHECK_RC(velri_ctx_create_from_config(&copts, vcfg, &ctx, err, sizeof(err)),
+                 "create ctx from vcfg");
+
+        enum { V = 16, D = 16, H = 2, KV = 2, FF = 32 };
+        velri_model_desc md = {
+            .arch = VELRI_ARCH_LLAMA,
+            .vocab_size = V,
+            .max_position_embeddings = 32U,
+            .hidden_size = D,
+            .num_hidden_layers = 2U,
+            .num_attention_heads = H,
+            .num_key_value_heads = KV,
+            .head_dim = D / H,
+            .intermediate_size = FF,
+            .norm_eps = 1e-5f,
+            .hidden_act = VELRI_ACTIVATION_SILU,
+            .tie_word_embeddings = true,
+            .weight_type = VELRI_TYPE_F32,
+            .rope_theta = 10000.0f,
+        };
+        velri_model *model = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "create wave1 model");
+        float emb[V * D], norm[D], qkvo[D * D], fup[FF * D], fdn[D * FF];
+        for (size_t i = 0; i < V * D; ++i) emb[i] = 0.05f * sinf((float)i * 0.31f);
+        for (size_t i = 0; i < D; ++i) norm[i] = 1.0f;
+        for (size_t i = 0; i < D * D; ++i) qkvo[i] = 0.03f * cosf((float)i * 0.17f);
+        for (size_t i = 0; i < FF * D; ++i) {
+            fup[i] = 0.02f * sinf((float)i * 0.13f);
+            fdn[i] = 0.02f * cosf((float)i * 0.19f);
+        }
+        CHECK_RC(velri_model_bind_weight(model, "model.embed_tokens.weight", emb, sizeof(emb)), "emb");
+        CHECK_RC(velri_model_bind_weight(model, "model.norm.weight", norm, sizeof(norm)), "norm");
+        for (uint32_t l = 0; l < 2U; ++l) {
+            char nm[128];
+            snprintf(nm, sizeof(nm), "model.layers.%u.input_layernorm.weight", l);
+            CHECK_RC(velri_model_bind_weight(model, nm, norm, sizeof(norm)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%u.post_attention_layernorm.weight", l);
+            CHECK_RC(velri_model_bind_weight(model, nm, norm, sizeof(norm)), nm);
+            const char *sq[] = {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                                "self_attn.o_proj"};
+            for (size_t k = 0; k < 4U; ++k) {
+                snprintf(nm, sizeof(nm), "model.layers.%u.%s.weight", l, sq[k]);
+                CHECK_RC(velri_model_bind_weight(model, nm, qkvo, sizeof(qkvo)), nm);
+            }
+            snprintf(nm, sizeof(nm), "model.layers.%u.mlp.gate_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(model, nm, fup, sizeof(fup)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%u.mlp.up_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(model, nm, fup, sizeof(fup)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%u.mlp.down_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(model, nm, fdn, sizeof(fdn)), nm);
+        }
+
+        /* 2) Dry-run prepare: exact memory report + structured out_of_range_selectors + session guard. */
+        velri_program_options dry_opts = {.dry_run = true, .config = vcfg};
+        velri_program *dry_prog = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, model, &dry_opts, &dry_prog), "dry_run prepare");
+        velri_program_mem_report dry_mr;
+        CHECK_RC(velri_program_memory_report(dry_prog, &dry_mr), "dry_run mem report");
+        CHECK(dry_mr.prefill_chunk_size == 2U && dry_mr.max_ctx == 32U,
+              "dry_run honors context.prefill-chunk-size from vcfg");
+        CHECK(dry_mr.num_out_of_range_selectors == 1U &&
+                  strcmp(dry_mr.out_of_range_selectors[0].raw_key, "32-47") == 0 &&
+                  dry_mr.out_of_range_selectors[0].max_layer == 47U,
+              "dry_run populates structured out_of_range_selectors");
+        velri_session *bad_sess = nullptr;
+        CHECK(velri_session_create(dry_prog, nullptr, &bad_sess) == VELRI_RC_ERR_INVALID &&
+                  bad_sess == nullptr,
+              "dry_run program rejects velri_session_create");
+
+        /* 3) Live prepare from the exact same vcfg matches dry-run memory report byte-for-byte. */
+        velri_program_options live_opts = {.config = vcfg};
+        velri_program *live_prog = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, model, &live_opts, &live_prog), "live prepare from vcfg");
+        velri_program_mem_report live_mr;
+        CHECK_RC(velri_program_memory_report(live_prog, &live_mr), "live mem report");
+        CHECK(dry_mr.total_physical_bytes == live_mr.total_physical_bytes &&
+                  dry_mr.devices[0].weight_bytes == live_mr.devices[0].weight_bytes &&
+                  dry_mr.devices[0].state_bytes == live_mr.devices[0].state_bytes &&
+                  dry_mr.devices[0].scratch_packed_bytes == live_mr.devices[0].scratch_packed_bytes,
+              "dry_run memory report matches live prepare byte-for-byte");
+
+        /* 4) Multi-chunk prefill with skip_outputs is BIT-IDENTICAL to explicit per-chunk steps! */
+        velri_session *s_bulk = nullptr, *s_step = nullptr;
+        CHECK_RC(velri_session_create(live_prog, nullptr, &s_bulk), "s_bulk");
+        CHECK_RC(velri_session_create(live_prog, nullptr, &s_step), "s_step");
+        const int32_t prompt[7] = {1, 3, 5, 7, 2, 4, 6};
+        velri_step_result r_bulk, r_step;
+        /* Single call splits into chunks [2, 2, 2, 1] with skip_outputs={true, true, true, false}. */
+        CHECK_RC(velri_session_step(s_bulk, prompt, 7U, nullptr, nullptr, &r_bulk), "bulk 7 tok");
+        /* Explicit 2-token calls run chunks [2, 2, 2, 1] with skip_outputs=false on every chunk. */
+        CHECK_RC(velri_session_step(s_step, prompt + 0, 2U, nullptr, nullptr, &r_step), "chunk 0");
+        CHECK_RC(velri_session_step(s_step, prompt + 2, 2U, nullptr, nullptr, &r_step), "chunk 1");
+        CHECK_RC(velri_session_step(s_step, prompt + 4, 2U, nullptr, nullptr, &r_step), "chunk 2");
+        CHECK_RC(velri_session_step(s_step, prompt + 6, 1U, nullptr, nullptr, &r_step), "chunk 3");
+        CHECK(r_bulk.kv_len == 7U && r_step.kv_len == 7U, "multi-chunk kv_len == 7");
+        CHECK(memcmp(r_bulk.logits, r_step.logits, (size_t)V * sizeof(float)) == 0,
+              "skip_outputs intermediate prefill produces BIT-IDENTICAL final logits");
+        /* Follow-up decode token also matches bit-for-bit (proves KV state is identical). */
+        const int32_t next_tok = 9;
+        CHECK_RC(velri_session_step(s_bulk, &next_tok, 1U, nullptr, nullptr, &r_bulk), "bulk dec");
+        CHECK_RC(velri_session_step(s_step, &next_tok, 1U, nullptr, nullptr, &r_step), "step dec");
+        CHECK(memcmp(r_bulk.logits, r_step.logits, (size_t)V * sizeof(float)) == 0,
+              "post-skip_outputs decode token is BIT-IDENTICAL");
+
+        /* 5) Unsupported features & unimplemented scopes hard-fail with VELRI_RC_ERR_UNSUPPORTED. */
+        const char *unsupported_cfgs[] = {
+            "{\"model\":{},\"chat-template\":{\"kwargs\":{\"enable_thinking\":true}}}",
+            "{\"model\":{},\"attention-mechanism\":\"flash-attention\"}",
+            "{\"model\":{\"store\":\"disk\",\"compute\":\"cpu:0\"}}",
+            "{\"model\":{\"ple\":{\"table\":{\"store\":\"ram:0\"}}}}",
+            "{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"store\":\"ram:0\"}}}}}}",
+            "{\"model\":{\"hidden-layers\":{\"gdn\":{\"store\":\"ram:0\"}}}}",
+            "{\"model\":{\"hidden-layers\":{\"conv\":{\"store\":\"ram:0\"}}}}",
+            "{\"model\":{\"hidden-layers\":{\"moe\":{\"router\":{\"store\":\"ram:0\"}}}}}",
+        };
+        for (size_t i = 0U; i < sizeof(unsupported_cfgs) / sizeof(unsupported_cfgs[0]); ++i) {
+            velri_program_options uopts = {
+                .placement_json = unsupported_cfgs[i],
+                .placement_json_len = strlen(unsupported_cfgs[i]),
+            };
+            velri_program *up = nullptr;
+            CHECK(velri_program_prepare(ctx, model, &uopts, &up) == VELRI_RC_ERR_UNSUPPORTED &&
+                      up == nullptr,
+                  "unimplemented config feature/scope rejected with VELRI_RC_ERR_UNSUPPORTED");
+        }
+
+        CHECK_RC(velri_session_destroy(s_bulk), "destroy s_bulk");
+        CHECK_RC(velri_session_destroy(s_step), "destroy s_step");
+        CHECK_RC(velri_program_destroy(live_prog), "destroy live_prog");
+        CHECK_RC(velri_program_destroy(dry_prog), "destroy dry_prog");
+        CHECK_RC(velri_model_destroy(model), "destroy wave1 model");
+        CHECK_RC(velri_ctx_destroy(ctx), "destroy wave1 ctx");
+        velri_config_destroy(vcfg);
+    }
+    printf("  [PASS] Wave 1: multi-chunk skip_outputs parity, dry-run inspect, single-parse config & strictness.\n");
+}
+
+static void test_wave7_prefix_rewind_and_paged_batching(void) {
+    /* 1. Session prefix rewind & sliding-window wrap safety. */
+    {
+        const char *only_cpu[] = {"cpu"};
+        velri_ctx_options copts = {.backends = only_cpu, .num_backends = 1U};
+        velri_ctx *ctx = nullptr;
+        CHECK_RC(velri_ctx_create(&copts, &ctx), "w7 cpu ctx");
+
+        enum { V = 16, CTX = 32, D = 32, L = 1, H = 4, KVH = 2, HD = 8, FF = 64 };
+        velri_model_desc md = {
+            .arch = VELRI_ARCH_LLAMA,
+            .vocab_size = V,
+            .max_position_embeddings = CTX,
+            .hidden_size = D,
+            .num_hidden_layers = L,
+            .num_attention_heads = H,
+            .num_key_value_heads = KVH,
+            .head_dim = HD,
+            .intermediate_size = FF,
+            .norm_eps = 1e-5f,
+            .hidden_act = VELRI_ACTIVATION_SILU,
+            .tie_word_embeddings = true,
+            .weight_type = VELRI_TYPE_F32,
+            .rope_theta = 10000.0f,
+            .rotary_dim = HD,
+            .rope_mode = VELRI_ROTARY_HALF,
+        };
+        velri_model *m_full = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, &md, &m_full), "w7 llama full");
+        md.sliding_window = 8U;
+        velri_model *m_sw = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, &md, &m_sw), "w7 llama sw");
+
+        struct {
+            const char *name;
+            size_t n;
+            float bias;
+        } specs[] = {
+            {"model.embed_tokens.weight", (size_t)V * D, 0.0f},
+            {"model.layers.0.input_layernorm.weight", D, 1.0f},
+            {"model.layers.0.self_attn.q_proj.weight", (size_t)H * HD * D, 0.0f},
+            {"model.layers.0.self_attn.k_proj.weight", (size_t)KVH * HD * D, 0.0f},
+            {"model.layers.0.self_attn.v_proj.weight", (size_t)KVH * HD * D, 0.0f},
+            {"model.layers.0.self_attn.o_proj.weight", (size_t)D * H * HD, 0.0f},
+            {"model.layers.0.post_attention_layernorm.weight", D, 1.0f},
+            {"model.layers.0.mlp.gate_proj.weight", (size_t)FF * D, 0.0f},
+            {"model.layers.0.mlp.up_proj.weight", (size_t)FF * D, 0.0f},
+            {"model.layers.0.mlp.down_proj.weight", (size_t)D * FF, 0.0f},
+            {"model.norm.weight", D, 1.0f},
+        };
+        float *wbufs[16] = {nullptr};
+        for (size_t i = 0U; i < sizeof(specs) / sizeof(specs[0]); ++i) {
+            wbufs[i] = (float *)malloc(specs[i].n * sizeof(float));
+            CHECK(wbufs[i] != nullptr, "w7 alloc w");
+            uint32_t s = 700U + (uint32_t)i * 31U;
+            for (size_t k = 0U; k < specs[i].n; ++k) {
+                s = s * 1664525U + 1013904223U;
+                wbufs[i][k] =
+                    specs[i].bias + ((float)((int32_t)(s >> 16U) - 32768) / 32768.0f) * 0.08f;
+            }
+            CHECK_RC(velri_model_bind_weight(m_full, specs[i].name, wbufs[i],
+                                             specs[i].n * sizeof(float)),
+                     specs[i].name);
+            CHECK_RC(velri_model_bind_weight(m_sw, specs[i].name, wbufs[i],
+                                             specs[i].n * sizeof(float)),
+                     specs[i].name);
+        }
+
+        velri_program_options popts = {.max_ctx = CTX, .prefill_chunk_size = 16U};
+        velri_program *p_full = nullptr, *p_sw = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, m_full, &popts, &p_full), "prep full");
+        CHECK_RC(velri_program_prepare(ctx, m_sw, &popts, &p_sw), "prep sw");
+
+        velri_session *s_ref = nullptr, *s_rw = nullptr, *s_sw = nullptr;
+        CHECK_RC(velri_session_create(p_full, nullptr, &s_ref), "sess ref");
+        CHECK_RC(velri_session_create(p_full, nullptr, &s_rw), "sess rw");
+        CHECK_RC(velri_session_create(p_sw, nullptr, &s_sw), "sess sw");
+
+        const int32_t p1[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        const int32_t p2[9] = {1, 2, 3, 4, 5, 9, 10, 11, 12};
+        velri_step_result r1, r2;
+        CHECK_RC(velri_session_step(s_rw, p1, 8U, nullptr, nullptr, &r1), "rw turn1");
+        CHECK(velri_session_common_prefix(s_rw, p2, 9U) == 5U, "common prefix == 5");
+        CHECK_RC(velri_session_rewind_to(s_rw, 5U), "rewind to 5");
+        CHECK(velri_session_kv_len(s_rw) == 5U, "kv_len == 5 after rewind");
+        CHECK_RC(velri_session_step(s_rw, p2 + 5, 4U, nullptr, nullptr, &r1), "rw delta");
+        CHECK_RC(velri_session_step(s_ref, p2, 9U, nullptr, nullptr, &r2), "ref full");
+        for (uint32_t i = 0U; i < V; ++i) {
+            CHECK(fabsf(r1.logits[i] - r2.logits[i]) < 1e-5f, "rewind logits match fresh prefill");
+        }
+
+        /* Sliding-window wrap safety: kv=12 > sw=8 -> rewind to 6 MUST fall back safely to 0. */
+        const int32_t long_p[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        CHECK_RC(velri_session_step(s_sw, long_p, 12U, nullptr, nullptr, &r1), "sw step 12");
+        CHECK(velri_session_kv_len(s_sw) == 12U, "sw kv == 12");
+        CHECK_RC(velri_session_rewind_to(s_sw, 6U), "sw wrapped rewind");
+        CHECK(velri_session_kv_len(s_sw) == 0U, "wrapped sliding-window rewind safely resets to 0");
+
+        CHECK_RC(velri_session_destroy(s_sw), "destroy s_sw");
+        CHECK_RC(velri_session_destroy(s_rw), "destroy s_rw");
+        CHECK_RC(velri_session_destroy(s_ref), "destroy s_ref");
+        CHECK_RC(velri_program_destroy(p_sw), "destroy p_sw");
+        CHECK_RC(velri_program_destroy(p_full), "destroy p_full");
+        CHECK_RC(velri_model_destroy(m_sw), "destroy m_sw");
+        CHECK_RC(velri_model_destroy(m_full), "destroy m_full");
+        CHECK_RC(velri_ctx_destroy(ctx), "destroy w7 ctx");
+        for (size_t i = 0U; i < sizeof(specs) / sizeof(specs[0]); ++i) free(wbufs[i]);
+    }
+
+    /* 2. Ragged Continuous Batching (`B > 1`) & Shared Paged KV Pool (LRU prefix cache) on CPU & Vulkan! */
+    velri_ctx *probe_ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &probe_ctx), "w7b probe ctx");
+    uint32_t nd = velri_ctx_device_count(probe_ctx);
+    bool has_vk = false;
+    for (uint32_t d = 0U; d < nd; ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(probe_ctx, d, &di) == VELRI_RC_OK && !di.is_host_memory) {
+            has_vk = true;
+        }
+    }
+    CHECK_RC(velri_ctx_destroy(probe_ctx), "destroy probe_ctx");
+
+    /* Run 3 full matrix passes: CPU Llama F16-KV, CPU GPT-2 F32-KV, and (if GPU present) Vulkan Llama F16-KV! */
+    for (int pass = 0; pass < (has_vk ? 3 : 2); ++pass) {
+        bool use_vk = (pass == 2);
+        bool use_gpt2 = (pass == 1);
+        const char *cpu_only[] = {"cpu"};
+        velri_ctx_options copts = use_vk ? (velri_ctx_options){0}
+                                         : (velri_ctx_options){.backends = cpu_only, .num_backends = 1U};
+        velri_ctx *ctx = nullptr;
+        CHECK_RC(velri_ctx_create(&copts, &ctx), "w7b ctx");
+
+        enum { V = 24, CTX = 64, D = 64, L = 1, H = 2, KVH = 2, HD = 32, FF = 128 };
+        velri_model_desc md = {
+            .arch = use_gpt2 ? VELRI_ARCH_GPT2 : VELRI_ARCH_LLAMA,
+            .vocab_size = V,
+            .max_position_embeddings = CTX,
+            .hidden_size = D,
+            .num_hidden_layers = L,
+            .num_attention_heads = H,
+            .num_key_value_heads = KVH,
+            .head_dim = HD,
+            .intermediate_size = FF,
+            .norm_eps = 1e-5f,
+            .hidden_act = use_gpt2 ? VELRI_ACTIVATION_GELU_TANH : VELRI_ACTIVATION_SILU,
+            .tie_word_embeddings = true,
+            .weight_type = VELRI_TYPE_F32,
+            .rope_theta = 10000.0f,
+            .rotary_dim = HD,
+            .rope_mode = VELRI_ROTARY_HALF,
+            .qkv_bias = use_gpt2,
+        };
+        velri_model *model = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "w7b model");
+
+        float *wbufs[16] = {nullptr};
+        size_t nw = 0U;
+        if (use_gpt2) {
+            struct { const char *name; size_t n; float bias; } specs[] = {
+                {"transformer.wte.weight", (size_t)V * D, 0.0f},
+                {"transformer.wpe.weight", (size_t)CTX * D, 0.0f},
+                {"transformer.h.0.ln_1.weight", D, 1.0f},
+                {"transformer.h.0.ln_1.bias", D, 0.0f},
+                {"transformer.h.0.attn.c_attn.weight", (size_t)3U * D * D, 0.0f},
+                {"transformer.h.0.attn.c_attn.bias", (size_t)3U * D, 0.0f},
+                {"transformer.h.0.attn.c_proj.weight", (size_t)D * D, 0.0f},
+                {"transformer.h.0.attn.c_proj.bias", D, 0.0f},
+                {"transformer.h.0.ln_2.weight", D, 1.0f},
+                {"transformer.h.0.ln_2.bias", D, 0.0f},
+                {"transformer.h.0.mlp.c_fc.weight", (size_t)FF * D, 0.0f},
+                {"transformer.h.0.mlp.c_fc.bias", FF, 0.0f},
+                {"transformer.h.0.mlp.c_proj.weight", (size_t)D * FF, 0.0f},
+                {"transformer.h.0.mlp.c_proj.bias", D, 0.0f},
+                {"transformer.ln_f.weight", D, 1.0f},
+                {"transformer.ln_f.bias", D, 0.0f},
+            };
+            nw = sizeof(specs) / sizeof(specs[0]);
+            for (size_t i = 0U; i < nw; ++i) {
+                wbufs[i] = (float *)malloc(specs[i].n * sizeof(float));
+                uint32_t s = 900U + (uint32_t)i * 17U;
+                for (size_t k = 0U; k < specs[i].n; ++k) {
+                    s = s * 1664525U + 1013904223U;
+                    wbufs[i][k] =
+                        specs[i].bias + ((float)((int32_t)(s >> 16U) - 32768) / 32768.0f) * 0.06f;
+                }
+                CHECK_RC(velri_model_bind_weight(model, specs[i].name, wbufs[i],
+                                                 specs[i].n * sizeof(float)),
+                         specs[i].name);
+            }
+        } else {
+            struct { const char *name; size_t n; float bias; } specs[] = {
+                {"model.embed_tokens.weight", (size_t)V * D, 0.0f},
+                {"model.layers.0.input_layernorm.weight", D, 1.0f},
+                {"model.layers.0.self_attn.q_proj.weight", (size_t)H * HD * D, 0.0f},
+                {"model.layers.0.self_attn.k_proj.weight", (size_t)KVH * HD * D, 0.0f},
+                {"model.layers.0.self_attn.v_proj.weight", (size_t)KVH * HD * D, 0.0f},
+                {"model.layers.0.self_attn.o_proj.weight", (size_t)D * H * HD, 0.0f},
+                {"model.layers.0.post_attention_layernorm.weight", D, 1.0f},
+                {"model.layers.0.mlp.gate_proj.weight", (size_t)FF * D, 0.0f},
+                {"model.layers.0.mlp.up_proj.weight", (size_t)FF * D, 0.0f},
+                {"model.layers.0.mlp.down_proj.weight", (size_t)D * FF, 0.0f},
+                {"model.norm.weight", D, 1.0f},
+            };
+            nw = sizeof(specs) / sizeof(specs[0]);
+            for (size_t i = 0U; i < nw; ++i) {
+                wbufs[i] = (float *)malloc(specs[i].n * sizeof(float));
+                uint32_t s = 1100U + (uint32_t)i * 23U;
+                for (size_t k = 0U; k < specs[i].n; ++k) {
+                    s = s * 1664525U + 1013904223U;
+                    wbufs[i][k] =
+                        specs[i].bias + ((float)((int32_t)(s >> 16U) - 32768) / 32768.0f) * 0.06f;
+                }
+                CHECK_RC(velri_model_bind_weight(model, specs[i].name, wbufs[i],
+                                                 specs[i].n * sizeof(float)),
+                         specs[i].name);
+            }
+        }
+
+        const char *cfg_vk_f16 =
+            "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"},"
+            "\"kv-quantization\":{\"k-bits\":16,\"v-bits\":16}}";
+        const char *cfg_cpu_f16 =
+            "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"},"
+            "\"kv-quantization\":{\"k-bits\":16,\"v-bits\":16}}";
+        const char *cfg_json = use_gpt2 ? nullptr : (use_vk ? cfg_vk_f16 : cfg_cpu_f16);
+
+        velri_program_options popts = {
+            .max_ctx = CTX,
+            .prefill_chunk_size = 32U,
+            .placement_json = cfg_json,
+            .placement_json_len = cfg_json ? strlen(cfg_json) : 0U,
+        };
+        velri_program *prog = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, model, &popts, &prog), "w7b prep prog");
+
+        /* Build B=1 reference outputs for 3 distinct prompts (A & B share a 4-token prefix). */
+        const int32_t pA[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        const int32_t pB[6] = {1, 2, 3, 4, 15, 16};
+        const int32_t pC[11] = {10, 11, 12, 13, 14, 17, 18, 19, 20, 21, 22};
+        const int32_t *prompts[3] = {pA, pB, pC};
+        const uint32_t plens[3] = {9U, 6U, 11U};
+
+        int32_t ref_toks[3][5];
+        float ref_logits[3][V];
+        velri_sampling_params greedy = {.temperature = 0.0f};
+        for (int s = 0; s < 3; ++s) {
+            velri_session *rs = nullptr;
+            CHECK_RC(velri_session_create(prog, nullptr, &rs), "ref sess");
+            velri_step_result sr;
+            CHECK_RC(velri_session_step(rs, prompts[s], plens[s], &greedy, nullptr, &sr),
+                     "ref prefill");
+            ref_toks[s][0] = sr.sampled_token;
+            for (int k = 1; k < 5; ++k) {
+                CHECK_RC(velri_session_step(rs, &ref_toks[s][k - 1], 1U, &greedy, nullptr, &sr),
+                         "ref decode");
+                ref_toks[s][k] = sr.sampled_token;
+            }
+            memcpy(ref_logits[s], sr.logits, (size_t)V * sizeof(float));
+            CHECK_RC(velri_session_destroy(rs), "destroy ref sess");
+        }
+
+        /* Create shared paged KV batch engine (`block_size = 4`, `num_kv_blocks = 24`). */
+        velri_batch_options bopts = {
+            .max_batch_seqs = 4U,
+            .max_batch_tokens = 32U,
+            .kv_block_size = 4U,
+            .num_kv_blocks = 24U,
+        };
+        velri_batch_engine *eng = nullptr;
+        CHECK_RC(velri_batch_engine_create(prog, &bopts, &eng), "create batch engine");
+
+        /* Lifecycle guard: program_destroy MUST fail with BUSY while batch_engine is alive. */
+        CHECK(velri_program_destroy(prog) == VELRI_RC_ERR_BUSY, "prog destroy BUSY with batch_eng");
+
+        velri_batch_pool_stats st;
+        CHECK_RC(velri_batch_engine_stats(eng, &st), "initial stats");
+        CHECK(st.active_blocks == 0U && st.free_blocks == 24U && st.cached_blocks == 0U,
+              "idle batch engine holds 0 active KV blocks");
+
+        uint32_t sids[3] = {0};
+        uint32_t cached[3] = {0};
+        for (int s = 0; s < 3; ++s) {
+            CHECK_RC(velri_batch_seq_alloc(eng, prompts[s], plens[s], 42ULL, &sids[s], &cached[s]),
+                     "alloc batch seq");
+            CHECK(cached[s] == 0U, "cold cache has 0 cached tokens");
+        }
+
+        /* Step 0: chunked prefill of A[0..4] (no logits) + full prefill of B[0..5] (want logits). */
+        velri_batch_seq_step_in in0[2] = {
+            {.seq_id = sids[0], .token_ids = pA, .num_tokens = 5U, .sampling = nullptr, .want_logits = false},
+            {.seq_id = sids[1], .token_ids = pB, .num_tokens = 6U, .sampling = &greedy, .want_logits = true},
+        };
+        velri_batch_seq_step_out out0[2];
+        uint64_t allocs = 0ULL;
+        CHECK_RC(velri_batch_step(eng, in0, 2U, nullptr, out0, &allocs), "mixed step 0");
+        CHECK(allocs == 0ULL, "0 hot-path allocs on ragged batch step 0");
+        CHECK(out0[1].sampled_token == ref_toks[1][0], "seq B tok 0 matches B=1 ref");
+
+        /* Step 1: MIXED prefill + decode in ONE forward pass:
+         *   - A finishes prefill (4 tokens, want_logits=true)
+         *   - B decodes 1 token (tok 0 -> tok 1)
+         *   - C prefills all 11 tokens (want_logits=true) */
+        int32_t b_toks[3][5] = {0};
+        b_toks[1][0] = out0[1].sampled_token;
+        velri_batch_seq_step_in in1[3] = {
+            {.seq_id = sids[0], .token_ids = pA + 5, .num_tokens = 4U, .sampling = &greedy, .want_logits = true},
+            {.seq_id = sids[1], .token_ids = &b_toks[1][0], .num_tokens = 1U, .sampling = &greedy, .want_logits = true},
+            {.seq_id = sids[2], .token_ids = pC, .num_tokens = 11U, .sampling = &greedy, .want_logits = true},
+        };
+        velri_batch_seq_step_out out1[3];
+        CHECK_RC(velri_batch_step(eng, in1, 3U, nullptr, out1, &allocs), "mixed prefill+decode");
+        CHECK(allocs == 0ULL, "0 hot-path allocs on mixed prefill+decode");
+        b_toks[0][0] = out1[0].sampled_token;
+        b_toks[1][1] = out1[1].sampled_token;
+        b_toks[2][0] = out1[2].sampled_token;
+        CHECK(b_toks[0][0] == ref_toks[0][0] && b_toks[1][1] == ref_toks[1][1] &&
+                  b_toks[2][0] == ref_toks[2][0],
+              "mixed prefill+decode tokens match B=1 ref");
+
+        /* Joint decode steps (B=3, T=3) until all 3 sequences reach 5 generated tokens. */
+        float got_logits[3][V];
+        for (int step = 1; step <= 4; ++step) {
+            velri_batch_seq_step_in din[3];
+            velri_batch_seq_step_out dout[3];
+            uint32_t nb = 0U;
+            int idx_map[3] = {0};
+            for (int s = 0; s < 3; ++s) {
+                int cur_gen = (s == 1) ? (step + 1) : step;
+                if (cur_gen >= 5) continue;
+                idx_map[nb] = s;
+                din[nb] = (velri_batch_seq_step_in){
+                    .seq_id = sids[s],
+                    .token_ids = &b_toks[s][cur_gen - 1],
+                    .num_tokens = 1U,
+                    .sampling = &greedy,
+                    .want_logits = true,
+                };
+                nb++;
+            }
+            CHECK_RC(velri_batch_step(eng, din, nb, nullptr, dout, &allocs), "joint decode");
+            CHECK(allocs == 0ULL, "0 hot-path allocs on joint decode");
+            for (uint32_t k = 0U; k < nb; ++k) {
+                int s = idx_map[k];
+                int cur_gen = (s == 1) ? (step + 1) : step;
+                b_toks[s][cur_gen] = dout[k].sampled_token;
+                CHECK(b_toks[s][cur_gen] == ref_toks[s][cur_gen],
+                      "joint decode token matches B=1 ref");
+                if (cur_gen == 4) {
+                    memcpy(got_logits[s], dout[k].logits, (size_t)V * sizeof(float));
+                }
+            }
+        }
+        float max_diff = 0.0f;
+        for (int s = 0; s < 3; ++s) {
+            for (uint32_t i = 0U; i < V; ++i) {
+                float df = fabsf(got_logits[s][i] - ref_logits[s][i]);
+                if (df > max_diff) max_diff = df;
+            }
+        }
+        CHECK(max_diff < 1e-3f, "ragged B=3 final logits match B=1 ref");
+
+        /* Free Seq A -> full blocks enter LRU prefix cache; re-allocating Seq D with pA + suffix
+         * MUST get 8 cached tokens (2 full 4-token blocks) AND match B=1 ref! */
+        CHECK_RC(velri_batch_seq_free(eng, sids[0]), "free seq A");
+        CHECK_RC(velri_batch_engine_stats(eng, &st), "stats after free A");
+        CHECK(st.cached_blocks >= 1U, "freed full blocks retained in LRU prefix cache");
+
+        const int32_t pD[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 23};
+        uint32_t sidD = 0U, cachedD = 0U;
+        CHECK_RC(velri_batch_seq_alloc(eng, pD, 10U, 42ULL, &sidD, &cachedD), "alloc seq D");
+        CHECK(cachedD == 8U, "LRU prefix cache hit 2 full blocks (8 cached tokens)");
+
+        velri_batch_seq_step_in inD = {
+            .seq_id = sidD,
+            .token_ids = pD + cachedD,
+            .num_tokens = 10U - cachedD,
+            .sampling = &greedy,
+            .want_logits = true,
+        };
+        velri_batch_seq_step_out outD;
+        CHECK_RC(velri_batch_step(eng, &inD, 1U, nullptr, &outD, &allocs), "step D delta");
+
+        velri_session *rsD = nullptr;
+        velri_step_result srD;
+        CHECK_RC(velri_session_create(prog, nullptr, &rsD), "ref D");
+        CHECK_RC(velri_session_step(rsD, pD, 10U, &greedy, nullptr, &srD), "ref D prefill");
+        CHECK(outD.sampled_token == srD.sampled_token, "LRU-cached seq D matches B=1 ref token");
+        for (uint32_t i = 0U; i < V; ++i) {
+            CHECK(fabsf(outD.logits[i] - srD.logits[i]) < 1e-3f, "LRU-cached seq D logits match");
+        }
+        CHECK_RC(velri_session_destroy(rsD), "destroy ref D");
+
+        CHECK_RC(velri_batch_seq_free(eng, sidD), "free D");
+        CHECK_RC(velri_batch_seq_free(eng, sids[1]), "free B");
+        CHECK_RC(velri_batch_seq_free(eng, sids[2]), "free C");
+        CHECK_RC(velri_batch_engine_stats(eng, &st), "stats all idle");
+        CHECK(st.active_blocks == 0U && st.prefix_hit_blocks >= 2ULL,
+              "all idle => 0 active blocks, prefix hits recorded");
+        CHECK_RC(velri_batch_engine_destroy(eng), "destroy batch eng");
+
+        /* Test LRU eviction + NOMEM safety on a tight 4-block pool (CPU pass 0). */
+        if (pass == 0) {
+            velri_batch_options tight = {
+                .max_batch_seqs = 2U, .max_batch_tokens = 16U, .kv_block_size = 4U, .num_kv_blocks = 4U,
+            };
+            velri_batch_engine *teng = nullptr;
+            CHECK_RC(velri_batch_engine_create(prog, &tight, &teng), "tight batch eng");
+            uint32_t t0 = 0U, t1 = 0U, c0 = 0U;
+            CHECK_RC(velri_batch_seq_alloc(teng, pA, 9U, 1ULL, &t0, &c0), "t0 alloc");
+            velri_batch_seq_step_in ti0 = {.seq_id = t0, .token_ids = pA, .num_tokens = 9U, .want_logits = true};
+            velri_batch_seq_step_out to0;
+            CHECK_RC(velri_batch_step(teng, &ti0, 1U, nullptr, &to0, nullptr), "t0 uses 3/4 blks");
+            /* Active seq t1 requesting 8 tokens (2 blks) needs 5 > 4 -> clean NOMEM without corrupting t0! */
+            CHECK_RC(velri_batch_seq_alloc(teng, pC, 8U, 1ULL, &t1, &c0), "t1 alloc");
+            velri_batch_seq_step_in ti1 = {.seq_id = t1, .token_ids = pC, .num_tokens = 8U, .want_logits = true};
+            CHECK(velri_batch_step(teng, &ti1, 1U, nullptr, &to0, nullptr) == VELRI_RC_ERR_NOMEM,
+                  "exhausted tight pool returns clean VELRI_RC_ERR_NOMEM");
+            /* Freeing t0 puts its 2 full blocks in LRU cache; t1 now cleanly evicts them and succeeds! */
+            CHECK_RC(velri_batch_seq_free(teng, t0), "free t0");
+            CHECK_RC(velri_batch_step(teng, &ti1, 1U, nullptr, &to0, nullptr),
+                     "t1 evicts LRU cached blocks and succeeds");
+            CHECK_RC(velri_batch_seq_free(teng, t1), "free t1");
+            CHECK_RC(velri_batch_engine_destroy(teng), "destroy tight eng");
+        }
+
+        CHECK_RC(velri_program_destroy(prog), "destroy w7b prog");
+        CHECK_RC(velri_model_destroy(model), "destroy w7b model");
+        CHECK_RC(velri_ctx_destroy(ctx), "destroy w7b ctx");
+        for (size_t i = 0U; i < nw; ++i) free(wbufs[i]);
+    }
+    printf("  [PASS] Wave 7: session prefix rewind + sliding-window safety + paged KV continuous batching (CPU & %s, 0 allocs).\n",
+           has_vk ? "Vulkan" : "CPU-only");
+}
+
 int main(void) {
     printf("=== Velri Engine Public C23 Runtime Suite ===\n");
     test_sampler_unit();
@@ -1601,6 +2450,8 @@ int main(void) {
     test_llama_auto_rope_and_cancellation();
     test_dual_plan_prefill_compute_and_vulkan();
     test_synthetic_f16_bf16_and_prefill_chunk_override();
+    test_wave1_prefill_dryrun_and_config_strictness();
+    test_wave7_prefix_rewind_and_paged_batching();
     printf("=== All Engine Runtime Tests PASSED ===\n");
     return 0;
 }

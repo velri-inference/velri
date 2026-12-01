@@ -8,13 +8,16 @@
 
 enum {
     OAI_MAX_CONCURRENCY = 64U,
+    OAI_MAX_CONNS = 256U,
     OAI_MAX_CLIENT_STOPS = 8U,
     OAI_MAX_STOPS = 12U, /* Up to 8 client stops + 4 reserved chat-template stops */
     OAI_MAX_STOP_LEN = 128U,
     OAI_MAX_HEADER_BYTES = 64U * 1024U,
     OAI_MAX_BODY_BYTES = 16U * 1024U * 1024U,
     OAI_DEFAULT_MAX_TOKENS = 256U,
-    OAI_RECV_TIMEOUT_MS = 30000
+    OAI_RECV_TIMEOUT_MS = 30000,
+    OAI_KEEPALIVE_TIMEOUT_MS = 15000,
+    OAI_KEEPALIVE_MAX_REQS = 128U
 };
 
 /* ---- Dynamic Growable Byte Buffer ---- */
@@ -44,18 +47,45 @@ typedef struct oai_mutex oai_mutex;
 typedef struct oai_cond oai_cond;
 typedef void (*oai_thread_fn)(void *arg);
 
+typedef struct oai_wakeup oai_wakeup;
+
+enum {
+    OAI_POLL_IN = 1U << 0,
+    OAI_POLL_ERR = 1U << 1,
+    OAI_POLL_HUP = 1U << 2
+};
+
+typedef struct {
+    oai_socket fd;
+    uint32_t events;
+    uint32_t revents;
+} oai_poll_item;
+
 bool oai_net_global_init(void);
 bool oai_net_listen(const char *host, uint16_t port, oai_socket *out_sock,
                     uint16_t *out_bound_port, char *err_msg, size_t err_cap);
+/* Accept one pending client without blocking. Returns 1 if accepted, 0 if would-block, -1 on error. */
+int oai_net_accept_nb(oai_socket listen_sock, oai_socket *out_client);
 /* Returns 1 if accepted, 0 on timeout, -1 on error/closed. */
 int oai_net_accept_poll(oai_socket listen_sock, int timeout_ms, oai_socket *out_client);
 void oai_net_configure_client(oai_socket sock, int recv_timeout_ms);
+bool oai_net_set_nonblock(oai_socket sock, bool nonblock);
 /* Returns bytes read (> 0), 0 on orderly EOF, -1 on error/timeout. */
 ptrdiff_t oai_net_recv(oai_socket sock, void *dst, size_t cap);
+/* Non-blocking recv: returns >0 bytes, 0 on orderly EOF, -1 on EAGAIN/would-block, -2 on error. */
+ptrdiff_t oai_net_recv_nb(oai_socket sock, void *dst, size_t cap);
 bool oai_net_send_all(oai_socket sock, const void *src, size_t len);
 bool oai_net_peer_closed(oai_socket sock);
+/* Portable poll/WSAPoll over `items[0..count-1]`. Returns >= 0 ready count, -1 on fatal error. */
+int oai_net_poll(oai_poll_item *items, size_t count, int timeout_ms);
 void oai_net_shutdown(oai_socket sock);
 void oai_net_shutdown_close(oai_socket sock);
+
+bool oai_wakeup_create(oai_wakeup **out_w);
+void oai_wakeup_destroy(oai_wakeup *w);
+oai_socket oai_wakeup_poll_fd(const oai_wakeup *w);
+void oai_wakeup_signal(oai_wakeup *w);
+void oai_wakeup_drain(oai_wakeup *w);
 
 uint64_t oai_monotonic_ns(void);
 int64_t oai_unix_time_sec(void);
@@ -82,6 +112,8 @@ typedef struct {
 
 typedef struct {
     bool is_chat;
+    char model[256];
+    bool has_model;
     char *prompt; /* Used for /v1/completions */
     size_t prompt_len;
     oai_chat_message *messages; /* Used for /v1/chat/completions */
@@ -113,8 +145,9 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
 
 /* ---- Chat Formatting, UTF-8 Streaming & Stop Matching (`oai_chat.c`) ---- */
 
-bool oai_format_chat_prompt(const velri_tokenizer *tok, const oai_chat_message *msgs,
-                            size_t num_msgs, oai_buf *out_prompt,
+bool oai_chat_template_valid(const char *name);
+bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
+                            const oai_chat_message *msgs, size_t num_msgs, oai_buf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
                             uint32_t *io_num_stops, bool *out_add_bos);
 

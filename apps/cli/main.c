@@ -66,6 +66,7 @@ static void print_serve_usage(FILE *out, const char *prog) {
             "  --host <addr>                       Override server.host from config\n"
             "  --port <port>                       Override server.port from config\n"
             "  --model-id <name>                   Override exposed OpenAI model ID\n"
+            "  --chat-template <name>              Chat template (auto|chatml|llama3|llama2|mistral|gemma|phi3|deepseek|zephyr|raw)\n"
             "  -q, --quiet                         Suppress load banner/timings/progress on stderr\n"
             "  --no-color                          Disable ANSI colors\n"
             "  -h, --help                          Show this help message\n",
@@ -234,6 +235,7 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
     const char *config_path = nullptr;
     const char *override_host = nullptr;
     const char *override_model_id = nullptr;
+    const char *override_chat_template = nullptr;
     uint16_t override_port = 0U;
     bool has_override_port = false;
     bool no_color = false;
@@ -281,6 +283,12 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
                 return 2;
             }
             override_model_id = argv[++i];
+        } else if (strcmp(arg, "--chat-template") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "velri serve: --chat-template requires a template name\n");
+                return 2;
+            }
+            override_chat_template = argv[++i];
         } else if (strcmp(arg, "-q") == 0 || strcmp(arg, "--quiet") == 0) {
             quiet = true;
         } else if (strcmp(arg, "--no-color") == 0) {
@@ -315,17 +323,26 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
     }
 
     char err_msg[512] = {0};
-    velri_server_config srv_cfg;
-    velri_rc rc = velri_config_parse_server(cfg_json, cfg_len, &srv_cfg, err_msg, sizeof(err_msg));
+    velri_config *vcfg = nullptr;
+    velri_rc rc = velri_config_parse(cfg_json, cfg_len, &vcfg, err_msg, sizeof(err_msg));
+    free(cfg_json);
+    cfg_json = nullptr;
     if (rc != VELRI_RC_OK) {
         fprintf(stderr, "velri serve: invalid config '%s': %s\n", config_path,
                 err_msg[0] ? err_msg : velri_rc_str(rc));
-        free(cfg_json);
+        return 1;
+    }
+    velri_server_config srv_cfg;
+    rc = velri_config_get_server(vcfg, &srv_cfg);
+    if (rc != VELRI_RC_OK) {
+        fprintf(stderr, "velri serve: invalid server config '%s': %s\n", config_path,
+                velri_rc_str(rc));
+        velri_config_destroy(vcfg);
         return 1;
     }
     if (srv_cfg.model_path[0] == '\0') {
         fprintf(stderr, "velri serve: config '%s' is missing required 'model.path'\n", config_path);
-        free(cfg_json);
+        velri_config_destroy(vcfg);
         return 1;
     }
 
@@ -346,12 +363,12 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
 
     velri_ctx *ctx = nullptr;
     uint64_t t0 = cli_monotonic_ns();
-    rc = velri_ctx_create_from_json(nullptr, cfg_json, cfg_len, &ctx, err_msg, sizeof(err_msg));
+    rc = velri_ctx_create_from_config(nullptr, vcfg, &ctx, err_msg, sizeof(err_msg));
     timings.ctx_ms = (double)(cli_monotonic_ns() - t0) * 1e-6;
     if (rc != VELRI_RC_OK) {
         fprintf(stderr, "velri serve: context init failed: %s\n",
                 err_msg[0] ? err_msg : velri_rc_str(rc));
-        free(cfg_json);
+        velri_config_destroy(vcfg);
         return 1;
     }
 
@@ -363,7 +380,7 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
         fprintf(stderr, "velri serve: model load failed ('%s'): %s\n", resolved_model_path,
                 velri_ctx_last_error(ctx));
         (void)velri_ctx_destroy(ctx);
-        free(cfg_json);
+        velri_config_destroy(vcfg);
         return 1;
     }
 
@@ -375,7 +392,7 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
         fprintf(stderr, "velri serve: tokenizer load failed: %s\n", velri_ctx_last_error(ctx));
         (void)velri_model_destroy(model);
         (void)velri_ctx_destroy(ctx);
-        free(cfg_json);
+        velri_config_destroy(vcfg);
         return 1;
     }
 
@@ -386,20 +403,20 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
     prog_ui.quiet = quiet;
 
     velri_program_options popts = {
-        .placement_json = cfg_json,
-        .placement_json_len = cfg_len,
+        .config = vcfg,
         .progress_cb = cli_prepare_progress_cb,
         .progress_ctx = &prog_ui,
     };
     velri_program *prog = nullptr;
     rc = velri_program_prepare(ctx, model, &popts, &prog);
+    velri_config_destroy(vcfg);
+    vcfg = nullptr;
     if (rc != VELRI_RC_OK) {
         if (!quiet && is_tty) fputc('\n', stderr);
         fprintf(stderr, "velri serve: program prepare failed: %s\n", velri_ctx_last_error(ctx));
         velri_tokenizer_destroy(tok);
         (void)velri_model_destroy(model);
         (void)velri_ctx_destroy(ctx);
-        free(cfg_json);
         return 1;
     }
     timings.plan_ms = prog_ui.plan_ms;
@@ -412,6 +429,7 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
         .port = has_override_port ? override_port : srv_cfg.port,
         .max_concurrent_requests = srv_cfg.max_concurrent_requests,
         .model_id = model_id,
+        .chat_template = override_chat_template,
         .on_request = cli_oai_request_log_cb,
         .on_request_ctx = &use_color,
     };
@@ -427,7 +445,6 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
         velri_tokenizer_destroy(tok);
         (void)velri_model_destroy(model);
         (void)velri_ctx_destroy(ctx);
-        free(cfg_json);
         return 1;
     }
 
@@ -440,7 +457,6 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
         velri_tokenizer_destroy(tok);
         (void)velri_model_destroy(model);
         (void)velri_ctx_destroy(ctx);
-        free(cfg_json);
         return 1;
     }
 
@@ -464,7 +480,6 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
     velri_tokenizer_destroy(tok);
     (void)velri_model_destroy(model);
     (void)velri_ctx_destroy(ctx);
-    free(cfg_json);
     return 0;
 }
 
@@ -526,18 +541,27 @@ static int cmd_inspect(const char *prog_name, int argc, char **argv) {
     }
 
     char err_msg[512] = {0};
-    velri_server_config srv_cfg;
-    velri_rc rc = velri_config_parse_server(cfg_json, cfg_len, &srv_cfg, err_msg, sizeof(err_msg));
+    velri_config *vcfg = nullptr;
+    velri_rc rc = velri_config_parse(cfg_json, cfg_len, &vcfg, err_msg, sizeof(err_msg));
+    free(cfg_json);
+    cfg_json = nullptr;
     if (rc != VELRI_RC_OK) {
         fprintf(stderr, "velri inspect: invalid config '%s': %s\n", config_path,
                 err_msg[0] ? err_msg : velri_rc_str(rc));
-        free(cfg_json);
+        return 1;
+    }
+    velri_server_config srv_cfg;
+    rc = velri_config_get_server(vcfg, &srv_cfg);
+    if (rc != VELRI_RC_OK) {
+        fprintf(stderr, "velri inspect: invalid server config '%s': %s\n", config_path,
+                velri_rc_str(rc));
+        velri_config_destroy(vcfg);
         return 1;
     }
     if (srv_cfg.model_path[0] == '\0') {
         fprintf(stderr, "velri inspect: config '%s' is missing required 'model.path'\n",
                 config_path);
-        free(cfg_json);
+        velri_config_destroy(vcfg);
         return 1;
     }
 
@@ -551,12 +575,12 @@ static int cmd_inspect(const char *prog_name, int argc, char **argv) {
 
     velri_ctx *ctx = nullptr;
     uint64_t t0 = cli_monotonic_ns();
-    rc = velri_ctx_create_from_json(nullptr, cfg_json, cfg_len, &ctx, err_msg, sizeof(err_msg));
+    rc = velri_ctx_create_from_config(nullptr, vcfg, &ctx, err_msg, sizeof(err_msg));
     timings.ctx_ms = (double)(cli_monotonic_ns() - t0) * 1e-6;
     if (rc != VELRI_RC_OK) {
         fprintf(stderr, "velri inspect: context init failed: %s\n",
                 err_msg[0] ? err_msg : velri_rc_str(rc));
-        free(cfg_json);
+        velri_config_destroy(vcfg);
         return 1;
     }
 
@@ -568,7 +592,7 @@ static int cmd_inspect(const char *prog_name, int argc, char **argv) {
         fprintf(stderr, "velri inspect: model load failed ('%s'): %s\n", resolved_model_path,
                 velri_ctx_last_error(ctx));
         (void)velri_ctx_destroy(ctx);
-        free(cfg_json);
+        velri_config_destroy(vcfg);
         return 1;
     }
 
@@ -579,13 +603,15 @@ static int cmd_inspect(const char *prog_name, int argc, char **argv) {
     prog_ui.quiet = quiet || as_json;
 
     velri_program_options popts = {
-        .placement_json = cfg_json,
-        .placement_json_len = cfg_len,
+        .dry_run = true,
+        .config = vcfg,
         .progress_cb = cli_prepare_progress_cb,
         .progress_ctx = &prog_ui,
     };
     velri_program *prog = nullptr;
     rc = velri_program_prepare(ctx, model, &popts, &prog);
+    velri_config_destroy(vcfg);
+    vcfg = nullptr;
     timings.plan_ms = prog_ui.plan_ms;
     timings.weights_ms = prog_ui.weights_ms;
     timings.weight_bytes = prog_ui.weight_bytes;
@@ -596,7 +622,6 @@ static int cmd_inspect(const char *prog_name, int argc, char **argv) {
         fprintf(stderr, "velri inspect: program prepare failed: %s\n", velri_ctx_last_error(ctx));
         (void)velri_model_destroy(model);
         (void)velri_ctx_destroy(ctx);
-        free(cfg_json);
         return 1;
     }
 
@@ -607,7 +632,6 @@ static int cmd_inspect(const char *prog_name, int argc, char **argv) {
     (void)velri_program_destroy(prog);
     (void)velri_model_destroy(model);
     (void)velri_ctx_destroy(ctx);
-    free(cfg_json);
     return 0;
 }
 

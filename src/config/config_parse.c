@@ -254,6 +254,12 @@ static velri_status parse_u32_object(velri_json_reader *r, const char *obj_name,
             }
         }
         if (!hit) {
+            if (strcmp(obj_name, "context") == 0 && velri_json_str_eq(key, "max-seq-len")) {
+                velri_cfg_set_errf(
+                    err_msg, err_cap,
+                    "context.max-seq-len was renamed to context.prefill-chunk-size");
+                return VELRI_ERR_INVALID;
+            }
             return velri_cfg_fail_unknown_key(key, obj_name, err_msg, err_cap);
         }
         if (st != VELRI_OK) {
@@ -591,6 +597,75 @@ void velri_engine_config_destroy(velri_engine_config *cfg) {
     velri_engine_config_init(cfg);
 }
 
+velri_status velri_engine_config_clone(const velri_engine_config *src, velri_engine_config *dst) {
+    if (!src || !dst) {
+        return VELRI_ERR_INVALID;
+    }
+    velri_engine_config tmp = *src;
+    tmp.backend_options = nullptr;
+    tmp.num_backend_options = 0U;
+    tmp.cap_backend_options = 0U;
+    tmp.selectors = nullptr;
+    tmp.num_selectors = 0U;
+    tmp.cap_selectors = 0U;
+    tmp.rules = nullptr;
+    tmp.num_rules = 0U;
+    tmp.cap_rules = 0U;
+
+    if (src->num_backend_options > 0U) {
+        tmp.backend_options = (velri_cfg_backend_option *)malloc(
+            (size_t)src->num_backend_options * sizeof(*tmp.backend_options));
+        if (!tmp.backend_options) {
+            velri_engine_config_destroy(&tmp);
+            return VELRI_ERR_NOMEM;
+        }
+        memcpy(tmp.backend_options, src->backend_options,
+               (size_t)src->num_backend_options * sizeof(*tmp.backend_options));
+        tmp.num_backend_options = src->num_backend_options;
+        tmp.cap_backend_options = src->num_backend_options;
+    }
+    if (src->num_rules > 0U) {
+        tmp.rules = (velri_placement_rule *)malloc((size_t)src->num_rules * sizeof(*tmp.rules));
+        if (!tmp.rules) {
+            velri_engine_config_destroy(&tmp);
+            return VELRI_ERR_NOMEM;
+        }
+        memcpy(tmp.rules, src->rules, (size_t)src->num_rules * sizeof(*tmp.rules));
+        tmp.num_rules = src->num_rules;
+        tmp.cap_rules = src->num_rules;
+    }
+    if (src->num_selectors > 0U) {
+        tmp.selectors =
+            (velri_layer_selector *)calloc(src->num_selectors, sizeof(*tmp.selectors));
+        if (!tmp.selectors) {
+            velri_engine_config_destroy(&tmp);
+            return VELRI_ERR_NOMEM;
+        }
+        tmp.cap_selectors = src->num_selectors;
+        for (uint32_t i = 0U; i < src->num_selectors; ++i) {
+            memcpy(tmp.selectors[i].raw_key, src->selectors[i].raw_key,
+                   sizeof(tmp.selectors[i].raw_key));
+            uint32_t nr = src->selectors[i].num_ranges;
+            if (nr > 0U) {
+                tmp.selectors[i].ranges =
+                    (velri_layer_range *)malloc((size_t)nr * sizeof(*tmp.selectors[i].ranges));
+                if (!tmp.selectors[i].ranges) {
+                    tmp.num_selectors = i;
+                    velri_engine_config_destroy(&tmp);
+                    return VELRI_ERR_NOMEM;
+                }
+                memcpy(tmp.selectors[i].ranges, src->selectors[i].ranges,
+                       (size_t)nr * sizeof(*tmp.selectors[i].ranges));
+                tmp.selectors[i].num_ranges = nr;
+            }
+            tmp.num_selectors = i + 1U;
+        }
+    }
+    velri_engine_config_destroy(dst);
+    *dst = tmp;
+    return VELRI_OK;
+}
+
 const char *velri_cfg_find_backend_opt_in(const velri_cfg_backend_option *opts, uint32_t count,
                                           const char *backend_name, const char *key) {
     if (!opts || !backend_name || !key) {
@@ -647,7 +722,8 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
 
     const u32_obj_field ctx_fields[] = {
         {"size", &tmp.context_size, 1U, UINT32_MAX, "context.size"},
-        {"max-seq-len", &tmp.max_seq_len, 1U, UINT32_MAX, "context.max-seq-len"},
+        {"prefill-chunk-size", &tmp.prefill_chunk_size, 1U, UINT32_MAX,
+         "context.prefill-chunk-size"},
     };
     const u32_obj_field kvq_fields[] = {
         {"k-bits", &tmp.kv_k_bits, 1U, 16U, "kv-quantization.k-bits"},
@@ -675,6 +751,7 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
                 velri_cfg_set_errf(err_msg, err_cap, "chat-template: expected JSON object");
                 st = VELRI_ERR_INVALID;
             } else {
+                tmp.has_chat_template = true;
                 st = velri_json_skip(&r);
                 if (st != VELRI_OK) {
                     velri_cfg_set_errf(err_msg, err_cap, "chat-template: %s", r.err_msg);

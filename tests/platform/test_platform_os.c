@@ -47,27 +47,7 @@ static void test_aligned_alloc(void) {
 static void test_system_queries_and_cpu(void) {
     size_t ps = velri_sys_page_size();
     EXPECT(ps >= 4096U && (ps & (ps - 1U)) == 0U, "valid power-of-two page size");
-
-    velri_sys_ram_info ram;
-    EXPECT(velri_sys_query_ram(&ram), "query host RAM succeeds");
-    EXPECT(ram.total_bytes >= 16ULL * 1024ULL * 1024ULL, "total RAM >= 16 MiB");
-    EXPECT(ram.available_bytes <= ram.total_bytes, "available RAM <= total RAM");
-
-    uint64_t t0 = velri_sys_monotonic_ns();
     velri_sys_cpu_relax();
-    uint64_t t1 = velri_sys_monotonic_ns();
-    EXPECT(t1 >= t0, "monotonic clock is non-decreasing");
-
-    uint32_t isa0 = velri_sys_cpu_isa_mask();
-    uint32_t isa1 = velri_sys_cpu_isa_mask();
-    EXPECT(isa0 == isa1, "cached ISA mask deterministic");
-    EXPECT(velri_sys_hardware_threads() >= 1U, "hardware threads >= 1");
-
-    EXPECT(velri_sys_path_stat(".") == VELRI_SYS_PATH_DIR, "'.' is a directory");
-    EXPECT(velri_sys_path_stat("nonexistent_velri_platform_test_file_xyz") == VELRI_SYS_PATH_MISSING,
-           "missing path returns MISSING");
-    EXPECT(velri_sys_path_stat(nullptr) == VELRI_SYS_PATH_MISSING, "null path returns MISSING");
-    EXPECT(velri_sys_path_stat("") == VELRI_SYS_PATH_MISSING, "empty path returns MISSING");
 
     EXPECT(strcmp(velri_sys_path_basename("/a/b/model.vtq"), "model.vtq") == 0,
            "POSIX basename");
@@ -140,7 +120,6 @@ static void test_read_prefix_and_mmap_evict(void) {
 #endif
         fclose(df);
     }
-    EXPECT(velri_sys_path_stat(data_path) == VELRI_SYS_PATH_FILE, "created path is FILE");
 
     err[0] = '\0';
     EXPECT(velri_sys_read_file_prefix(data_path, prefix, sizeof(prefix), &nread, err,
@@ -157,7 +136,6 @@ static void test_read_prefix_and_mmap_evict(void) {
         EXPECT(velri_sys_mmap_size(map) == total_bytes, "mmap size matches file");
 
         /* Fault every page in and verify contents. */
-        velri_sys_mmap_advise_sequential(map, 0U, total_bytes);
         EXPECT(memcmp(base, pattern, total_bytes) == 0, "initial mmap contents match");
 
         /* 1) Partial unaligned inward evict: [ps/2 .. total_bytes - ps/2).

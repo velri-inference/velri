@@ -16,9 +16,6 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
-#elif defined(__x86_64__) || defined(__i386__)
-#include <cpuid.h>
-#include <immintrin.h>
 #endif
 
 static void set_errf(char *err_msg, size_t err_cap, const char *fmt, ...) {
@@ -64,7 +61,7 @@ void *velri_sys_aligned_alloc(size_t align, size_t bytes) {
 
 void velri_sys_aligned_free(void *ptr) { _aligned_free(ptr); }
 
-/* ---- System Page Size, Host RAM, Monotonic Clock ---- */
+/* ---- System Page Size & CPU Pause Hint ---- */
 
 size_t velri_sys_page_size(void) {
     static _Atomic size_t g_page_size = 0U;
@@ -83,38 +80,6 @@ size_t velri_sys_page_size(void) {
     return ps;
 }
 
-bool velri_sys_query_ram(velri_sys_ram_info *out_info) {
-    if (!out_info) {
-        return false;
-    }
-    memset(out_info, 0, sizeof(*out_info));
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof(ms);
-    if (!GlobalMemoryStatusEx(&ms) || ms.ullTotalPhys == 0U) {
-        return false;
-    }
-    out_info->total_bytes = (uint64_t)ms.ullTotalPhys;
-    out_info->available_bytes = (uint64_t)ms.ullAvailPhys;
-    return true;
-}
-
-uint64_t velri_sys_monotonic_ns(void) {
-    static _Atomic uint64_t g_qpf = 0U;
-    uint64_t freq = atomic_load_explicit(&g_qpf, memory_order_relaxed);
-    if (freq == 0U) {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        freq = (f.QuadPart > 0) ? (uint64_t)f.QuadPart : UINT64_C(1);
-        atomic_store_explicit(&g_qpf, freq, memory_order_relaxed);
-    }
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    uint64_t q = (uint64_t)c.QuadPart;
-    return (q / freq) * UINT64_C(1000000000) + ((q % freq) * UINT64_C(1000000000)) / freq;
-}
-
-/* ---- CPU Hints & Runtime ISA Capabilities ---- */
-
 void velri_sys_cpu_relax(void) {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     _mm_pause();
@@ -129,105 +94,7 @@ void velri_sys_cpu_relax(void) {
 #endif
 }
 
-uint32_t velri_sys_cpu_isa_mask(void) {
-    static _Atomic uint32_t g_isa_cached = UINT32_MAX;
-    uint32_t cached = atomic_load_explicit(&g_isa_cached, memory_order_relaxed);
-    if (cached != UINT32_MAX) {
-        return cached;
-    }
-
-    uint32_t mask = VELRI_SYS_CPU_NONE;
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    int info[4] = {0, 0, 0, 0};
-    __cpuid(info, 0);
-    int max_leaf = info[0];
-    if (max_leaf >= 1) {
-        __cpuid(info, 1);
-        bool has_osxsave = ((unsigned int)info[2] & (1U << 27U)) != 0U;
-        bool has_fma = ((unsigned int)info[2] & (1U << 12U)) != 0U;
-        if (has_osxsave) {
-            unsigned long long xcr0 = _xgetbv(0);
-            bool os_avx = (xcr0 & 0x6ULL) == 0x6ULL;
-            bool os_avx512 = os_avx && ((xcr0 & 0xE0ULL) == 0xE0ULL);
-            if (max_leaf >= 7) {
-                __cpuidex(info, 7, 0);
-                if (os_avx && ((unsigned int)info[1] & (1U << 5U)) != 0U) {
-                    mask |= VELRI_SYS_CPU_AVX2;
-                    if (has_fma) {
-                        mask |= VELRI_SYS_CPU_FMA;
-                    }
-                }
-                if (os_avx512 && ((unsigned int)info[1] & (1U << 16U)) != 0U) {
-                    mask |= VELRI_SYS_CPU_AVX512F;
-                    if (((unsigned int)info[2] & (1U << 11U)) != 0U) {
-                        mask |= VELRI_SYS_CPU_AVX512_VNNI;
-                    }
-                }
-            }
-        }
-    }
-#elif defined(__x86_64__) || defined(__i386__)
-    unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
-    unsigned int max_leaf = __get_cpuid_max(0U, nullptr);
-    if (max_leaf >= 1U && __get_cpuid(1U, &eax, &ebx, &ecx, &edx)) {
-        bool has_osxsave = (ecx & (1U << 27U)) != 0U;
-        bool has_fma = (ecx & (1U << 12U)) != 0U;
-        if (has_osxsave) {
-            uint32_t xa = 0U, xd = 0U;
-            __asm__ volatile("xgetbv" : "=a"(xa), "=d"(xd) : "c"(0U));
-            uint64_t xcr0 = ((uint64_t)xd << 32U) | (uint64_t)xa;
-            bool os_avx = (xcr0 & 0x6ULL) == 0x6ULL;
-            bool os_avx512 = os_avx && ((xcr0 & 0xE0ULL) == 0xE0ULL);
-            if (max_leaf >= 7U && __get_cpuid_count(7U, 0U, &eax, &ebx, &ecx, &edx)) {
-                if (os_avx && (ebx & (1U << 5U)) != 0U) {
-                    mask |= VELRI_SYS_CPU_AVX2;
-                    if (has_fma) {
-                        mask |= VELRI_SYS_CPU_FMA;
-                    }
-                }
-                if (os_avx512 && (ebx & (1U << 16U)) != 0U) {
-                    mask |= VELRI_SYS_CPU_AVX512F;
-                    if ((ecx & (1U << 11U)) != 0U) {
-                        mask |= VELRI_SYS_CPU_AVX512_VNNI;
-                    }
-                }
-            }
-        }
-    }
-#elif defined(_M_ARM64) || defined(__aarch64__)
-    mask |= VELRI_SYS_CPU_NEON;
-#endif
-    atomic_store_explicit(&g_isa_cached, mask, memory_order_relaxed);
-    return mask;
-}
-
-uint32_t velri_sys_hardware_threads(void) {
-    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    if (n == 0U) {
-        SYSTEM_INFO si;
-        GetSystemInfo(&si);
-        n = si.dwNumberOfProcessors;
-    }
-    return n > 0U ? (uint32_t)n : 1U;
-}
-
-/* ---- Filesystem Path Queries & Prefix Reading (UTF-8 -> UTF-16LE `*W` APIs) ---- */
-
-velri_sys_path_kind velri_sys_path_stat(const char *path) {
-    wchar_t *wpath = utf8_to_wide(path);
-    if (!wpath) {
-        return VELRI_SYS_PATH_MISSING;
-    }
-    DWORD attrs = GetFileAttributesW(wpath);
-    free(wpath);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        return VELRI_SYS_PATH_MISSING;
-    }
-    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
-        return VELRI_SYS_PATH_DIR;
-    }
-    return VELRI_SYS_PATH_FILE;
-}
+/* ---- Filesystem Prefix Reading (UTF-8 -> UTF-16LE `*W` APIs) ---- */
 
 velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size_t max_bytes,
                                                size_t *out_read, char *err_msg, size_t err_cap) {
@@ -560,12 +427,6 @@ const uint8_t *velri_sys_mmap_data(const velri_sys_mmap *map) {
 }
 
 size_t velri_sys_mmap_size(const velri_sys_mmap *map) { return map ? map->size : 0U; }
-
-void velri_sys_mmap_advise_sequential(const velri_sys_mmap *map, size_t offset, size_t bytes) {
-    (void)map;
-    (void)offset;
-    (void)bytes;
-}
 
 void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes) {
     /* Windows trims clean read-only file-backed views automatically under memory pressure;

@@ -505,6 +505,7 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         {"{\"model\":{\"hidden-layers\":{\"5-2\":{}}}}", "invalid layer range"},
         {"{\"model\":{\"dense-mlpp\":{}}}", "unknown key"},
         {"{\"model\":{\"store\":\"vram:0\",\"store\":\"ram:0\"}}", "duplicate"},
+        {"{\"model\":{},\"context\":{\"max-seq-len\":128}}", "prefill-chunk-size"},
         {"{\"unknown-top\":{}}", "unknown top-level"},
         {"{}", "missing required"},
     };

@@ -38,9 +38,9 @@ typedef struct {
 } velri_tok_added;
 
 typedef struct {
-    uint64_t pair; /* ((uint64_t)(uint32_t)left << 32) | (uint32_t)right */
+    uint64_t pair;            /* ((uint64_t)(uint32_t)left << 32) | (uint32_t)right */
     uint32_t rank;
-    bool used;
+    uint32_t merged_id_plus1; /* 0 == empty slot; otherwise merged token ID + 1 */
 } velri_tok_merge_slot;
 
 struct velri_tokenizer {
@@ -62,10 +62,13 @@ struct velri_tokenizer {
     velri_tok_added *added;
     uint32_t num_added;
     uint32_t cap_added;
+    uint32_t added_head[256]; /* first index into added[] per leading byte, or UINT32_MAX */
+    uint32_t *added_next;     /* next added[] index sharing the same leading byte */
 
     velri_pretok_mode pretok_mode;
     velri_dec_mode dec_mode;
     bool add_prefix_space;
+    bool dec_strip_prefix;
     bool byte_fallback;
 
     int32_t unk_id;

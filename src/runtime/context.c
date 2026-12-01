@@ -163,51 +163,6 @@ static bool ctx_has_backend(const velri_ctx *ctx, const char *backend_name) {
     return false;
 }
 
-static bool is_bool_option_key(const char *key) {
-    return strcmp(key, "use-physical-cores") == 0 ||
-           strcmp(key, "defer-secondary-devices") == 0;
-}
-
-static const char *normalize_option_value(const char *key, const char *val) {
-    if (is_bool_option_key(key)) {
-        if (strcmp(val, "1") == 0) {
-            return "true";
-        }
-        if (strcmp(val, "0") == 0) {
-            return "false";
-        }
-    }
-    return val;
-}
-
-static bool backend_option_values_equal(const char *key, const char *a, const char *b) {
-    return strcmp(normalize_option_value(key, a), normalize_option_value(key, b)) == 0;
-}
-
-static bool is_default_backend_option(const char *key, const char *val) {
-    const char *norm = normalize_option_value(key, val);
-    if (strcmp(norm, "auto") == 0 || strcmp(norm, "none") == 0) {
-        return true;
-    }
-    if (strcmp(key, "threads") == 0 && strcmp(norm, "0") == 0) {
-        return true;
-    }
-    if (strcmp(key, "reserve-cores") == 0 && strcmp(norm, "1") == 0) {
-        return true;
-    }
-    if (strcmp(key, "use-physical-cores") == 0 && strcmp(norm, "true") == 0) {
-        return true;
-    }
-    if (strcmp(key, "defer-secondary-devices") == 0 && strcmp(norm, "true") == 0) {
-        return true;
-    }
-    if ((strcmp(key, "prefill-attention-bits") == 0 || strcmp(key, "prefill-matmul-bits") == 0) &&
-        strcmp(norm, "32") == 0) {
-        return true;
-    }
-    return false;
-}
-
 velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
                                         const velri_cfg_backend_option *req_opts,
                                         uint32_t num_req_opts, char *err_msg, size_t err_cap) {
@@ -220,29 +175,22 @@ velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
         if (!ctx_has_backend(ctx, req->backend_name)) {
             continue;
         }
-        /* Per-program runtime hints do not require re-opening the backend device. */
-        if (strcmp(req->key, "prefill-chunk-size") == 0) {
-            continue;
-        }
         const char *active =
             velri_cfg_find_backend_opt_in(ctx->active_options, ctx->num_active_options,
                                           req->backend_name, req->key);
+        if (velri_backend_option_compatible(req->backend_name, req->key, active, req->value)) {
+            continue;
+        }
         if (active) {
-            if (!backend_option_values_equal(req->key, active, req->value)) {
-                set_opt_errf(err_msg, err_cap,
-                             "backends.%s.%s='%s' conflicts with context setting '%s'",
-                             req->backend_name, req->key, req->value, active);
-                return VELRI_RC_ERR_INVALID;
-            }
-            continue;
+            set_opt_errf(err_msg, err_cap,
+                         "backends.%s.%s='%s' conflicts with context setting '%s'",
+                         req->backend_name, req->key, req->value, active);
+        } else {
+            set_opt_errf(
+                err_msg, err_cap,
+                "backends.%s.%s='%s' conflicts with context defaults (set at context creation)",
+                req->backend_name, req->key, req->value);
         }
-        if (is_default_backend_option(req->key, req->value)) {
-            continue;
-        }
-        set_opt_errf(
-            err_msg, err_cap,
-            "backends.%s.%s='%s' conflicts with context defaults (set at context creation)",
-            req->backend_name, req->key, req->value);
         return VELRI_RC_ERR_INVALID;
     }
     return VELRI_RC_OK;
@@ -332,7 +280,7 @@ static velri_rc merge_backend_options(const velri_ctx_options *opts,
         const char *existing =
             velri_cfg_find_backend_opt_in(merged, count, jo->backend_name, jo->key);
         if (existing) {
-            if (!backend_option_values_equal(jo->key, existing, jo->value)) {
+            if (!velri_backend_option_compatible(jo->backend_name, jo->key, existing, jo->value)) {
                 set_opt_errf(err_msg, err_cap,
                              "backends.%s.%s='%s' conflicts with context option '%s'",
                              jo->backend_name, jo->key, jo->value, existing);
@@ -421,6 +369,78 @@ velri_rc velri_ctx_create(const velri_ctx_options *opts, velri_ctx **out_ctx) {
         return rc;
     }
     return create_context_with_options(opts, merged, num_merged, out_ctx, nullptr, 0U);
+}
+
+velri_rc velri_config_parse(const char *json, size_t json_len, velri_config **out_cfg,
+                            char *err_msg, size_t err_cap) {
+    if (err_msg && err_cap > 0U) {
+        err_msg[0] = '\0';
+    }
+    if (!out_cfg || !json || json_len == 0U) {
+        set_opt_errf(err_msg, err_cap, "config_parse: invalid arguments");
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_cfg = nullptr;
+    velri_config *c = (velri_config *)calloc(1U, sizeof(*c));
+    if (!c) {
+        set_opt_errf(err_msg, err_cap, "config_parse: out of memory");
+        return VELRI_RC_ERR_NOMEM;
+    }
+    velri_engine_config_init(&c->cfg);
+    char parse_err[VELRI_CFG_ERR_MAX] = {0};
+    velri_status st =
+        velri_engine_config_parse(json, json_len, &c->cfg, parse_err, sizeof(parse_err));
+    if (st != VELRI_OK) {
+        set_opt_errf(err_msg, err_cap, "%s", parse_err[0] ? parse_err : "invalid config JSON");
+        velri_engine_config_destroy(&c->cfg);
+        free(c);
+        return velri_rt_rc_from_vl(st);
+    }
+    *out_cfg = c;
+    return VELRI_RC_OK;
+}
+
+void velri_config_destroy(velri_config *cfg) {
+    if (!cfg) {
+        return;
+    }
+    velri_engine_config_destroy(&cfg->cfg);
+    free(cfg);
+}
+
+velri_rc velri_config_get_server(const velri_config *cfg, velri_server_config *out_cfg) {
+    if (!cfg || !out_cfg) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    memset(out_cfg, 0, sizeof(*out_cfg));
+    snprintf(out_cfg->host, sizeof(out_cfg->host), "%s",
+             cfg->cfg.server_host[0] ? cfg->cfg.server_host : "127.0.0.1");
+    out_cfg->port = cfg->cfg.server_port ? cfg->cfg.server_port : 8080U;
+    out_cfg->max_concurrent_requests =
+        cfg->cfg.server_max_concurrent_requests ? cfg->cfg.server_max_concurrent_requests : 1U;
+    snprintf(out_cfg->model_path, sizeof(out_cfg->model_path), "%s", cfg->cfg.model_path);
+    return VELRI_RC_OK;
+}
+
+velri_rc velri_ctx_create_from_config(const velri_ctx_options *opts, const velri_config *cfg,
+                                      velri_ctx **out_ctx, char *err_msg, size_t err_cap) {
+    if (err_msg && err_cap > 0U) {
+        err_msg[0] = '\0';
+    }
+    if (!out_ctx || !cfg) {
+        set_opt_errf(err_msg, err_cap, "ctx_create_from_config: invalid arguments");
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_ctx = nullptr;
+    velri_cfg_backend_option *merged = nullptr;
+    uint32_t num_merged = 0U;
+    velri_rc rc =
+        merge_backend_options(opts, cfg->cfg.backend_options, cfg->cfg.num_backend_options, &merged,
+                              &num_merged, err_msg, err_cap);
+    if (rc != VELRI_RC_OK) {
+        return rc;
+    }
+    return create_context_with_options(opts, merged, num_merged, out_ctx, err_msg, err_cap);
 }
 
 velri_rc velri_ctx_create_from_json(const velri_ctx_options *opts, const char *json, size_t json_len,
