@@ -2,7 +2,7 @@
   "model": {
     "path": "models/qwen3.8-flash-next/model-00001-of-00004.vtq",
     "compute": "vulkan:0",
-    "store": "vulkan:0",
+    "store": "vram:0",
     "input-layer": {
       "store": "ram:0"
     },
@@ -33,7 +33,7 @@
         "moe": {
           "routed-experts": {
             "compute": "vulkan:0",
-            "store": "vulkan:0"
+            "store": "vram:0"
           }
         }
       }

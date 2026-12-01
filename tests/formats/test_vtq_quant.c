@@ -581,9 +581,9 @@ static void verify_vtq_file_against_ref(const char *vtq_path, const char *ref_pa
 
     const char *placements[3] = {
         "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}",
-        "{\"model\":{\"store\":\"vulkan:0\",\"compute\":\"vulkan:0\"}}",
+        "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}",
         ("{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
-         "\"hidden-layers\":{\"0\":{\"store\":\"vulkan:0\",\"compute\":\"vulkan:0\"}}}}"),
+         "\"hidden-layers\":{\"0\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}}}"),
     };
     const char *names[3] = {"CPU-only", "GPU-only", "Hybrid(CPU+GPU)"};
 

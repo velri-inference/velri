@@ -66,7 +66,7 @@ static void print_serve_usage(FILE *out, const char *prog) {
             "  --host <addr>                       Override server.host from config\n"
             "  --port <port>                       Override server.port from config\n"
             "  --model-id <name>                   Override exposed OpenAI model ID\n"
-            "  -q, --quiet                         Suppress load banner/graph/progress on stderr\n"
+            "  -q, --quiet                         Suppress load banner/timings/progress on stderr\n"
             "  --no-color                          Disable ANSI colors\n"
             "  -h, --help                          Show this help message\n",
             prog, prog);

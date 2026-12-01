@@ -203,7 +203,7 @@ void cli_prepare_progress_cb(void *user_ctx, velri_prepare_stage stage, uint64_t
             fmt_bytes(bytes_total, tot_s, sizeof(tot_s));
             fputs("\r  Weights ", stderr);
             draw_bar(stderr, frac, 30, ps->use_color, C_CYAN);
-            fprintf(stderr, " %5.1f%%  %s / %s  %5.2f GB/s  (%u/%u tensors)   ", frac * 100.0,
+            fprintf(stderr, " %5.1f%%  %s / %s  %5.2f GB/s  (%u/%u tensors)\x1b[K", frac * 100.0,
                     done_s, tot_s, gbps, tensors_done, tensors_total);
             fflush(stderr);
         } else {
@@ -235,7 +235,7 @@ void cli_prepare_progress_cb(void *user_ctx, velri_prepare_stage stage, uint64_t
                 (ps->weights_ms > 0.1) ? ((double)bytes_total / (1e6 * ps->weights_ms)) : 0.0;
             fputs("\r  Weights ", stderr);
             draw_bar(stderr, 1.0, 30, ps->use_color, C_GREEN);
-            fprintf(stderr, " 100.0%%  %s  %5.2f GB/s  (%u tensors)          \n", tot_s, gbps,
+            fprintf(stderr, " 100.0%%  %s  %5.2f GB/s  (%u tensors)\x1b[K\n", tot_s, gbps,
                     tensors_total);
             fflush(stderr);
         }
@@ -254,23 +254,21 @@ void cli_ui_print_load_graph(const cli_load_timings *t, uint32_t concurrency, bo
     struct {
         const char *label;
         double ms;
-        const char *color;
     } rows[] = {
-        {"Context init", t->ctx_ms, C_BLUE},
-        {"Container (.vtq)", t->model_ms, C_BLUE},
-        {"Tokenizer", t->tokenizer_ms, C_BLUE},
-        {"Plan & Pipelines", t->plan_ms, C_YELLOW},
-        {"Weights -> Device", t->weights_ms, C_GREEN},
-        {sess_lbl, t->session_ms, C_CYAN},
+        {"Context init", t->ctx_ms},
+        {"Container (.vtq)", t->model_ms},
+        {"Tokenizer", t->tokenizer_ms},
+        {"Plan & Pipelines", t->plan_ms},
+        {"Weights -> Device", t->weights_ms},
+        {sess_lbl, t->session_ms},
     };
 
-    fprintf(stderr, "\n%sModel Load Graph%s %s(total %.1f ms)%s\n", hdr, rst, dim, t->total_ms,
+    fprintf(stderr, "\n%sModel Load Timings%s %s(total %.1f ms)%s\n", hdr, rst, dim, t->total_ms,
             rst);
     for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); ++i) {
         double pct = (rows[i].ms / denom) * 100.0;
-        fprintf(stderr, "  %-18s ", rows[i].label);
-        draw_bar(stderr, rows[i].ms / denom, 28, use_color, rows[i].color);
-        fprintf(stderr, " %8.2f ms (%5.1f%%)", rows[i].ms, pct);
+        fprintf(stderr, "  %-18s : %8.2f ms %s(%5.1f%%)%s", rows[i].label, rows[i].ms, dim, pct,
+                rst);
         if (i == 4U && t->weight_bytes > 0ULL && t->weights_ms > 0.1) {
             double gbps = (double)t->weight_bytes / (1e6 * t->weights_ms);
             char sz[32];
@@ -280,6 +278,20 @@ void cli_ui_print_load_graph(const cli_load_timings *t, uint32_t concurrency, bo
         fputc('\n', stderr);
     }
     fflush(stderr);
+}
+
+static void format_store_label(bool is_host, bool *seen_ram, uint32_t *vram_idx,
+                               const char *empty_val, char *out, size_t cap) {
+    if (is_host) {
+        if (!*seen_ram) {
+            snprintf(out, cap, "ram:0");
+            *seen_ram = true;
+        } else {
+            snprintf(out, cap, "%s", empty_val);
+        }
+    } else {
+        snprintf(out, cap, "vram:%u", (*vram_idx)++);
+    }
 }
 
 void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
@@ -315,9 +327,13 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
             (double)sp.temperature, (double)sp.top_p, sp.top_k, (double)sp.min_p);
 
     uint32_t ndev = velri_ctx_device_count(ctx);
+    uint32_t vram_idx = 0U;
+    bool seen_ram = false;
     for (uint32_t d = 0U; d < ndev; ++d) {
         velri_device_info di;
         if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
+        char store_s[24];
+        format_store_label(di.is_host_memory, &seen_ram, &vram_idx, "-", store_s, sizeof(store_s));
         char mem_s[32];
         if (di.total_memory_bytes > 0ULL) {
             fmt_bytes(di.total_memory_bytes, mem_s, sizeof(mem_s));
@@ -325,11 +341,12 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
             snprintf(mem_s, sizeof(mem_s), "shared/host");
         }
         if (di.worker_count > 0U) {
-            fprintf(stderr, "  Device [%u]     : %s:%u — %s (%s, workers=%u)\n", di.device_id,
-                    di.backend_name, di.local_index, di.device_name, mem_s, di.worker_count);
+            fprintf(stderr, "  Device [%u]     : %s:%u (store=%s) — %s (%s, workers=%u)\n",
+                    di.device_id, di.backend_name, di.local_index, store_s, di.device_name, mem_s,
+                    di.worker_count);
         } else {
-            fprintf(stderr, "  Device [%u]     : %s:%u — %s (%s)\n", di.device_id,
-                    di.backend_name, di.local_index, di.device_name, mem_s);
+            fprintf(stderr, "  Device [%u]     : %s:%u (store=%s) — %s (%s)\n", di.device_id,
+                    di.backend_name, di.local_index, store_s, di.device_name, mem_s);
         }
     }
 
@@ -421,16 +438,22 @@ void cli_oai_request_log_cb(void *user_ctx, const velri_oai_request_stats *st) {
 
 void cli_ui_print_inspect_devices(const velri_ctx *ctx, bool as_json) {
     uint32_t ndev = velri_ctx_device_count(ctx);
+    uint32_t vram_idx = 0U;
+    bool seen_ram = false;
     if (as_json) {
         fputs("{\"devices\":[", stdout);
         for (uint32_t d = 0U; d < ndev; ++d) {
             velri_device_info di;
             if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
             if (d > 0U) fputc(',', stdout);
+            char store_s[24];
+            format_store_label(di.is_host_memory, &seen_ram, &vram_idx, "", store_s, sizeof(store_s));
             fprintf(stdout, "{\"device_id\":%u,\"spec\":", di.device_id);
             char spec[64];
             snprintf(spec, sizeof(spec), "%s:%u", di.backend_name, di.local_index);
             fput_json_str(stdout, spec);
+            fputs(",\"store\":", stdout);
+            fput_json_str(stdout, store_s);
             fputs(",\"backend\":", stdout);
             fput_json_str(stdout, di.backend_name);
             fprintf(stdout, ",\"local_index\":%u,\"name\":", di.local_index);
@@ -450,13 +473,17 @@ void cli_ui_print_inspect_devices(const velri_ctx *ctx, bool as_json) {
     for (uint32_t d = 0U; d < ndev; ++d) {
         velri_device_info di;
         if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
+        char spec[64];
+        snprintf(spec, sizeof(spec), "%s:%u", di.backend_name, di.local_index);
+        char store_s[24];
+        format_store_label(di.is_host_memory, &seen_ram, &vram_idx, "-", store_s, sizeof(store_s));
         char mem_s[32];
         if (di.total_memory_bytes > 0ULL) {
             fmt_bytes(di.total_memory_bytes, mem_s, sizeof(mem_s));
         } else {
             snprintf(mem_s, sizeof(mem_s), "shared/host");
         }
-        printf("  [%u] %-10s %s (mem=%s, host=%s, uma=%s", di.device_id, di.backend_name,
+        printf("  [%u] %-10s store=%-7s %s (mem=%s, host=%s, uma=%s", di.device_id, spec, store_s,
                di.device_name, mem_s, di.is_host_memory ? "yes" : "no", di.is_uma ? "yes" : "no");
         if (di.worker_count > 0U) {
             printf(", workers=%u", di.worker_count);
@@ -508,11 +535,17 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
                 srv_cfg ? srv_cfg->max_concurrent_requests : 1U);
 
         uint32_t ndev = velri_ctx_device_count(ctx);
+        uint32_t vram_idx = 0U;
+        bool seen_ram = false;
         for (uint32_t d = 0U; d < ndev; ++d) {
             velri_device_info di;
             if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
             if (d > 0U) fputc(',', stdout);
-            fprintf(stdout, "{\"device_id\":%u,\"backend\":", di.device_id);
+            char store_s[24];
+            format_store_label(di.is_host_memory, &seen_ram, &vram_idx, "", store_s, sizeof(store_s));
+            fprintf(stdout, "{\"device_id\":%u,\"store\":", di.device_id);
+            fput_json_str(stdout, store_s);
+            fputs(",\"backend\":", stdout);
             fput_json_str(stdout, di.backend_name);
             fprintf(stdout, ",\"local_index\":%u,\"name\":", di.local_index);
             fput_json_str(stdout, di.device_name);

@@ -6,7 +6,7 @@
 
 /* ---- Device Spec Parsing & Formatting ---- */
 
-velri_status velri_device_spec_parse(const char *text, bool allow_store_only,
+velri_status velri_device_spec_parse(const char *text, bool is_store,
                                      velri_device_spec *out_spec, char *err_msg, size_t err_cap) {
     if (err_msg && err_cap > 0U) {
         err_msg[0] = '\0';
@@ -18,7 +18,7 @@ velri_status velri_device_spec_parse(const char *text, bool allow_store_only,
     memset(out_spec, 0, sizeof(*out_spec));
 
     if (strcmp(text, "disk") == 0) {
-        if (!allow_store_only) {
+        if (!is_store) {
             velri_cfg_set_errf(err_msg, err_cap, "'disk' is store-only and cannot be used for compute");
             return VELRI_ERR_INVALID;
         }
@@ -28,19 +28,25 @@ velri_status velri_device_spec_parse(const char *text, bool allow_store_only,
 
     const char *colon = strchr(text, ':');
     if (!colon || colon == text || colon[1] == '\0' || strchr(colon + 1, ':') != nullptr) {
-        velri_cfg_set_errf(err_msg, err_cap,
-                           "invalid device spec '%s': expected '<backend>:<index>', 'ram:0', or 'disk'",
-                           text);
+        if (is_store) {
+            velri_cfg_set_errf(err_msg, err_cap,
+                               "invalid store location '%s': expected 'vram:<index>', 'ram:0', or 'disk'",
+                               text);
+        } else {
+            velri_cfg_set_errf(err_msg, err_cap,
+                               "invalid compute device spec '%s': expected '<backend>:<index>'",
+                               text);
+        }
         return VELRI_ERR_INVALID;
     }
 
     size_t blen = (size_t)(colon - text);
     if (blen >= VELRI_CFG_BACKEND_NAME_MAX) {
-        velri_cfg_set_errf(err_msg, err_cap, "backend name too long in '%s'", text);
+        velri_cfg_set_errf(err_msg, err_cap, "device spec prefix too long in '%s'", text);
         return VELRI_ERR_OVERFLOW;
     }
     if (!velri_cfg_is_valid_ident(text, blen)) {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid character in backend name '%s'", text);
+        velri_cfg_set_errf(err_msg, err_cap, "invalid character in device spec '%s'", text);
         return VELRI_ERR_INVALID;
     }
     char bname[VELRI_CFG_BACKEND_NAME_MAX];
@@ -65,8 +71,47 @@ velri_status velri_device_spec_parse(const char *text, bool allow_store_only,
         }
     }
 
-    if (!velri_builtin_backend_exists(bname) &&
-        (strcmp(bname, "cuda") == 0 || strcmp(bname, "vram") == 0)) {
+    if (strcmp(bname, "disk") == 0) {
+        if (!is_store) {
+            velri_cfg_set_errf(err_msg, err_cap,
+                               "'%s' is store-only and cannot be used for compute", text);
+        } else {
+            velri_cfg_set_errf(err_msg, err_cap,
+                               "use 'disk' without a device index (got '%s')", text);
+        }
+        return VELRI_ERR_INVALID;
+    }
+
+    if (is_store) {
+        if (strcmp(bname, "ram") == 0) {
+            if (idx != 0U) {
+                velri_cfg_set_errf(err_msg, err_cap,
+                                   "only 'ram:0' is supported for host RAM storage (got '%s')",
+                                   text);
+                return VELRI_ERR_INVALID;
+            }
+            out_spec->kind = VELRI_LOC_RAM;
+            return VELRI_OK;
+        }
+        if (strcmp(bname, "vram") == 0) {
+            out_spec->kind = VELRI_LOC_VRAM;
+            out_spec->local_index = (uint32_t)idx;
+            return VELRI_OK;
+        }
+        velri_cfg_set_errf(err_msg, err_cap,
+                           "'store' expects a storage location ('vram:<index>', 'ram:0', or 'disk'), "
+                           "not '%s'",
+                           text);
+        return VELRI_ERR_INVALID;
+    }
+
+    if (strcmp(bname, "ram") == 0 || strcmp(bname, "vram") == 0) {
+        velri_cfg_set_errf(err_msg, err_cap,
+                           "'%s' is store-only; specify a compute backend ('<backend>:%u')", text,
+                           (uint32_t)idx);
+        return VELRI_ERR_INVALID;
+    }
+    if (!velri_builtin_backend_exists(bname) && strcmp(bname, "cuda") == 0) {
         velri_cfg_set_errf(err_msg, err_cap,
                            "legacy device name '%s' is not supported; migrate to '<backend>:%u'",
                            text, (uint32_t)idx);
@@ -77,24 +122,6 @@ velri_status velri_device_spec_parse(const char *text, bool allow_store_only,
                            "ambiguous device name '%s' is disallowed; specify explicit '<backend>:%u'",
                            text, (uint32_t)idx);
         return VELRI_ERR_INVALID;
-    }
-    if (strcmp(bname, "disk") == 0) {
-        velri_cfg_set_errf(err_msg, err_cap, "use 'disk' without a device index (got '%s')", text);
-        return VELRI_ERR_INVALID;
-    }
-    if (strcmp(bname, "ram") == 0) {
-        if (idx != 0U) {
-            velri_cfg_set_errf(err_msg, err_cap,
-                               "only 'ram:0' is supported for host RAM storage (got '%s')", text);
-            return VELRI_ERR_INVALID;
-        }
-        if (!allow_store_only) {
-            velri_cfg_set_errf(err_msg, err_cap,
-                               "'ram:0' is store-only; specify a compute backend ('<backend>:0')");
-            return VELRI_ERR_INVALID;
-        }
-        out_spec->kind = VELRI_LOC_RAM;
-        return VELRI_OK;
     }
 
     out_spec->kind = VELRI_LOC_BACKEND;
@@ -111,6 +138,8 @@ void velri_device_spec_format(const velri_device_spec *spec, char *out, size_t o
         snprintf(out, out_cap, "<unset>");
     } else if (spec->kind == VELRI_LOC_RAM) {
         snprintf(out, out_cap, "ram:0");
+    } else if (spec->kind == VELRI_LOC_VRAM) {
+        snprintf(out, out_cap, "vram:%u", spec->local_index);
     } else if (spec->kind == VELRI_LOC_DISK) {
         snprintf(out, out_cap, "disk");
     } else {
@@ -301,7 +330,7 @@ static velri_status append_rule(velri_engine_config *cfg, const char *scope_path
 }
 
 static velri_status read_placement_field(velri_json_reader *r, const char *field_name,
-                                         bool allow_store_only, velri_device_spec *target,
+                                         bool is_store, velri_device_spec *target,
                                          const char *display_rule, char *err_msg, size_t err_cap) {
     if (target->kind != VELRI_LOC_UNSET) {
         velri_cfg_set_errf(err_msg, err_cap, "%s: duplicate '%s' key", display_rule, field_name);
@@ -315,7 +344,7 @@ static velri_status read_placement_field(velri_json_reader *r, const char *field
     if (st != VELRI_OK) {
         return st;
     }
-    st = velri_device_spec_parse(val, allow_store_only, target, spec_err, sizeof(spec_err));
+    st = velri_device_spec_parse(val, is_store, target, spec_err, sizeof(spec_err));
     if (st != VELRI_OK) {
         velri_cfg_set_errf(err_msg, err_cap, "%s: %s", path, spec_err);
     }

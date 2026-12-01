@@ -789,7 +789,7 @@ static void test_llama_auto_rope_and_cancellation(void) {
         "{\n"
         "  \"context\": { \"size\": 64 },\n"
         "  \"model\": {\n"
-        "    \"store\": \"cpu:0\",\n"
+        "    \"store\": \"ram:0\",\n"
         "    \"compute\": \"cpu:0\",\n"
         "    \"sampling\": { \"temperature\": 0.0, \"top-p\": 0, \"seed\": 777 }\n"
         "  }\n"
@@ -809,7 +809,7 @@ static void test_llama_auto_rope_and_cancellation(void) {
               "non-null placement_json with len=0 rejected");
 
         const char *kvq_json =
-            "{\"model\": {\"store\": \"cpu:0\", \"compute\": \"cpu:0\"},"
+            "{\"model\": {\"store\": \"ram:0\", \"compute\": \"cpu:0\"},"
             " \"kv-quantization\": {\"k-bits\": 8, \"v-bits\": 8}}";
         velri_program_options kvq_opts = {.placement_json = kvq_json,
                                           .placement_json_len = strlen(kvq_json)};
@@ -829,7 +829,7 @@ static void test_llama_auto_rope_and_cancellation(void) {
               "unsupported asymmetric K/V precision rejected");
 
         const char *aff_json =
-            "{\"model\": {\"store\": \"cpu:0\", \"compute\": \"cpu:0\"},"
+            "{\"model\": {\"store\": \"ram:0\", \"compute\": \"cpu:0\"},"
             " \"backends\": {\"cpu\": {\"affinity\": \"required\"}}}";
         velri_program_options aff_opts = {.placement_json = aff_json,
                                           .placement_json_len = strlen(aff_json)};
@@ -970,7 +970,7 @@ static void test_llama_auto_rope_and_cancellation(void) {
 
 static void check_f16_kv(velri_ctx *ctx, velri_model *model, velri_program *reference,
                          uint32_t vk_dev_id, size_t reference_state_bytes) {
-    const char json[] = "{\"model\":{\"store\":\"vulkan:0\",\"compute\":\"vulkan:0\"},"
+    const char json[] = "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"},"
                         "\"kv-quantization\":{\"k-bits\":16,\"v-bits\":16}}";
     velri_program_options options = {.max_ctx = 32U, .prefill_chunk_size = 4U,
                                      .placement_json = json, .placement_json_len = sizeof(json) - 1U};
@@ -1016,7 +1016,7 @@ static void check_f16_kv(velri_ctx *ctx, velri_model *model, velri_program *refe
 static void check_vulkan_default_options(velri_ctx *ctx, velri_model *model) {
     /* Context with default Vulkan options must accept explicit Vulkan defaults in program JSON. */
     const char def_vk_json[] =
-        "{\"model\":{\"store\":\"vulkan:0\",\"compute\":\"vulkan:0\"},"
+        "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"},"
         "\"backends\":{\"vulkan\":{\"prefill-matmul-bits\":32,\"prefill-attention-bits\":32,"
         "\"defer-secondary-devices\":true}}}";
     velri_program_options popts = {
@@ -1222,7 +1222,7 @@ static void test_dual_plan_prefill_compute_and_vulkan(void) {
     const char *ref_json =
         "{\n"
         "  \"model\": {\n"
-        "    \"store\": \"vulkan:0\",\n"
+        "    \"store\": \"vram:0\",\n"
         "    \"compute\": \"vulkan:0\"\n"
         "  }\n"
         "}\n";
@@ -1236,12 +1236,12 @@ static void test_dual_plan_prefill_compute_and_vulkan(void) {
     CHECK_RC(velri_program_prepare(ctx, model, &ref_opts, &ref_prog), "ref vk prog");
     CHECK(!velri_program_has_distinct_prefill(ref_prog), "ref prog is unified");
 
-    /* Dual-Plan Program: weights & KV stay on vulkan:0 (0 duplication!), prefill MLP runs on
+    /* Dual-Plan Program: weights & KV stay in vram:0 (0 duplication!), prefill MLP runs on
      * vulkan:0, while decode MLP runs on cpu:0 (explicit `prefill-compute != compute`)! */
     const char *dual_json =
         "{\n"
         "  \"model\": {\n"
-        "    \"store\": \"vulkan:0\",\n"
+        "    \"store\": \"vram:0\",\n"
         "    \"compute\": \"vulkan:0\",\n"
         "    \"hidden-layers\": {\n"
         "      \"dense-mlp\": {\n"
@@ -1274,7 +1274,7 @@ static void test_dual_plan_prefill_compute_and_vulkan(void) {
         const char *moe_only_json =
             "{\n"
             "  \"model\": {\n"
-            "    \"store\": \"vulkan:0\",\n"
+            "    \"store\": \"vram:0\",\n"
             "    \"compute\": \"vulkan:0\",\n"
             "    \"hidden-layers\": {\n"
             "      \"moe\": {\n"

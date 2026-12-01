@@ -74,12 +74,23 @@ static void format_devices_and_backends(velri_text_writer *sb, const velri_place
 
     uint32_t n_dev = velri_context_device_count(plan->ctx);
     velri_text_appendf(sb, "Devices (%u):\n", n_dev);
+    uint32_t vram_idx = 0U;
+    bool seen_ram = false;
     for (uint32_t d = 0U; d < n_dev; ++d) {
         velri_device_caps caps;
         if (velri_context_device_caps(plan->ctx, d, &caps) == VELRI_OK) {
-            velri_text_appendf(sb, "  [%u] %s:%u - %s (host=%s, uma=%s)\n", d, caps.backend_name,
-                                 caps.local_index, caps.device_name,
-                                 caps.is_host_memory ? "yes" : "no", caps.is_uma ? "yes" : "no");
+            char store_lbl[24] = "-";
+            if (caps.is_host_memory) {
+                if (!seen_ram) {
+                    snprintf(store_lbl, sizeof(store_lbl), "ram:0");
+                    seen_ram = true;
+                }
+            } else {
+                snprintf(store_lbl, sizeof(store_lbl), "vram:%u", vram_idx++);
+            }
+            velri_text_appendf(sb, "  [%u] %s:%u - %s (store=%s, host=%s, uma=%s)\n", d,
+                               caps.backend_name, caps.local_index, caps.device_name, store_lbl,
+                               caps.is_host_memory ? "yes" : "no", caps.is_uma ? "yes" : "no");
             if (caps.worker_count > 0U) {
                 velri_text_appendf(sb, "  Worker pool (%s:%u): threads=%u, variant=%s\n",
                                    caps.backend_name, caps.local_index, caps.worker_count,
