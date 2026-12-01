@@ -315,6 +315,11 @@ static void test_vtq_roundtrip_and_dtypes(const char *dir) {
 
         velri_model *lm = nullptr;
         CHECK_RC(velri_model_load_file(ctx, vpath, &lm), "load vtq model");
+        velri_model_desc loaded_desc;
+        CHECK_RC(velri_model_get_desc(lm, &loaded_desc), "get loaded desc");
+        velri_type expected_wt = (mode == 0) ? VELRI_TYPE_F32 : (mode == 1) ? VELRI_TYPE_F16 : VELRI_TYPE_BF16;
+        CHECK(loaded_desc.weight_type == expected_wt && !loaded_desc.is_quantized,
+              "loaded vtq preserves container weight_type metadata");
         velri_program *lp = nullptr;
         CHECK_RC(velri_program_prepare(ctx, lm, nullptr, &lp), "prepare loaded");
         velri_session *ls = nullptr;
@@ -658,6 +663,18 @@ static void test_gpt2_sharded_and_config_placement(const char *dir) {
         .placement_json_len = strlen(cfg_json),
     };
     CHECK_RC(velri_program_prepare(ctx, cm, &popts, &cp), "prepare gpt2 with placement config");
+    if (has_vk) {
+        velri_program_mem_report cmr;
+        CHECK_RC(velri_program_memory_report(cp, &cmr), "get mem report for tied replication");
+        CHECK(cmr.num_replicated_weights == 1U && cmr.replicated_weight_bytes > 0U &&
+                  strcmp(cmr.replicated_weights[0].source_name, "transformer.wte.weight") == 0,
+              "cross-device tied wte/lm-head reports 1 replicated weight");
+        char insp[4096];
+        CHECK(velri_program_inspect(cp, insp, sizeof(insp)) > 0U &&
+                  strstr(insp, "[warn]") != nullptr &&
+                  strstr(insp, "transformer.wte.weight") != nullptr,
+              "program inspect warns on cross-device tied weight duplication");
+    }
     velri_session *cs = nullptr;
     CHECK_RC(velri_session_create(cp, nullptr, &cs), "session gpt2 placement");
     velri_step_result cres;
@@ -731,7 +748,75 @@ static void test_tokenizer_edge_cases(void) {
     CHECK(strcmp(out, text) == 0, "decoded matches input with special");
 
     velri_tokenizer_destroy(tok);
-    printf("  [PASS] BPE tokenizer (array merges, added tokens, ByteLevel, two-call sizing)\n");
+
+    /* Qwen2/3-style multi-EOS with `"bos_token_id": null` must clear `<|endoftext|>` BOS! */
+    {
+        const char *qj =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"h\":0,\"i\":1,\"<|endoftext|>\":2,\"<|im_end|>\":3},"
+            "\"merges\":[]},"
+            "\"added_tokens\":["
+            "{\"id\":3,\"content\":\"<|im_end|>\",\"special\":true},"
+            "{\"id\":2,\"content\":\"<|endoftext|>\",\"special\":true}"
+            "],"
+            "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},"
+            "\"decoder\":{\"type\":\"ByteLevel\"}"
+            "}";
+        velri_tokenizer *qtok = nullptr;
+        CHECK_RC(velri_tokenizer_load_from_json(qj, strlen(qj), &qtok, err, sizeof(err)), "load qwen tok");
+        /* Simulate generation_config with `"bos_token_id": null` via a mini `.vtq` or direct load:
+         * also verify Metaspace `add_prefix_space` default=true vs explicit false! */
+        CHECK(velri_tokenizer_is_eos(qtok, 2) && velri_tokenizer_is_eos(qtok, 3), "multi eos detected");
+        velri_tokenizer_destroy(qtok);
+
+        const char *mj =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"\\u2581\":0,\"h\":1,\"i\":2,\"\\u2581h\":3,\"\\u2581hi\":4,\"hi\":5},"
+            "\"merges\":[\"\\u2581 h\",\"\\u2581h i\",\"h i\"]},"
+            "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\","
+            "\"prepend_scheme\":\"always\"},"
+            "\"decoder\":{\"type\":\"Metaspace\"}"
+            "}";
+        velri_tokenizer *mtok = nullptr;
+        CHECK_RC(velri_tokenizer_load_from_json(mj, strlen(mj), &mtok, err, sizeof(err)), "load meta tok");
+        int32_t mids[4];
+        size_t mlen = 0U;
+        CHECK_RC(velri_tokenizer_encode(mtok, "hi", 2U, false, mids, 4U, &mlen), "encode meta hi");
+        CHECK(mlen == 1U && mids[0] == 4, "Metaspace prepend_scheme=always prepends ▁ -> ▁hi (id 4)");
+        velri_tokenizer_destroy(mtok);
+
+        const char *mj_no =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"\\u2581\":0,\"h\":1,\"i\":2,\"\\u2581h\":3,\"\\u2581hi\":4,\"hi\":5},"
+            "\"merges\":[\"\\u2581 h\",\"\\u2581h i\",\"h i\"]},"
+            "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"add_prefix_space\":false},"
+            "\"decoder\":{\"type\":\"Metaspace\"}"
+            "}";
+        CHECK_RC(velri_tokenizer_load_from_json(mj_no, strlen(mj_no), &mtok, err, sizeof(err)),
+                 "load meta no-prefix tok");
+        CHECK_RC(velri_tokenizer_encode(mtok, "hi", 2U, false, mids, 4U, &mlen), "encode meta no-prefix");
+        CHECK(mlen == 1U && mids[0] == 5, "Metaspace add_prefix_space=false encodes hi (id 5)");
+        velri_tokenizer_destroy(mtok);
+
+        /* Error-path leak checks (merges before invalid type / duplicate model object). */
+        const char *bad_tok_1 =
+            "{\"model\":{\"merges\":[\"a b\",\"c d\"],\"type\":\"WordPiece\",\"vocab\":{}}}";
+        const char *bad_tok_2 =
+            "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[\"a a\"]},"
+            "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}";
+        velri_tokenizer *badt = nullptr;
+        CHECK(velri_tokenizer_load_from_json(bad_tok_1, strlen(bad_tok_1), &badt, err, sizeof(err)) !=
+                  VELRI_RC_OK && badt == nullptr,
+              "merges before unsupported model type fails without leaking");
+        CHECK(velri_tokenizer_load_from_json(bad_tok_2, strlen(bad_tok_2), &badt, err, sizeof(err)) ==
+                  VELRI_RC_ERR_INVALID && badt == nullptr,
+              "duplicate model object rejected without leaking");
+    }
+
+    printf("  [PASS] BPE tokenizer (array merges, added tokens, ByteLevel, Metaspace, leak-free errors)\n");
 }
 
 static void test_vtq_direct_stream_sharded(void) {
@@ -889,6 +974,86 @@ int main(void) {
 
     printf("Testing .vtq v2 weight loader and BPE tokenizer:\n");
     test_vtq_roundtrip_and_dtypes(dir);
+    /* Verify W8A8 `.vtq` container loads cleanly and `"bos_token_id": null` clears `<|endoftext|>` BOS. */
+    {
+        enum { VOCAB = 8, MAX_POS = 8, HIDDEN = 8, LAYERS = 1, HEADS = 1, KV_HEADS = 1, HD = 8, FF = 8 };
+        alloc_bag bag = {0};
+        test_tensor_list list = {0};
+        float *emb = (float *)bag_alloc(&bag, (size_t)VOCAB * HIDDEN * sizeof(float));
+        fill_det_f32(emb, (size_t)VOCAB * HIDDEN, 11U, 0.1f);
+        float *ones = (float *)bag_alloc(&bag, HIDDEN * sizeof(float));
+        for (int k = 0; k < HIDDEN; ++k) ones[k] = 1.0f;
+        int8_t *w8 = (int8_t *)bag_alloc(&bag, (size_t)HIDDEN * HIDDEN);
+        memset(w8, 1, (size_t)HIDDEN * HIDDEN);
+        float *sc = (float *)bag_alloc(&bag, HIDDEN * sizeof(float));
+        for (int k = 0; k < HIDDEN; ++k) sc[k] = 0.01f;
+
+        size_t d_emb[2] = {VOCAB, HIDDEN};
+        size_t d_1d[2] = {HIDDEN, 1U};
+        size_t d_sq[2] = {HIDDEN, HIDDEN};
+        add_tensor(&list, "model.embed_tokens.weight", "f32", 2U, d_emb, emb,
+                   (size_t)VOCAB * HIDDEN * sizeof(float));
+        add_tensor(&list, "model.layers.0.input_layernorm.weight", "f32", 1U, d_1d, ones,
+                   HIDDEN * sizeof(float));
+        add_tensor(&list, "model.layers.0.post_attention_layernorm.weight", "f32", 1U, d_1d, ones,
+                   HIDDEN * sizeof(float));
+        add_tensor(&list, "model.norm.weight", "f32", 1U, d_1d, ones, HIDDEN * sizeof(float));
+        const char *projs[] = {
+            "model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.k_proj",
+            "model.layers.0.self_attn.v_proj", "model.layers.0.self_attn.o_proj",
+            "model.layers.0.mlp.gate_proj",    "model.layers.0.mlp.up_proj",
+            "model.layers.0.mlp.down_proj",
+        };
+        for (size_t i = 0U; i < sizeof(projs) / sizeof(projs[0]); ++i) {
+            char *wn = (char *)bag_alloc(&bag, 96U);
+            char *sn = (char *)bag_alloc(&bag, 96U);
+            snprintf(wn, 96U, "%s.weight", projs[i]);
+            snprintf(sn, 96U, "%s.weight_scale", projs[i]);
+            add_tensor(&list, wn, "i8", 2U, d_sq, w8, (size_t)HIDDEN * HIDDEN);
+            add_tensor(&list, sn, "f32", 1U, d_1d, sc, HIDDEN * sizeof(float));
+        }
+        char footer[4096];
+        snprintf(footer, sizeof(footer),
+                 "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+                 "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+                 "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+                 "\"intermediate_size\":%d,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+                 "\"rope_theta\":10000.0,\"tie_word_embeddings\":true},"
+                 "\"generation_config\":{\"bos_token_id\":null,\"eos_token_id\":[19,18]},%s",
+                 VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF, k_mini_tok_json);
+        char wpath[512];
+        snprintf(wpath, sizeof(wpath), "%s/mini_w8a8.vtq", dir);
+        write_vtq_v2(wpath, footer, &list);
+
+        velri_ctx *wctx = nullptr;
+        CHECK_RC(velri_ctx_create(nullptr, &wctx), "w8a8 vtq ctx");
+        velri_model *wm = nullptr;
+        CHECK_RC(velri_model_load_file(wctx, wpath, &wm), "load w8a8 vtq file");
+        velri_model_desc wd;
+        CHECK_RC(velri_model_get_desc(wm, &wd), "get w8a8 vtq desc");
+        CHECK(wd.weight_type == VELRI_TYPE_W8A8, "w8a8 vtq reports VELRI_TYPE_W8A8");
+        velri_tokenizer *wtok = nullptr;
+        CHECK_RC(velri_tokenizer_load_from_model(wm, &wtok), "load tok from w8a8 vtq");
+        CHECK(velri_tokenizer_bos_id(wtok) == -1,
+              "bos_token_id: null clears heuristic <|endoftext|> BOS");
+        velri_tokenizer_destroy(wtok);
+        velri_program *wp = nullptr;
+        CHECK_RC(velri_program_prepare(wctx, wm, nullptr, &wp), "prepare w8a8 vtq");
+        velri_session *ws = nullptr;
+        CHECK_RC(velri_session_create(wp, nullptr, &ws), "session w8a8 vtq");
+        int32_t tids[2] = {1, 2};
+        velri_sampling_params gr = {.temperature = 0.0f};
+        velri_step_result wres;
+        CHECK_RC(velri_session_step(ws, tids, 2U, &gr, nullptr, &wres), "step w8a8 vtq");
+        CHECK_RC(velri_session_destroy(ws), "destroy w8a8 sess");
+        CHECK_RC(velri_program_destroy(wp), "destroy w8a8 prog");
+        CHECK_RC(velri_model_destroy(wm), "destroy w8a8 model");
+        CHECK_RC(velri_ctx_destroy(wctx), "destroy w8a8 ctx");
+        free(list.items);
+        bag_free(&bag);
+        remove(wpath);
+        printf("  [PASS] dense W8A8 .vtq load/run & bos_token_id=null override\n");
+    }
     test_vtq_validation_rejections(dir);
     test_gpt2_sharded_and_config_placement(dir);
     test_vtq_direct_stream_sharded();

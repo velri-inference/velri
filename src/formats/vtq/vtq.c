@@ -920,6 +920,7 @@ static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_des
 
     /* Inspect tensor dtypes for weight_type metadata (prefer first 2D projection/embedding). */
     d.weight_type = VELRI_TYPE_F32;
+    d.is_quantized = (reader->num_codecs > 0U);
     for (uint32_t i = 0U; i < reader->num_tensors; ++i) {
         const velri_format_tensor_desc *td = &reader->tensors[i].desc;
         if (td->rank >= 2U) {

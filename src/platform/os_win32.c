@@ -318,7 +318,8 @@ velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
     bool used_direct = false;
     if (direct_io) {
         fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+                         nullptr);
         if (fh != INVALID_HANDLE_VALUE) {
             used_direct = true;
         }
@@ -381,6 +382,14 @@ velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t of
     if (bytes == 0U || offset >= file->size) {
         return VELRI_SYS_IO_OK;
     }
+    HANDLE ev = nullptr;
+    if (file->direct_io) {
+        ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) {
+            return VELRI_SYS_IO_ERR_IO;
+        }
+    }
+    velri_sys_io_status ret = VELRI_SYS_IO_OK;
     size_t total = 0U;
     uint8_t *out = (uint8_t *)dst;
     while (total < bytes && offset + (uint64_t)total < file->size) {
@@ -391,22 +400,47 @@ velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t of
         memset(&ov, 0, sizeof(ov));
         ov.Offset = (DWORD)(cur_off & 0xFFFFFFFFULL);
         ov.OffsetHigh = (DWORD)(cur_off >> 32U);
+        ov.hEvent = ev;
+        if (ev) {
+            ResetEvent(ev);
+        }
         DWORD got = 0U;
         if (!ReadFile(file->handle, out + total, chunk, &got, &ov)) {
-            if (GetLastError() == ERROR_HANDLE_EOF) {
+            DWORD err = GetLastError();
+            if (ev && err == ERROR_IO_PENDING) {
+                if (!GetOverlappedResult(file->handle, &ov, &got, TRUE)) {
+                    DWORD oerr = GetLastError();
+                    if (oerr == ERROR_HANDLE_EOF) {
+                        break;
+                    }
+                    ret = VELRI_SYS_IO_ERR_IO;
+                    break;
+                }
+            } else if (err == ERROR_HANDLE_EOF) {
+                break;
+            } else {
+                ret = VELRI_SYS_IO_ERR_IO;
                 break;
             }
-            return VELRI_SYS_IO_ERR_IO;
         }
         if (got == 0U) {
             break;
         }
         total += (size_t)got;
+        if (file->direct_io && got < chunk) {
+            size_t page = velri_sys_page_size();
+            if (((size_t)got & (page - 1U)) != 0U) {
+                break;
+            }
+        }
     }
-    if (out_read) {
+    if (ev) {
+        CloseHandle(ev);
+    }
+    if (ret == VELRI_SYS_IO_OK && out_read) {
         *out_read = total;
     }
-    return VELRI_SYS_IO_OK;
+    return ret;
 }
 
 /* ---- Read-Only Memory-Mapped Files & Page-Cache Control ---- */

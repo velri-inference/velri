@@ -11,16 +11,13 @@
 static bool map_type_to_vl(velri_type t, velri_dtype *out) {
     switch (t) {
     case VELRI_TYPE_F32:
-        *out = VELRI_DTYPE_F32;
-        return true;
     case VELRI_TYPE_F16:
-        *out = VELRI_DTYPE_F16;
+    case VELRI_TYPE_BF16:
+        /* Dense F16/BF16 weights are stored in 16-bit and upcast to F32 during plan binding. */
+        *out = VELRI_DTYPE_F32;
         return true;
     case VELRI_TYPE_W8A8:
         *out = VELRI_DTYPE_I8;
-        return true;
-    case VELRI_TYPE_BF16:
-        *out = VELRI_DTYPE_BF16;
         return true;
     default:
         return false;
@@ -262,10 +259,9 @@ velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **o
     }
 
     /* Dense F16/BF16 tensors remain raw mmap'd in `model` with `raw_dtype` recorded;
-     * `velri_program_prepare` converts them to FP32 per placement (RAM copy vs scratch upload). */
-    if (desc.weight_type == VELRI_TYPE_F16 || desc.weight_type == VELRI_TYPE_BF16) {
-        desc.weight_type = VELRI_TYPE_F32;
-    } else if (desc.weight_type != VELRI_TYPE_F32) {
+     * `velri_program_prepare` converts them to FP32 per placement while preserving `desc.weight_type`. */
+    if (desc.weight_type != VELRI_TYPE_F32 && desc.weight_type != VELRI_TYPE_F16 &&
+        desc.weight_type != VELRI_TYPE_BF16 && desc.weight_type != VELRI_TYPE_W8A8) {
         vt->close(reader);
         velri_rt_ctx_set_error(ctx, "model_load_file: unsupported dense container weight type %d",
                                (int)desc.weight_type);

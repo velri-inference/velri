@@ -51,12 +51,23 @@ static bool config_has_scope_rule(const velri_engine_config *cfg, const char *sc
     return false;
 }
 
-static void format_resolved_line(velri_text_writer *sb, const char *label,
+static void format_resolved_line(velri_text_writer *sb, const char *label, const char *scope_path,
                                  const velri_resolved_placement *r) {
     char s_buf[48];
     char c_buf[48];
     char p_buf[48];
     velri_device_spec_format(&r->store_spec, s_buf, sizeof(s_buf));
+    if (velri_cfg_scope_is_store_only(scope_path)) {
+        if (strcmp(scope_path, VELRI_SCOPE_INPUT_LAYER) == 0) {
+            velri_device_spec_format(&r->compute_spec, c_buf, sizeof(c_buf));
+            velri_text_appendf(sb, "  %-32s store=%-10s (%s) | compute=%-10s (%s)\n", label, s_buf,
+                               r->store_source, c_buf, r->compute_source);
+        } else {
+            velri_text_appendf(sb, "  %-32s store=%-10s (%s) | (store-only)\n", label, s_buf,
+                               r->store_source);
+        }
+        return;
+    }
     velri_device_spec_format(&r->compute_spec, c_buf, sizeof(c_buf));
     velri_device_spec_format(&r->prefill_spec, p_buf, sizeof(p_buf));
     velri_text_appendf(sb,
@@ -144,7 +155,7 @@ static void format_resolved_scopes(velri_text_writer *sb, const velri_placement_
     for (size_t i = 0U; i < VELRI_CFG_ARRAY_COUNT(k_root_disp); ++i) {
         if ((!k_root_disp[i].optional || config_has_scope_rule(plan->cfg, k_root_disp[i].scope)) &&
             velri_placement_resolve(plan, k_root_disp[i].scope, -1, &res, nullptr, 0U) == VELRI_OK) {
-            format_resolved_line(sb, k_root_disp[i].label, &res);
+            format_resolved_line(sb, k_root_disp[i].label, k_root_disp[i].scope, &res);
         }
     }
 
@@ -181,7 +192,7 @@ static void format_resolved_scopes(velri_text_writer *sb, const velri_placement_
         for (uint32_t k = 0U; k < num_active; ++k) {
             snprintf(lbl, sizeof(lbl), "layers[%u..%u].%s", l, end_l,
                      k_layer_scopes[active[k]].suffix);
-            format_resolved_line(sb, lbl, &base[k]);
+            format_resolved_line(sb, lbl, k_layer_scopes[active[k]].scope, &base[k]);
         }
         l = end_l;
     }

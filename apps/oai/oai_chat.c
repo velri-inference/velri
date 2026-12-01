@@ -28,8 +28,7 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const oai_chat_message *
     oai_buf_clear(out_prompt);
     if (out_add_bos) {
         int32_t bos = tok ? velri_tokenizer_bos_id(tok) : -1;
-        int32_t eos = tok ? velri_tokenizer_eos_id(tok) : -1;
-        *out_add_bos = (bos >= 0 && bos != eos);
+        *out_add_bos = (bos >= 0 && !velri_tokenizer_is_eos(tok, bos));
     }
     const char *tpl = tok ? velri_tokenizer_chat_template(tok) : nullptr;
 
@@ -116,7 +115,9 @@ size_t oai_utf8_complete_prefix(const char *s, size_t len) {
     if (!s || len == 0U) {
         return 0U;
     }
-    /* Scan back at most 3 bytes to check if the tail starts an incomplete multi-byte sequence. */
+    /* Scan back at most 3 bytes to check if the tail starts an incomplete valid multi-byte
+     * sequence; invalid lead bytes or overlong/surrogate prefixes are returned immediately so
+     * JSON emission replaces them with U+FFFD rather than stalling output. */
     size_t back = (len < 4U) ? len : 4U;
     for (size_t k = 1U; k <= back; ++k) {
         unsigned char b = (unsigned char)s[len - k];
@@ -124,12 +125,28 @@ size_t oai_utf8_complete_prefix(const char *s, size_t len) {
             return len; /* ASCII terminates cleanly */
         }
         if ((b & 0xC0U) != 0x80U) {
-            /* Found leading byte of a multi-byte sequence at `len - k`. */
-            size_t expected = 1U;
-            if ((b & 0xE0U) == 0xC0U) expected = 2U;
-            else if ((b & 0xF0U) == 0xE0U) expected = 3U;
-            else if ((b & 0xF8U) == 0xF0U) expected = 4U;
-            else return len; /* Invalid lead byte: emit as-is */
+            size_t expected = 0U;
+            if (b >= 0xC2U && b <= 0xDFU) {
+                expected = 2U;
+            } else if (b >= 0xE0U && b <= 0xEFU) {
+                expected = 3U;
+                if (k >= 2U) {
+                    unsigned char b1 = (unsigned char)s[len - k + 1U];
+                    if ((b == 0xE0U && b1 < 0xA0U) || (b == 0xEDU && b1 >= 0xA0U)) {
+                        return len; /* Overlong or surrogate: let JSON encoder emit U+FFFD */
+                    }
+                }
+            } else if (b >= 0xF0U && b <= 0xF4U) {
+                expected = 4U;
+                if (k >= 2U) {
+                    unsigned char b1 = (unsigned char)s[len - k + 1U];
+                    if ((b == 0xF0U && b1 < 0x90U) || (b == 0xF4U && b1 > 0x8FU)) {
+                        return len; /* Overlong or > U+10FFFF: let JSON encoder emit U+FFFD */
+                    }
+                }
+            } else {
+                return len; /* Invalid lead byte: let JSON encoder emit U+FFFD */
+            }
             return (k < expected) ? (len - k) : len;
         }
     }

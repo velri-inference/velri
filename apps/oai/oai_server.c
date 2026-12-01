@@ -7,13 +7,30 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- Session Slot Pool & Bounded Connection Queue ---- */
+/* ---- Session Slot Pool, HTTP Worker Pool & Dedicated Generation Queue ---- */
 
 typedef struct {
     velri_session *sess;
     velri_cancel *cancel;
-    bool in_use;
+    oai_socket active_sock;
 } oai_session_slot;
+
+typedef struct {
+    oai_socket sock;
+    bool is_chat;
+    uint64_t req_id;
+    uint64_t t_req_start;
+    char method[16];
+    char endpoint[64];
+    oai_gen_request greq;
+    int32_t *prompt_ids;
+    size_t prompt_tok_count;
+} oai_gen_job;
+
+typedef struct {
+    velri_oai_server *srv;
+    uint32_t idx;
+} oai_worker_arg;
 
 struct velri_oai_server {
     velri_program *prog;
@@ -32,8 +49,17 @@ struct velri_oai_server {
 
     oai_session_slot *slots;
     oai_mutex *slot_mtx;
-    oai_cond *slot_cv;
 
+    /* Dedicated generation queue serviced by `concurrency` gen workers (1:1 with slots[]). */
+    oai_gen_job **gen_queue;
+    uint32_t gen_cap;
+    uint32_t gen_head;
+    uint32_t gen_tail;
+    uint32_t gen_count;
+    oai_mutex *gen_mtx;
+    oai_cond *gen_cv;
+
+    /* Lightweight HTTP connection queue (never blocks on generation slots). */
     oai_socket listen_sock;
     oai_socket *conn_queue;
     uint32_t q_cap;
@@ -43,14 +69,33 @@ struct velri_oai_server {
     oai_mutex *q_mtx;
     oai_cond *q_cv;
 
+    oai_socket *active_http_socks;
+    oai_mutex *sock_mtx;
+
     oai_thread *accept_thread;
-    oai_thread **workers;
-    uint32_t num_workers;
+    oai_thread **http_workers;
+    oai_worker_arg *http_args;
+    uint32_t num_http_workers;
+    oai_thread **gen_workers;
+    oai_worker_arg *gen_args;
 
     _Atomic bool running;
     _Atomic bool stopping;
     _Atomic uint64_t next_req_id;
+    _Atomic uint64_t rng_nonce;
 };
+
+static uint64_t next_random_seed(velri_oai_server *srv) {
+    uint64_t n = atomic_fetch_add_explicit(&srv->rng_nonce, 1ULL, memory_order_relaxed) + 1ULL;
+    uint64_t x = oai_monotonic_ns() ^ ((uint64_t)oai_unix_time_sec() << 21U) ^
+                 (n * UINT64_C(0x9E3779B97F4A7C15));
+    x ^= x >> 30U;
+    x *= UINT64_C(0xBF58476D1CE4E5B9);
+    x ^= x >> 27U;
+    x *= UINT64_C(0x94D049BB133111EB);
+    x ^= x >> 31U;
+    return x ? x : UINT64_C(0x9E3779B97F4A7C15);
+}
 
 /* ---- Case-Insensitive ASCII Helpers & HTTP Response Utilities ---- */
 
@@ -141,44 +186,149 @@ typedef struct {
     oai_buf body;
 } oai_http_request;
 
-static bool decode_chunked_body(const char *src, size_t src_len, oai_buf *out,
-                                bool *out_complete) {
-    *out_complete = false;
-    oai_buf_clear(out);
-    size_t pos = 0U;
-    for (;;) {
-        const char *crlf = nullptr;
-        for (size_t i = pos; i + 1U < src_len; ++i) {
-            if (src[i] == '\r' && src[i + 1U] == '\n') {
-                crlf = src + i;
-                break;
-            }
+static const char *find_crlf_bin(const char *p, const char *end) {
+    while (p < end) {
+        const char *cr = (const char *)memchr(p, '\r', (size_t)(end - p));
+        if (!cr || cr + 1 >= end) {
+            return nullptr;
         }
-        if (!crlf) return true; /* Need more bytes */
-        size_t line_len = (size_t)(crlf - (src + pos));
-        if (line_len == 0U || line_len > 32U) return false;
-        char lbuf[36];
-        memcpy(lbuf, src + pos, line_len);
-        lbuf[line_len] = '\0';
-        char *semi = strchr(lbuf, ';');
-        if (semi) *semi = '\0';
-        char *end = nullptr;
-        unsigned long long chunk_sz = strtoull(lbuf, &end, 16);
-        if (!end || *end != '\0' || chunk_sz > (unsigned long long)OAI_MAX_BODY_BYTES) return false;
-        pos = (size_t)(crlf - src) + 2U;
-        if (chunk_sz == 0ULL) {
-            if (pos + 2U > src_len) return true; /* Need trailing CRLF */
-            *out_complete = true;
-            return true;
+        if (cr[1] == '\n') {
+            return cr;
         }
-        if (out->len + (size_t)chunk_sz > (size_t)OAI_MAX_BODY_BYTES) return false;
-        if (pos + (size_t)chunk_sz + 2U > src_len) return true; /* Need more bytes */
-        if (src[pos + (size_t)chunk_sz] != '\r' || src[pos + (size_t)chunk_sz + 1U] != '\n') {
+        p = cr + 1;
+    }
+    return nullptr;
+}
+
+static bool parse_strict_dec_size(const char *s, size_t len, size_t max_val, size_t *out_val,
+                                  bool *out_overflow) {
+    *out_val = 0U;
+    *out_overflow = false;
+    if (len == 0U) {
+        return false;
+    }
+    size_t acc = 0U;
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') {
             return false;
         }
-        if (!oai_buf_append(out, src + pos, (size_t)chunk_sz)) return false;
-        pos += (size_t)chunk_sz + 2U;
+        size_t d = (size_t)(c - '0');
+        if (acc > (max_val - d) / 10U) {
+            *out_overflow = true;
+            return false;
+        }
+        acc = acc * 10U + d;
     }
+    *out_val = acc;
+    return true;
+}
+
+typedef enum {
+    OAI_CHUNK_SIZE = 0,
+    OAI_CHUNK_DATA = 1,
+    OAI_CHUNK_DATA_CRLF = 2,
+    OAI_CHUNK_TRAILERS = 3,
+    OAI_CHUNK_DONE = 4
+} oai_chunk_state;
+
+typedef struct {
+    oai_chunk_state state;
+    size_t pos;
+    size_t rem_chunk;
+    size_t trailer_bytes;
+} oai_chunk_parser;
+
+/* Incremental O(N) RFC 9112 chunked transfer decoder. Returns 200 on progress/complete,
+ * 400 on malformed framing, 413 on size limit exceeded, or 500 on OOM. */
+static int advance_chunked_body(oai_chunk_parser *cp, oai_buf *raw, oai_buf *out) {
+    for (;;) {
+        const char *base = raw->data ? raw->data : "";
+        size_t avail = raw->len - cp->pos;
+        const char *cur = base + cp->pos;
+        const char *end = base + raw->len;
+
+        if (cp->state == OAI_CHUNK_SIZE) {
+            const char *crlf = find_crlf_bin(cur, end);
+            if (!crlf) {
+                if (avail > (size_t)OAI_MAX_HEADER_BYTES) return 400;
+                break;
+            }
+            size_t line_len = (size_t)(crlf - cur);
+            if (line_len == 0U || line_len > (size_t)OAI_MAX_HEADER_BYTES) return 400;
+
+            size_t i = 0U;
+            size_t chunk_sz = 0U;
+            size_t hex_digits = 0U;
+            while (i < line_len) {
+                unsigned char c = (unsigned char)cur[i];
+                size_t d = 0U;
+                if (c >= '0' && c <= '9') d = (size_t)(c - '0');
+                else if (c >= 'a' && c <= 'f') d = (size_t)(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') d = (size_t)(c - 'A' + 10);
+                else break;
+                if (chunk_sz > ((size_t)OAI_MAX_BODY_BYTES - d) / 16U) return 413;
+                chunk_sz = chunk_sz * 16U + d;
+                hex_digits++;
+                i++;
+            }
+            if (hex_digits == 0U) return 400;
+            /* Allow optional BWS before chunk extension `;...` (RFC 9112 §7.1.1). */
+            while (i < line_len && (cur[i] == ' ' || cur[i] == '\t')) i++;
+            if (i < line_len && cur[i] != ';') return 400;
+
+            cp->pos = (size_t)(crlf - base) + 2U;
+            if (chunk_sz == 0U) {
+                cp->state = OAI_CHUNK_TRAILERS;
+            } else {
+                if (out->len + chunk_sz > (size_t)OAI_MAX_BODY_BYTES) return 413;
+                cp->rem_chunk = chunk_sz;
+                cp->state = OAI_CHUNK_DATA;
+            }
+        } else if (cp->state == OAI_CHUNK_DATA) {
+            if (avail == 0U) break;
+            size_t take = (avail < cp->rem_chunk) ? avail : cp->rem_chunk;
+            if (!oai_buf_append(out, cur, take)) return 500;
+            cp->pos += take;
+            cp->rem_chunk -= take;
+            if (cp->rem_chunk == 0U) {
+                cp->state = OAI_CHUNK_DATA_CRLF;
+            }
+        } else if (cp->state == OAI_CHUNK_DATA_CRLF) {
+            if (avail < 2U) break;
+            if (cur[0] != '\r' || cur[1] != '\n') return 400;
+            cp->pos += 2U;
+            cp->state = OAI_CHUNK_SIZE;
+        } else if (cp->state == OAI_CHUNK_TRAILERS) {
+            const char *crlf = find_crlf_bin(cur, end);
+            if (!crlf) {
+                if (cp->trailer_bytes + avail > (size_t)OAI_MAX_HEADER_BYTES) return 400;
+                break;
+            }
+            size_t line_len = (size_t)(crlf - cur);
+            cp->pos = (size_t)(crlf - base) + 2U;
+            if (line_len == 0U) {
+                cp->state = OAI_CHUNK_DONE;
+                break;
+            }
+            cp->trailer_bytes += line_len + 2U;
+            if (cp->trailer_bytes > (size_t)OAI_MAX_HEADER_BYTES) return 400;
+        } else {
+            break;
+        }
+    }
+
+    /* Compact consumed prefix so `raw` stays bounded to at most one partial header/chunk. */
+    if (cp->pos > 0U) {
+        size_t rem = raw->len - cp->pos;
+        if (rem > 0U) {
+            memmove(raw->data, raw->data + cp->pos, rem);
+        }
+        raw->len = rem;
+        if (raw->data) raw->data[rem] = '\0';
+        cp->pos = 0U;
+    }
+    return 200;
 }
 
 static int read_http_request(oai_socket sock, oai_http_request *req) {
@@ -200,11 +350,12 @@ static int read_http_request(oai_socket sock, oai_http_request *req) {
             oai_buf_free(&raw);
             return 413;
         }
+        size_t scan_from = (raw.len >= 3U) ? (raw.len - 3U) : 0U;
         if (!oai_buf_append(&raw, tmp, (size_t)n)) {
             oai_buf_free(&raw);
             return 500;
         }
-        for (size_t i = 0U; i + 3U < raw.len; ++i) {
+        for (size_t i = scan_from; i + 3U < raw.len; ++i) {
             if (raw.data[i] == '\r' && raw.data[i + 1U] == '\n' && raw.data[i + 2U] == '\r' &&
                 raw.data[i + 3U] == '\n') {
                 hdr_end = i + 4U;
@@ -218,18 +369,25 @@ static int read_http_request(oai_socket sock, oai_http_request *req) {
         }
     }
 
-    /* Parse request line: METHOD TARGET HTTP/1.x\r\n */
-    const char *line_end = strstr(raw.data, "\r\n");
-    if (!line_end || (size_t)(line_end - raw.data) >= hdr_end) {
+    /* Reject embedded NUL bytes anywhere in the HTTP header block. */
+    if (memchr(raw.data, '\0', hdr_end) != nullptr) {
         oai_buf_free(&raw);
         return 400;
     }
-    const char *sp1 = memchr(raw.data, ' ', (size_t)(line_end - raw.data));
+
+    /* Parse request line: METHOD TARGET HTTP/1.x\r\n */
+    const char *hdr_limit = raw.data + hdr_end;
+    const char *line_end = find_crlf_bin(raw.data, hdr_limit);
+    if (!line_end) {
+        oai_buf_free(&raw);
+        return 400;
+    }
+    const char *sp1 = (const char *)memchr(raw.data, ' ', (size_t)(line_end - raw.data));
     if (!sp1) {
         oai_buf_free(&raw);
         return 400;
     }
-    const char *sp2 = memchr(sp1 + 1, ' ', (size_t)(line_end - (sp1 + 1)));
+    const char *sp2 = (const char *)memchr(sp1 + 1, ' ', (size_t)(line_end - (sp1 + 1)));
     if (!sp2) {
         oai_buf_free(&raw);
         return 400;
@@ -244,7 +402,7 @@ static int read_http_request(oai_socket sock, oai_http_request *req) {
     req->method[mlen] = '\0';
 
     /* Strip query string from target path. */
-    const char *qmark = memchr(sp1 + 1, '?', plen);
+    const char *qmark = (const char *)memchr(sp1 + 1, '?', plen);
     size_t clean_plen = qmark ? (size_t)(qmark - (sp1 + 1)) : plen;
     if (clean_plen >= sizeof(req->path)) clean_plen = sizeof(req->path) - 1U;
     memcpy(req->path, sp1 + 1, clean_plen);
@@ -259,10 +417,9 @@ static int read_http_request(oai_socket sock, oai_http_request *req) {
     const char *p = line_end + 2;
     const char *hend = raw.data + hdr_end - 2;
     while (p < hend) {
-        const char *nl = strstr(p, "\r\n");
-        if (!nl || nl > hend) break;
-        if (nl == p) break;
-        const char *colon = memchr(p, ':', (size_t)(nl - p));
+        const char *nl = find_crlf_bin(p, hend);
+        if (!nl || nl == p) break;
+        const char *colon = (const char *)memchr(p, ':', (size_t)(nl - p));
         if (colon) {
             size_t klen = (size_t)(colon - p);
             const char *v = colon + 1;
@@ -271,24 +428,17 @@ static int read_http_request(oai_socket sock, oai_http_request *req) {
             while (vlen > 0U && (v[vlen - 1U] == ' ' || v[vlen - 1U] == '\t')) vlen--;
 
             if (ascii_ieq(p, klen, "content-length")) {
-                char clbuf[32];
-                if (vlen == 0U || vlen >= sizeof(clbuf)) {
+                size_t cl = 0U;
+                bool cl_ovf = false;
+                if (!parse_strict_dec_size(v, vlen, (size_t)OAI_MAX_BODY_BYTES, &cl, &cl_ovf)) {
+                    oai_buf_free(&raw);
+                    return cl_ovf ? 413 : 400;
+                }
+                if (has_content_length && cl != content_length) {
                     oai_buf_free(&raw);
                     return 400;
                 }
-                memcpy(clbuf, v, vlen);
-                clbuf[vlen] = '\0';
-                char *end = nullptr;
-                unsigned long long cl = strtoull(clbuf, &end, 10);
-                if (!end || *end != '\0') {
-                    oai_buf_free(&raw);
-                    return 400;
-                }
-                if (cl > (unsigned long long)OAI_MAX_BODY_BYTES) {
-                    oai_buf_free(&raw);
-                    return 413;
-                }
-                content_length = (size_t)cl;
+                content_length = cl;
                 has_content_length = true;
             } else if (ascii_ieq(p, klen, "transfer-encoding") &&
                        ascii_icontains(v, vlen, "chunked")) {
@@ -309,30 +459,26 @@ static int read_http_request(oai_socket sock, oai_http_request *req) {
     if (is_chunked) {
         oai_buf chunk_raw;
         oai_buf_init(&chunk_raw);
-        if (raw.len > hdr_end && !oai_buf_append(&chunk_raw, raw.data + hdr_end, raw.len - hdr_end)) {
+        if (raw.len > hdr_end &&
+            !oai_buf_append(&chunk_raw, raw.data + hdr_end, raw.len - hdr_end)) {
             oai_buf_free(&chunk_raw);
             oai_buf_free(&raw);
             return 500;
         }
-        bool done = false;
+        oai_chunk_parser cp = {.state = OAI_CHUNK_SIZE};
         for (;;) {
-            if (!decode_chunked_body(chunk_raw.data ? chunk_raw.data : "", chunk_raw.len,
-                                     &req->body, &done)) {
+            int cst = advance_chunked_body(&cp, &chunk_raw, &req->body);
+            if (cst != 200) {
                 oai_buf_free(&chunk_raw);
                 oai_buf_free(&raw);
-                return 400;
+                return cst;
             }
-            if (done) break;
+            if (cp.state == OAI_CHUNK_DONE) break;
             ptrdiff_t n = oai_net_recv(sock, tmp, sizeof(tmp));
             if (n <= 0) {
                 oai_buf_free(&chunk_raw);
                 oai_buf_free(&raw);
                 return 400;
-            }
-            if (chunk_raw.len + (size_t)n > (size_t)OAI_MAX_BODY_BYTES + 65536U) {
-                oai_buf_free(&chunk_raw);
-                oai_buf_free(&raw);
-                return 413;
             }
             if (!oai_buf_append(&chunk_raw, tmp, (size_t)n)) {
                 oai_buf_free(&chunk_raw);
@@ -368,32 +514,11 @@ static int read_http_request(oai_socket sock, oai_http_request *req) {
     return 200;
 }
 
-/* ---- Session Slot Pool Helpers ---- */
-
-static int acquire_session_slot(velri_oai_server *srv) {
-    oai_mutex_lock(srv->slot_mtx);
-    for (;;) {
-        if (atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
-            oai_mutex_unlock(srv->slot_mtx);
-            return -1;
-        }
-        for (uint32_t i = 0U; i < srv->concurrency; ++i) {
-            if (!srv->slots[i].in_use) {
-                srv->slots[i].in_use = true;
-                oai_mutex_unlock(srv->slot_mtx);
-                return (int)i;
-            }
-        }
-        oai_cond_wait(srv->slot_cv, srv->slot_mtx);
-    }
-}
-
-static void release_session_slot(velri_oai_server *srv, int idx) {
-    if (idx < 0 || (uint32_t)idx >= srv->concurrency) return;
-    oai_mutex_lock(srv->slot_mtx);
-    srv->slots[idx].in_use = false;
-    oai_cond_signal(srv->slot_cv);
-    oai_mutex_unlock(srv->slot_mtx);
+static void free_gen_job(oai_gen_job *job) {
+    if (!job) return;
+    free(job->prompt_ids);
+    oai_gen_request_free(&job->greq);
+    free(job);
 }
 
 /* ---- SSE Chunk Emitters ---- */
@@ -466,167 +591,104 @@ static bool emit_sse_usage(oai_socket sock, bool is_chat, const char *cmpl_id, i
 
 /* ---- Inference Handler (`/v1/completions` & `/v1/chat/completions`) ---- */
 
-static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_chat,
-                              const oai_http_request *hreq, uint64_t req_id) {
-    uint64_t t_req_start = oai_monotonic_ns();
+static bool decode_single_tok(const velri_tokenizer *tok, int32_t id, bool skip_special,
+                              oai_buf *out) {
+    oai_buf_clear(out);
+    char stack_buf[256];
+    size_t plen = 0U;
+    velri_rc drc =
+        velri_tokenizer_decode(tok, &id, 1U, skip_special, stack_buf, sizeof(stack_buf), &plen);
+    if (drc == VELRI_RC_OK) {
+        return plen == 0U || oai_buf_append(out, stack_buf, plen);
+    }
+    if (drc == VELRI_RC_ERR_OVERFLOW && plen > 0U) {
+        char *heap_p = (char *)malloc(plen + 1U);
+        if (!heap_p) return false;
+        bool ok = (velri_tokenizer_decode(tok, &id, 1U, skip_special, heap_p, plen + 1U, &plen) ==
+                   VELRI_RC_OK) &&
+                  oai_buf_append(out, heap_p, plen);
+        free(heap_p);
+        return ok;
+    }
+    return false;
+}
+
+static void run_generation_job(velri_oai_server *srv, uint32_t slot_idx, oai_gen_job *job) {
+    oai_socket sock = job->sock;
+    bool is_chat = job->is_chat;
     velri_oai_request_stats stats;
     memset(&stats, 0, sizeof(stats));
-    stats.request_id = req_id;
-    snprintf(stats.method, sizeof(stats.method), "%.*s", (int)(sizeof(stats.method) - 1U),
-             hreq->method);
-    snprintf(stats.endpoint, sizeof(stats.endpoint), "%.*s", (int)(sizeof(stats.endpoint) - 1U),
-             hreq->path);
+    stats.request_id = job->req_id;
+    stats.stream = job->greq.stream;
+    stats.prompt_tokens = (uint32_t)job->prompt_tok_count;
+    snprintf(stats.method, sizeof(stats.method), "%s", job->method);
+    snprintf(stats.endpoint, sizeof(stats.endpoint), "%s", job->endpoint);
 
-    oai_gen_request greq;
-    char parse_err[256] = {0};
-    if (!oai_parse_gen_request(hreq->body.data ? hreq->body.data : "", hreq->body.len, is_chat,
-                               &srv->default_sampling, &greq, parse_err, sizeof(parse_err))) {
-        stats.http_status = 400;
-        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
-        send_oai_error(sock, 400, "invalid_request_error", parse_err);
-        goto report;
-    }
-    stats.stream = greq.stream;
+    velri_session *sess = srv->slots[slot_idx].sess;
+    velri_cancel *cancel = srv->slots[slot_idx].cancel;
+    uint32_t max_ctx = velri_session_max_ctx(sess);
 
-    oai_buf prompt_buf;
-    oai_buf_init(&prompt_buf);
-    bool add_bos = false;
-    if (is_chat) {
-        if (!oai_format_chat_prompt(srv->tok, greq.messages, greq.num_messages, &prompt_buf,
-                                    greq.stops, &greq.num_stops, &add_bos)) {
-            oai_buf_free(&prompt_buf);
-            oai_gen_request_free(&greq);
-            stats.http_status = 500;
-            snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
-            send_oai_error(sock, 500, "server_error", "failed formatting chat prompt");
-            goto report;
-        }
-    } else {
-        int32_t bos = velri_tokenizer_bos_id(srv->tok);
-        int32_t eos = velri_tokenizer_eos_id(srv->tok);
-        add_bos = (bos >= 0 && bos != eos);
-        if (!oai_buf_append(&prompt_buf, greq.prompt ? greq.prompt : "", greq.prompt_len)) {
-            oai_buf_free(&prompt_buf);
-            oai_gen_request_free(&greq);
-            stats.http_status = 500;
-            snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
-            send_oai_error(sock, 500, "server_error", "out of memory");
-            goto report;
-        }
-    }
-
-    size_t prompt_tok_count = 0U;
-    velri_rc trc = velri_tokenizer_encode(srv->tok, prompt_buf.data ? prompt_buf.data : "",
-                                          prompt_buf.len, add_bos, nullptr, 0U, &prompt_tok_count);
-    if (trc != VELRI_RC_OK || prompt_tok_count == 0U) {
-        oai_buf_free(&prompt_buf);
-        oai_gen_request_free(&greq);
-        stats.http_status = 400;
-        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
-        send_oai_error(sock, 400, "invalid_request_error", "prompt encoded to 0 tokens");
-        goto report;
-    }
-
-    int32_t *prompt_ids = (int32_t *)malloc(prompt_tok_count * sizeof(int32_t));
-    if (!prompt_ids) {
-        oai_buf_free(&prompt_buf);
-        oai_gen_request_free(&greq);
-        stats.http_status = 500;
-        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
-        send_oai_error(sock, 500, "server_error", "out of memory");
-        goto report;
-    }
-    trc = velri_tokenizer_encode(srv->tok, prompt_buf.data ? prompt_buf.data : "", prompt_buf.len,
-                                 add_bos, prompt_ids, prompt_tok_count, &prompt_tok_count);
-    oai_buf_free(&prompt_buf);
-    if (trc != VELRI_RC_OK) {
-        free(prompt_ids);
-        oai_gen_request_free(&greq);
-        stats.http_status = 500;
-        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
-        send_oai_error(sock, 500, "server_error", "tokenization failed");
-        goto report;
-    }
-
-    int slot_idx = acquire_session_slot(srv);
-    if (slot_idx < 0) {
-        free(prompt_ids);
-        oai_gen_request_free(&greq);
+    /* Atomically check shutdown + reset cancel under `slot_mtx` so shutdown trigger cannot be lost. */
+    oai_mutex_lock(srv->slot_mtx);
+    if (atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
+        oai_mutex_unlock(srv->slot_mtx);
         stats.http_status = 503;
         snprintf(stats.finish_reason, sizeof(stats.finish_reason), "cancelled");
         send_oai_error(sock, 503, "server_error", "server shutting down");
         goto report;
     }
+    srv->slots[slot_idx].active_sock = sock;
+    velri_cancel_reset(cancel);
+    oai_mutex_unlock(srv->slot_mtx);
 
-    velri_session *sess = srv->slots[slot_idx].sess;
-    velri_cancel *cancel = srv->slots[slot_idx].cancel;
-    uint32_t max_ctx = velri_session_max_ctx(sess);
-    if (prompt_tok_count >= (size_t)max_ctx) {
-        release_session_slot(srv, slot_idx);
-        free(prompt_ids);
-        oai_gen_request_free(&greq);
-        stats.http_status = 400;
-        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
-        char emsg[128];
-        snprintf(emsg, sizeof(emsg), "prompt length (%zu) exceeds context window (%u)",
-                 prompt_tok_count, max_ctx);
-        send_oai_error(sock, 400, "invalid_request_error", emsg);
-        goto report;
-    }
-
-    uint32_t avail_gen = max_ctx - (uint32_t)prompt_tok_count;
-    uint32_t max_gen = greq.max_tokens;
+    /* Prefill consumes `prompt_tok_count` KV slots and samples token 0 without another KV write;
+     * generating `K` tokens writes `K - 1` additional KV entries, so `max_ctx - prompt + 1` fit. */
+    uint32_t avail_gen = max_ctx - (uint32_t)job->prompt_tok_count + 1U;
+    uint32_t max_gen = job->greq.max_tokens;
     if (max_gen > avail_gen) max_gen = avail_gen;
 
-    velri_cancel_reset(cancel);
     if (velri_session_reset(sess) != VELRI_RC_OK) {
-        release_session_slot(srv, slot_idx);
-        free(prompt_ids);
-        oai_gen_request_free(&greq);
         stats.http_status = 500;
         snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
         send_oai_error(sock, 500, "server_error", "session reset failed");
-        goto report;
+        goto cleanup_slot;
     }
 
     char cmpl_id[64];
     int64_t created = oai_unix_time_sec();
     snprintf(cmpl_id, sizeof(cmpl_id), "%s-%" PRId64 "-%" PRIu64,
-             is_chat ? "chatcmpl" : "cmpl", created, req_id);
+             is_chat ? "chatcmpl" : "cmpl", created, job->req_id);
 
-    velri_sampling_params step_samp = greq.sampling;
-    stats.prompt_tokens = (uint32_t)prompt_tok_count;
+    velri_sampling_params step_samp = job->greq.sampling;
+    if (!job->greq.has_seed) {
+        /* Fresh per-request seed prevents unseeded stochastic requests from repeating forever. */
+        step_samp.seed = next_random_seed(srv);
+        step_samp.reseed = true;
+    }
 
     bool stream_started = false;
-    if (greq.stream) {
+    if (job->greq.stream) {
         if (!send_sse_headers(sock)) {
-            release_session_slot(srv, slot_idx);
-            free(prompt_ids);
-            oai_gen_request_free(&greq);
             stats.http_status = 499;
             snprintf(stats.finish_reason, sizeof(stats.finish_reason), "cancelled");
-            goto report;
+            goto cleanup_slot;
         }
         stream_started = true;
         if (is_chat &&
             !emit_sse_chunk(sock, true, cmpl_id, created, srv->model_id, "assistant", "", 0U,
                             nullptr)) {
-            release_session_slot(srv, slot_idx);
-            free(prompt_ids);
-            oai_gen_request_free(&greq);
             stats.http_status = 499;
             snprintf(stats.finish_reason, sizeof(stats.finish_reason), "cancelled");
-            goto report;
+            goto cleanup_slot;
         }
     }
 
     /* ---- Prefill Step ---- */
     velri_step_result sres;
     uint64_t t_pre0 = oai_monotonic_ns();
-    velri_rc rc = velri_session_step(sess, prompt_ids, (uint32_t)prompt_tok_count, &step_samp,
-                                     cancel, &sres);
+    velri_rc rc = velri_session_step(sess, job->prompt_ids, (uint32_t)job->prompt_tok_count,
+                                     &step_samp, cancel, &sres);
     uint64_t t_pre1 = oai_monotonic_ns();
-    free(prompt_ids);
 
     stats.prefill_ms = (double)(t_pre1 - t_pre0) * 1e-6;
     stats.ttft_ms = stats.prefill_ms;
@@ -639,35 +701,43 @@ static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_ch
         if (velri_session_needs_reset(sess)) {
             (void)velri_session_reset(sess);
         }
-        release_session_slot(srv, slot_idx);
-        oai_gen_request_free(&greq);
         if (rc == VELRI_RC_ERR_CANCELLED) {
             stats.http_status = 499;
             snprintf(stats.finish_reason, sizeof(stats.finish_reason), "cancelled");
         } else {
             stats.http_status = 500;
             snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
-            if (!stream_started) {
+            if (stream_started) {
+                static const char k_sse_err[] =
+                    "data: {\"error\":{\"message\":\"prefill failed\",\"type\":\"server_error\"}}\n\n";
+                (void)oai_net_send_all(sock, k_sse_err, sizeof(k_sse_err) - 1U);
+            } else {
                 send_oai_error(sock, 500, "server_error", velri_rc_str(rc));
             }
         }
-        goto report;
+        goto cleanup_slot;
     }
 
-    /* ---- Decode Loop + UTF-8 Safe Streaming + Stop Matching ---- */
+    /* ---- Decode Loop + UTF-8 Safe Streaming + Stop Matching (incl. Special Tokens) ---- */
     oai_buf full_text;
     oai_buf pending;
+    oai_buf tok_vis;
+    oai_buf tok_raw;
+    oai_buf probe;
     oai_buf_init(&full_text);
     oai_buf_init(&pending);
+    oai_buf_init(&tok_vis);
+    oai_buf_init(&tok_raw);
+    oai_buf_init(&probe);
 
     char finish_reason[32] = "length";
     bool client_gone = false;
+    bool had_error = false;
     uint64_t decode_ns_accum = 0ULL;
     uint32_t decode_steps = 0U;
     uint32_t completion_tokens = 0U;
     int32_t next_tok = sres.sampled_token;
 
-    char piece_stack[256];
     for (uint32_t step = 0U; step < max_gen; ++step) {
         if (step > 0U) {
             if (atomic_load_explicit(&srv->stopping, memory_order_acquire) ||
@@ -685,6 +755,7 @@ static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_ch
                     client_gone = true;
                     snprintf(finish_reason, sizeof(finish_reason), "cancelled");
                 } else {
+                    had_error = true;
                     snprintf(finish_reason, sizeof(finish_reason), "error");
                 }
                 break;
@@ -698,31 +769,51 @@ static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_ch
             snprintf(finish_reason, sizeof(finish_reason), "stop");
             break;
         }
-        completion_tokens++;
 
-        size_t plen = 0U;
-        velri_rc drc = velri_tokenizer_decode(srv->tok, &next_tok, 1U, true, piece_stack,
-                                              sizeof(piece_stack), &plen);
-        if (drc == VELRI_RC_OK && plen > 0U) {
-            (void)oai_buf_append(&pending, piece_stack, plen);
-        } else if (drc == VELRI_RC_ERR_OVERFLOW && plen > 0U) {
-            char *heap_p = (char *)malloc(plen + 1U);
-            if (heap_p) {
-                if (velri_tokenizer_decode(srv->tok, &next_tok, 1U, true, heap_p, plen + 1U,
-                                           &plen) == VELRI_RC_OK) {
-                    (void)oai_buf_append(&pending, heap_p, plen);
+        (void)decode_single_tok(srv->tok, next_tok, true, &tok_vis);
+        if (tok_vis.len == 0U) {
+            /* Non-EOS special token: check stop sequences against its raw text without emitting it. */
+            if (job->greq.num_stops > 0U &&
+                decode_single_tok(srv->tok, next_tok, false, &tok_raw) && tok_raw.len > 0U) {
+                oai_buf_clear(&probe);
+                if (pending.len > 0U) {
+                    (void)oai_buf_append(&probe, pending.data, pending.len);
                 }
-                free(heap_p);
+                (void)oai_buf_append(&probe, tok_raw.data, tok_raw.len);
+                size_t match_pos = probe.len;
+                size_t hold = 0U;
+                if (oai_match_stop(probe.data ? probe.data : "", probe.len, job->greq.stops,
+                                   job->greq.num_stops, &match_pos, &hold)) {
+                    size_t flush_n = (match_pos < pending.len) ? match_pos : pending.len;
+                    if (flush_n > 0U) {
+                        if (job->greq.stream) {
+                            if (!emit_sse_chunk(sock, is_chat, cmpl_id, created, srv->model_id,
+                                                nullptr, pending.data, flush_n, nullptr)) {
+                                client_gone = true;
+                            }
+                        } else {
+                            (void)oai_buf_append(&full_text, pending.data, flush_n);
+                        }
+                    }
+                    oai_buf_clear(&pending);
+                    snprintf(finish_reason, sizeof(finish_reason), "stop");
+                    break;
+                }
             }
+            completion_tokens++;
+            continue;
         }
+
+        completion_tokens++;
+        (void)oai_buf_append(&pending, tok_vis.data, tok_vis.len);
 
         size_t match_pos = pending.len;
         size_t hold = 0U;
-        bool stopped = oai_match_stop(pending.data ? pending.data : "", pending.len, greq.stops,
-                                      greq.num_stops, &match_pos, &hold);
+        bool stopped = oai_match_stop(pending.data ? pending.data : "", pending.len,
+                                      job->greq.stops, job->greq.num_stops, &match_pos, &hold);
         if (stopped) {
             if (match_pos > 0U) {
-                if (greq.stream) {
+                if (job->greq.stream) {
                     if (!emit_sse_chunk(sock, is_chat, cmpl_id, created, srv->model_id, nullptr,
                                         pending.data, match_pos, nullptr)) {
                         client_gone = true;
@@ -739,7 +830,7 @@ static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_ch
         if (pending.len > hold) {
             size_t emit_len = oai_utf8_complete_prefix(pending.data, pending.len - hold);
             if (emit_len > 0U) {
-                if (greq.stream) {
+                if (job->greq.stream) {
                     if (!emit_sse_chunk(sock, is_chat, cmpl_id, created, srv->model_id, nullptr,
                                         pending.data, emit_len, nullptr)) {
                         client_gone = true;
@@ -757,9 +848,9 @@ static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_ch
         }
     }
 
-    /* Flush any held tail bytes on normal completion. */
-    if (!client_gone && pending.len > 0U) {
-        if (greq.stream) {
+    /* Flush any held tail bytes ONLY on normal completion (not on client cancel or decode error). */
+    if (!client_gone && !had_error && pending.len > 0U) {
+        if (job->greq.stream) {
             if (!emit_sse_chunk(sock, is_chat, cmpl_id, created, srv->model_id, nullptr,
                                 pending.data, pending.len, nullptr)) {
                 client_gone = true;
@@ -773,7 +864,6 @@ static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_ch
     if (velri_session_needs_reset(sess)) {
         (void)velri_session_reset(sess);
     }
-    release_session_slot(srv, slot_idx);
 
     stats.completion_tokens = completion_tokens;
     stats.decode_steps = decode_steps;
@@ -784,11 +874,16 @@ static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_ch
             : 0.0;
     snprintf(stats.finish_reason, sizeof(stats.finish_reason), "%s", finish_reason);
 
-    if (greq.stream) {
-        if (!client_gone) {
+    if (job->greq.stream) {
+        if (had_error) {
+            static const char k_sse_err[] =
+                "data: {\"error\":{\"message\":\"generation failed\",\"type\":\"server_error\"}}\n\n";
+            (void)oai_net_send_all(sock, k_sse_err, sizeof(k_sse_err) - 1U);
+            stats.http_status = 500;
+        } else if (!client_gone) {
             (void)emit_sse_chunk(sock, is_chat, cmpl_id, created, srv->model_id, nullptr,
                                  is_chat ? nullptr : "", 0U, finish_reason);
-            if (greq.include_usage) {
+            if (job->greq.include_usage) {
                 (void)emit_sse_usage(sock, is_chat, cmpl_id, created, srv->model_id, &stats);
             }
             static const char k_done[] = "data: [DONE]\n\n";
@@ -797,7 +892,7 @@ static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_ch
         } else {
             stats.http_status = 499;
         }
-    } else if (strcmp(finish_reason, "error") == 0) {
+    } else if (had_error) {
         stats.http_status = 500;
         send_oai_error(sock, 500, "server_error", "generation failed");
     } else if (client_gone) {
@@ -843,35 +938,200 @@ static void handle_generation(velri_oai_server *srv, oai_socket sock, bool is_ch
         oai_buf_free(&resp);
     }
 
+    oai_buf_free(&probe);
+    oai_buf_free(&tok_raw);
+    oai_buf_free(&tok_vis);
     oai_buf_free(&pending);
     oai_buf_free(&full_text);
-    oai_gen_request_free(&greq);
+
+cleanup_slot:
+    oai_mutex_lock(srv->slot_mtx);
+    srv->slots[slot_idx].active_sock = OAI_INVALID_SOCKET;
+    oai_mutex_unlock(srv->slot_mtx);
 
 report:
-    stats.total_ms = (double)(oai_monotonic_ns() - t_req_start) * 1e-6;
+    stats.total_ms = (double)(oai_monotonic_ns() - job->t_req_start) * 1e-6;
     if (srv->on_request) {
         srv->on_request(srv->on_request_ctx, &stats);
     }
 }
 
+/* Parse, validate, tokenize and enqueue a generation request without blocking HTTP workers.
+ * Returns true if socket ownership was transferred to `gen_queue`, false if HTTP worker must close it. */
+static bool enqueue_generation_request(velri_oai_server *srv, uint32_t http_wid, oai_socket sock,
+                                       bool is_chat, const oai_http_request *hreq, uint64_t req_id) {
+    uint64_t t_req_start = oai_monotonic_ns();
+    velri_oai_request_stats stats;
+    memset(&stats, 0, sizeof(stats));
+    stats.request_id = req_id;
+    snprintf(stats.method, sizeof(stats.method), "%.*s", (int)(sizeof(stats.method) - 1U),
+             hreq->method);
+    snprintf(stats.endpoint, sizeof(stats.endpoint), "%.*s", (int)(sizeof(stats.endpoint) - 1U),
+             hreq->path);
+
+    oai_gen_job *job = (oai_gen_job *)calloc(1U, sizeof(*job));
+    if (!job) {
+        stats.http_status = 500;
+        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
+        send_oai_error(sock, 500, "server_error", "out of memory");
+        goto fail_report;
+    }
+    job->sock = sock;
+    job->is_chat = is_chat;
+    job->req_id = req_id;
+    job->t_req_start = t_req_start;
+    snprintf(job->method, sizeof(job->method), "%.*s", (int)(sizeof(job->method) - 1U),
+             hreq->method);
+    snprintf(job->endpoint, sizeof(job->endpoint), "%.*s", (int)(sizeof(job->endpoint) - 1U),
+             hreq->path);
+
+    char parse_err[256] = {0};
+    if (!oai_parse_gen_request(hreq->body.data ? hreq->body.data : "", hreq->body.len, is_chat,
+                               &srv->default_sampling, &job->greq, parse_err, sizeof(parse_err))) {
+        stats.http_status = 400;
+        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
+        send_oai_error(sock, 400, "invalid_request_error", parse_err);
+        free_gen_job(job);
+        goto fail_report;
+    }
+    stats.stream = job->greq.stream;
+
+    oai_buf prompt_buf;
+    oai_buf_init(&prompt_buf);
+    bool add_bos = false;
+    if (is_chat) {
+        if (!oai_format_chat_prompt(srv->tok, job->greq.messages, job->greq.num_messages,
+                                    &prompt_buf, job->greq.stops, &job->greq.num_stops, &add_bos)) {
+            oai_buf_free(&prompt_buf);
+            free_gen_job(job);
+            stats.http_status = 500;
+            snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
+            send_oai_error(sock, 500, "server_error", "failed formatting chat prompt");
+            goto fail_report;
+        }
+    } else {
+        int32_t bos = velri_tokenizer_bos_id(srv->tok);
+        add_bos = (bos >= 0 && !velri_tokenizer_is_eos(srv->tok, bos));
+        if (!oai_buf_append(&prompt_buf, job->greq.prompt ? job->greq.prompt : "",
+                            job->greq.prompt_len)) {
+            oai_buf_free(&prompt_buf);
+            free_gen_job(job);
+            stats.http_status = 500;
+            snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
+            send_oai_error(sock, 500, "server_error", "out of memory");
+            goto fail_report;
+        }
+    }
+
+    size_t prompt_tok_count = 0U;
+    velri_rc trc = velri_tokenizer_encode(srv->tok, prompt_buf.data ? prompt_buf.data : "",
+                                          prompt_buf.len, add_bos, nullptr, 0U, &prompt_tok_count);
+    if (trc != VELRI_RC_OK || prompt_tok_count == 0U) {
+        oai_buf_free(&prompt_buf);
+        free_gen_job(job);
+        stats.http_status = 400;
+        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
+        send_oai_error(sock, 400, "invalid_request_error", "prompt encoded to 0 tokens");
+        goto fail_report;
+    }
+
+    uint32_t max_ctx = velri_session_max_ctx(srv->slots[0].sess);
+    if (prompt_tok_count > (size_t)max_ctx) {
+        oai_buf_free(&prompt_buf);
+        free_gen_job(job);
+        stats.http_status = 400;
+        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
+        char emsg[128];
+        snprintf(emsg, sizeof(emsg), "prompt length (%zu) exceeds context window (%u)",
+                 prompt_tok_count, max_ctx);
+        send_oai_error(sock, 400, "invalid_request_error", emsg);
+        goto fail_report;
+    }
+
+    job->prompt_ids = (int32_t *)malloc(prompt_tok_count * sizeof(int32_t));
+    if (!job->prompt_ids) {
+        oai_buf_free(&prompt_buf);
+        free_gen_job(job);
+        stats.http_status = 500;
+        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
+        send_oai_error(sock, 500, "server_error", "out of memory");
+        goto fail_report;
+    }
+    trc = velri_tokenizer_encode(srv->tok, prompt_buf.data ? prompt_buf.data : "", prompt_buf.len,
+                                 add_bos, job->prompt_ids, prompt_tok_count, &prompt_tok_count);
+    oai_buf_free(&prompt_buf);
+    if (trc != VELRI_RC_OK) {
+        free_gen_job(job);
+        stats.http_status = 500;
+        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
+        send_oai_error(sock, 500, "server_error", "tokenization failed");
+        goto fail_report;
+    }
+    job->prompt_tok_count = prompt_tok_count;
+
+    /* Hand off socket ownership from HTTP worker to `gen_queue` without blocking. */
+    oai_mutex_lock(srv->gen_mtx);
+    if (atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
+        oai_mutex_unlock(srv->gen_mtx);
+        free_gen_job(job);
+        stats.http_status = 503;
+        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "cancelled");
+        send_oai_error(sock, 503, "server_error", "server shutting down");
+        goto fail_report;
+    }
+    if (srv->gen_count >= srv->gen_cap) {
+        oai_mutex_unlock(srv->gen_mtx);
+        free_gen_job(job);
+        stats.http_status = 429;
+        snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
+        send_oai_error(sock, 429, "rate_limit_error", "generation queue full");
+        goto fail_report;
+    }
+    oai_mutex_lock(srv->sock_mtx);
+    srv->active_http_socks[http_wid] = OAI_INVALID_SOCKET;
+    oai_mutex_unlock(srv->sock_mtx);
+
+    srv->gen_queue[srv->gen_tail] = job;
+    srv->gen_tail = (srv->gen_tail + 1U) % srv->gen_cap;
+    srv->gen_count++;
+    oai_cond_signal(srv->gen_cv);
+    oai_mutex_unlock(srv->gen_mtx);
+    return true;
+
+fail_report:
+    stats.total_ms = (double)(oai_monotonic_ns() - t_req_start) * 1e-6;
+    if (srv->on_request) {
+        srv->on_request(srv->on_request_ctx, &stats);
+    }
+    return false;
+}
+
 /* ---- HTTP Router ---- */
 
-static void handle_client_socket(velri_oai_server *srv, oai_socket sock) {
+static void handle_client_socket(velri_oai_server *srv, uint32_t http_wid, oai_socket sock) {
     oai_net_configure_client(sock, OAI_RECV_TIMEOUT_MS);
+    oai_mutex_lock(srv->sock_mtx);
+    srv->active_http_socks[http_wid] = sock;
+    bool stopping = atomic_load_explicit(&srv->stopping, memory_order_acquire);
+    oai_mutex_unlock(srv->sock_mtx);
+    if (stopping) {
+        oai_mutex_lock(srv->sock_mtx);
+        srv->active_http_socks[http_wid] = OAI_INVALID_SOCKET;
+        oai_mutex_unlock(srv->sock_mtx);
+        oai_net_shutdown_close(sock);
+        return;
+    }
 
     oai_http_request hreq;
     int read_st = read_http_request(sock, &hreq);
+    bool handed_off = false;
     if (read_st == 0) {
-        oai_buf_free(&hreq.body);
-        oai_net_shutdown_close(sock);
-        return;
+        goto done;
     }
     if (read_st != 200) {
         send_oai_error(sock, read_st, "invalid_request_error",
                        read_st == 413 ? "request body too large" : "malformed HTTP request");
-        oai_buf_free(&hreq.body);
-        oai_net_shutdown_close(sock);
-        return;
+        goto done;
     }
 
     if (strcmp(hreq.method, "OPTIONS") == 0) {
@@ -918,12 +1178,12 @@ static void handle_client_socket(velri_oai_server *srv, oai_socket sock) {
                (strcmp(hreq.path, "/v1/chat/completions") == 0 ||
                 strcmp(hreq.path, "/chat/completions") == 0)) {
         uint64_t rid = atomic_fetch_add_explicit(&srv->next_req_id, 1ULL, memory_order_relaxed) + 1ULL;
-        handle_generation(srv, sock, true, &hreq, rid);
+        handed_off = enqueue_generation_request(srv, http_wid, sock, true, &hreq, rid);
     } else if (strcmp(hreq.method, "POST") == 0 &&
                (strcmp(hreq.path, "/v1/completions") == 0 ||
                 strcmp(hreq.path, "/completions") == 0)) {
         uint64_t rid = atomic_fetch_add_explicit(&srv->next_req_id, 1ULL, memory_order_relaxed) + 1ULL;
-        handle_generation(srv, sock, false, &hreq, rid);
+        handed_off = enqueue_generation_request(srv, http_wid, sock, false, &hreq, rid);
     } else if (strcmp(hreq.path, "/v1/chat/completions") == 0 ||
                strcmp(hreq.path, "/v1/completions") == 0 ||
                strcmp(hreq.path, "/v1/models") == 0 || strcmp(hreq.path, "/health") == 0) {
@@ -932,14 +1192,22 @@ static void handle_client_socket(velri_oai_server *srv, oai_socket sock) {
         send_oai_error(sock, 404, "invalid_request_error", "endpoint not found");
     }
 
+done:
     oai_buf_free(&hreq.body);
-    oai_net_shutdown_close(sock);
+    if (!handed_off) {
+        oai_mutex_lock(srv->sock_mtx);
+        srv->active_http_socks[http_wid] = OAI_INVALID_SOCKET;
+        oai_mutex_unlock(srv->sock_mtx);
+        oai_net_shutdown_close(sock);
+    }
 }
 
-/* ---- Accept & Worker Threads ---- */
+/* ---- Accept, HTTP & Dedicated Generation Worker Threads ---- */
 
-static void worker_thread_main(void *raw) {
-    velri_oai_server *srv = (velri_oai_server *)raw;
+static void http_worker_thread_main(void *raw) {
+    oai_worker_arg *arg = (oai_worker_arg *)raw;
+    velri_oai_server *srv = arg->srv;
+    uint32_t wid = arg->idx;
     for (;;) {
         oai_mutex_lock(srv->q_mtx);
         while (srv->q_count == 0U && !atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
@@ -954,7 +1222,32 @@ static void worker_thread_main(void *raw) {
         srv->q_count--;
         oai_mutex_unlock(srv->q_mtx);
 
-        handle_client_socket(srv, cs);
+        handle_client_socket(srv, wid, cs);
+    }
+}
+
+static void gen_worker_thread_main(void *raw) {
+    oai_worker_arg *arg = (oai_worker_arg *)raw;
+    velri_oai_server *srv = arg->srv;
+    uint32_t slot_idx = arg->idx;
+    for (;;) {
+        oai_mutex_lock(srv->gen_mtx);
+        while (srv->gen_count == 0U &&
+               !atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
+            oai_cond_wait(srv->gen_cv, srv->gen_mtx);
+        }
+        if (srv->gen_count == 0U || atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
+            oai_mutex_unlock(srv->gen_mtx);
+            break;
+        }
+        oai_gen_job *job = srv->gen_queue[srv->gen_head];
+        srv->gen_head = (srv->gen_head + 1U) % srv->gen_cap;
+        srv->gen_count--;
+        oai_mutex_unlock(srv->gen_mtx);
+
+        run_generation_job(srv, slot_idx, job);
+        oai_net_shutdown_close(job->sock);
+        free_gen_job(job);
     }
 }
 
@@ -1020,21 +1313,37 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
     atomic_init(&srv->running, false);
     atomic_init(&srv->stopping, false);
     atomic_init(&srv->next_req_id, 0ULL);
+    atomic_init(&srv->rng_nonce, 0ULL);
 
     srv->q_cap = (conc * 4U > 16U) ? (conc * 4U) : 16U;
+    srv->gen_cap = srv->q_cap;
+    srv->num_http_workers = conc + 4U;
+
     srv->conn_queue = (oai_socket *)malloc((size_t)srv->q_cap * sizeof(oai_socket));
+    srv->gen_queue = (oai_gen_job **)calloc((size_t)srv->gen_cap, sizeof(oai_gen_job *));
     srv->slots = (oai_session_slot *)calloc((size_t)conc, sizeof(*srv->slots));
-    srv->num_workers = conc + 2U; /* Extra lightweight workers keep /health & /v1/models instant */
-    srv->workers = (oai_thread **)calloc((size_t)srv->num_workers, sizeof(oai_thread *));
-    if (!srv->conn_queue || !srv->slots || !srv->workers || !oai_mutex_create(&srv->slot_mtx) ||
-        !oai_cond_create(&srv->slot_cv) || !oai_mutex_create(&srv->q_mtx) ||
-        !oai_cond_create(&srv->q_cv)) {
+    srv->active_http_socks = (oai_socket *)malloc((size_t)srv->num_http_workers * sizeof(oai_socket));
+    srv->http_workers = (oai_thread **)calloc((size_t)srv->num_http_workers, sizeof(oai_thread *));
+    srv->http_args = (oai_worker_arg *)calloc((size_t)srv->num_http_workers, sizeof(oai_worker_arg));
+    srv->gen_workers = (oai_thread **)calloc((size_t)conc, sizeof(oai_thread *));
+    srv->gen_args = (oai_worker_arg *)calloc((size_t)conc, sizeof(oai_worker_arg));
+    if (!srv->conn_queue || !srv->gen_queue || !srv->slots || !srv->active_http_socks ||
+        !srv->http_workers || !srv->http_args || !srv->gen_workers || !srv->gen_args ||
+        !oai_mutex_create(&srv->slot_mtx) || !oai_mutex_create(&srv->gen_mtx) ||
+        !oai_cond_create(&srv->gen_cv) || !oai_mutex_create(&srv->q_mtx) ||
+        !oai_cond_create(&srv->q_cv) || !oai_mutex_create(&srv->sock_mtx)) {
         velri_oai_server_destroy(srv);
         if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "oai: out of memory");
         return VELRI_RC_ERR_NOMEM;
     }
 
+    for (uint32_t i = 0U; i < srv->num_http_workers; ++i) {
+        srv->active_http_socks[i] = OAI_INVALID_SOCKET;
+        srv->http_args[i] = (oai_worker_arg){.srv = srv, .idx = i};
+    }
     for (uint32_t i = 0U; i < conc; ++i) {
+        srv->slots[i].active_sock = OAI_INVALID_SOCKET;
+        srv->gen_args[i] = (oai_worker_arg){.srv = srv, .idx = i};
         velri_rc rc = velri_session_create(prog, nullptr, &srv->slots[i].sess);
         if (rc == VELRI_RC_OK) rc = velri_cancel_create(&srv->slots[i].cancel);
         if (rc != VELRI_RC_OK) {
@@ -1065,9 +1374,16 @@ velri_rc velri_oai_server_start(velri_oai_server *srv, char *err_msg, size_t err
     }
 
     atomic_store_explicit(&srv->running, true, memory_order_release);
-    for (uint32_t i = 0U; i < srv->num_workers; ++i) {
-        if (!oai_thread_spawn(&srv->workers[i], worker_thread_main, srv)) {
-            if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "oai: failed spawning worker");
+    for (uint32_t i = 0U; i < srv->concurrency; ++i) {
+        if (!oai_thread_spawn(&srv->gen_workers[i], gen_worker_thread_main, &srv->gen_args[i])) {
+            if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "oai: failed spawning gen worker");
+            velri_oai_server_stop(srv);
+            return VELRI_RC_ERR_EXEC;
+        }
+    }
+    for (uint32_t i = 0U; i < srv->num_http_workers; ++i) {
+        if (!oai_thread_spawn(&srv->http_workers[i], http_worker_thread_main, &srv->http_args[i])) {
+            if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "oai: failed spawning http worker");
             velri_oai_server_stop(srv);
             return VELRI_RC_ERR_EXEC;
         }
@@ -1086,23 +1402,45 @@ void velri_oai_server_stop(velri_oai_server *srv) {
         srv->listen_sock == OAI_INVALID_SOCKET) {
         return;
     }
-    atomic_store_explicit(&srv->stopping, true, memory_order_release);
 
-    /* Wake and cancel any in-flight generation sessions so workers exit promptly. */
-    if (srv->slots) {
-        for (uint32_t i = 0U; i < srv->concurrency; ++i) {
-            if (srv->slots[i].cancel) velri_cancel_trigger(srv->slots[i].cancel);
-        }
-    }
-    if (srv->slot_mtx && srv->slot_cv) {
+    /* Set stopping + cancel in-flight generation slots atomically under `slot_mtx` so a gen
+     * worker cannot race and wipe the trigger with `velri_cancel_reset`. */
+    if (srv->slot_mtx) {
         oai_mutex_lock(srv->slot_mtx);
-        oai_cond_broadcast(srv->slot_cv);
+        atomic_store_explicit(&srv->stopping, true, memory_order_release);
+        if (srv->slots) {
+            for (uint32_t i = 0U; i < srv->concurrency; ++i) {
+                if (srv->slots[i].cancel) velri_cancel_trigger(srv->slots[i].cancel);
+                if (srv->slots[i].active_sock != OAI_INVALID_SOCKET) {
+                    oai_net_shutdown(srv->slots[i].active_sock);
+                }
+            }
+        }
         oai_mutex_unlock(srv->slot_mtx);
+    } else {
+        atomic_store_explicit(&srv->stopping, true, memory_order_release);
     }
+
+    /* Unblock any HTTP worker waiting in `recv()` on an idle client socket immediately. */
+    if (srv->sock_mtx && srv->active_http_socks) {
+        oai_mutex_lock(srv->sock_mtx);
+        for (uint32_t i = 0U; i < srv->num_http_workers; ++i) {
+            if (srv->active_http_socks[i] != OAI_INVALID_SOCKET) {
+                oai_net_shutdown(srv->active_http_socks[i]);
+            }
+        }
+        oai_mutex_unlock(srv->sock_mtx);
+    }
+
     if (srv->q_mtx && srv->q_cv) {
         oai_mutex_lock(srv->q_mtx);
         oai_cond_broadcast(srv->q_cv);
         oai_mutex_unlock(srv->q_mtx);
+    }
+    if (srv->gen_mtx && srv->gen_cv) {
+        oai_mutex_lock(srv->gen_mtx);
+        oai_cond_broadcast(srv->gen_cv);
+        oai_mutex_unlock(srv->gen_mtx);
     }
 
     if (srv->accept_thread) {
@@ -1114,7 +1452,7 @@ void velri_oai_server_stop(velri_oai_server *srv) {
         srv->listen_sock = OAI_INVALID_SOCKET;
     }
 
-    /* Drain any queued unserved sockets before joining workers. */
+    /* Drain any queued unserved sockets before joining HTTP workers. */
     if (srv->q_mtx && srv->q_cv) {
         oai_mutex_lock(srv->q_mtx);
         while (srv->q_count > 0U) {
@@ -1126,11 +1464,35 @@ void velri_oai_server_stop(velri_oai_server *srv) {
         oai_cond_broadcast(srv->q_cv);
         oai_mutex_unlock(srv->q_mtx);
     }
-    if (srv->workers) {
-        for (uint32_t i = 0U; i < srv->num_workers; ++i) {
-            if (srv->workers[i]) {
-                oai_thread_join(srv->workers[i]);
-                srv->workers[i] = nullptr;
+    if (srv->http_workers) {
+        for (uint32_t i = 0U; i < srv->num_http_workers; ++i) {
+            if (srv->http_workers[i]) {
+                oai_thread_join(srv->http_workers[i]);
+                srv->http_workers[i] = nullptr;
+            }
+        }
+    }
+
+    /* All HTTP workers exited; drain pending generation jobs and join generation workers. */
+    if (srv->gen_mtx && srv->gen_cv) {
+        oai_mutex_lock(srv->gen_mtx);
+        while (srv->gen_count > 0U) {
+            oai_gen_job *job = srv->gen_queue[srv->gen_head];
+            srv->gen_head = (srv->gen_head + 1U) % srv->gen_cap;
+            srv->gen_count--;
+            if (job) {
+                oai_net_shutdown_close(job->sock);
+                free_gen_job(job);
+            }
+        }
+        oai_cond_broadcast(srv->gen_cv);
+        oai_mutex_unlock(srv->gen_mtx);
+    }
+    if (srv->gen_workers) {
+        for (uint32_t i = 0U; i < srv->concurrency; ++i) {
+            if (srv->gen_workers[i]) {
+                oai_thread_join(srv->gen_workers[i]);
+                srv->gen_workers[i] = nullptr;
             }
         }
     }
@@ -1146,10 +1508,17 @@ void velri_oai_server_destroy(velri_oai_server *srv) {
         }
         free(srv->slots);
     }
-    free(srv->workers);
+    free(srv->gen_workers);
+    free(srv->gen_args);
+    free(srv->http_workers);
+    free(srv->http_args);
+    free(srv->active_http_socks);
+    free(srv->gen_queue);
     free(srv->conn_queue);
-    oai_cond_destroy(srv->slot_cv);
+    oai_mutex_destroy(srv->sock_mtx);
     oai_mutex_destroy(srv->slot_mtx);
+    oai_cond_destroy(srv->gen_cv);
+    oai_mutex_destroy(srv->gen_mtx);
     oai_cond_destroy(srv->q_cv);
     oai_mutex_destroy(srv->q_mtx);
     free(srv);

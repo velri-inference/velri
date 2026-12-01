@@ -8,8 +8,9 @@
 
 enum {
     OAI_MAX_CONCURRENCY = 64U,
-    OAI_MAX_STOPS = 8U,
-    OAI_MAX_STOP_LEN = 64U,
+    OAI_MAX_CLIENT_STOPS = 8U,
+    OAI_MAX_STOPS = 12U, /* Up to 8 client stops + 4 reserved chat-template stops */
+    OAI_MAX_STOP_LEN = 128U,
     OAI_MAX_HEADER_BYTES = 64U * 1024U,
     OAI_MAX_BODY_BYTES = 16U * 1024U * 1024U,
     OAI_DEFAULT_MAX_TOKENS = 256U,
@@ -53,6 +54,7 @@ void oai_net_configure_client(oai_socket sock, int recv_timeout_ms);
 ptrdiff_t oai_net_recv(oai_socket sock, void *dst, size_t cap);
 bool oai_net_send_all(oai_socket sock, const void *src, size_t len);
 bool oai_net_peer_closed(oai_socket sock);
+void oai_net_shutdown(oai_socket sock);
 void oai_net_shutdown_close(oai_socket sock);
 
 uint64_t oai_monotonic_ns(void);

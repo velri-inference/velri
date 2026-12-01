@@ -1294,22 +1294,39 @@ static void test_dual_plan_prefill_compute_and_vulkan(void) {
               "dense Llama ignores unused moe.routed-experts prefill-compute");
         CHECK_RC(velri_program_destroy(u2), "destroy u2");
 
-        const char *inactive_compute[] = {
-            "{\"model\":{\"compute\":\"cpu:0\",\"hidden-layers\":{\"attention\":{"
-            "\"kv-cache\":{\"prefill-compute\":\"vulkan:0\"}}}}}",
-            "{\"model\":{\"compute\":\"cpu:0\",\"prefill-compute\":\"vulkan:0\","
-            "\"input-layer\":{\"compute\":\"cpu:0\"},\"lm-head\":{\"compute\":\"cpu:0\"},"
-            "\"hidden-layers\":{\"attention\":{\"compute\":\"cpu:0\"},"
-            "\"dense-mlp\":{\"compute\":\"cpu:0\"}}}}",
-        };
-        for (size_t i = 0; i < sizeof(inactive_compute) / sizeof(inactive_compute[0]); ++i) {
+        /* Store-only scopes reject compute/prefill-compute explicitly at parse time. */
+        {
+            const char *bad_store_only[] = {
+                "{\"model\":{\"compute\":\"cpu:0\",\"hidden-layers\":{\"attention\":{"
+                "\"kv-cache\":{\"prefill-compute\":\"vulkan:0\"}}}}}",
+                "{\"model\":{\"compute\":\"cpu:0\",\"input-layer\":{\"compute\":\"cpu:0\"}}}",
+            };
+            for (size_t i = 0; i < sizeof(bad_store_only) / sizeof(bad_store_only[0]); ++i) {
+                velri_program_options opts = dual_opts;
+                opts.placement_json = bad_store_only[i];
+                opts.placement_json_len = strlen(bad_store_only[i]);
+                velri_program *bad_p = nullptr;
+                CHECK(velri_program_prepare(ctx, model, &opts, &bad_p) == VELRI_RC_ERR_INVALID &&
+                          bad_p == nullptr,
+                      "store-only scope rejects compute/prefill-compute");
+            }
+        }
+
+        /* Fully overridden parent compute (with store-local input-layer) keeps one unified plan. */
+        {
+            const char *overridden_compute =
+                "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+                "\"prefill-compute\":\"vulkan:0\","
+                "\"lm-head\":{\"compute\":\"cpu:0\"},"
+                "\"hidden-layers\":{\"attention\":{\"compute\":\"cpu:0\"},"
+                "\"dense-mlp\":{\"compute\":\"cpu:0\"}}}}";
             velri_program_options opts = dual_opts;
-            opts.placement_json = inactive_compute[i];
-            opts.placement_json_len = strlen(inactive_compute[i]);
+            opts.placement_json = overridden_compute;
+            opts.placement_json_len = strlen(overridden_compute);
             velri_program *unified = nullptr;
             CHECK_RC(velri_program_prepare(ctx, model, &opts, &unified), "inactive compute scope");
             CHECK(!velri_program_has_distinct_prefill(unified),
-                  "storage-only KV or fully overridden parent compute keeps one plan");
+                  "fully overridden parent compute + store-local input-layer keeps one plan");
             CHECK_RC(velri_program_destroy(unified), "destroy unified program");
         }
     }
@@ -1389,6 +1406,189 @@ static void test_dual_plan_prefill_compute_and_vulkan(void) {
            (unsigned long long)dual_replays);
 }
 
+static uint16_t rt_f32_to_f16(float x) {
+    uint32_t u = 0U;
+    memcpy(&u, &x, sizeof(u));
+    uint32_t sign = (u >> 16U) & 0x8000U;
+    int exp = (int)((u >> 23U) & 0xFFU) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFU;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00U);
+    return (uint16_t)(sign | ((uint32_t)exp << 10U) | (mant >> 13U));
+}
+
+static uint16_t rt_f32_to_bf16(float x) {
+    uint32_t u = 0U;
+    memcpy(&u, &x, sizeof(u));
+    return (uint16_t)((u + 0x7FFFU + ((u >> 16U) & 1U)) >> 16U);
+}
+
+static void test_synthetic_f16_bf16_and_prefill_chunk_override(void) {
+    const char *only_cpu[] = {"cpu"};
+    velri_ctx_options copts = {.backends = only_cpu, .num_backends = 1U};
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(&copts, &ctx), "f16/bf16 synthetic ctx");
+
+    enum { VOCAB = 8, MAX_POS = 8, HIDDEN = 8, LAYERS = 1, HEADS = 1, FF = 8 };
+    const velri_model_desc base_md = {
+        .arch = VELRI_ARCH_LLAMA,
+        .vocab_size = VOCAB,
+        .max_position_embeddings = MAX_POS,
+        .hidden_size = HIDDEN,
+        .num_hidden_layers = LAYERS,
+        .num_attention_heads = HEADS,
+        .num_key_value_heads = HEADS,
+        .head_dim = HIDDEN,
+        .intermediate_size = FF,
+        .norm_eps = 1e-5f,
+        .hidden_act = VELRI_ACTIVATION_SILU,
+        .tie_word_embeddings = true,
+        .weight_type = VELRI_TYPE_F32,
+        .rope_theta = 10000.0f,
+        .rotary_dim = HIDDEN,
+        .rope_mode = VELRI_ROTARY_HALF,
+    };
+
+    float emb_f32[VOCAB * HIDDEN];
+    float mat_f32[HIDDEN * HIDDEN];
+    float norm_f32[HIDDEN];
+    for (int i = 0; i < VOCAB * HIDDEN; ++i) emb_f32[i] = 0.05f * (float)((i % 7) - 3);
+    for (int i = 0; i < HIDDEN * HIDDEN; ++i) mat_f32[i] = 0.04f * (float)((i % 5) - 2);
+    for (int i = 0; i < HIDDEN; ++i) norm_f32[i] = 1.0f;
+
+    float ref_logits[VOCAB] = {0};
+    const int32_t ids[2] = {1, 3};
+    const velri_sampling_params greedy = {.temperature = 0.0f};
+    const velri_type types[3] = {VELRI_TYPE_F32, VELRI_TYPE_F16, VELRI_TYPE_BF16};
+
+    for (int ti = 0; ti < 3; ++ti) {
+        velri_model_desc md = base_md;
+        md.weight_type = types[ti];
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, &md, &m), "create synthetic f32/f16/bf16");
+
+        uint16_t emb_16[VOCAB * HIDDEN];
+        uint16_t mat_16[HIDDEN * HIDDEN];
+        for (int i = 0; i < VOCAB * HIDDEN; ++i) {
+            emb_16[i] = (ti == 1) ? rt_f32_to_f16(emb_f32[i]) : rt_f32_to_bf16(emb_f32[i]);
+        }
+        for (int i = 0; i < HIDDEN * HIDDEN; ++i) {
+            mat_16[i] = (ti == 1) ? rt_f32_to_f16(mat_f32[i]) : rt_f32_to_bf16(mat_f32[i]);
+        }
+
+        const void *ep = (ti == 0) ? (const void *)emb_f32 : (const void *)emb_16;
+        size_t eb = (ti == 0) ? sizeof(emb_f32) : sizeof(emb_16);
+        const void *mp = (ti == 0) ? (const void *)mat_f32 : (const void *)mat_16;
+        size_t mb = (ti == 0) ? sizeof(mat_f32) : sizeof(mat_16);
+
+        CHECK_RC(velri_model_bind_weight(m, "model.embed_tokens.weight", ep, eb), "embed");
+        /* Deliberately bind 1D norms as F32 even on synthetic F16/BF16 models! */
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.input_layernorm.weight", norm_f32,
+                                         sizeof(norm_f32)),
+                 "ln1");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.post_attention_layernorm.weight",
+                                         norm_f32, sizeof(norm_f32)),
+                 "ln2");
+        CHECK_RC(velri_model_bind_weight(m, "model.norm.weight", norm_f32, sizeof(norm_f32)),
+                 "ln_f");
+        const char *mats[] = {
+            "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight", "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.mlp.gate_proj.weight",    "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+        };
+        for (size_t k = 0U; k < sizeof(mats) / sizeof(mats[0]); ++k) {
+            CHECK_RC(velri_model_bind_weight(m, mats[k], mp, mb), mats[k]);
+        }
+
+        velri_program *p = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, m, nullptr, &p), "prepare synthetic f32/f16/bf16");
+        velri_session *s = nullptr;
+        CHECK_RC(velri_session_create(p, nullptr, &s), "session synthetic f32/f16/bf16");
+        velri_step_result res;
+        CHECK_RC(velri_session_step(s, ids, 2U, &greedy, nullptr, &res), "step synthetic");
+        if (ti == 0) {
+            memcpy(ref_logits, res.logits, sizeof(ref_logits));
+        } else {
+            float diff = max_abs_diff(ref_logits, res.logits, VOCAB);
+            CHECK(diff < 5e-2f, "synthetic F16/BF16 logits match F32 reference");
+        }
+        CHECK_RC(velri_session_destroy(s), "destroy synthetic s");
+        CHECK_RC(velri_program_destroy(p), "destroy synthetic p");
+        CHECK_RC(velri_model_destroy(m), "destroy synthetic m");
+    }
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy synthetic ctx");
+
+    /* Verify per-scope `prefill-compute` backend honors `backends.<name>.prefill-chunk-size`. */
+    velri_ctx *all_ctx = nullptr;
+    const char *chunk_cfg =
+        "{"
+        "  \"model\": {"
+        "    \"store\": \"ram:0\","
+        "    \"compute\": \"cpu:0\","
+        "    \"hidden-layers\": {"
+        "      \"dense-mlp\": { \"prefill-compute\": \"vulkan:0\" }"
+        "    }"
+        "  },"
+        "  \"backends\": {"
+        "    \"vulkan\": { \"prefill-chunk-size\": 5 }"
+        "  }"
+        "}";
+    velri_ctx *probe_ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &probe_ctx), "probe ctx");
+    bool has_vk = false;
+    for (uint32_t d = 0U; d < velri_ctx_device_count(probe_ctx); ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(probe_ctx, d, &di) == VELRI_RC_OK &&
+            strcmp(di.backend_name, "vulkan") == 0) {
+            has_vk = true;
+            break;
+        }
+    }
+    CHECK_RC(velri_ctx_destroy(probe_ctx), "destroy probe ctx");
+    if (has_vk) {
+        char cerr[256] = {0};
+        CHECK_RC(velri_ctx_create_from_json(nullptr, chunk_cfg, strlen(chunk_cfg), &all_ctx, cerr,
+                                            sizeof(cerr)),
+                 "ctx from chunk_cfg");
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(all_ctx, &base_md, &m), "chunk model");
+        CHECK_RC(velri_model_bind_weight(m, "model.embed_tokens.weight", emb_f32, sizeof(emb_f32)),
+                 "embed");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.input_layernorm.weight", norm_f32,
+                                         sizeof(norm_f32)),
+                 "ln1");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.post_attention_layernorm.weight",
+                                         norm_f32, sizeof(norm_f32)),
+                 "ln2");
+        CHECK_RC(velri_model_bind_weight(m, "model.norm.weight", norm_f32, sizeof(norm_f32)),
+                 "ln_f");
+        const char *mats[] = {
+            "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight", "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.mlp.gate_proj.weight",    "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+        };
+        for (size_t k = 0U; k < sizeof(mats) / sizeof(mats[0]); ++k) {
+            CHECK_RC(velri_model_bind_weight(m, mats[k], mat_f32, sizeof(mat_f32)), mats[k]);
+        }
+        velri_program_options popts = {
+            .placement_json = chunk_cfg,
+            .placement_json_len = strlen(chunk_cfg),
+        };
+        velri_program *p = nullptr;
+        CHECK_RC(velri_program_prepare(all_ctx, m, &popts, &p), "prepare chunk override");
+        velri_program_mem_report mr;
+        CHECK_RC(velri_program_memory_report(p, &mr), "chunk mem report");
+        CHECK(mr.prefill_chunk_size == 5U,
+              "per-scope prefill-compute backend honors backends.vulkan.prefill-chunk-size");
+        CHECK_RC(velri_program_destroy(p), "destroy chunk prog");
+        CHECK_RC(velri_model_destroy(m), "destroy chunk model");
+        CHECK_RC(velri_ctx_destroy(all_ctx), "destroy chunk ctx");
+    }
+    printf("  [PASS] Synthetic F16/BF16 models & per-scope prefill-chunk-size override.\n");
+}
+
 int main(void) {
     printf("=== Velri Engine Public C23 Runtime Suite ===\n");
     test_sampler_unit();
@@ -1400,6 +1600,7 @@ int main(void) {
     test_w8a8_model(true);
     test_llama_auto_rope_and_cancellation();
     test_dual_plan_prefill_compute_and_vulkan();
+    test_synthetic_f16_bf16_and_prefill_chunk_override();
     printf("=== All Engine Runtime Tests PASSED ===\n");
     return 0;
 }

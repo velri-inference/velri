@@ -166,6 +166,7 @@ typedef struct {
     velri_activation hidden_act;
     bool tie_word_embeddings;
     velri_type weight_type;
+    bool is_quantized; /* True for container-quantized models (e.g. VTQ Trellis) */
 
     /* RoPE and Q/K/V bias options (used by `VELRI_ARCH_LLAMA`). */
     float rope_theta;             /* 0.0f => 10000.0f */
@@ -249,6 +250,16 @@ typedef struct {
     size_t allocator_overhead_bytes;
 } velri_program_device_mem;
 
+enum { VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS = 8 };
+
+typedef struct {
+    char name[128];        /* Replicated weight entry (e.g. "lm_head.weight") */
+    char source_name[128]; /* Source shared/tied weight (e.g. "transformer.wte.weight") */
+    uint32_t source_device_id;
+    uint32_t replica_device_id;
+    size_t byte_size;
+} velri_replicated_weight_info;
+
 typedef struct {
     uint32_t num_devices;
     velri_program_device_mem devices[VELRI_PROGRAM_MAX_DEVICES];
@@ -259,6 +270,9 @@ typedef struct {
     bool has_distinct_prefill_plan;
     uint32_t max_ctx;
     uint32_t prefill_chunk_size;
+    uint32_t num_replicated_weights; /* Cross-device tied/shared weight replicas in this program */
+    size_t replicated_weight_bytes;  /* Extra physical bytes caused by cross-device replication */
+    velri_replicated_weight_info replicated_weights[VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS];
 } velri_program_mem_report;
 
 typedef struct {

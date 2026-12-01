@@ -261,9 +261,14 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
                 fprintf(stderr, "velri serve: --port requires a port number\n");
                 return 2;
             }
+            const char *pval = argv[++i];
+            if (!pval || pval[0] < '0' || pval[0] > '9') {
+                fprintf(stderr, "velri serve: invalid port number\n");
+                return 2;
+            }
             errno = 0;
             char *end = nullptr;
-            unsigned long p = strtoul(argv[++i], &end, 10);
+            unsigned long p = strtoul(pval, &end, 10);
             if (errno != 0 || !end || *end != '\0' || p > 65535UL) {
                 fprintf(stderr, "velri serve: invalid port number\n");
                 return 2;

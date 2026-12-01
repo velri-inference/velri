@@ -294,11 +294,54 @@ static void format_store_label(bool is_host, bool *seen_ram, uint32_t *vram_idx,
     }
 }
 
+static void format_ctx_device_store(const velri_ctx *ctx, uint32_t dev_id, char *out, size_t cap) {
+    velri_device_info di;
+    if (velri_ctx_device_info(ctx, dev_id, &di) != VELRI_RC_OK) {
+        snprintf(out, cap, "dev:%u", dev_id);
+        return;
+    }
+    if (di.is_host_memory) {
+        snprintf(out, cap, "ram:0");
+        return;
+    }
+    uint32_t vram_idx = 0U;
+    uint32_t nd = velri_ctx_device_count(ctx);
+    for (uint32_t d = 0U; d < dev_id && d < nd; ++d) {
+        velri_device_info od;
+        if (velri_ctx_device_info(ctx, d, &od) == VELRI_RC_OK && !od.is_host_memory) {
+            vram_idx++;
+        }
+    }
+    snprintf(out, cap, "vram:%u", vram_idx);
+}
+
+static const char *model_weight_label(const velri_model_desc *md) {
+    if (md && md->is_quantized) {
+        return "VTQ-Trellis";
+    }
+    return dtype_name(md ? md->weight_type : VELRI_TYPE_F32);
+}
+
+static size_t calc_multi_session_total_bytes(const velri_program_mem_report *mr, uint32_t slots) {
+    if (!mr || slots <= 1U) {
+        return mr ? mr->total_physical_bytes : 0U;
+    }
+    size_t per_slot_extra = mr->ram_staging_bytes;
+    for (uint32_t i = 0U; i < mr->num_devices; ++i) {
+        const velri_program_device_mem *dm = &mr->devices[i];
+        size_t slot_dev = dm->state_bytes + dm->input_output_bytes + dm->scratch_packed_bytes +
+                          dm->allocator_overhead_bytes;
+        per_slot_extra += slot_dev;
+    }
+    return mr->total_physical_bytes + (size_t)(slots - 1U) * per_slot_extra;
+}
+
 void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
                               const velri_program *prog, const velri_oai_server *srv,
                               const char *model_path, bool use_color) {
     const char *hdr = use_color ? C_BOLD C_CYAN : "";
     const char *grn = use_color ? C_BOLD C_GREEN : "";
+    const char *wrn = use_color ? C_BOLD C_YELLOW : "";
     const char *dim = use_color ? C_DIM : "";
     const char *rst = use_color ? C_RESET : "";
 
@@ -314,9 +357,12 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
     memset(&sp, 0, sizeof(sp));
     (void)velri_program_default_sampling(prog, &sp);
 
+    uint32_t conc = velri_oai_server_concurrency(srv);
+    if (conc == 0U) conc = 1U;
+
     fprintf(stderr, "\n%sModel & Hardware%s\n", hdr, rst);
     fprintf(stderr, "  Model          : %s (%s, %s)\n", model_path ? model_path : "(unknown)",
-            arch_name(md.arch), dtype_name(md.weight_type));
+            arch_name(md.arch), model_weight_label(&md));
     fprintf(stderr,
             "  Architecture   : layers=%u, hidden=%u, heads=%u/%u (head_dim=%u), ffn=%u, vocab=%u\n",
             md.num_hidden_layers, md.hidden_size, md.num_attention_heads, md.num_key_value_heads,
@@ -351,8 +397,13 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
     }
 
     char tot_s[32];
-    fmt_bytes((uint64_t)mr.total_physical_bytes, tot_s, sizeof(tot_s));
-    fprintf(stderr, "  Memory Plan    : total=%s", tot_s);
+    size_t eff_total = calc_multi_session_total_bytes(&mr, conc);
+    fmt_bytes((uint64_t)eff_total, tot_s, sizeof(tot_s));
+    if (conc > 1U) {
+        fprintf(stderr, "  Memory Plan    : total(%u slots)=%s", conc, tot_s);
+    } else {
+        fprintf(stderr, "  Memory Plan    : total=%s", tot_s);
+    }
     for (uint32_t i = 0U; i < mr.num_devices; ++i) {
         const velri_program_device_mem *dm = &mr.devices[i];
         if (dm->weight_bytes == 0U && dm->state_bytes == 0U && dm->scratch_packed_bytes == 0U &&
@@ -368,11 +419,63 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
         }
         char ws[32], ss[32], scs[32];
         fmt_bytes((uint64_t)dm->weight_bytes, ws, sizeof(ws));
-        fmt_bytes((uint64_t)dm->state_bytes, ss, sizeof(ss));
-        fmt_bytes((uint64_t)dm->scratch_packed_bytes, scs, sizeof(scs));
+        fmt_bytes((uint64_t)dm->state_bytes * (uint64_t)conc, ss, sizeof(ss));
+        fmt_bytes((uint64_t)dm->scratch_packed_bytes * (uint64_t)conc, scs, sizeof(scs));
         fprintf(stderr, " | %s:%u(w=%s, kv=%s, scratch=%s)", bname, lidx, ws, ss, scs);
     }
     fputc('\n', stderr);
+
+    /* Surface any out-of-range layer selector notes reported by placement inspection. */
+    {
+        char *ibuf = (char *)malloc(8192U);
+        if (ibuf) {
+            size_t in = velri_program_inspect(prog, ibuf, 8192U);
+            if (in > 0U) {
+                const char *cur = ibuf;
+                while ((cur = strstr(cur, "[note] layer selector ")) != nullptr) {
+                    const char *eol = strchr(cur, '\n');
+                    size_t llen = eol ? (size_t)(eol - cur) : strlen(cur);
+                    fprintf(stderr, "\n%sWarning%s: %.*s\n", wrn, rst, (int)llen, cur);
+                    cur += llen;
+                }
+            }
+            free(ibuf);
+        }
+    }
+
+    if (mr.num_replicated_weights > 0U) {
+        char dup_s[32];
+        fmt_bytes((uint64_t)mr.replicated_weight_bytes, dup_s, sizeof(dup_s));
+        fprintf(stderr,
+                "\n%sWarning%s: %u tied/shared weight(s) duplicated across devices (+%s)\n", wrn,
+                rst, mr.num_replicated_weights, dup_s);
+        uint32_t shown = (mr.num_replicated_weights < VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS)
+                             ? mr.num_replicated_weights
+                             : (uint32_t)VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS;
+        for (uint32_t i = 0U; i < shown; ++i) {
+            const velri_replicated_weight_info *ri = &mr.replicated_weights[i];
+            char src_s[24], dst_s[24], sz_s[32];
+            format_ctx_device_store(ctx, ri->source_device_id, src_s, sizeof(src_s));
+            format_ctx_device_store(ctx, ri->replica_device_id, dst_s, sizeof(dst_s));
+            fmt_bytes((uint64_t)ri->byte_size, sz_s, sizeof(sz_s));
+            fprintf(stderr, "  %s (%s) -> %s (%s)  [%s]\n", ri->source_name, src_s, ri->name,
+                    dst_s, sz_s);
+        }
+        if (mr.num_replicated_weights > shown) {
+            fprintf(stderr, "  ... (%u more)\n", mr.num_replicated_weights - shown);
+        }
+        if (md.tie_word_embeddings) {
+            fprintf(stderr,
+                    "  %sHint: model has tie_word_embeddings=true; put 'input-layer' and 'lm-head' "
+                    "on the same 'store' to keep a single copy.%s\n",
+                    dim, rst);
+        } else {
+            fprintf(stderr,
+                    "  %sHint: place scopes that share weights on the same 'store' to avoid "
+                    "duplication.%s\n",
+                    dim, rst);
+        }
+    }
 
     const char *host = velri_oai_server_host(srv);
     uint16_t port = velri_oai_server_bound_port(srv);
@@ -515,19 +618,19 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
         fputs(",\"arch\":", stdout);
         fput_json_str(stdout, arch_name(md.arch));
         fputs(",\"weight_type\":", stdout);
-        fput_json_str(stdout, dtype_name(md.weight_type));
+        fput_json_str(stdout, model_weight_label(&md));
         fprintf(stdout,
-                ",\"layers\":%u,\"hidden_size\":%u,\"attention_heads\":%u,\"kv_heads\":%u,"
-                "\"head_dim\":%u,\"intermediate_size\":%u,\"vocab_size\":%u,"
+                ",\"is_quantized\":%s,\"layers\":%u,\"hidden_size\":%u,\"attention_heads\":%u,"
+                "\"kv_heads\":%u,\"head_dim\":%u,\"intermediate_size\":%u,\"vocab_size\":%u,"
                 "\"max_position_embeddings\":%u,\"tie_word_embeddings\":%s},"
                 "\"context\":{\"max_ctx\":%u,\"prefill_chunk_size\":%u,"
                 "\"distinct_prefill_plan\":%s},"
                 "\"sampling\":{\"temperature\":%.4f,\"top_p\":%.4f,\"top_k\":%u,\"min_p\":%.4f},"
                 "\"server\":{\"host\":",
-                md.num_hidden_layers, md.hidden_size, md.num_attention_heads,
-                md.num_key_value_heads, md.head_dim, md.intermediate_size, md.vocab_size,
-                md.max_position_embeddings, md.tie_word_embeddings ? "true" : "false", mr.max_ctx,
-                mr.prefill_chunk_size, mr.has_distinct_prefill_plan ? "true" : "false",
+                md.is_quantized ? "true" : "false", md.num_hidden_layers, md.hidden_size,
+                md.num_attention_heads, md.num_key_value_heads, md.head_dim, md.intermediate_size,
+                md.vocab_size, md.max_position_embeddings, md.tie_word_embeddings ? "true" : "false",
+                mr.max_ctx, mr.prefill_chunk_size, mr.has_distinct_prefill_plan ? "true" : "false",
                 (double)sp.temperature, (double)sp.top_p, sp.top_k, (double)sp.min_p);
         fput_json_str(stdout, srv_cfg ? srv_cfg->host : "127.0.0.1");
         fprintf(stdout, ",\"port\":%u,\"max_concurrent_requests\":%u},\"devices\":[",
@@ -556,11 +659,37 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
                     di.total_memory_bytes, di.worker_count);
         }
 
+        uint32_t srv_slots =
+            (srv_cfg && srv_cfg->max_concurrent_requests > 0U) ? srv_cfg->max_concurrent_requests : 1U;
+        size_t srv_total = calc_multi_session_total_bytes(&mr, srv_slots);
         fprintf(stdout,
-                "],\"memory\":{\"total_physical_bytes\":%zu,\"ram_staging_bytes\":%zu,"
-                "\"ram_transfers_decode\":%u,\"ram_transfers_prefill\":%u,\"per_device\":[",
-                mr.total_physical_bytes, mr.ram_staging_bytes, mr.num_ram_transfers_decode,
-                mr.num_ram_transfers_prefill);
+                "],\"memory\":{\"total_physical_bytes\":%zu,\"server_total_physical_bytes\":%zu,"
+                "\"ram_staging_bytes\":%zu,\"ram_transfers_decode\":%u,\"ram_transfers_prefill\":%u,"
+                "\"num_replicated_weights\":%u,\"replicated_weight_bytes\":%zu,"
+                "\"replicated_weights\":[",
+                mr.total_physical_bytes, srv_total, mr.ram_staging_bytes,
+                mr.num_ram_transfers_decode, mr.num_ram_transfers_prefill, mr.num_replicated_weights,
+                mr.replicated_weight_bytes);
+        uint32_t r_shown = (mr.num_replicated_weights < VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS)
+                               ? mr.num_replicated_weights
+                               : (uint32_t)VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS;
+        for (uint32_t i = 0U; i < r_shown; ++i) {
+            const velri_replicated_weight_info *ri = &mr.replicated_weights[i];
+            char src_s[24], dst_s[24];
+            format_ctx_device_store(ctx, ri->source_device_id, src_s, sizeof(src_s));
+            format_ctx_device_store(ctx, ri->replica_device_id, dst_s, sizeof(dst_s));
+            if (i > 0U) fputc(',', stdout);
+            fputs("{\"source\":", stdout);
+            fput_json_str(stdout, ri->source_name);
+            fputs(",\"replica\":", stdout);
+            fput_json_str(stdout, ri->name);
+            fputs(",\"source_store\":", stdout);
+            fput_json_str(stdout, src_s);
+            fputs(",\"replica_store\":", stdout);
+            fput_json_str(stdout, dst_s);
+            fprintf(stdout, ",\"byte_size\":%zu}", ri->byte_size);
+        }
+        fputs("],\"per_device\":[", stdout);
         for (uint32_t i = 0U; i < mr.num_devices; ++i) {
             const velri_program_device_mem *dm = &mr.devices[i];
             if (i > 0U) fputc(',', stdout);
@@ -595,7 +724,7 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
     }
     printf("Model Topology:\n");
     printf("  Path         : %s (%s, %s)\n", model_path ? model_path : "(unknown)",
-           arch_name(md.arch), dtype_name(md.weight_type));
+           arch_name(md.arch), model_weight_label(&md));
     printf("  Shape        : layers=%u, hidden=%u, heads=%u/%u (head_dim=%u), ffn=%u, vocab=%u\n",
            md.num_hidden_layers, md.hidden_size, md.num_attention_heads, md.num_key_value_heads,
            md.head_dim, md.intermediate_size, md.vocab_size);
@@ -604,9 +733,18 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
     printf("  Sampling     : temp=%.2f, top_p=%.2f, top_k=%u, min_p=%.2f\n",
            (double)sp.temperature, (double)sp.top_p, sp.top_k, (double)sp.min_p);
     if (srv_cfg) {
+        uint32_t srv_slots =
+            (srv_cfg->max_concurrent_requests > 0U) ? srv_cfg->max_concurrent_requests : 1U;
         printf("Server Config:\n");
         printf("  Listen       : http://%s:%u (max_concurrent_requests=%u)\n", srv_cfg->host,
-               (unsigned)srv_cfg->port, srv_cfg->max_concurrent_requests);
+               (unsigned)srv_cfg->port, srv_slots);
+        if (srv_slots > 1U) {
+            char stot_s[32];
+            fmt_bytes((uint64_t)calc_multi_session_total_bytes(&mr, srv_slots), stot_s,
+                      sizeof(stot_s));
+            printf("  Server Mem   : %s total across %u pre-allocated session slots\n", stot_s,
+                   srv_slots);
+        }
     }
     fflush(stdout);
 }
