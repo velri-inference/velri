@@ -408,33 +408,34 @@ struct placement_schema {
     uint32_t num_children;
     bool allow_selectors;
     bool store_only;
+    bool is_model_root;
 };
 
-static const placement_schema k_schema_leaf = {nullptr, 0U, false, false};
-static const placement_schema k_schema_store_leaf = {nullptr, 0U, false, true};
+static const placement_schema k_schema_leaf = {nullptr, 0U, false, false, false};
+static const placement_schema k_schema_store_leaf = {nullptr, 0U, false, true, false};
 static const placement_child k_indexer_ch[] = {
     {VELRI_SCOPE_KEY_KEYS, &k_schema_store_leaf},
 };
 static const placement_schema k_schema_indexer = {
-    k_indexer_ch, VELRI_CFG_ARRAY_COUNT(k_indexer_ch), false, false};
+    k_indexer_ch, VELRI_CFG_ARRAY_COUNT(k_indexer_ch), false, false, false};
 static const placement_child k_attn_ch[] = {
     {VELRI_SCOPE_KEY_KV_CACHE, &k_schema_store_leaf},
     {VELRI_SCOPE_KEY_INDEXER, &k_schema_indexer},
 };
 static const placement_schema k_schema_attn = {
-    k_attn_ch, VELRI_CFG_ARRAY_COUNT(k_attn_ch), false, false};
+    k_attn_ch, VELRI_CFG_ARRAY_COUNT(k_attn_ch), false, false, false};
 static const placement_child k_moe_ch[] = {
     {VELRI_SCOPE_KEY_ROUTER, &k_schema_leaf},
     {VELRI_SCOPE_KEY_SHARED_EXP, &k_schema_leaf},
     {VELRI_SCOPE_KEY_ROUTED_EXP, &k_schema_leaf},
 };
 static const placement_schema k_schema_moe = {
-    k_moe_ch, VELRI_CFG_ARRAY_COUNT(k_moe_ch), false, false};
+    k_moe_ch, VELRI_CFG_ARRAY_COUNT(k_moe_ch), false, false, false};
 static const placement_child k_ple_ch[] = {
     {VELRI_SCOPE_KEY_TABLE, &k_schema_store_leaf},
 };
 static const placement_schema k_schema_ple = {
-    k_ple_ch, VELRI_CFG_ARRAY_COUNT(k_ple_ch), false, false};
+    k_ple_ch, VELRI_CFG_ARRAY_COUNT(k_ple_ch), false, false, false};
 static const placement_child k_hl_ch[] = {
     {VELRI_SCOPE_KEY_ATTENTION, &k_schema_attn},
     {VELRI_SCOPE_KEY_DENSE_MLP, &k_schema_leaf},
@@ -443,15 +444,17 @@ static const placement_child k_hl_ch[] = {
     {VELRI_SCOPE_KEY_CONV, &k_schema_leaf},
 };
 static const placement_schema k_schema_hl_sub = {
-    k_hl_ch, VELRI_CFG_ARRAY_COUNT(k_hl_ch), false, false};
+    k_hl_ch, VELRI_CFG_ARRAY_COUNT(k_hl_ch), false, false, false};
 static const placement_schema k_schema_hl_root = {
-    k_hl_ch, VELRI_CFG_ARRAY_COUNT(k_hl_ch), true, false};
+    k_hl_ch, VELRI_CFG_ARRAY_COUNT(k_hl_ch), true, false, false};
 static const placement_child k_model_ch[] = {
     {VELRI_SCOPE_INPUT_LAYER, &k_schema_store_leaf},
     {VELRI_SCOPE_LM_HEAD, &k_schema_leaf},
     {VELRI_SCOPE_PLE, &k_schema_ple},
     {VELRI_SCOPE_HIDDEN_LAYERS, &k_schema_hl_root},
 };
+static const placement_schema k_schema_model = {
+    k_model_ch, VELRI_CFG_ARRAY_COUNT(k_model_ch), false, false, true};
 
 static_assert(VELRI_CFG_ARRAY_COUNT(k_hl_ch) < 32U, "seen_ch bitmask fits uint32_t");
 static_assert(VELRI_CFG_ARRAY_COUNT(k_model_ch) < 32U, "model seen_ch bitmask fits uint32_t");
@@ -488,15 +491,18 @@ static velri_status parse_placement_node(velri_json_reader *r, velri_engine_conf
         return st;
     }
 
+    enum {
+        MODEL_SEEN_PATH = 1U << 0,
+        MODEL_SEEN_SAMPLING = 1U << 1,
+    };
     uint32_t seen_ch = 0U;
+    uint32_t seen_meta = 0U;
     bool more = false;
     velri_json_str key;
     while ((st = velri_json_next_member(r, &it, &key, &more)) == VELRI_OK && more) {
         if (try_read_placement_field(r, key, &cfg->rules[rule_idx], display_rule,
                                      schema->store_only, &st, err_msg, err_cap)) {
-            if (st != VELRI_OK) {
-                return st;
-            }
+            if (st != VELRI_OK) return st;
             continue;
         }
 
@@ -521,30 +527,42 @@ static velri_status parse_placement_node(velri_json_reader *r, velri_engine_conf
             }
         }
         if (matched) {
-            if (st != VELRI_OK) {
-                return st;
+            if (st != VELRI_OK) return st;
+            continue;
+        }
+
+        if (schema->is_model_root && velri_json_str_eq(key, "path")) {
+            if (!velri_cfg_check_dup(&seen_meta, MODEL_SEEN_PATH, "model", "path", err_msg,
+                                     err_cap)) {
+                return VELRI_ERR_INVALID;
             }
+            st = velri_cfg_read_cstr_buf(r, cfg->model_path, sizeof(cfg->model_path), "model.path",
+                                         err_msg, err_cap);
+            if (st != VELRI_OK) return st;
+            continue;
+        }
+        if (schema->is_model_root && velri_json_str_eq(key, "sampling")) {
+            if (!velri_cfg_check_dup(&seen_meta, MODEL_SEEN_SAMPLING, "model", "sampling", err_msg,
+                                     err_cap)) {
+                return VELRI_ERR_INVALID;
+            }
+            st = velri_cfg_parse_sampling(r, &cfg->sampling, err_msg, err_cap);
+            if (st != VELRI_OK) return st;
             continue;
         }
 
         if (schema->allow_selectors && key_starts_with_digit(key)) {
             char kbuf[64] = {0};
             st = velri_cfg_decode_cstr_buf(key, kbuf, sizeof(kbuf), display_rule, err_msg, err_cap);
-            if (st != VELRI_OK) {
-                return st;
-            }
+            if (st != VELRI_OK) return st;
             int32_t sub_sel = -1;
             st = parse_layer_selector(kbuf, cfg, &sub_sel, err_msg, err_cap);
-            if (st != VELRI_OK) {
-                return st;
-            }
+            if (st != VELRI_OK) return st;
             char sub_disp[VELRI_CFG_RULE_LABEL_MAX];
             velri_cfg_join_label4(sub_disp, sizeof(sub_disp), display_rule, "[", kbuf, "]");
             st = parse_placement_node(r, cfg, &k_schema_hl_sub, scope_path, sub_disp, sub_sel,
                                       err_msg, err_cap);
-            if (st != VELRI_OK) {
-                return st;
-            }
+            if (st != VELRI_OK) return st;
             continue;
         }
         return velri_cfg_fail_unknown_key(key, display_rule, err_msg, err_cap);
@@ -557,77 +575,8 @@ static velri_status parse_placement_node(velri_json_reader *r, velri_engine_conf
 
 velri_status velri_cfg_parse_model_object(velri_json_reader *r, velri_engine_config *cfg,
                                           char *err_msg, size_t err_cap) {
-    enum {
-        MODEL_SEEN_PATH = 1U << 0,
-        MODEL_SEEN_SAMPLING = 1U << 1,
-    };
-    velri_json_iter it;
-    velri_status st = velri_json_begin_object(r, &it);
-    if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "model: %s", r->err_msg);
-        return st;
-    }
-    uint32_t root_idx = 0U;
-    st = append_rule(cfg, VELRI_SCOPE_ROOT, "model", -1, &root_idx);
-    if (st != VELRI_OK) {
-        return st;
-    }
-
-    uint32_t seen_ch = 0U;
-    uint32_t seen_meta = 0U;
-    bool more = false;
-    velri_json_str key;
-    while ((st = velri_json_next_member(r, &it, &key, &more)) == VELRI_OK && more) {
-        if (try_read_placement_field(r, key, &cfg->rules[root_idx], "model", false, &st, err_msg,
-                                     err_cap)) {
-            if (st != VELRI_OK) {
-                return st;
-            }
-            continue;
-        }
-        bool hit = false;
-        for (uint32_t c = 0U; c < (uint32_t)VELRI_CFG_ARRAY_COUNT(k_model_ch); ++c) {
-            if (velri_json_str_eq(key, k_model_ch[c].key)) {
-                if (!velri_cfg_check_dup(&seen_ch, 1U << c, "model", k_model_ch[c].key, err_msg,
-                                         err_cap)) {
-                    return VELRI_ERR_INVALID;
-                }
-                char disp[VELRI_CFG_RULE_LABEL_MAX];
-                velri_cfg_join_label4(disp, sizeof(disp), "model.", k_model_ch[c].key, nullptr,
-                                      nullptr);
-                st = parse_placement_node(r, cfg, k_model_ch[c].child, k_model_ch[c].key, disp, -1,
-                                          err_msg, err_cap);
-                hit = true;
-                break;
-            }
-        }
-        if (!hit && velri_json_str_eq(key, "path")) {
-            if (!velri_cfg_check_dup(&seen_meta, MODEL_SEEN_PATH, "model", "path", err_msg,
-                                     err_cap)) {
-                return VELRI_ERR_INVALID;
-            }
-            st = velri_cfg_read_cstr_buf(r, cfg->model_path, sizeof(cfg->model_path), "model.path",
-                                         err_msg, err_cap);
-            hit = true;
-        } else if (!hit && velri_json_str_eq(key, "sampling")) {
-            if (!velri_cfg_check_dup(&seen_meta, MODEL_SEEN_SAMPLING, "model", "sampling", err_msg,
-                                     err_cap)) {
-                return VELRI_ERR_INVALID;
-            }
-            st = velri_cfg_parse_sampling(r, &cfg->sampling, err_msg, err_cap);
-            hit = true;
-        }
-        if (!hit) {
-            return velri_cfg_fail_unknown_key(key, "model", err_msg, err_cap);
-        }
-        if (st != VELRI_OK) {
-            return st;
-        }
-    }
-    if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "model: %s", r->err_msg);
-    }
-    return st;
+    return parse_placement_node(r, cfg, &k_schema_model, VELRI_SCOPE_ROOT, "model", -1, err_msg,
+                                err_cap);
 }
 
 velri_status velri_engine_config_validate_layers(const velri_engine_config *cfg,

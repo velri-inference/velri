@@ -116,6 +116,16 @@ static inline __m128i unpack_u_vec(const uint8_t *st, const vtq_trellis_codec_en
     }
 }
 
+static inline __m256 gather_lut8_avx2(const int *lut_words, __m128i lb8, __m128i u8,
+                                      uint32_t u_shift) {
+    __m256i idx = _mm256_or_si256(_mm256_slli_epi32(_mm256_cvtepu8_epi32(lb8), (int)u_shift),
+                                  _mm256_cvtepu8_epi32(u8));
+    __m256i w = _mm256_i32gather_epi32(lut_words, _mm256_srli_epi32(idx, 2), 4);
+    __m256i sh = _mm256_slli_epi32(_mm256_and_si256(idx, _mm256_set1_epi32(3)), 3);
+    __m256i s = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_srlv_epi32(w, sh), 24), 24);
+    return _mm256_cvtepi32_ps(s);
+}
+
 static inline void decode_row16_avx2(const uint8_t *st, const vtq_trellis_codec_entry *codec,
                                      const vtq_trellis_luts *luts, uint32_t nl_idx,
                                      uint32_t u_shift, uint32_t lut_len, const uint8_t *cg,
@@ -136,12 +146,9 @@ static inline void decode_row16_avx2(const uint8_t *st, const vtq_trellis_codec_
     } else if (lut_len == 32U) {
         __m128i idx = _mm_or_si128(_mm_slli_epi16(v_lb, (int)u_shift), v_u);
         __m128i lo_idx = _mm_and_si128(idx, _mm_set1_epi8(0x0F));
-        __m128i t0 = _mm_loadu_si128((const __m128i *)(codec->signed_lut + 0));
-        __m128i t1 = _mm_loadu_si128((const __m128i *)(codec->signed_lut + 16));
-        __m128i r0 = _mm_shuffle_epi8(t0, lo_idx);
-        __m128i r1 = _mm_shuffle_epi8(t1, lo_idx);
-        __m128i sel = _mm_slli_epi16(idx, 3);
-        w_i8 = _mm_blendv_epi8(r0, r1, sel);
+        __m128i r0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(codec->signed_lut + 0)), lo_idx);
+        __m128i r1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(codec->signed_lut + 16)), lo_idx);
+        w_i8 = _mm_blendv_epi8(r0, r1, _mm_slli_epi16(idx, 3));
     } else if (lut_len == 64U) {
         __m128i idx = _mm_or_si128(_mm_slli_epi16(v_lb, (int)u_shift), v_u);
         __m128i lo_idx = _mm_and_si128(idx, _mm_set1_epi8(0x0F));
@@ -150,29 +157,15 @@ static inline void decode_row16_avx2(const uint8_t *st, const vtq_trellis_codec_
         __m128i r2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(codec->signed_lut + 32)), lo_idx);
         __m128i r3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(codec->signed_lut + 48)), lo_idx);
         __m128i sel4 = _mm_slli_epi16(idx, 3);
-        __m128i sel5 = _mm_slli_epi16(idx, 2);
-        w_i8 = _mm_blendv_epi8(_mm_blendv_epi8(r0, r1, sel4), _mm_blendv_epi8(r2, r3, sel4), sel5);
+        w_i8 = _mm_blendv_epi8(_mm_blendv_epi8(r0, r1, sel4), _mm_blendv_epi8(r2, r3, sel4),
+                               _mm_slli_epi16(idx, 2));
     } else {
         /* Vectorized 128/256/512-entry codebook lookup via 4-byte-aligned AVX2 gather strictly
          * inside signed_lut[0..511] (zero stack spills, zero OOB reads). */
-        const __m256i mask3 = _mm256_set1_epi32(3);
         const int *lut_words = (const int *)(const void *)codec->signed_lut;
-
-        __m256i lb_lo = _mm256_cvtepu8_epi32(v_lb);
-        __m256i u_lo = _mm256_cvtepu8_epi32(v_u);
-        __m256i idx_lo = _mm256_or_si256(_mm256_slli_epi32(lb_lo, (int)u_shift), u_lo);
-        __m256i w_lo = _mm256_i32gather_epi32(lut_words, _mm256_srli_epi32(idx_lo, 2), 4);
-        __m256i sh_lo = _mm256_slli_epi32(_mm256_and_si256(idx_lo, mask3), 3);
-        __m256i s_lo = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_srlv_epi32(w_lo, sh_lo), 24), 24);
-        *out_lo = _mm256_cvtepi32_ps(s_lo);
-
-        __m256i lb_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(v_lb, 8));
-        __m256i u_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(v_u, 8));
-        __m256i idx_hi = _mm256_or_si256(_mm256_slli_epi32(lb_hi, (int)u_shift), u_hi);
-        __m256i w_hi = _mm256_i32gather_epi32(lut_words, _mm256_srli_epi32(idx_hi, 2), 4);
-        __m256i sh_hi = _mm256_slli_epi32(_mm256_and_si256(idx_hi, mask3), 3);
-        __m256i s_hi = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_srlv_epi32(w_hi, sh_hi), 24), 24);
-        *out_hi = _mm256_cvtepi32_ps(s_hi);
+        *out_lo = gather_lut8_avx2(lut_words, v_lb, v_u, u_shift);
+        *out_hi = gather_lut8_avx2(lut_words, _mm_srli_si128(v_lb, 8), _mm_srli_si128(v_u, 8),
+                                   u_shift);
         return;
     }
 
@@ -194,17 +187,10 @@ static void decode_supertile_rows_avx2(
 
     for (uint32_t g = 0U; g < 16U; ++g) {
         const uint8_t *cg = st + (g << 5U);
-        uint16_t hdr_g[3] = {0U, 0U, 0U};
-        for (uint32_t hb = 0U; hb < h_bits; ++hb) {
-            uint32_t pos = hdr_off + (g * h_bits + hb) * 2U;
-            hdr_g[hb] = (uint16_t)((uint16_t)st[pos] | ((uint16_t)st[pos + 1U] << 8U));
-        }
-
+        uint16_t hdr_g[3];
+        vtq_trellis_read_hdr_g(st, hdr_off, h_bits, g, hdr_g);
         for (uint32_t r = 0U; r < n_rows; ++r) {
-            uint32_t g_idx = 0U;
-            for (uint32_t hb = 0U; hb < h_bits; ++hb) {
-                g_idx |= (((uint32_t)hdr_g[hb] >> r) & 1U) << hb;
-            }
+            uint32_t g_idx = vtq_trellis_gain_idx(hdr_g, h_bits, r);
             __m256 vscale = _mm256_set1_ps(codec->gain_f32[g_idx] * ((float)usb[r] * unit_mul));
             __m256 w_lo, w_hi;
             decode_row16_avx2(st, codec, luts, nl_idx, u_shift, lut_len, cg, g, r, &w_lo, &w_hi);
@@ -264,16 +250,7 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
             }
 
             float dr_band[VTQ_TRELLIS_SUPER_ROWS];
-            for (uint32_t r = 0U; r < n_rows; ++r) {
-                uint32_t row_idx = row_base + r;
-                if (d_row_f16) {
-                    uint16_t bits = 0U;
-                    memcpy(&bits, (const uint8_t *)d_row + (size_t)row_idx * 2U, sizeof(bits));
-                    dr_band[r] = velri_f16_to_f32(bits);
-                } else {
-                    dr_band[r] = ((const float *)d_row)[row_idx];
-                }
-            }
+            vtq_trellis_load_drow_band(d_row, d_row_f16, row_base, n_rows, dr_band);
 
             const uint8_t *bg_base =
                 w_data + (size_t)slice_off + (size_t)bg * (size_t)nsb * (size_t)codec->st_bytes;
@@ -285,17 +262,13 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
                 }
                 for (uint32_t sb = 0U; sb < nsb; ++sb) {
                     uint32_t sb_col = sb * VTQ_TRELLIS_TILE_COLS;
-                    if (sb_col >= x_cols) {
-                        break;
-                    }
+                    if (sb_col >= x_cols) break;
                     const uint8_t *st = bg_base + (size_t)sb * (size_t)codec->st_bytes;
                     const uint8_t *usb = st + (uint32_t)codec->st_bytes - 16U;
 
                     for (uint32_t g = 0U; g < 16U; ++g) {
                         uint32_t col_base = sb_col + (g << 4U);
-                        if (col_base >= x_cols) {
-                            break;
-                        }
+                        if (col_base >= x_cols) break;
                         __m256 x_lo, x_hi;
                         if (col_base + 16U <= x_cols) {
                             x_lo = _mm256_loadu_ps(x + col_base);
@@ -309,17 +282,10 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
                         }
 
                         const uint8_t *cg = st + (g << 5U);
-                        uint16_t hdr_g[3] = {0U, 0U, 0U};
-                        for (uint32_t hb = 0U; hb < h_bits; ++hb) {
-                            uint32_t pos = hdr_off + (g * h_bits + hb) * 2U;
-                            hdr_g[hb] = (uint16_t)((uint16_t)st[pos] | ((uint16_t)st[pos + 1U] << 8U));
-                        }
-
+                        uint16_t hdr_g[3];
+                        vtq_trellis_read_hdr_g(st, hdr_off, h_bits, g, hdr_g);
                         for (uint32_t r = 0U; r < n_rows; ++r) {
-                            uint32_t g_idx = 0U;
-                            for (uint32_t hb = 0U; hb < h_bits; ++hb) {
-                                g_idx |= (((uint32_t)hdr_g[hb] >> r) & 1U) << hb;
-                            }
+                            uint32_t g_idx = vtq_trellis_gain_idx(hdr_g, h_bits, r);
                             __m256 vscale =
                                 _mm256_set1_ps(codec->gain_f32[g_idx] * ((float)usb[r] * unit_mul));
                             __m256 w_lo, w_hi;
@@ -331,13 +297,8 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
                     }
                 }
                 float *yt = y + row_base;
-                for (uint32_t r = 0U; r < n_rows; ++r) {
-                    float v = hsum256_ps(acc_v[r]) * dr_band[r];
-                    if (bias) {
-                        v += bias[row_base + r];
-                    }
-                    yt[r] = v;
-                }
+                for (uint32_t r = 0U; r < n_rows; ++r) yt[r] = hsum256_ps(acc_v[r]);
+                vtq_trellis_apply_epilogue(y, y_stride, 1U, row_base, n_rows, dr_band, bias);
                 continue;
             }
 
@@ -420,16 +381,7 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
                 }
             }
 
-            for (uint32_t t = 0U; t < rows; ++t) {
-                float *yt = y + (size_t)t * y_stride + row_base;
-                for (uint32_t r = 0U; r < n_rows; ++r) {
-                    float v = yt[r] * dr_band[r];
-                    if (bias) {
-                        v += bias[row_base + r];
-                    }
-                    yt[r] = v;
-                }
-            }
+            vtq_trellis_apply_epilogue(y, y_stride, rows, row_base, n_rows, dr_band, bias);
         }
         global_bg += nbg;
     }

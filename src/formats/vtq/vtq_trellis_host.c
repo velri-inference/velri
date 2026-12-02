@@ -154,6 +154,23 @@ static inline uint32_t unpack_u_val(const uint8_t *st, const vtq_trellis_codec_e
     }
 }
 
+static inline void decode_group16_row(const uint8_t *st, const vtq_trellis_codec_entry *codec,
+                                      const vtq_trellis_luts *luts, uint32_t nl_idx,
+                                      uint32_t u_cnt, uint32_t g, uint32_t r, float scale,
+                                      float *dst) {
+    const uint8_t *cg = st + (g << 5U);
+    uint32_t prev_r = (r + 15U) & 15U;
+    uint32_t w_prev = (uint32_t)cg[prev_r * 2U] | ((uint32_t)cg[prev_r * 2U + 1U] << 8U);
+    const uint8_t *lh = luts->lh9[nl_idx][w_prev & 0x1FFU];
+    const uint8_t *l0 = luts->l0[nl_idx][cg[r * 2U + 1U]];
+    const uint8_t *l1 = luts->l1[nl_idx][cg[r * 2U + 0U]];
+    for (uint32_t j = 0U; j < 16U; ++j) {
+        uint32_t lb = (uint32_t)(lh[j] ^ l0[j] ^ l1[j]);
+        uint32_t u = unpack_u_val(st, codec, luts, g, r, j);
+        dst[j] = (float)codec->signed_lut[lb * u_cnt + u] * scale;
+    }
+}
+
 static void decode_supertile_rows(const uint8_t *st, const vtq_trellis_codec_entry *codec,
                                   const vtq_trellis_luts *luts, uint32_t n_rows,
                                   float w_tile[VTQ_TRELLIS_SUPER_ROWS][VTQ_TRELLIS_TILE_COLS]) {
@@ -166,33 +183,12 @@ static void decode_supertile_rows(const uint8_t *st, const vtq_trellis_codec_ent
     const float unit_mul = codec->tab_unit * codec->usb_unit;
 
     for (uint32_t g = 0U; g < 16U; ++g) {
-        const uint8_t *cg = st + (g << 5U);
-        uint16_t hdr_g[3] = {0U, 0U, 0U};
-        for (uint32_t hb = 0U; hb < h_bits; ++hb) {
-            uint32_t pos = hdr_off + (g * h_bits + hb) * 2U;
-            hdr_g[hb] = (uint16_t)((uint16_t)st[pos] | ((uint16_t)st[pos + 1U] << 8U));
-        }
-
+        uint16_t hdr_g[3];
+        vtq_trellis_read_hdr_g(st, hdr_off, h_bits, g, hdr_g);
         for (uint32_t r = 0U; r < n_rows; ++r) {
-            uint32_t prev_r = (r + 15U) & 15U;
-            uint32_t w_prev =
-                (uint32_t)cg[prev_r * 2U] | ((uint32_t)cg[prev_r * 2U + 1U] << 8U);
-            const uint8_t *lh = luts->lh9[nl_idx][w_prev & 0x1FFU];
-            const uint8_t *l0 = luts->l0[nl_idx][cg[r * 2U + 1U]];
-            const uint8_t *l1 = luts->l1[nl_idx][cg[r * 2U + 0U]];
-
-            uint32_t g_idx = 0U;
-            for (uint32_t hb = 0U; hb < h_bits; ++hb) {
-                g_idx |= (((uint32_t)hdr_g[hb] >> r) & 1U) << hb;
-            }
+            uint32_t g_idx = vtq_trellis_gain_idx(hdr_g, h_bits, r);
             float scale = codec->gain_f32[g_idx] * ((float)usb[r] * unit_mul);
-            float *dst = w_tile[r] + (g << 4U);
-
-            for (uint32_t j = 0U; j < 16U; ++j) {
-                uint32_t lb = (uint32_t)(lh[j] ^ l0[j] ^ l1[j]);
-                uint32_t u = unpack_u_val(st, codec, luts, g, r, j);
-                dst[j] = (float)codec->signed_lut[lb * u_cnt + u] * scale;
-            }
+            decode_group16_row(st, codec, luts, nl_idx, u_cnt, g, r, scale, w_tile[r] + (g << 4U));
         }
     }
 }
@@ -301,26 +297,8 @@ void vtq_trellis_linear_portable_f32(const float *x, uint32_t x_stride, uint32_t
             }
 
             float dr_band[VTQ_TRELLIS_SUPER_ROWS];
-            for (uint32_t r = 0U; r < n_rows; ++r) {
-                uint32_t row_idx = row_base + r;
-                if (d_row_f16) {
-                    uint16_t bits = 0U;
-                    memcpy(&bits, (const uint8_t *)d_row + (size_t)row_idx * 2U, sizeof(bits));
-                    dr_band[r] = velri_f16_to_f32(bits);
-                } else {
-                    dr_band[r] = ((const float *)d_row)[row_idx];
-                }
-            }
-            for (uint32_t t = 0U; t < rows; ++t) {
-                float *yt = y + (size_t)t * y_stride + row_base;
-                for (uint32_t r = 0U; r < n_rows; ++r) {
-                    float v = yt[r] * dr_band[r];
-                    if (bias) {
-                        v += bias[row_base + r];
-                    }
-                    yt[r] = v;
-                }
-            }
+            vtq_trellis_load_drow_band(d_row, d_row_f16, row_base, n_rows, dr_band);
+            vtq_trellis_apply_epilogue(y, y_stride, rows, row_base, n_rows, dr_band, bias);
         }
         global_bg += nbg;
     }
@@ -331,9 +309,7 @@ void vtq_trellis_gather_host_f32(const int32_t *ids, const uint8_t *w_data, cons
                                  uint32_t slice_cols, const vtq_trellis_codec_entry *codecs,
                                  float *y, uint32_t y_stride, uint32_t orig_m, uint32_t padded_k,
                                  uint32_t t_start, uint32_t t_end) {
-    if (t_start >= t_end || padded_k == 0U) {
-        return;
-    }
+    if (t_start >= t_end || padded_k == 0U) return;
     const vtq_trellis_luts *luts = vtq_trellis_get_luts();
     const uint32_t nsb = padded_k / VTQ_TRELLIS_TILE_COLS;
 
@@ -350,34 +326,22 @@ void vtq_trellis_gather_host_f32(const int32_t *ids, const uint8_t *w_data, cons
             const int32_t *srow = slices + (size_t)s * (size_t)slice_cols;
             uint32_t r0 = (uint32_t)srow[0];
             uint32_t r1 = (uint32_t)srow[1];
-            if (row_idx < r0 || row_idx >= r1) {
-                continue;
-            }
+            if (row_idx < r0 || row_idx >= r1) continue;
             found = true;
-            uint32_t fi = (uint32_t)srow[2];
-            uint32_t slice_off = (uint32_t)srow[3];
-            const vtq_trellis_codec_entry *codec = &codecs[fi];
-            const uint32_t nl = codec->nl;
-            const uint32_t nl_idx = (nl == 4U) ? 0U : ((nl == 8U) ? 1U : 2U);
+            const vtq_trellis_codec_entry *codec = &codecs[(uint32_t)srow[2]];
+            const uint32_t nl_idx = (codec->nl == 4U) ? 0U : ((codec->nl == 8U) ? 1U : 2U);
             const uint32_t u_cnt = 1U << (codec->k_bits - 1U);
             const uint32_t h_bits = codec->h_bits;
             const uint32_t hdr_off = codec->hdr_offset;
             const float unit_mul = codec->tab_unit * codec->usb_unit;
 
             float dr = 0.0f;
-            if (d_row_f16) {
-                uint16_t bits = 0U;
-                memcpy(&bits, (const uint8_t *)d_row + (size_t)row_idx * 2U, sizeof(bits));
-                dr = velri_f16_to_f32(bits);
-            } else {
-                dr = ((const float *)d_row)[row_idx];
-            }
+            vtq_trellis_load_drow_band(d_row, d_row_f16, row_idx, 1U, &dr);
 
             uint32_t local_r = row_idx - r0;
             uint32_t bg = local_r >> 4U;
             uint32_t r = local_r & 15U;
-            uint32_t prev_r = (r + 15U) & 15U;
-            const uint8_t *bg_base = w_data + (size_t)slice_off +
+            const uint8_t *bg_base = w_data + (size_t)(uint32_t)srow[3] +
                                      (size_t)bg * (size_t)nsb * (size_t)codec->st_bytes;
 
             for (uint32_t sb = 0U; sb < nsb; ++sb) {
@@ -387,33 +351,15 @@ void vtq_trellis_gather_host_f32(const int32_t *ids, const uint8_t *w_data, cons
                 float *dst_sb = yt + (size_t)sb * VTQ_TRELLIS_TILE_COLS;
 
                 for (uint32_t g = 0U; g < 16U; ++g) {
-                    const uint8_t *cg = st + (g << 5U);
-                    uint32_t w_prev = (uint32_t)cg[prev_r * 2U] |
-                                      ((uint32_t)cg[prev_r * 2U + 1U] << 8U);
-                    const uint8_t *lh = luts->lh9[nl_idx][w_prev & 0x1FFU];
-                    const uint8_t *l0 = luts->l0[nl_idx][cg[r * 2U + 1U]];
-                    const uint8_t *l1 = luts->l1[nl_idx][cg[r * 2U + 0U]];
-
-                    uint32_t g_idx = 0U;
-                    for (uint32_t hb = 0U; hb < h_bits; ++hb) {
-                        uint32_t pos = hdr_off + (g * h_bits + hb) * 2U;
-                        uint16_t hw = (uint16_t)((uint16_t)st[pos] |
-                                                 ((uint16_t)st[pos + 1U] << 8U));
-                        g_idx |= (((uint32_t)hw >> r) & 1U) << hb;
-                    }
-                    float scale = codec->gain_f32[g_idx] * sb_mul;
-                    float *dst = dst_sb + (g << 4U);
-                    for (uint32_t j = 0U; j < 16U; ++j) {
-                        uint32_t lb = (uint32_t)(lh[j] ^ l0[j] ^ l1[j]);
-                        uint32_t u = unpack_u_val(st, codec, luts, g, r, j);
-                        dst[j] = (float)codec->signed_lut[lb * u_cnt + u] * scale;
-                    }
+                    uint16_t hdr_g[3];
+                    vtq_trellis_read_hdr_g(st, hdr_off, h_bits, g, hdr_g);
+                    float scale = codec->gain_f32[vtq_trellis_gain_idx(hdr_g, h_bits, r)] * sb_mul;
+                    decode_group16_row(st, codec, luts, nl_idx, u_cnt, g, r, scale,
+                                       dst_sb + (g << 4U));
                 }
             }
             break;
         }
-        if (!found) {
-            memset(yt, 0, (size_t)padded_k * sizeof(float));
-        }
+        if (!found) memset(yt, 0, (size_t)padded_k * sizeof(float));
     }
 }

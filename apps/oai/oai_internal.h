@@ -66,12 +66,8 @@ bool oai_net_listen(const char *host, uint16_t port, oai_socket *out_sock,
                     uint16_t *out_bound_port, char *err_msg, size_t err_cap);
 /* Accept one pending client without blocking. Returns 1 if accepted, 0 if would-block, -1 on error. */
 int oai_net_accept_nb(oai_socket listen_sock, oai_socket *out_client);
-/* Returns 1 if accepted, 0 on timeout, -1 on error/closed. */
-int oai_net_accept_poll(oai_socket listen_sock, int timeout_ms, oai_socket *out_client);
 void oai_net_configure_client(oai_socket sock, int recv_timeout_ms);
 bool oai_net_set_nonblock(oai_socket sock, bool nonblock);
-/* Returns bytes read (> 0), 0 on orderly EOF, -1 on error/timeout. */
-ptrdiff_t oai_net_recv(oai_socket sock, void *dst, size_t cap);
 /* Non-blocking recv: returns >0 bytes, 0 on orderly EOF, -1 on EAGAIN/would-block, -2 on error. */
 ptrdiff_t oai_net_recv_nb(oai_socket sock, void *dst, size_t cap);
 bool oai_net_send_all(oai_socket sock, const void *src, size_t len);

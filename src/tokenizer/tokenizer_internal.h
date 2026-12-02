@@ -97,7 +97,6 @@ velri_rc velri_pretok_split(velri_pretok_mode mode, bool individual_digits, cons
 /* GPT-2 / Llama-3 ByteLevel byte <-> UTF-8 mapping & UTF-8 codepoint helpers. */
 size_t velri_tok_utf8_char_len(uint8_t first_byte);
 bool velri_tok_utf8_decode_cp(const char *s, size_t len, uint32_t *out_cp, size_t *out_step);
-size_t velri_tok_utf8_encode_cp(uint32_t cp, char out[4]);
 void velri_tok_byte_to_utf8(uint8_t b, char out[2], size_t *out_len);
 bool velri_tok_utf8_to_byte(const char *s, size_t len, size_t *consumed, uint8_t *out_byte);
 

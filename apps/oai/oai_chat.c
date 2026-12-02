@@ -147,40 +147,74 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
         oai_buf_clear(out_prompt);
     }
 
+    typedef struct {
+        oai_chat_family fam;
+        const char *role_pre;
+        const char *role_post;
+        const char *turn_end;
+        const char *gen_prompt;
+        const char *asst_alias;
+        const char *stops[2];
+        bool clear_bos;
+        bool merge_sys_into_user;
+    } role_turn_spec;
+
+    static const role_turn_spec k_role_specs[] = {
+        {CHAT_FAM_CHATML, "<|im_start|>", "\n", "<|im_end|>\n", "<|im_start|>assistant\n",
+         nullptr, {"<|im_end|>", nullptr}, true, false},
+        {CHAT_FAM_LLAMA3, "<|start_header_id|>", "<|end_header_id|>\n\n", "<|eot_id|>",
+         "<|start_header_id|>assistant<|end_header_id|>\n\n", nullptr, {"<|eot_id|>", nullptr},
+         false, false},
+        {CHAT_FAM_GEMMA, "<start_of_turn>", "\n", "<end_of_turn>\n", "<start_of_turn>model\n",
+         "model", {"<end_of_turn>", nullptr}, false, true},
+        {CHAT_FAM_PHI3, "<|", "|>\n", "<|end|>\n", "<|assistant|>\n", nullptr,
+         {"<|end|>", "<|endoftext|>"}, false, false},
+        {CHAT_FAM_ZEPHYR, "<|", "|>\n", "</s>\n", "<|assistant|>\n", nullptr,
+         {"</s>", "<|user|>"}, false, false},
+    };
+
     oai_chat_family fam = resolve_chat_family(tok, template_override);
-    switch (fam) {
-    case CHAT_FAM_CHATML:
-        if (out_add_bos) *out_add_bos = false;
-        for (size_t i = 0U; i < num_msgs; ++i) {
-            if (!oai_buf_append_cstr(out_prompt, "<|im_start|>") ||
-                !oai_buf_append_cstr(out_prompt, msgs[i].role) ||
-                !oai_buf_append_cstr(out_prompt, "\n") ||
-                !oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                !oai_buf_append_cstr(out_prompt, "<|im_end|>\n")) {
+    for (size_t si = 0U; si < sizeof(k_role_specs) / sizeof(k_role_specs[0]); ++si) {
+        const role_turn_spec *sp = &k_role_specs[si];
+        if (sp->fam != fam) continue;
+        if (sp->clear_bos && out_add_bos) *out_add_bos = false;
+        const oai_chat_message *sys = nullptr;
+        size_t start = 0U;
+        if (sp->merge_sys_into_user && num_msgs > 0U && strcmp(msgs[0].role, "system") == 0) {
+            sys = &msgs[0];
+            start = 1U;
+        }
+        bool sys_emitted = false;
+        for (size_t i = start; i < num_msgs; ++i) {
+            const char *role = (sp->asst_alias && strcmp(msgs[i].role, "assistant") == 0)
+                                   ? sp->asst_alias
+                                   : msgs[i].role;
+            if (!oai_buf_append_cstr(out_prompt, sp->role_pre) ||
+                !oai_buf_append_cstr(out_prompt, role) ||
+                !oai_buf_append_cstr(out_prompt, sp->role_post)) {
+                return false;
+            }
+            if (sys && !sys_emitted && strcmp(role, "user") == 0) {
+                if (!oai_buf_append(out_prompt, sys->content, sys->content_len) ||
+                    !oai_buf_append_cstr(out_prompt, "\n\n")) {
+                    return false;
+                }
+                sys_emitted = true;
+            }
+            if (!oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
+                !oai_buf_append_cstr(out_prompt, sp->turn_end)) {
                 return false;
             }
         }
-        if (!oai_buf_append_cstr(out_prompt, "<|im_start|>assistant\n")) return false;
-        append_extra_stop(extra_stops, io_num_stops, "<|im_end|>");
-        return true;
-
-    case CHAT_FAM_LLAMA3:
-        for (size_t i = 0U; i < num_msgs; ++i) {
-            if (!oai_buf_append_cstr(out_prompt, "<|start_header_id|>") ||
-                !oai_buf_append_cstr(out_prompt, msgs[i].role) ||
-                !oai_buf_append_cstr(out_prompt, "<|end_header_id|>\n\n") ||
-                !oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                !oai_buf_append_cstr(out_prompt, "<|eot_id|>")) {
-                return false;
-            }
+        if (!oai_buf_append_cstr(out_prompt, sp->gen_prompt)) return false;
+        for (size_t k = 0U; k < 2U; ++k) {
+            if (sp->stops[k]) append_extra_stop(extra_stops, io_num_stops, sp->stops[k]);
         }
-        if (!oai_buf_append_cstr(out_prompt, "<|start_header_id|>assistant<|end_header_id|>\n\n")) {
-            return false;
-        }
-        append_extra_stop(extra_stops, io_num_stops, "<|eot_id|>");
         return true;
+    }
 
-    case CHAT_FAM_LLAMA2: {
+    if (fam == CHAT_FAM_LLAMA2 || fam == CHAT_FAM_MISTRAL) {
+        const bool is_l2 = (fam == CHAT_FAM_LLAMA2);
         const oai_chat_message *sys = nullptr;
         size_t start = 0U;
         if (num_msgs > 0U && strcmp(msgs[0].role, "system") == 0) {
@@ -190,17 +224,17 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
         bool sys_emitted = false;
         for (size_t i = start; i < num_msgs; ++i) {
             if (strcmp(msgs[i].role, "assistant") == 0) {
-                if (!oai_buf_append_cstr(out_prompt, " ") ||
+                if ((is_l2 && !oai_buf_append_cstr(out_prompt, " ")) ||
                     !oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                    !oai_buf_append_cstr(out_prompt, " </s><s>")) {
+                    !oai_buf_append_cstr(out_prompt, is_l2 ? " </s><s>" : "</s>")) {
                     return false;
                 }
             } else {
                 if (!oai_buf_append_cstr(out_prompt, "[INST] ")) return false;
                 if (sys && !sys_emitted) {
-                    if (!oai_buf_append_cstr(out_prompt, "<<SYS>>\n") ||
+                    if ((is_l2 && !oai_buf_append_cstr(out_prompt, "<<SYS>>\n")) ||
                         !oai_buf_append(out_prompt, sys->content, sys->content_len) ||
-                        !oai_buf_append_cstr(out_prompt, "\n<</SYS>>\n\n")) {
+                        !oai_buf_append_cstr(out_prompt, is_l2 ? "\n<</SYS>>\n\n" : "\n\n")) {
                         return false;
                     }
                     sys_emitted = true;
@@ -211,7 +245,7 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
                 }
             }
         }
-        if (sys && !sys_emitted) {
+        if (is_l2 && sys && !sys_emitted) {
             if (!oai_buf_append_cstr(out_prompt, "[INST] <<SYS>>\n") ||
                 !oai_buf_append(out_prompt, sys->content, sys->content_len) ||
                 !oai_buf_append_cstr(out_prompt, "\n<</SYS>>\n\n [/INST]")) {
@@ -222,88 +256,7 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
         return true;
     }
 
-    case CHAT_FAM_MISTRAL: {
-        const oai_chat_message *sys = nullptr;
-        size_t start = 0U;
-        if (num_msgs > 0U && strcmp(msgs[0].role, "system") == 0) {
-            sys = &msgs[0];
-            start = 1U;
-        }
-        bool sys_emitted = false;
-        for (size_t i = start; i < num_msgs; ++i) {
-            if (strcmp(msgs[i].role, "assistant") == 0) {
-                if (!oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                    !oai_buf_append_cstr(out_prompt, "</s>")) {
-                    return false;
-                }
-            } else {
-                if (!oai_buf_append_cstr(out_prompt, "[INST] ")) return false;
-                if (sys && !sys_emitted) {
-                    if (!oai_buf_append(out_prompt, sys->content, sys->content_len) ||
-                        !oai_buf_append_cstr(out_prompt, "\n\n")) {
-                        return false;
-                    }
-                    sys_emitted = true;
-                }
-                if (!oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                    !oai_buf_append_cstr(out_prompt, " [/INST]")) {
-                    return false;
-                }
-            }
-        }
-        append_extra_stop(extra_stops, io_num_stops, "</s>");
-        return true;
-    }
-
-    case CHAT_FAM_GEMMA: {
-        const oai_chat_message *sys = nullptr;
-        size_t start = 0U;
-        if (num_msgs > 0U && strcmp(msgs[0].role, "system") == 0) {
-            sys = &msgs[0];
-            start = 1U;
-        }
-        bool sys_emitted = false;
-        for (size_t i = start; i < num_msgs; ++i) {
-            const char *grole =
-                (strcmp(msgs[i].role, "assistant") == 0) ? "model" : msgs[i].role;
-            if (!oai_buf_append_cstr(out_prompt, "<start_of_turn>") ||
-                !oai_buf_append_cstr(out_prompt, grole) ||
-                !oai_buf_append_cstr(out_prompt, "\n")) {
-                return false;
-            }
-            if (sys && !sys_emitted && strcmp(grole, "user") == 0) {
-                if (!oai_buf_append(out_prompt, sys->content, sys->content_len) ||
-                    !oai_buf_append_cstr(out_prompt, "\n\n")) {
-                    return false;
-                }
-                sys_emitted = true;
-            }
-            if (!oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                !oai_buf_append_cstr(out_prompt, "<end_of_turn>\n")) {
-                return false;
-            }
-        }
-        if (!oai_buf_append_cstr(out_prompt, "<start_of_turn>model\n")) return false;
-        append_extra_stop(extra_stops, io_num_stops, "<end_of_turn>");
-        return true;
-    }
-
-    case CHAT_FAM_PHI3:
-        for (size_t i = 0U; i < num_msgs; ++i) {
-            if (!oai_buf_append_cstr(out_prompt, "<|") ||
-                !oai_buf_append_cstr(out_prompt, msgs[i].role) ||
-                !oai_buf_append_cstr(out_prompt, "|>\n") ||
-                !oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                !oai_buf_append_cstr(out_prompt, "<|end|>\n")) {
-                return false;
-            }
-        }
-        if (!oai_buf_append_cstr(out_prompt, "<|assistant|>\n")) return false;
-        append_extra_stop(extra_stops, io_num_stops, "<|end|>");
-        append_extra_stop(extra_stops, io_num_stops, "<|endoftext|>");
-        return true;
-
-    case CHAT_FAM_DEEPSEEK: {
+    if (fam == CHAT_FAM_DEEPSEEK) {
         static const char k_ds_user[] = "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>";
         static const char k_ds_asst[] = "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
         static const char k_ds_eos[] =
@@ -327,26 +280,6 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
         if (!oai_buf_append_cstr(out_prompt, k_ds_asst)) return false;
         append_extra_stop(extra_stops, io_num_stops, k_ds_eos);
         return true;
-    }
-
-    case CHAT_FAM_ZEPHYR:
-        for (size_t i = 0U; i < num_msgs; ++i) {
-            if (!oai_buf_append_cstr(out_prompt, "<|") ||
-                !oai_buf_append_cstr(out_prompt, msgs[i].role) ||
-                !oai_buf_append_cstr(out_prompt, "|>\n") ||
-                !oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                !oai_buf_append_cstr(out_prompt, "</s>\n")) {
-                return false;
-            }
-        }
-        if (!oai_buf_append_cstr(out_prompt, "<|assistant|>\n")) return false;
-        append_extra_stop(extra_stops, io_num_stops, "</s>");
-        append_extra_stop(extra_stops, io_num_stops, "<|user|>");
-        return true;
-
-    case CHAT_FAM_RAW:
-    default:
-        break;
     }
 
     /* Base / template-less models (e.g. GPT-2): single user message passes cleanly as text;

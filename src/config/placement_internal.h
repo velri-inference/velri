@@ -4,11 +4,12 @@
 #include "config/placement.h"
 #include "config/placement_scopes.h"
 #include "json/json.h"
+#include "util/errf.h"
 
 #define VELRI_CFG_ARRAY_COUNT(arr) (sizeof(arr) / sizeof((arr)[0]))
 
 /* Shared helpers in config_parse.c */
-void velri_cfg_set_errf(char *err_msg, size_t err_cap, const char *fmt, ...);
+#define velri_cfg_set_errf velri_set_errf
 void velri_cfg_join_label4(char *dst, size_t cap, const char *a, const char *b, const char *c,
                            const char *d);
 velri_status velri_cfg_decode_cstr_buf(velri_json_str s, char *dst, size_t dst_cap,

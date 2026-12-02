@@ -93,12 +93,6 @@ static inline uint16_t velri_f32_to_bf16(float x) {
     return (uint16_t)((u + rounding) >> 16U);
 }
 
-static inline void velri_f16_to_f32_bulk(const uint16_t *src, float *dst, size_t elems) {
-    for (size_t i = 0U; i < elems; ++i) {
-        dst[i] = velri_f16_to_f32(src[i]);
-    }
-}
-
 static inline void velri_bf16_to_f32_bulk(const uint16_t *src, float *dst, size_t elems) {
     for (size_t i = 0U; i < elems; ++i) {
         uint32_t bits = (uint32_t)src[i] << 16U;
