@@ -85,19 +85,19 @@ static void format_devices_and_backends(velri_text_writer *sb, const velri_place
 
     uint32_t n_dev = velri_context_device_count(plan->ctx);
     velri_text_appendf(sb, "Devices (%u):\n", n_dev);
-    uint32_t vram_idx = 0U;
     bool seen_ram = false;
     for (uint32_t d = 0U; d < n_dev; ++d) {
         velri_device_caps caps;
         if (velri_context_device_caps(plan->ctx, d, &caps) == VELRI_OK) {
             char store_lbl[24] = "-";
+            uint32_t vram_idx = 0U;
             if (caps.is_host_memory) {
                 if (!seen_ram) {
                     snprintf(store_lbl, sizeof(store_lbl), "ram:0");
                     seen_ram = true;
                 }
-            } else {
-                snprintf(store_lbl, sizeof(store_lbl), "vram:%u", vram_idx++);
+            } else if (velri_placement_vram_index(plan->ctx, d, &vram_idx)) {
+                snprintf(store_lbl, sizeof(store_lbl), "vram:%u", vram_idx);
             }
             velri_text_appendf(sb, "  [%u] %s:%u - %s (store=%s, host=%s, uma=%s)\n", d,
                                caps.backend_name, caps.local_index, caps.device_name, store_lbl,

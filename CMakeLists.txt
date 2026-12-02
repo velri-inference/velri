@@ -81,6 +81,7 @@ if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
     set(_vtq_spv_dir "${velri_generated_include_dir}/vtq_spv")
     file(MAKE_DIRECTORY "${_vtq_spv_dir}")
     set(_vtq_slang "${CMAKE_CURRENT_SOURCE_DIR}/src/formats/vtq/kernels/vtq_trellis.slang")
+    set(_vtq_const "${CMAKE_CURRENT_SOURCE_DIR}/src/formats/vtq/vtq_trellis_constants.h")
     set(_vtq_entries vtq_trellis_linear_f32 vtq_trellis_dequant_f16 vtq_trellis_gather_f32)
     set(_vtq_spvs "")
     foreach(_e IN LISTS _vtq_entries)
@@ -92,10 +93,11 @@ if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
         add_custom_command(
             OUTPUT "${_spv}"
             COMMAND "${VELRI_SLANGC}" "${_vtq_slang}"
+                -I "${CMAKE_CURRENT_SOURCE_DIR}/src/formats/vtq"
                 ${VELRI_SPIRV_SLANGC_FLAGS}
                 -entry "${_e}" -stage compute -o "${_spv}"
             ${_val_cmd}
-            DEPENDS "${_vtq_slang}"
+            DEPENDS "${_vtq_slang}" "${_vtq_const}"
             COMMENT "VTQ plugin Slang SPIR-V: ${_e}.spv"
             VERBATIM
         )
@@ -155,7 +157,6 @@ add_library(velri_engine STATIC
     src/tokenizer/pretok.c
     src/tokenizer/tokenizer.c
     src/models/layers.c
-    src/models/manifest.c
     ${velri_arch_modules}
     src/models/arch_registry.c
     src/runtime/sampler.c

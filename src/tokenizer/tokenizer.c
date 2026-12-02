@@ -8,8 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define set_tok_errf velri_set_errf
-
 static uint64_t fnv1a_64_bytes(const char *s, size_t len) {
     uint64_t h = UINT64_C(14695981039346656037);
     for (size_t i = 0U; i < len; ++i) {
@@ -275,7 +273,7 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
                                       raw_merge_store *ms, char *err_msg, size_t err_cap) {
     velri_json_iter it;
     if (velri_json_begin_object(r, &it) != VELRI_OK) {
-        set_tok_errf(err_msg, err_cap, "tokenizer.model: %s", r->err_msg);
+        velri_set_errf(err_msg, err_cap, "tokenizer.model: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
     char *scratch = nullptr;
@@ -294,7 +292,7 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
                 size_t tlen = 0U;
                 if (velri_json_read_string_buf(r, typ, sizeof(typ), &tlen) != VELRI_OK ||
                     strcmp(typ, "BPE") != 0) {
-                    set_tok_errf(err_msg, err_cap, "tokenizer: only BPE models supported");
+                    velri_set_errf(err_msg, err_cap, "tokenizer: only BPE models supported");
                     fail_rc = VELRI_RC_ERR_UNSUPPORTED;
                     goto fail;
                 }
@@ -332,7 +330,7 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
         } else if (velri_json_str_eq(k, "vocab")) {
             velri_json_iter vit;
             if (velri_json_begin_object(r, &vit) != VELRI_OK) {
-                set_tok_errf(err_msg, err_cap, "tokenizer.model.vocab: %s", r->err_msg);
+                velri_set_errf(err_msg, err_cap, "tokenizer.model.vocab: %s", r->err_msg);
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
             }
@@ -363,7 +361,7 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
         } else if (velri_json_str_eq(k, "merges")) {
             velri_json_iter mit;
             if (velri_json_begin_array(r, &mit) != VELRI_OK) {
-                set_tok_errf(err_msg, err_cap, "tokenizer.model.merges: %s", r->err_msg);
+                velri_set_errf(err_msg, err_cap, "tokenizer.model.merges: %s", r->err_msg);
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
             }
@@ -906,7 +904,7 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
     velri_json_init(&r, json, json_len);
     velri_json_iter it;
     if (velri_json_begin_object(&r, &it) != VELRI_OK) {
-        set_tok_errf(err_msg, err_cap, "tokenizer: %s", r.err_msg);
+        velri_set_errf(err_msg, err_cap, "tokenizer: %s", r.err_msg);
         velri_tokenizer_destroy(t);
         return VELRI_RC_ERR_INVALID;
     }
@@ -930,7 +928,7 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
     while ((st = velri_json_next_member(&r, &it, &k, &more)) == VELRI_OK && more) {
         if (velri_json_str_eq(k, "model")) {
             if (seen_model) {
-                set_tok_errf(err_msg, err_cap, "tokenizer: duplicate 'model' object");
+                velri_set_errf(err_msg, err_cap, "tokenizer: duplicate 'model' object");
                 rc = VELRI_RC_ERR_INVALID;
             } else {
                 seen_model = true;
@@ -955,7 +953,7 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
         if (rc != VELRI_RC_OK) goto fail;
     }
     if (st != VELRI_OK || velri_json_finish(&r) != VELRI_OK || !seen_model || t->vocab_count == 0U) {
-        set_tok_errf(err_msg, err_cap, "tokenizer: invalid or missing BPE model/vocab");
+        velri_set_errf(err_msg, err_cap, "tokenizer: invalid or missing BPE model/vocab");
         rc = VELRI_RC_ERR_INVALID;
         goto fail;
     }
@@ -1146,7 +1144,7 @@ velri_rc velri_tokenizer_load_from_metadata(const velri_format_metadata *meta,
     if (!meta || !out_tok) return VELRI_RC_ERR_INVALID;
     *out_tok = nullptr;
     if (!meta->tokenizer_json || meta->tokenizer_len == 0U) {
-        set_tok_errf(err_msg, err_cap, "vtq: container does not embed 'tokenizer' JSON");
+        velri_set_errf(err_msg, err_cap, "container does not embed 'tokenizer' JSON");
         return VELRI_RC_ERR_NOT_FOUND;
     }
     struct velri_tokenizer *t = nullptr;
@@ -1169,18 +1167,19 @@ velri_rc velri_tokenizer_load_from_metadata(const velri_format_metadata *meta,
     return VELRI_RC_OK;
 }
 
-velri_rc velri_tokenizer_load_from_vtq(const char *vtq_path, velri_tokenizer **out_tok,
-                                       char *err_msg, size_t err_cap) {
+velri_rc velri_tokenizer_load_from_file(const char *path, velri_tokenizer **out_tok,
+                                        char *err_msg, size_t err_cap) {
     if (err_msg && err_cap > 0U) err_msg[0] = '\0';
-    if (!vtq_path || vtq_path[0] == '\0' || !out_tok) return VELRI_RC_ERR_INVALID;
+    if (!path || path[0] == '\0' || !out_tok) return VELRI_RC_ERR_INVALID;
     *out_tok = nullptr;
 
-    velri_formats_register_builtin();
-    const velri_format_vtable *vt = velri_format_find("vtq");
-    if (!vt || !vt->read_metadata) return VELRI_RC_ERR_UNSUPPORTED;
+    const velri_format_vtable *vt = nullptr;
+    velri_rc rc = velri_format_probe_file(path, &vt, err_msg, err_cap);
+    if (rc != VELRI_RC_OK) return rc;
+    if (!vt->read_metadata) return VELRI_RC_ERR_UNSUPPORTED;
 
     velri_format_reader *rd = nullptr;
-    velri_rc rc = vt->open(vtq_path, &rd, err_msg, err_cap);
+    rc = vt->open(path, &rd, err_msg, err_cap);
     if (rc != VELRI_RC_OK) return rc;
 
     velri_format_metadata meta;

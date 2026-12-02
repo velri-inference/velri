@@ -1,5 +1,4 @@
 #include "models/arch_registry.h"
-#include "models/manifest.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -443,10 +442,12 @@ static void run_gpt2_suite_ex(velri_context *ctx, velri_device_id store_dev,
     velri_manifest manifest;
     velri_manifest_init(&manifest);
 
-    velri_builder b;
-    velri_b_init(&b, g, &manifest, store_dev, compute_dev, resolve_fn, resolve_user);
+    velri_builder *b = nullptr;
+    CHECK_OK(velri_b_create(g, &manifest, store_dev, compute_dev, resolve_fn, resolve_user, &b),
+             "builder create");
 
-    CHECK_OK(build_arch(VELRI_ARCH_GPT2, &b, meta), "build gpt2");
+    CHECK_OK(build_arch(VELRI_ARCH_GPT2, b, meta), "build gpt2");
+    velri_b_destroy(b);
     CHECK(manifest.token_ids_in != VELRI_INVALID_ID, "manifest recorded token_ids_in");
     CHECK(manifest.logits_out != VELRI_INVALID_ID, "manifest recorded logits_out");
     CHECK(velri_manifest_find_weight(&manifest, "transformer.wte.weight") != nullptr,
@@ -622,13 +623,15 @@ static void run_gpt2_suite_on_device(velri_context *ctx, velri_device_id store_d
                       seq, seq_len, ref_4, ref_6, out_final_logits);
 }
 
-static void kv_offload_placement_cb(const char *scope_path, int32_t layer_idx, void *user,
-                                    velri_device_id *out_store, velri_device_id *out_compute) {
+static velri_status kv_offload_placement_cb(const char *scope_path, int32_t layer_idx, void *user,
+                                            velri_device_id *out_store,
+                                            velri_device_id *out_compute) {
     (void)layer_idx;
     (void)out_compute;
-    if (strcmp(scope_path, "hidden-layers/attention/kv-cache") == 0) {
+    if (out_store && strcmp(scope_path, "hidden-layers/attention/kv-cache") == 0) {
         *out_store = *(const velri_device_id *)user;
     }
+    return VELRI_OK;
 }
 
 typedef struct {
@@ -637,13 +640,18 @@ typedef struct {
     bool saw_kv_cache;
     bool saw_dense_mlp;
     bool saw_lm_head;
+    bool saw_root_after;
+    int32_t last_layer;
+    char last_scope[128];
 } scope_trace;
 
-static void trace_placement_cb(const char *scope_path, int32_t layer_idx, void *user,
-                               velri_device_id *out_store, velri_device_id *out_compute) {
+static velri_status trace_placement_cb(const char *scope_path, int32_t layer_idx, void *user,
+                                       velri_device_id *out_store, velri_device_id *out_compute) {
     (void)out_store;
     (void)out_compute;
     scope_trace *tr = (scope_trace *)user;
+    tr->last_layer = layer_idx;
+    snprintf(tr->last_scope, sizeof(tr->last_scope), "%s", scope_path ? scope_path : "");
     if (strcmp(scope_path, "input-layer") == 0 && layer_idx == -1) {
         tr->saw_input_layer = true;
     } else if (strcmp(scope_path, "hidden-layers/attention") == 0 && layer_idx >= 0) {
@@ -654,7 +662,21 @@ static void trace_placement_cb(const char *scope_path, int32_t layer_idx, void *
         tr->saw_dense_mlp = true;
     } else if (strcmp(scope_path, "lm-head") == 0 && layer_idx == -1) {
         tr->saw_lm_head = true;
+    } else if (scope_path[0] == '\0' && layer_idx == -1) {
+        tr->saw_root_after = true;
     }
+    return VELRI_OK;
+}
+
+static velri_status dyn_store_dev_cb(const char *scope_path, int32_t layer_idx, void *user,
+                                     velri_device_id *out_store, velri_device_id *out_compute) {
+    (void)scope_path;
+    (void)layer_idx;
+    (void)out_compute;
+    if (out_store) {
+        *out_store = *(const velri_device_id *)user;
+    }
+    return VELRI_OK;
 }
 
 static void test_tied_replicas(velri_context *ctx, velri_device_id cpu) {
@@ -662,27 +684,28 @@ static void test_tied_replicas(velri_context *ctx, velri_device_id cpu) {
     CHECK_OK(velri_graph_create(&g), "tied replicas graph");
     velri_manifest m;
     velri_manifest_init(&m);
-    velri_builder b;
-    velri_b_init(&b, g, &m, cpu, cpu, nullptr, nullptr);
+    velri_device_id cur_store = cpu;
+    velri_builder *b = nullptr;
+    CHECK_OK(velri_b_create(g, &m, cpu, cpu, dyn_store_dev_cb, &cur_store, &b), "tied builder");
     const size_t dims[] = {4, 4};
-    velri_tensor root = velri_b_weight(&b, "emb", VELRI_DTYPE_F32, 2, dims);
-    velri_b_weight_tied(&b, "c", "emb", VELRI_DTYPE_F32, 2, dims);
-    velri_b_weight_tied(&b, "third", "emb", VELRI_DTYPE_F32, 2, dims);
+    velri_tensor root = velri_b_weight(b, "emb", VELRI_DTYPE_F32, 2, dims);
+    velri_b_weight_tied(b, "c", "emb", VELRI_DTYPE_F32, 2, dims);
+    velri_b_weight_tied(b, "third", "emb", VELRI_DTYPE_F32, 2, dims);
     CHECK(root.valid && !velri_manifest_find_weight(&m, "c") && m.num_weights == 1,
           "local names add no loader bindings");
     velri_device_id other = cpu + 1U;
     bool has_vk = velri_context_find_device(ctx, "vulkan", 0U, &other) == VELRI_OK;
-    b.default_store_dev = has_vk ? other : cpu + 1U;
-    velri_tensor a = velri_b_weight_tied(&b, "a", "emb", VELRI_DTYPE_F32, 2, dims);
-    velri_tensor c = velri_b_weight_tied(&b, "c", "emb", VELRI_DTYPE_F32, 2, dims);
+    cur_store = has_vk ? other : cpu + 1U;
+    velri_tensor a = velri_b_weight_tied(b, "a", "emb", VELRI_DTYPE_F32, 2, dims);
+    velri_tensor c = velri_b_weight_tied(b, "c", "emb", VELRI_DTYPE_F32, 2, dims);
     CHECK(a.valid && c.valid && a.storage_id == c.storage_id && a.view_id == c.view_id &&
               a.storage_id != root.storage_id, "aliases on one device must reuse its replica");
     const velri_manifest_entry *alias = velri_manifest_find_weight(&m, "c");
     CHECK(alias && strcmp(alias->name, "c") == 0 && alias->storage_id == a.storage_id &&
               strcmp(velri_manifest_weight_source(alias), "emb") == 0,
           "both remote names remain available to manifest consumers");
-    b.default_store_dev = cpu;
-    velri_tensor back = velri_b_weight_tied(&b, "back", "c", VELRI_DTYPE_F32, 2, dims);
+    cur_store = cpu;
+    velri_tensor back = velri_b_weight_tied(b, "back", "c", VELRI_DTYPE_F32, 2, dims);
     CHECK(back.valid && back.storage_id == root.storage_id && m.num_weights == 2 &&
               velri_graph_storage_count(g) == 2, "chain returns to the original storage");
 
@@ -704,17 +727,18 @@ static void test_tied_replicas(velri_context *ctx, velri_device_id cpu) {
         velri_plan_destroy(plan);
     }
 
-    b.default_store_dev = a.device_id + 1U;
-    velri_tensor third = velri_b_weight_tied(&b, "third", "c", VELRI_DTYPE_F32, 2, dims);
+    cur_store = a.device_id + 1U;
+    velri_tensor third = velri_b_weight_tied(b, "third", "c", VELRI_DTYPE_F32, 2, dims);
     const velri_manifest_entry *e = velri_manifest_find_weight(&m, "third");
     CHECK(third.valid && e && strcmp(e->source_name, "emb") == 0 && m.num_weights == 3,
           "a replica created through an alias binds the canonical name");
-    CHECK(velri_b_weight_shared(&b, "back", VELRI_DTYPE_F32, 2, dims).storage_id == third.storage_id,
+    CHECK(velri_b_weight_shared(b, "back", VELRI_DTYPE_F32, 2, dims).storage_id == third.storage_id,
           "shared and tied constructors reuse the same replica");
-    velri_tensor different = velri_b_weight(&b, "different", VELRI_DTYPE_F32, 2, dims);
-    velri_tensor conflict = velri_b_weight_tied(&b, "back", "different", VELRI_DTYPE_F32, 2, dims);
-    CHECK(different.valid && !conflict.valid && velri_b_status(&b) == VELRI_ERR_INVALID,
+    velri_tensor different = velri_b_weight(b, "different", VELRI_DTYPE_F32, 2, dims);
+    velri_tensor conflict = velri_b_weight_tied(b, "back", "different", VELRI_DTYPE_F32, 2, dims);
+    CHECK(different.valid && !conflict.valid && velri_b_status(b) == VELRI_ERR_INVALID,
           "an alias cannot be redirected to another source");
+    velri_b_destroy(b);
     velri_manifest_destroy(&m);
     velri_graph_destroy(g);
 }
@@ -729,11 +753,11 @@ static void test_builder_and_layer_contracts(velri_device_id cpu_dev,
         CHECK_OK(velri_graph_create(&g), "rope+latent neg graph");
         velri_manifest m;
         velri_manifest_init(&m);
-        velri_builder b;
-        velri_b_init(&b, g, &m, cpu_dev, cpu_dev, nullptr, nullptr);
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, nullptr, nullptr, &b), "builder");
 
-        velri_tensor x = velri_layer_embedding(&b, &bad_meta, "tok.weight", nullptr);
-        CHECK(x.valid && velri_b_status(&b) == VELRI_OK, "embed before rope+latent check");
+        velri_tensor x = velri_layer_embedding(b, &bad_meta, "tok.weight", nullptr);
+        CHECK(x.valid && velri_b_status(b) == VELRI_OK, "embed before rope+latent check");
 
         const velri_pre_norm_layer_desc rope_desc = {
             .norm_kind = VELRI_NORM_RMS,
@@ -751,10 +775,11 @@ static void test_builder_and_layer_contracts(velri_device_id cpu_dev,
             .up_proj = "mlp.up_proj",
             .down_proj = "mlp.down_proj",
         };
-        velri_tensor out = velri_layers_pre_norm_repeat(&b, x, &bad_meta, &rope_desc, false);
-        CHECK(!out.valid && velri_b_status(&b) == VELRI_ERR_UNSUPPORTED,
+        velri_tensor out = velri_layers_pre_norm_repeat(b, x, &bad_meta, &rope_desc, false);
+        CHECK(!out.valid && velri_b_status(b) == VELRI_ERR_UNSUPPORTED,
               "has_rope=true && latent_kv=true must fail cleanly with VELRI_ERR_UNSUPPORTED");
 
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
     }
@@ -767,23 +792,25 @@ static void test_builder_and_layer_contracts(velri_device_id cpu_dev,
         CHECK_OK(velri_graph_create(&g), "shared weight g");
         velri_manifest m;
         velri_manifest_init(&m);
-        velri_builder b;
-        velri_b_init(&b, g, &m, cpu_dev, cpu_dev, nullptr, nullptr);
-        velri_tensor a = velri_b_weight_shared(&b, "model.rope.cos", VELRI_DTYPE_F32, 2U, d1);
-        velri_tensor a2 = velri_b_weight_shared(&b, "model.rope.cos", VELRI_DTYPE_F32, 2U, d1);
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, nullptr, nullptr, &b), "builder");
+        velri_tensor a = velri_b_weight_shared(b, "model.rope.cos", VELRI_DTYPE_F32, 2U, d1);
+        velri_tensor a2 = velri_b_weight_shared(b, "model.rope.cos", VELRI_DTYPE_F32, 2U, d1);
         CHECK(a.valid && a2.valid && a.storage_id == a2.storage_id && m.num_weights == 1U,
               "velri_b_weight_shared reuses storage without duplicating manifest");
-        velri_tensor bad = velri_b_weight_shared(&b, "model.rope.cos", VELRI_DTYPE_F32, 2U, d2);
-        CHECK(!bad.valid && velri_b_status(&b) == VELRI_ERR_INVALID,
+        velri_tensor bad = velri_b_weight_shared(b, "model.rope.cos", VELRI_DTYPE_F32, 2U, d2);
+        CHECK(!bad.valid && velri_b_status(b) == VELRI_ERR_INVALID,
               "velri_b_weight_shared rejects shape mismatch");
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
 
         CHECK_OK(velri_graph_create(&g), "shared null manifest g");
-        velri_b_init(&b, g, nullptr, cpu_dev, cpu_dev, nullptr, nullptr);
-        velri_tensor nm = velri_b_weight_shared(&b, "model.rope.cos", VELRI_DTYPE_F32, 2U, d1);
-        CHECK(!nm.valid && velri_b_status(&b) == VELRI_ERR_INVALID,
+        CHECK_OK(velri_b_create(g, nullptr, cpu_dev, cpu_dev, nullptr, nullptr, &b), "builder");
+        velri_tensor nm = velri_b_weight_shared(b, "model.rope.cos", VELRI_DTYPE_F32, 2U, d1);
+        CHECK(!nm.valid && velri_b_status(b) == VELRI_ERR_INVALID,
               "velri_b_weight_shared requires manifest");
+        velri_b_destroy(b);
         velri_graph_destroy(g);
 
         /* H4: velri_fill_rope_tables must reject negative, NaN, and Inf theta. */
@@ -799,18 +826,19 @@ static void test_builder_and_layer_contracts(velri_device_id cpu_dev,
         /* H1: velri_block_dense_attention must reject rope.enabled without explicit table names. */
         CHECK_OK(velri_graph_create(&g), "rope missing name g");
         velri_manifest_init(&m);
-        velri_b_init(&b, g, &m, cpu_dev, cpu_dev, nullptr, nullptr);
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, nullptr, nullptr, &b), "builder");
         const size_t xdims[2] = {4U, 32U};
-        velri_tensor x = velri_b_input(&b, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor x = velri_b_input(b, VELRI_DTYPE_F32, 2U, xdims);
         const velri_attention_spec bad_rope = {
             .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
             .n_heads = 2U, .n_kv_heads = 2U, .head_dim = 16U, .max_ctx = 8U,
             .causal = true, .dtype = VELRI_DTYPE_F32,
             .rope = {.enabled = true, .cos_name = nullptr, .sin_name = nullptr},
         };
-        velri_tensor bad_a = velri_block_dense_attention(&b, x, "l0", &bad_rope);
-        CHECK(!bad_a.valid && velri_b_status(&b) == VELRI_ERR_INVALID,
+        velri_tensor bad_a = velri_block_dense_attention(b, x, "l0", &bad_rope);
+        CHECK(!bad_a.valid && velri_b_status(b) == VELRI_ERR_INVALID,
               "dense_attention must require explicit rope cos_name/sin_name");
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
     }
@@ -821,48 +849,52 @@ static void test_builder_and_layer_contracts(velri_device_id cpu_dev,
         const size_t dim_s[3] = {1U, 4U, 4U};
         velri_graph *g = nullptr;
         velri_manifest m;
-        velri_builder b;
+        velri_builder *b = nullptr;
 
         CHECK_OK(velri_graph_create(&g), "dup weight graph");
         velri_manifest_init(&m);
-        velri_b_init(&b, g, &m, cpu_dev, cpu_dev, nullptr, nullptr);
-        velri_tensor w0 = velri_b_weight(&b, "dup.weight", VELRI_DTYPE_F32, 2U, dim_w);
-        CHECK(w0.valid && velri_b_status(&b) == VELRI_OK, "first weight succeeds");
-        velri_tensor w1 = velri_b_weight(&b, "dup.weight", VELRI_DTYPE_F32, 2U, dim_w);
-        CHECK(!w1.valid && velri_b_status(&b) == VELRI_ERR_INVALID,
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, nullptr, nullptr, &b), "builder");
+        velri_tensor w0 = velri_b_weight(b, "dup.weight", VELRI_DTYPE_F32, 2U, dim_w);
+        CHECK(w0.valid && velri_b_status(b) == VELRI_OK, "first weight succeeds");
+        velri_tensor w1 = velri_b_weight(b, "dup.weight", VELRI_DTYPE_F32, 2U, dim_w);
+        CHECK(!w1.valid && velri_b_status(b) == VELRI_ERR_INVALID,
               "duplicate manifest weight name must fail with VELRI_ERR_INVALID");
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
 
         CHECK_OK(velri_graph_create(&g), "dup state graph");
         velri_manifest_init(&m);
-        velri_b_init(&b, g, &m, cpu_dev, cpu_dev, nullptr, nullptr);
-        velri_tensor s0 = velri_b_state(&b, "dup.state", VELRI_DTYPE_F32, 3U, dim_s);
-        CHECK(s0.valid && velri_b_status(&b) == VELRI_OK, "first state succeeds");
-        velri_tensor s1 = velri_b_state(&b, "dup.state", VELRI_DTYPE_F32, 3U, dim_s);
-        CHECK(!s1.valid && velri_b_status(&b) == VELRI_ERR_INVALID,
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, nullptr, nullptr, &b), "builder");
+        velri_tensor s0 = velri_b_state(b, "dup.state", VELRI_DTYPE_F32, 3U, dim_s);
+        CHECK(s0.valid && velri_b_status(b) == VELRI_OK, "first state succeeds");
+        velri_tensor s1 = velri_b_state(b, "dup.state", VELRI_DTYPE_F32, 3U, dim_s);
+        CHECK(!s1.valid && velri_b_status(b) == VELRI_ERR_INVALID,
               "duplicate manifest state name must fail with VELRI_ERR_INVALID");
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
 
         CHECK_OK(velri_graph_create(&g), "missing tie graph");
         velri_manifest_init(&m);
-        velri_b_init(&b, g, &m, cpu_dev, cpu_dev, nullptr, nullptr);
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, nullptr, nullptr, &b), "builder");
         velri_tensor wt =
-            velri_b_weight_tied(&b, "lm_head.weight", "missing.weight", VELRI_DTYPE_F32, 2U, dim_w);
-        CHECK(!wt.valid && velri_b_status(&b) == VELRI_ERR_NOT_FOUND,
+            velri_b_weight_tied(b, "lm_head.weight", "missing.weight", VELRI_DTYPE_F32, 2U, dim_w);
+        CHECK(!wt.valid && velri_b_status(b) == VELRI_ERR_NOT_FOUND,
               "missing tie_to must fail with VELRI_ERR_NOT_FOUND");
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
 
         CHECK_OK(velri_graph_create(&g), "empty name tie graph");
         velri_manifest_init(&m);
-        velri_b_init(&b, g, &m, cpu_dev, cpu_dev, nullptr, nullptr);
-        velri_tensor wbase = velri_b_weight(&b, "base.weight", VELRI_DTYPE_F32, 2U, dim_w);
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, nullptr, nullptr, &b), "builder");
+        velri_tensor wbase = velri_b_weight(b, "base.weight", VELRI_DTYPE_F32, 2U, dim_w);
         CHECK(wbase.valid, "base weight succeeds");
-        velri_tensor wbad = velri_b_weight_tied(&b, "", "base.weight", VELRI_DTYPE_F32, 2U, dim_w);
-        CHECK(!wbad.valid && velri_b_status(&b) == VELRI_ERR_INVALID,
+        velri_tensor wbad = velri_b_weight_tied(b, "", "base.weight", VELRI_DTYPE_F32, 2U, dim_w);
+        CHECK(!wbad.valid && velri_b_status(b) == VELRI_ERR_INVALID,
               "empty name in weight_tied must fail with VELRI_ERR_INVALID");
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
     }
@@ -874,14 +906,18 @@ static void test_builder_and_layer_contracts(velri_device_id cpu_dev,
         velri_manifest m;
         velri_manifest_init(&m);
         scope_trace tr = {0};
-        velri_builder b;
-        velri_b_init(&b, g, &m, cpu_dev, cpu_dev, trace_placement_cb, &tr);
-        CHECK_OK(build_arch(VELRI_ARCH_GPT2, &b, meta), "build gpt2 scope trace");
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, trace_placement_cb, &tr, &b), "builder");
+        CHECK_OK(build_arch(VELRI_ARCH_GPT2, b, meta), "build gpt2 scope trace");
         CHECK(tr.saw_input_layer && tr.saw_attention && tr.saw_kv_cache && tr.saw_dense_mlp &&
                   tr.saw_lm_head,
               "all engine placement scopes visited");
-        CHECK(b.scope_depth == 0U && b.layer_depth == 0U && b.current_layer == -1,
+        tr.saw_root_after = false;
+        velri_device_id sdev = 0U, cdev = 0U;
+        velri_b_devices(b, &sdev, &cdev);
+        CHECK(tr.saw_root_after && tr.last_scope[0] == '\0' && tr.last_layer == -1,
               "builder scope/layer stacks cleanly balanced");
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
     }
@@ -894,33 +930,30 @@ static void test_builder_and_layer_contracts(velri_device_id cpu_dev,
         velri_manifest m;
         velri_manifest_init(&m);
         scope_trace tr = {0};
-        velri_builder b;
-        velri_b_init(&b, g, &m, cpu_dev, cpu_dev, trace_placement_cb, &tr);
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, trace_placement_cb, &tr, &b), "builder");
 
         char stack_scope[] = "input-layer";
-        velri_b_push_scope(&b, stack_scope);
-        velri_b_push_layer(&b, 0);
-        velri_tensor w0 = velri_b_weight(&b, "dup.w", VELRI_DTYPE_F32, 2U, dim_w);
+        velri_b_push_scope(b, stack_scope);
+        velri_b_push_layer(b, 0);
+        velri_tensor w0 = velri_b_weight(b, "dup.w", VELRI_DTYPE_F32, 2U, dim_w);
         CHECK(w0.valid, "unwind first weight ok");
-        velri_tensor w1 = velri_b_weight(&b, "dup.w", VELRI_DTYPE_F32, 2U, dim_w);
-        CHECK(!w1.valid && velri_b_status(&b) == VELRI_ERR_INVALID, "unwind triggers sticky err");
+        velri_tensor w1 = velri_b_weight(b, "dup.w", VELRI_DTYPE_F32, 2U, dim_w);
+        CHECK(!w1.valid && velri_b_status(b) == VELRI_ERR_INVALID, "unwind triggers sticky err");
 
-        /* Nested push/pop after sticky error must balance, and outer pop must clear stack_scope. */
-        velri_b_push_scope(&b, "nested-after-err");
-        velri_b_pop_scope(&b);
-        velri_b_pop_layer(&b);
-        velri_b_pop_scope(&b);
-        CHECK(b.scope_depth == 0U && b.scopes[0] == nullptr && b.skipped_scope_pushes == 0U,
-              "pop_scope unwinds and clears pointers even after sticky error");
-        CHECK(b.layer_depth == 0U && b.current_layer == -1 && b.skipped_layer_pushes == 0U,
-              "pop_layer unwinds even after sticky error");
+        /* Nested push/pop after sticky error must balance without crashing or invoking resolver. */
+        velri_b_push_scope(b, "nested-after-err");
+        velri_b_pop_scope(b);
+        velri_b_pop_layer(b);
+        velri_b_pop_scope(b);
 
         tr.saw_input_layer = false;
         velri_device_id sdev = 99U, cdev = 99U;
-        velri_b_devices(&b, &sdev, &cdev);
+        velri_b_devices(b, &sdev, &cdev);
         CHECK(!tr.saw_input_layer && sdev == cpu_dev && cdev == cpu_dev,
               "velri_b_devices must not invoke resolve_fn after sticky error");
 
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
     }
@@ -1249,17 +1282,19 @@ typedef struct {
     velri_device_id vk_dev;
 } hybrid_llama_cfg;
 
-static void hybrid_llama_placement_cb(const char *scope_path, int32_t layer_idx, void *user,
-                                      velri_device_id *out_store, velri_device_id *out_compute) {
+static velri_status hybrid_llama_placement_cb(const char *scope_path, int32_t layer_idx, void *user,
+                                              velri_device_id *out_store,
+                                              velri_device_id *out_compute) {
     (void)scope_path;
     const hybrid_llama_cfg *hc = (const hybrid_llama_cfg *)user;
     if (layer_idx == 0) {
-        *out_store = hc->cpu_dev;
-        *out_compute = hc->cpu_dev;
+        if (out_store) *out_store = hc->cpu_dev;
+        if (out_compute) *out_compute = hc->cpu_dev;
     } else if (layer_idx >= 1) {
-        *out_store = hc->vk_dev;
-        *out_compute = hc->vk_dev;
+        if (out_store) *out_store = hc->vk_dev;
+        if (out_compute) *out_compute = hc->vk_dev;
     }
+    return VELRI_OK;
 }
 
 static void run_llama_suite_ex(velri_context *ctx, velri_device_id default_dev,
@@ -1272,9 +1307,11 @@ static void run_llama_suite_ex(velri_context *ctx, velri_device_id default_dev,
     CHECK_OK(velri_graph_create(&g), "llama g");
     velri_manifest manifest;
     velri_manifest_init(&manifest);
-    velri_builder b;
-    velri_b_init(&b, g, &manifest, default_dev, default_dev, resolve_fn, resolve_user);
-    CHECK_OK(build_arch(VELRI_ARCH_LLAMA, &b, p), "build llama");
+    velri_builder *b = nullptr;
+    CHECK_OK(velri_b_create(g, &manifest, default_dev, default_dev, resolve_fn, resolve_user, &b),
+             "llama builder");
+    CHECK_OK(build_arch(VELRI_ARCH_LLAMA, b, p), "build llama");
+    velri_b_destroy(b);
 
     CHECK(velri_manifest_find_weight(&manifest, "model.rope.cos") != nullptr &&
               velri_manifest_find_weight(&manifest, "model.rope.sin") != nullptr,
@@ -1387,41 +1424,90 @@ static void run_llama_suite_on_device(velri_context *ctx, velri_device_id dev, c
                        out_logits);
 }
 
-static void test_shared_manifest(void) {
-    velri_manifest_entry entries[] = {
-        {.name = "key",   .rank = 2, .dims = {1, 4}, .device_id = 0},
-        {.name = "other", .rank = 1, .dims = {8},    .device_id = 1},
-        {.name = "value", .rank = 2, .dims = {1, 4}, .device_id = 0},
-    };
-    velri_manifest_entry peer_entries[] = {entries[1], entries[0], entries[2]};
-    velri_manifest owner = {.weights = entries, .num_weights = 3};
-    velri_manifest peer = {.weights = peer_entries, .num_weights = 3};
-    char err[192];
-    CHECK(velri_model_check_shared_manifest(&owner, &peer, 2, err, sizeof(err)),
-          "independent devices can interleave declarations differently");
-    peer_entries[1].name = "prefill.alias";
-    peer_entries[1].source_name = "key";
-    CHECK(velri_model_check_shared_manifest(&owner, &peer, 2, err, sizeof(err)),
-          "two aliases for one binding can share the same weight slab");
-    peer_entries[1].source_name = "wrong-tied-weight";
-    CHECK(!velri_model_check_shared_manifest(&owner, &peer, 2, err, sizeof(err)),
-          "tied weights must resolve to the same source in both plans");
-    peer_entries[1] = entries[2];
-    peer_entries[2] = entries[0];
-    owner = (velri_manifest){.states = entries, .num_states = 3};
-    peer = (velri_manifest){.states = peer_entries, .num_states = 3};
-    CHECK(!velri_model_check_shared_manifest(&owner, &peer, 2, err, sizeof(err)) &&
-              strstr(err, "key") && strstr(err, "value"), "reject same-size swapped KV roles");
-    peer_entries[1] = entries[0];
-    peer_entries[2] = entries[2];
-    peer_entries[2].dims[0] = 4;
-    peer_entries[2].dims[1] = 1;
-    CHECK(!velri_model_check_shared_manifest(&owner, &peer, 2, err, sizeof(err)),
-          "equal bytes with different state shape");
+static void test_shared_plan_order_independent(velri_context *ctx, velri_device_id dev) {
+    /* Verify velri_plan_prepare_ex shares WEIGHT/STATE by logical_id independent of declaration
+     * order and rejects mismatched state shapes without any stale engine-side manifest check. */
+    velri_graph *g_owner = nullptr, *g_peer_ok = nullptr, *g_peer_bad = nullptr;
+    CHECK_OK(velri_graph_create(&g_owner), "owner graph");
+    CHECK_OK(velri_graph_create(&g_peer_ok), "peer ok graph");
+    CHECK_OK(velri_graph_create(&g_peer_bad), "peer bad graph");
+
+    velri_manifest m_owner, m_ok, m_bad;
+    velri_manifest_init(&m_owner);
+    velri_manifest_init(&m_ok);
+    velri_manifest_init(&m_bad);
+
+    velri_builder *bo = nullptr, *bp = nullptr, *bb = nullptr;
+    CHECK_OK(velri_b_create(g_owner, &m_owner, dev, dev, nullptr, nullptr, &bo), "owner builder");
+    CHECK_OK(velri_b_create(g_peer_ok, &m_ok, dev, dev, nullptr, nullptr, &bp), "peer ok builder");
+    CHECK_OK(velri_b_create(g_peer_bad, &m_bad, dev, dev, nullptr, nullptr, &bb), "peer bad builder");
+
+    const size_t d44[2] = {4U, 4U};
+    const size_t d14[2] = {1U, 4U};
+    const size_t d24[2] = {2U, 4U};
+
+    /* Owner declares w0, w1, state s0 */
+    velri_tensor ow0 = velri_b_weight(bo, "w0", VELRI_DTYPE_F32, 2U, d44);
+    velri_tensor ow1 = velri_b_weight(bo, "w1", VELRI_DTYPE_F32, 2U, d44);
+    (void)velri_b_state(bo, "s0", VELRI_DTYPE_F32, 2U, d24);
+    velri_tensor ox = velri_b_input(bo, VELRI_DTYPE_F32, 2U, d14);
+    velri_tensor oy = velri_b_output(bo, VELRI_DTYPE_F32, 2U, d14);
+    velri_tensor oh = velri_b_linear(bo, ox, ow0, VELRI_TENSOR_NONE);
+    (void)velri_b_linear_into(bo, oh, ow1, VELRI_TENSOR_NONE, oy);
+    CHECK_OK(velri_b_status(bo), "owner build");
+
+    /* Peer reverses w1/w0 order -> must still share cleanly via logical_id */
+    velri_tensor pw1 = velri_b_weight(bp, "w1", VELRI_DTYPE_F32, 2U, d44);
+    velri_tensor pw0 = velri_b_weight(bp, "w0", VELRI_DTYPE_F32, 2U, d44);
+    (void)velri_b_state(bp, "s0", VELRI_DTYPE_F32, 2U, d24);
+    velri_tensor px = velri_b_input(bp, VELRI_DTYPE_F32, 2U, d14);
+    velri_tensor py = velri_b_output(bp, VELRI_DTYPE_F32, 2U, d14);
+    velri_tensor ph = velri_b_linear(bp, px, pw0, VELRI_TENSOR_NONE);
+    (void)velri_b_linear_into(bp, ph, pw1, VELRI_TENSOR_NONE, py);
+    CHECK_OK(velri_b_status(bp), "peer ok build");
+
+    /* Bad peer has identical 32 B state size for "s0" but F16 instead of F32 -> rejected */
+    velri_tensor bw0 = velri_b_weight(bb, "w0", VELRI_DTYPE_F32, 2U, d44);
+    velri_tensor bw1 = velri_b_weight(bb, "w1", VELRI_DTYPE_F32, 2U, d44);
+    (void)velri_b_state(bb, "s0", VELRI_DTYPE_F16, 2U, d44);
+    velri_tensor bx = velri_b_input(bb, VELRI_DTYPE_F32, 2U, d14);
+    velri_tensor by = velri_b_output(bb, VELRI_DTYPE_F32, 2U, d14);
+    velri_tensor bh = velri_b_linear(bb, bx, bw0, VELRI_TENSOR_NONE);
+    (void)velri_b_linear_into(bb, bh, bw1, VELRI_TENSOR_NONE, by);
+    CHECK_OK(velri_b_status(bb), "peer bad build");
+
+    velri_plan *plan_o = nullptr, *plan_ok = nullptr, *plan_bad = nullptr;
+    velri_plan_options opts = {.allow_host_fallback = true};
+    CHECK_OK(velri_plan_prepare(ctx, g_owner, &opts, &plan_o), "prepare owner plan");
+    opts.share_weights_from = plan_o;
+    CHECK_OK(velri_plan_prepare(ctx, g_peer_ok, &opts, &plan_ok),
+             "order-independent shared plan prepare succeeds");
+    CHECK_OK(velri_plan_prepare(ctx, g_peer_bad, &opts, &plan_bad), "prepare bad-state peer plan");
+
+    velri_slot *slot_o = nullptr, *slot_ok = nullptr, *slot_bad = nullptr;
+    CHECK_OK(velri_slot_create(plan_o, &slot_o), "create owner slot");
+    CHECK_OK(velri_slot_create_shared_state(plan_ok, slot_o, &slot_ok),
+             "order-independent shared state succeeds");
+    CHECK(velri_slot_create_shared_state(plan_bad, slot_o, &slot_bad) != VELRI_OK && !slot_bad,
+          "mismatched state shape rejected by slot layout match");
+
+    velri_slot_destroy(slot_ok);
+    velri_slot_destroy(slot_o);
+    velri_plan_destroy(plan_bad);
+    velri_plan_destroy(plan_ok);
+    velri_plan_destroy(plan_o);
+    velri_b_destroy(bb);
+    velri_b_destroy(bp);
+    velri_b_destroy(bo);
+    velri_manifest_destroy(&m_bad);
+    velri_manifest_destroy(&m_ok);
+    velri_manifest_destroy(&m_owner);
+    velri_graph_destroy(g_peer_bad);
+    velri_graph_destroy(g_peer_ok);
+    velri_graph_destroy(g_owner);
 }
 
 int main(void) {
-    test_shared_manifest();
     printf("=== Velri End-to-End GPT-2 & Llama/Qwen Architecture Suite ===\n");
 
     const velri_model_params meta_std = {
@@ -1480,6 +1566,7 @@ int main(void) {
 
     velri_device_id cpu_dev = 0U;
     CHECK_OK(velri_context_find_device(ctx, "cpu", 0U, &cpu_dev), "find cpu");
+    test_shared_plan_order_independent(ctx, cpu_dev);
     test_tied_replicas(ctx, cpu_dev);
     test_builder_and_layer_contracts(cpu_dev, &meta_std);
     run_gpt2_suite_on_device(ctx, cpu_dev, cpu_dev, "cpu:0 [std-kv]", &meta_std, &w, seq, 6U,

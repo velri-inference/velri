@@ -1,21 +1,22 @@
 // Standalone SPIR-V 1.6 `.vtq` Trellis 16x256 Decode & Prefill Dequant Kernels.
 // Zero imports from `velri-lib` internals; registered externally via `velri_ext_op_desc`.
+#include "vtq_trellis_constants.h"
 
-static const uint kVtqSuperRows = 16u;
-static const uint kVtqTileCols = 256u;
-static const uint kVtqCodecStride = 640u;
+static const uint kVtqSuperRows = VTQ_TRELLIS_SUPER_ROWS_VAL;
+static const uint kVtqTileCols = VTQ_TRELLIS_TILE_COLS_VAL;
+static const uint kVtqCodecStride = VTQ_TRELLIS_CODEC_STRIDE_VAL;
 
-static const uint kVtqFracPlain = 0u;
-static const uint kVtqFracGosset84 = 1u;
-static const uint kVtqFracD4 = 2u;
-static const uint kVtqFracD4Eq = 3u;
+static const uint kVtqFracPlain = VTQ_TRELLIS_FRAC_PLAIN_VAL;
+static const uint kVtqFracGosset84 = VTQ_TRELLIS_FRAC_GOSSET84_VAL;
+static const uint kVtqFracD4 = VTQ_TRELLIS_FRAC_D4_VAL;
+static const uint kVtqFracD4Eq = VTQ_TRELLIS_FRAC_D4_EQ_VAL;
 
-static const uint kVtqULsbOnly = 0u;
-static const uint kVtqUEo1 = 1u;
-static const uint kVtqUEoU2 = 2u;
-static const uint kVtqUEoU2Eo = 3u;
-static const uint kVtqUEoU4 = 4u;
-static const uint kVtqUGeneralEoLsb = 5u;
+static const uint kVtqULsbOnly = VTQ_TRELLIS_U_LSB_ONLY_VAL;
+static const uint kVtqUEo1 = VTQ_TRELLIS_U_EO1_VAL;
+static const uint kVtqUEoU2 = VTQ_TRELLIS_U_EO_U2_VAL;
+static const uint kVtqUEoU2Eo = VTQ_TRELLIS_U_EO_U2_EO_VAL;
+static const uint kVtqUEoU4 = VTQ_TRELLIS_U_EO_U4_VAL;
+static const uint kVtqUGeneralEoLsb = VTQ_TRELLIS_U_GENERAL_EO_LSB_VAL;
 
 uint vtq_ham_cw8(uint nib) {
     uint cw = ((nib & 1u) != 0u) ? 0xFFu : 0u;
@@ -216,14 +217,15 @@ void vtq_load_band_smem(uint tid, uint band_r0, uint orig_m, Ptr<uint, Access.Re
         s_vtq_meta[3] = sl_off;
         if (unif != 0u) {
             Ptr<uint8_t, Access.Read> cp = codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
-            s_vtq_meta[4] = uint(cp[0]);
-            s_vtq_meta[5] = uint(cp[1]);
-            s_vtq_meta[6] = uint(cp[2]);
-            s_vtq_meta[7] = uint(cp[3]);
-            s_vtq_meta[8] = uint(cp[5]);
-            s_vtq_meta[9] = uint(cp[6]) | (uint(cp[7]) << 8u);
-            float tab_u = asfloat(vtq_read_u32_le(cp, 12u));
-            float usb_u = asfloat(vtq_read_u32_le(cp, 20u));
+            s_vtq_meta[4] = uint(cp[VTQ_TRELLIS_CODEC_OFF_K_BITS]);
+            s_vtq_meta[5] = uint(cp[VTQ_TRELLIS_CODEC_OFF_FRAC_KIND]);
+            s_vtq_meta[6] = uint(cp[VTQ_TRELLIS_CODEC_OFF_NL]);
+            s_vtq_meta[7] = uint(cp[VTQ_TRELLIS_CODEC_OFF_H_BITS]);
+            s_vtq_meta[8] = uint(cp[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
+            s_vtq_meta[9] = uint(cp[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
+                            (uint(cp[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
+            float tab_u = asfloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT));
+            float usb_u = asfloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_USB_UNIT));
             s_vtq_unit = tab_u * usb_u;
         }
     }
@@ -238,12 +240,12 @@ void vtq_load_band_smem(uint tid, uint band_r0, uint orig_m, Ptr<uint, Access.Re
         Ptr<uint8_t, Access.Read> cp = codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
 
         if (tid < 8u) {
-            s_vtq_gain[tid] = asfloat(vtq_read_u32_le(cp, 32u + (tid << 2u)));
+            s_vtq_gain[tid] = asfloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_GAIN_F32 + (tid << 2u)));
         }
         [ForceUnroll] for (uint k = 0u; k < 2u; ++k) {
             uint idx = tid + k * 256u;
             if (idx < lut_len) {
-                uint sb_u = uint(cp[128u + idx]);
+                uint sb_u = uint(cp[VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT + idx]);
                 s_vtq_lut[idx] = float(int(sb_u << 24u) >> 24);
             }
         }

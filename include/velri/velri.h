@@ -490,11 +490,11 @@ velri_rc velri_batch_step(velri_batch_engine *eng, const velri_batch_seq_step_in
                           uint32_t num_seqs, velri_cancel *cancel,
                           velri_batch_seq_step_out *outputs, uint64_t *out_allocs);
 
-/* ---- Tokenizer (Zero-Dependency BPE from `.vtq` Metadata or HuggingFace `tokenizer.json`) ---- */
+/* ---- Tokenizer (Zero-Dependency BPE from Model Container Metadata or HuggingFace `tokenizer.json`) ---- */
 
 velri_rc velri_tokenizer_load_from_model(const velri_model *model, velri_tokenizer **out_tok);
-velri_rc velri_tokenizer_load_from_vtq(const char *vtq_path, velri_tokenizer **out_tok,
-                                       char *err_msg, size_t err_cap);
+velri_rc velri_tokenizer_load_from_file(const char *path, velri_tokenizer **out_tok,
+                                        char *err_msg, size_t err_cap);
 velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
                                         velri_tokenizer **out_tok, char *err_msg, size_t err_cap);
 void velri_tokenizer_destroy(velri_tokenizer *tok);

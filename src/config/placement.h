@@ -180,6 +180,12 @@ velri_status velri_engine_config_validate_layers(const velri_engine_config *cfg,
                                                  uint32_t num_hidden_layers, bool strict,
                                                  char *err_msg, size_t err_cap);
 
+/* Map between a context device ID and its 0-based `vram:N` index among non-host devices. */
+bool velri_placement_vram_index(const velri_context *ctx, velri_device_id dev,
+                                uint32_t *out_vram_idx);
+bool velri_placement_vram_dev(const velri_context *ctx, uint32_t vram_idx,
+                              velri_device_id *out_dev, uint32_t *out_vram_count);
+
 /* ---- Context Binding, Resolution & Inspection ---- */
 
 velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const velri_context *ctx,

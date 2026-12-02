@@ -268,8 +268,8 @@ static void batch_engine_cleanup(velri_batch_engine *eng) {
     }
     velri_manifest_destroy(&eng->manifest);
     velri_sampler_destroy(&eng->sampler);
-    velri_rt_aligned_free(eng->token_ids_buf);
-    velri_rt_aligned_free(eng->logits_buf);
+    velri_os_aligned_free(eng->token_ids_buf);
+    velri_os_aligned_free(eng->logits_buf);
     free(eng->blocks);
     free(eng->ht_slots);
     free(eng->seqs);
@@ -397,8 +397,8 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
     eng->step_block_table =
         (uint32_t *)malloc((size_t)eng->step_block_table_cap * sizeof(uint32_t));
     eng->prev_num_blocks = (uint32_t *)calloc((size_t)max_seqs, sizeof(uint32_t));
-    eng->token_ids_buf = (int32_t *)velri_rt_aligned_alloc(64U, eng->token_ids_bytes);
-    eng->logits_buf = (float *)velri_rt_aligned_alloc(64U, eng->logits_bytes);
+    eng->token_ids_buf = (int32_t *)velri_os_aligned_alloc(64U, eng->token_ids_bytes);
+    eng->logits_buf = (float *)velri_os_aligned_alloc(64U, eng->logits_bytes);
     if (!eng->blocks || !eng->ht_slots || !eng->seqs || !eng->seq_blocks_arena || !eng->step_seqs ||
         !eng->step_block_table || !eng->prev_num_blocks || !eng->token_ids_buf ||
         !eng->logits_buf) {

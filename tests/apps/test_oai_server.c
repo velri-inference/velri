@@ -442,7 +442,7 @@ static void test_chat_templates(void) {
         fclose(vf);
         velri_tokenizer *broken_tok = nullptr;
         char terr[128] = {0};
-        CHECK(velri_tokenizer_load_from_vtq(tmp_vtq, &broken_tok, terr, sizeof(terr)) ==
+        CHECK(velri_tokenizer_load_from_file(tmp_vtq, &broken_tok, terr, sizeof(terr)) ==
                   VELRI_RC_OK,
               "load tokenizer with failing jinja template");
         remove(tmp_vtq);
