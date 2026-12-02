@@ -538,7 +538,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "-V") == 0 || strcmp(cmd, "--version") == 0) {
-        printf("velri 0.2.0\n");
+        printf("velri %s\n", velri_version_string());
         return 0;
     }
     if (strcmp(cmd, "serve") == 0) {

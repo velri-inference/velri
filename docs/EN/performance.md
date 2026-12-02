@@ -4,7 +4,7 @@
 
 This document sets uniform benchmarking rules across `Velri` and `Velri-lib` so kernel comparisons (including native C23/SIMD vs. **Slang CPU** and **Vulkan** kernels) remain honest and reproducible.
 
-**What works today:** `velri-lib/` ships `bench_slang_cpu` (Slang AOT CPU over `velri_pool`) and `bench_vulkan` (SPIR-V 1.6 when `-DVELRI_ENABLE_VULKAN=ON`, see [kernels.md](../../velri-lib/docs/EN/kernels.md)). The earlier handwritten C23/SIMD suite is preserved for historical comparisons on branch `archive/c23-cpu-legacy`. Raw reports and profiles stay locally in gitignored `docs/benchmarks/`.
+**What works today:** `velri-lib/` ships `bench_slang_cpu` (Slang AOT CPU over `velri_pool`) and `bench_vulkan` (SPIR-V 1.6 when `vulkan` is in `-DVELRI_BACKENDS`, see [kernels.md](../../velri-lib/docs/EN/kernels.md)). The earlier handwritten C23/SIMD suite is preserved for historical comparisons on branch `archive/c23-cpu-legacy`. Raw reports and profiles stay locally in gitignored `docs/benchmarks/`.
 
 ---
 

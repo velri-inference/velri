@@ -59,25 +59,25 @@ work=$(mktemp -d)
 hf download TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --revision fe8a4ea1ffedaf415f4da2f062534de366a451e6 \
     --include model.safetensors config.json --local-dir "$work/snapshot"
-python3 tools/prepare_session_weights.py "$work/snapshot" "$work/tinyllama.w8"
+python3 tools/convert_to_vtq.py "$work/snapshot" "$work/tinyllama.vtq" --dtype w8a8
 
 # Одинаковый публичный W8A8 путь и runner в обеих сборках.
 git worktree add --detach "$work/stock" HEAD
 git -C "$work/stock" restore --source=6fa401e0 -- velri-lib/cmake/slang.cmake \
     velri-lib/src/backend/cpu/w8a8_gemv.h velri-lib/src/backend/vulkan velri-lib/src/kernels/slang/vk
 cmake -S "$work/stock" -B "$work/before" -G Ninja -DCMAKE_C_COMPILER=clang \
-    -DCMAKE_BUILD_TYPE=Release -DVELRI_BUILD_BENCHMARKS=ON -DVELRI_ENABLE_VULKAN=ON
+    -DCMAKE_BUILD_TYPE=Release -DVELRI_BUILD_BENCHMARKS=ON -DVELRI_BACKENDS="cpu;vulkan"
 cmake -S . -B "$work/after" -G Ninja -DCMAKE_C_COMPILER=clang \
-    -DCMAKE_BUILD_TYPE=Release -DVELRI_BUILD_BENCHMARKS=ON -DVELRI_ENABLE_VULKAN=ON
+    -DCMAKE_BUILD_TYPE=Release -DVELRI_BUILD_BENCHMARKS=ON -DVELRI_BACKENDS="cpu;vulkan"
 cmake --build "$work/before" --target bench_session profile_session
 cmake --build "$work/after"
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json
 ctest --test-dir "$work/after" --output-on-failure
 python3 tools/compare_decode64.py "$work/before/bench_session" "$work/after/bench_session" \
-    "$work/tinyllama.w8" "$work/runs" --cpus 0-15 --workers 16
+    "$work/tinyllama.vtq" "$work/runs" --cpus 0-15 --workers 16
 for device in avx2 avx512 vulkan; do
     python3 tools/check_session_reference.py "$work/snapshot" "$work/runs/$device-after-1.f32" --device cuda
 done
 ```
 
-SHA-256 исходного `model.safetensors` — `6e6001da2106d4757498752a021df6c2bdc332c650aae4bae6b0c004dcf14933`, файла `tinyllama.w8` — `4a42c4e05fffc0cbe3cadf1fad19412ee09ecea6595053eedc12cfc970081002`. Протокол сравнения с его исходными потолками был записан до оптимизации, SHA-256 `1b29e60e3fee41dcfcdb99c2a22c13e9304ffec4ff4052e59a227b0a80df3bf3`. Для первой сборки в параметре `--vk-header` укажите заголовок из `$work/stock`, если пересчитываете пооператорную таблицу вручную. [Команды профилирования](../../../tools/profile/README.md)
+SHA-256 исходного `model.safetensors` — `6e6001da2106d4757498752a021df6c2bdc332c650aae4bae6b0c004dcf14933`. Протокол сравнения с его исходными потолками был записан до оптимизации, SHA-256 `1b29e60e3fee41dcfcdb99c2a22c13e9304ffec4ff4052e59a227b0a80df3bf3`. Для первой сборки в параметре `--vk-header` укажите заголовок из `$work/stock`, если пересчитываете пооператорную таблицу вручную. [Команды профилирования](../../../tools/profile/README.md)

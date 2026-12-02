@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Convert a HuggingFace safetensors directory into a dense `.vtq` v2 container.
+"""Convert a HuggingFace safetensors directory into a `.vtq` v2 container.
 
+Supports native / F32 / F16 / BF16 dense conversion as well as per-row symmetric
+INT8 W8A8 quantization (`--dtype w8a8`, keeping embeddings, norms, and biases in
+FP32 and emitting `<proj>.weight` as `i8` + `<proj>.weight_scale` as `f32`).
 Bundles `config.json`, `generation_config.json`, `tokenizer.json`, `tokenizer_config.json`,
 `preprocessor_config.json`, `video_preprocessor_config.json`, `chat_template`, and
 64-byte-aligned tensor payloads matching Velri's `.vtq` v2 container specification
@@ -50,12 +53,11 @@ def source_metadata(model_dir: Path) -> dict:
         if p.exists():
             out[key] = json.loads(p.read_text(encoding="utf-8"))
     ct = model_dir / "chat_template.jinja"
+    tok_cfg = out.get("tokenizer_config")
     if ct.exists():
         out["chat_template"] = ct.read_text(encoding="utf-8")
-    elif isinstance(out.get("tokenizer_config", {}), dict) and isinstance(
-        out["tokenizer_config"].get("chat_template"), str
-    ):
-        out["chat_template"] = out["tokenizer_config"]["chat_template"]
+    elif isinstance(tok_cfg, dict) and isinstance(tok_cfg.get("chat_template"), str):
+        out["chat_template"] = tok_cfg["chat_template"]
     return out
 
 
@@ -153,6 +155,59 @@ def shard_output_paths(out_path: Path, count: int) -> list[Path]:
     return [out_path.parent / f"{stem}-{i:0{width}d}-of-{count:0{width}d}.vtq" for i in range(1, count + 1)]
 
 
+def is_w8a8_projection(canon_name: str, shape: list[int]) -> bool:
+    if len(shape) != 2:
+        return False
+    if canon_name.endswith((".embed_tokens.weight", ".wte.weight", ".wpe.weight")):
+        return False
+    return (
+        canon_name.endswith(("_proj.weight", ".c_attn.weight", ".c_proj.weight", ".c_fc.weight"))
+        or canon_name == "lm_head.weight"
+    )
+
+
+def write_w8a8_tensor(out_f, rel_pos: int, arr: np.ndarray, src_vtq_dt: str,
+                      canon_name: str, tensors_meta: dict[str, dict]) -> int:
+    rows, cols = int(arr.shape[0]), int(arr.shape[1])
+    pad = align64(rel_pos) - rel_pos
+    if pad:
+        out_f.write(b"\0" * pad)
+        rel_pos += pad
+    tensors_meta[canon_name] = {
+        "dtype": "i8",
+        "shape": [rows, cols],
+        "offset": rel_pos,
+    }
+    scales = np.empty(rows, dtype="<f4")
+    for begin in range(0, rows, 512):
+        block = arr[begin:begin + 512]
+        f = bf16_u16_to_f32(block) if src_vtq_dt == "bf16" else block.astype("<f4", copy=False)
+        if not np.isfinite(f).all():
+            raise ValueError(f"nonfinite weight in {canon_name}")
+        scale = np.abs(f).max(axis=1) / np.float32(127.0)
+        scale[scale == 0] = np.float32(1.0)
+        scales[begin:begin + len(f)] = scale
+        q = np.rint(f / scale[:, None]).clip(-127, 127).astype("<i1")
+        raw = q.tobytes()
+        out_f.write(raw)
+        rel_pos += len(raw)
+
+    pad = align64(rel_pos) - rel_pos
+    if pad:
+        out_f.write(b"\0" * pad)
+        rel_pos += pad
+    scale_name = f"{canon_name}_scale"
+    tensors_meta[scale_name] = {
+        "dtype": "f32",
+        "shape": [rows],
+        "offset": rel_pos,
+    }
+    raw_scales = scales.tobytes()
+    out_f.write(raw_scales)
+    rel_pos += len(raw_scales)
+    return rel_pos
+
+
 def write_single_shard(items: list[tuple[Path, int, str, dict, str, bool]], out_path: Path,
                        target_dtype: str, footer_extra: dict) -> None:
     tensors_meta: dict[str, dict] = {}
@@ -174,8 +229,19 @@ def write_single_shard(items: list[tuple[Path, int, str, dict, str, bool]], out_
 
                 mm = np.memmap(sf, mode="r", dtype=np_dt, offset=data_base + start, shape=tuple(shape))
                 arr = np.ascontiguousarray(mm.T) if (transpose and len(shape) == 2) else mm
-                out_arr, out_dt = convert_array(arr, vtq_dt, target_dtype)
+
+                if target_dtype == "w8a8" and is_w8a8_projection(canon_name, shape):
+                    if vtq_dt not in ("f32", "f16", "bf16"):
+                        raise ValueError(f"cannot quantize non-float projection {canon_name} ({vtq_dt})")
+                    rel_pos = write_w8a8_tensor(out_f, rel_pos, arr, vtq_dt, canon_name, tensors_meta)
+                    del mm
+                    continue
+
+                eff_target = ("f32" if vtq_dt in ("f32", "f16", "bf16") else "native") if target_dtype == "w8a8" else target_dtype
+                out_arr, out_dt = convert_array(arr, vtq_dt, eff_target)
                 del mm
+                if target_dtype == "w8a8" and out_dt == "f32" and not np.isfinite(out_arr).all():
+                    raise ValueError(f"nonfinite weight in {canon_name}")
 
                 pad = align64(rel_pos) - rel_pos
                 if pad:
@@ -234,11 +300,21 @@ def convert_to_vtq(model_dir: Path, out_path: Path, target_dtype: str, max_shard
     buckets: list[list[tuple]] = [[]]
     cur_bytes = PREFIX_BYTES
     for entry in entries:
-        _, _, _, info, _, _ = entry
+        _, _, _, info, canon_name, transpose = entry
         _, vtq_dt, elem_bytes = SAFETENSORS_DTYPE[info["dtype"]]
-        out_dt = vtq_dt if target_dtype == "native" else target_dtype
-        out_item_bytes = TARGET_DTYPE[out_dt][1] if out_dt in TARGET_DTYPE else elem_bytes
-        t_bytes = align64(math.prod(int(x) for x in info["shape"]) * out_item_bytes)
+        shape = [int(x) for x in info["shape"]]
+        elems = math.prod(shape)
+        if target_dtype == "w8a8":
+            if is_w8a8_projection(canon_name, shape):
+                rows = shape[1] if (transpose and len(shape) == 2) else shape[0]
+                t_bytes = align64(elems) + align64(rows * 4)
+            else:
+                out_item_bytes = 4 if vtq_dt in ("f32", "f16", "bf16") else elem_bytes
+                t_bytes = align64(elems * out_item_bytes)
+        else:
+            out_dt = vtq_dt if target_dtype == "native" else target_dtype
+            out_item_bytes = TARGET_DTYPE[out_dt][1] if out_dt in TARGET_DTYPE else elem_bytes
+            t_bytes = align64(elems * out_item_bytes)
         if max_shard_size > 0 and buckets[-1] and (cur_bytes + t_bytes) > max_shard_size:
             buckets.append([])
             cur_bytes = PREFIX_BYTES
@@ -298,7 +374,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path, help="HuggingFace model directory (config.json + safetensors)")
     parser.add_argument("output", type=Path, help="Output .vtq v2 file path")
-    parser.add_argument("--dtype", choices=("native", "f32", "f16", "bf16"), default="native")
+    parser.add_argument("--dtype", choices=("native", "f32", "f16", "bf16", "w8a8"), default="native")
     parser.add_argument("--max-shard-size", type=parse_byte_size, default=0,
                         help="Split into N-of-M .vtq shards when > 0 (e.g. 100M, 4G)")
     parser.add_argument("--verify", action="store_true")

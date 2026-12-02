@@ -4,7 +4,7 @@
 
 This document defines the target public **C23 engine API** (`include/velri/`) and planned applications built on top of it. Internal computation, backends, and graphs belong to `velri-lib` ([velri-lib/docs/EN/architecture.md](../../velri-lib/docs/EN/architecture.md)); `Velri` owns models, sessions, and generation.
 
-**Status:** the core public C23 engine API ([`include/velri/velri.h`](../../include/velri/velri.h)) and runtime (`src/runtime/{context,model,program,session,sampler}.c`) — covering `Context`, `Model`, single/dual-plan zero-duplication `Program`, `Session`, cancellation, and zero-allocation sampling — are implemented and verified by `engine_runtime`. Real `.vtq` weight loading, tokenizers, chat templates, and CLI/HTTP applications remain planned.
+**Status:** the public C23 engine API ([`include/velri/velri.h`](../../include/velri/velri.h), [`include/velri/json.h`](../../include/velri/json.h)), runtime (`src/runtime/{context,model,program,session,batch,sampler}.c`), `.vtq` v2 loader (`velri_model_load_file`), BPE tokenizer (`velri_tokenizer_load_from_file`), chat-template configuration (`velri_config_get_server`), UNIX CLI (`velri inspect` / `velri serve`), and OpenAI-compatible HTTP/SSE server (`apps/oai/`) are implemented and verified.
 
 ---
 

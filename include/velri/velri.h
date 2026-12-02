@@ -64,6 +64,12 @@ typedef enum {
 
 const char *velri_rc_str(velri_rc rc);
 
+/* Engine semantic version string generated from CMake PROJECT_VERSION. */
+const char *velri_version_string(void);
+
+/* Monotonic steady clock in nanoseconds for latency/throughput measurements. */
+uint64_t velri_monotonic_ns(void);
+
 /* ---- Cancellation Handle ---- */
 
 velri_rc velri_cancel_create(velri_cancel **out_cancel);

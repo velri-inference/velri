@@ -904,6 +904,65 @@ static void test_json_driven_gpt2_hybrid(velri_context *ctx, velri_device_id cpu
     velri_engine_config_destroy(&cpu_cfg);
 }
 
+static char *read_file_alloc(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1U);
+    if (!buf) {
+        fclose(f);
+        return nullptr;
+    }
+    size_t got = fread(buf, 1U, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) {
+        free(buf);
+        return nullptr;
+    }
+    buf[sz] = '\0';
+    if (out_len) *out_len = (size_t)sz;
+    return buf;
+}
+
+static void test_shipped_example_files(void) {
+    char err[VELRI_CFG_ERR_MAX] = {0};
+    velri_engine_config cfg;
+
+    size_t len = 0U;
+    char *serve_txt = read_file_alloc(VELRI_SOURCE_DIR "/examples/serve-dense.json", &len);
+    CHECK(serve_txt != nullptr && len > 0U, "read examples/serve-dense.json");
+    velri_engine_config_init(&cfg);
+    CHECK_OK(velri_engine_config_parse(serve_txt, len, &cfg, err, sizeof(err)),
+             "examples/serve-dense.json parses cleanly");
+    velri_engine_config_destroy(&cfg);
+    free(serve_txt);
+
+    const char *aspirational[] = {
+        VELRI_SOURCE_DIR "/examples/target-schema/example-dense.json",
+        VELRI_SOURCE_DIR "/examples/target-schema/example-moe.json",
+    };
+    for (size_t i = 0U; i < sizeof(aspirational) / sizeof(aspirational[0]); ++i) {
+        size_t alen = 0U;
+        char *txt = read_file_alloc(aspirational[i], &alen);
+        CHECK(txt != nullptr && alen > 0U, "read target-schema example");
+        velri_engine_config_init(&cfg);
+        velri_status st = velri_engine_config_parse(txt, alen, &cfg, err, sizeof(err));
+        CHECK(st == VELRI_ERR_UNSUPPORTED,
+              "aspirational target-schema example rejected at parse time");
+        velri_engine_config_destroy(&cfg);
+        free(txt);
+    }
+    printf("  [PASS] shipped examples (serve-dense runnable; target-schema rejected at parse)\n");
+}
+
 static void test_format_registry(void) {
     CHECK(velri_format_count() >= 1U, "static format table has built-in vtq");
     const velri_format_vtable *vtq = velri_format_find("vtq");
@@ -920,6 +979,7 @@ int main(void) {
     printf("=== Velri Config, Streaming JSON & Cascading Placement Suite ===\n");
     test_json_scanner();
     test_format_registry();
+    test_shipped_example_files();
 
     const velri_backend_option c_opts[] = {
         {.backend_name = "cpu", .key = "threads", .value = "4"},

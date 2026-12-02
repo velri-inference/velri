@@ -3,6 +3,8 @@
 
 #include <velri/velri.h>
 
+#include <stdio.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -91,6 +93,10 @@ bool velri_json_str_eq(velri_json_str s, const char *lit);
 
 /* Validate RFC 3629 UTF-8 sequence starting at `p[0]` (1..4 bytes), or 0 if invalid/truncated. */
 size_t velri_json_valid_utf8_len(const unsigned char *p, size_t avail);
+
+/* Write `s` as an RFC 8259 JSON string literal to `out` (0 B heap allocs), escaping control
+ * characters and replacing any invalid/truncated UTF-8 byte sequence with U+FFFD. */
+void velri_json_fput_str(FILE *out, const char *s);
 
 #ifdef __cplusplus
 }

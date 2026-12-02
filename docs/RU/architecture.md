@@ -73,8 +73,7 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 ## 3. Языки, инструменты и зависимости
 
 ### Языки и стандарты
-- **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — публичные заголовки (`include/velri/`, `include/velri_lib/`), внутренний контракт бэкендов и базовый код рантайма.
-- **C++23** (`CXX_STANDARD=23`, `CXX_STANDARD_REQUIRED=ON`, `CXX_EXTENSIONS=OFF`) — допустим внутри реализаций (например, для обвязки VMA или инструментов сборки) за `extern "C"` границей. Типы и исключения C++ наружу не выходят.
+- **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — публичные заголовки (`include/velri/`, `include/velri_lib/`), внутренний контракт бэкендов, рантайм движка, приложения и бэкенды (`LANGUAGES C`).
 - **Khronos Slang** — единый язык оптимизированных вычислительных кернелов для GPU и CPU ([velri-lib/docs/RU/kernels.md](../../velri-lib/docs/RU/kernels.md)).
 - **Сборка:** CMake 3.21+, Ninja, **Clang 18+** или **GCC 14+** и **Khronos Slang (`slangc`)** (обязателен на этапе сборки). С совместимым Clang используется универсальный конвейер **`slangc -target llvm-ir` → `Clang`** без хардкода ОС и CPU-архитектуры (работает для **Linux** x86-64 / AArch64 / RISC-V 64 / RVV, **Windows** x86-64 / ARM64, **Android** `arm64-v8a` / `x86_64` и **macOS**); для GCC и старых версий Clang автоматически включается fallback на `slangc -target host-object-code` (x86-64, AArch64). Подробнее — в [velri-lib/docs/RU/kernels.md](../../velri-lib/docs/RU/kernels.md).
 
@@ -84,12 +83,12 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 
 | Задача | Инструмент / библиотека | Статус | Где используется |
 | :--- | :--- | :--- | :--- |
-| Компиляция кернелов (GPU и CPU) | [Khronos Slang](https://github.com/shader-slang/slang) (`slangc`, Apache-2.0 WITH LLVM-exception) | Обязательно (AOT) | **Только сборка (AOT):** `.slang` → CPU `.o` (и SPIR-V при `-DVELRI_ENABLE_VULKAN=ON`) |
+| Компиляция кернелов (GPU и CPU) | [Khronos Slang](https://github.com/shader-slang/slang) (`slangc`, Apache-2.0 WITH LLVM-exception) | Обязательно (AOT) | **Только сборка (AOT):** `.slang` → CPU `.o` (и SPIR-V при `vulkan` в `-DVELRI_BACKENDS`) |
 | Валидация SPIR-V | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) (`spirv-val`, Apache-2.0) | Активно | **Только сборка / CI:** проверка `.spv` под целевой профиль Vulkan |
 | Объявления Vulkan | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) (Apache-2.0/MIT) | Активно | Только при включённом Vulkan-бэкенде внутри `velri-lib` |
 | Загрузка функций Vulkan | [volk](https://github.com/zeux/volk) (MIT, C) | План | Внутренний слой Vulkan в `velri-lib`; отдельные таблицы на устройство |
 | Аллокатор памяти GPU | [VMA](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) (MIT, C++/C API) | План | Внутри Vulkan-бэкенда (время жизни ресурсов задаёт планировщик `velri-lib`) |
-| Разбор JSON (конфиг и метаданные) | Встроенный zero-dependency C23 потоковый сканер (`src/format/json.{h,c}`) | Активно | Только при загрузке конфига и футера `.vtq`; 0 B аллокаций, на горячем пути JSON нет |
+| Разбор JSON (конфиг и метаданные) | Встроенный zero-dependency C23 потоковый сканер (`include/velri/json.h`, `src/json/json.c`) | Активно | Загрузка конфига, футер `.vtq` и HTTP-запросы; 0 B аллокаций, на горячем пути JSON нет |
 | C-тесты и фикстуры | [Unity](https://github.com/ThrowTheSwitch/Unity) (MIT) + CTest + Python | План / CTest есть | Автотесты и генерация независимых численных фикстур |
 
 CPU-сборка не требует Vulkan SDK; выключенные бэкенды не добавляют своих заголовков и библиотек в сборку.

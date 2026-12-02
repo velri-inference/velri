@@ -157,18 +157,6 @@ bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n) {
     return oai_buf_append(b, "\"", 1U);
 }
 
-void velri_oai_fput_json_str(FILE *out, const char *s) {
-    if (!out) return;
-    oai_buf tmp;
-    oai_buf_init(&tmp);
-    if (oai_buf_append_json_str(&tmp, s ? s : "", s ? strlen(s) : 0U) && tmp.data) {
-        fwrite(tmp.data, 1U, tmp.len, out);
-    } else {
-        fputs("\"\"", out);
-    }
-    oai_buf_free(&tmp);
-}
-
 /* ---- Streaming JSON Helpers (delegating to `<velri/json.h>`) ---- */
 
 static void j_set_err(velri_json_reader *r, const char *msg) {

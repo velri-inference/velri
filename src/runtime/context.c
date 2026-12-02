@@ -1,4 +1,5 @@
 #include "runtime/runtime_internal.h"
+#include "velri_version_gen.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -57,6 +58,10 @@ const char *velri_rc_str(velri_rc rc) {
         return "unknown error";
     }
 }
+
+const char *velri_version_string(void) { return VELRI_VERSION_STRING; }
+
+uint64_t velri_monotonic_ns(void) { return velri_os_monotonic_ns(); }
 
 /* ---- Thread-Local + Context-Backed Diagnostics ---- */
 

@@ -2,7 +2,7 @@
 
 **[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/README.md)** · **[Русский](docs/RU/README.md)** · **[Velri-lib](https://github.com/velri-inference/velri-lib)** · **[VTQ Quantization](https://github.com/velri-inference/vtq-research)** · **[llms.txt](llms.txt)** · **License: [MIT](LICENSE)**
 
-**Velri** is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large models whose weights exceed GPU VRAM through explicit memory planning and CPU+GPU offloading. Written in **C23 and C++23** behind a public **C23 API**, Velri compiles composable **Khronos Slang (`slangc`)** kernels ahead of time (AOT) for both **CPU** (x86-64 AVX2, AVX-512 VNNI, ARM64, RISC-V 64) and **Vulkan 1.3 / SPIR-V 1.6** — with **zero Python, PyTorch, CUDA, LLVM, or Slang compiler dependencies at runtime**.
+**Velri** is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large models whose weights exceed GPU VRAM through explicit memory planning and CPU+GPU offloading. Written in pure **C23** behind a public **C23 API**, Velri compiles composable **Khronos Slang (`slangc`)** kernels ahead of time (AOT) for both **CPU** (x86-64 AVX2, AVX-512 VNNI, ARM64, RISC-V 64) and **Vulkan 1.3 / SPIR-V 1.6** — with **zero Python, PyTorch, CUDA, LLVM, or Slang compiler dependencies at runtime**.
 
 ---
 
@@ -10,7 +10,7 @@
 
 | Repository | Role | Key Technologies |
 | :--- | :--- | :--- |
-| **[velri-inference/velri](https://github.com/velri-inference/velri)** *(this repo)* | Inference engine, model composition, placement planner, and C23 runtime (`Context`, `Model`, `Program`, `Session`) | C23/C++23, cascading JSON placement, GPT-2 / Llama / Qwen2 runtime |
+| **[velri-inference/velri](https://github.com/velri-inference/velri)** *(this repo)* | Inference engine, model composition, placement planner, and C23 runtime (`Context`, `Model`, `Program`, `Session`) | C23, cascading JSON placement, GPT-2 / Llama / Qwen2 runtime |
 | **[velri-inference/velri-lib](https://github.com/velri-inference/velri-lib)** *(also in [`velri-lib/`](velri-lib/))* | Standalone C23 computation library (`VelriLib::velri`) — tensor views, liveness scratch planner, graphs, and backends | 23 Slang AOT CPU kernels, 29 Vulkan 1.3 SPIR-V 1.6 shaders (`CoopMat`, FlashAttention) |
 | **[velri-inference/vtq-research](https://github.com/velri-inference/vtq-research)** | **VTQ** (*Velri Trellis Quant*, `.vtq` v2) hardware-co-designed `16×256` trellis weight quantization (`1.5–6.0 bpw`) | Tail-biting Ungerboeck TCQ, Outer-DCT rotation, AVX2 `vpshufb` & GPU DP4A (`36/36` KLD wins vs EXL3 & GGUF) |
 
@@ -45,14 +45,14 @@ Measured via `bench_slang_cpu --workers 16` (`1024×4096×4096` GEMM and cold-DR
 
 ## Current Status
 
-- **`VelriLib::velri` (alias `VelriLib::core`, v0.7.0) is implemented and verified in [`velri-lib/`](velri-lib/):**
-  - Modular Lego-brick architecture (`-DVELRI_BACKENDS="cpu;vulkan"`, verified down to zero-backend builds by `tools/check_architecture.py` and `test_core_contract`): pure MatOps (`ops/`), backend-agnostic blocks (`blocks/`, `layers/`), liveness scratch planner, UMA-aware memory report, plan-shared weights (`velri_plan_bind_weight_host` and `velri_plan_bind_weight_stream`), `velri_ext_op_desc` custom-op plugin ABI, device-resident state with explicit host sync, and independent concurrent execution slots.
+- **`VelriLib::velri` (v0.7.0) is implemented and verified in [`velri-lib/`](velri-lib/):**
+  - Modular Lego-brick architecture (`-DVELRI_BACKENDS="cpu;vulkan"`, verified down to zero-backend builds by `tools/check_architecture.py` and `test_core_contract`): pure MatOps (`ops/`) + sanctioned `VELRI_OP_CUSTOM`, backend-agnostic blocks (`blocks/`, `layers/`), liveness scratch planner, UMA-aware memory report, plan-shared weights (`velri_plan_bind_weight_host` and `velri_plan_bind_weight_stream`), `velri_ext_op_desc` custom-op plugin ABI, device-resident state with explicit host sync, and independent concurrent execution slots.
   - Slang-first AOT kernels compiled at build time for CPU (portable base, x86-64 AVX2/AVX-512, ARM64, RISC-V 64) and Vulkan 1.3 / SPIR-V 1.6 (`spirv-val`-verified shaders with `CoopMat`, FlashAttention, Split-K/Split-KV, and a 4×16 MiB write-combined async upload ring), verified by `test_kernels` ([Kernels](velri-lib/docs/EN/kernels.md)).
 - **Velri Engine (`velri_engine`) is implemented and verified:**
-  - Public C23 runtime ([`include/velri/velri.h`](include/velri/velri.h)): `Context`, `Model`, single- and dual-plan `Program` (with live prepare progress callbacks and `inspect`), `Session`, lock-free `Cancel`, zero-alloc sampler, and cascading JSON placement configs (`examples/example-dense.json`).
-  - Self-contained `.vtq` v2 container reader (multi-shard dense F32/F16/BF16 + `vtq.trellis_16x256` AVX2/SPIR-V quantized ExtOp plugin), double-buffered `2×16 MiB` `O_DIRECT` disk-to-VRAM weight streaming with sequential offset sorting and page-cache eviction (`~5.6 GB/s` cold NVMe on GPT-2 XL F32), zero-dependency BPE tokenizer, and GPT-2 / Llama / Qwen2 models.
+  - Public C23 runtime ([`include/velri/velri.h`](include/velri/velri.h)): `Context`, `Model`, single- and dual-plan `Program` (with live prepare progress callbacks and `inspect`), `Session`, `BatchEngine`, lock-free `Cancel`, zero-alloc sampler, and cascading JSON placement configs ([`examples/serve-dense.json`](examples/serve-dense.json); aspirational target schemas in [`examples/target-schema/`](examples/target-schema/)).
+  - Self-contained `.vtq` v2 container reader (multi-shard dense F32/F16/BF16/W8A8 + `vtq.trellis_16x256` host C/AVX2 & Vulkan SPIR-V quantized ExtOp plugin), double-buffered `2×16 MiB` `O_DIRECT` disk-to-VRAM weight streaming with sequential offset sorting and page-cache eviction (`~5.6 GB/s` cold NVMe on GPT-2 XL F32), zero-dependency BPE tokenizer, and GPT-2 / Llama / Qwen2 / Gemma models.
 - **Standalone Apps (`apps/`) are implemented and verified:**
-  - **`apps/oai/` (`velri_oai`):** zero-dependency OpenAI-compatible HTTP/1.1 + SSE server library (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, CORS, UTF-8 safe streaming, stop sequences, pre-allocated session pool, client-disconnect cancellation, and per-request Prefill/Decode timings).
+  - **`apps/oai/` (`velri_oai`):** zero-dependency OpenAI-compatible HTTP/1.1 + SSE server library (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, CORS, UTF-8 safe streaming, stop sequences, shared paged-KV continuous batching when `max-concurrent-requests > 1`, client-disconnect cancellation, and per-request Prefill/Decode timings).
   - **`apps/cli/` (`velri`):** UNIX-style CLI with `velri serve` and `velri inspect` (`stdout`/`stderr` separation, `-c -` stdin config, live weight-load progress bar, Model Load Graph, server/hardware dashboard, `inspect --json`, and per-request Prefill/Decode speed logs).
 - The earlier handwritten C23/SIMD CPU backend and deprecated `VelriLib::cpu_linear` target are preserved for reference on branch `archive/c23-cpu-legacy`. Next architecture and serving milestones live in [Roadmap](docs/EN/roadmap.md).
 
@@ -78,13 +78,13 @@ Run the UNIX CLI and OpenAI-compatible server directly after building:
 ./build/velri serve -c config.json             # start OpenAI HTTP/SSE server
 ```
 
-With benchmarks enabled, `build/bench_session cpu 16` or `build/bench_session vulkan` times 64 consecutive greedy decode steps on one synthetic FP32 Llama session following a 128-token prompt. To benchmark a real checkpoint, convert a plain-RoPE Llama safetensors snapshot with `python3 tools/prepare_session_weights.py SNAPSHOT weights.w8` (NumPy required), then run `build/bench_session cpu 16 --isa avx2 --weights weights.w8` or `build/bench_session vulkan 1 --weights weights.w8`. See the [measurement protocol](tools/decode64-method.md) and the 9950X / RTX 5070 Ti results ([English](docs/performance/decode64/README.EN.md) · [Русский](docs/performance/decode64/README.md)).
+With benchmarks enabled, `build/bench_session cpu 16` or `build/bench_session vulkan` times 64 consecutive greedy decode steps on one synthetic FP32 Llama session following a 128-token prompt. To benchmark a real checkpoint, convert a HuggingFace safetensors directory with `python3 tools/convert_to_vtq.py SNAPSHOT model.vtq --dtype w8a8` (NumPy required), then run `build/bench_session cpu 16 --isa avx2 --weights model.vtq` or `build/bench_session vulkan 1 --weights model.vtq`. See the [measurement protocol](tools/decode64-method.md) and the 9950X / RTX 5070 Ti results ([English](docs/performance/decode64/README.EN.md) · [Русский](docs/performance/decode64/README.md)).
 
 ---
 
 ## Design Principles
 
-- **Composable kernels without copy-paste:** share Slang components (`IElement`, `IActivation`, `IEpilogue`, `IKVSource`) across operations and compile one source across target ISAs and GPU APIs via `slangc` AOT — no duplicate AVX2 vs. AVX-512 kernel sources and zero compiler at runtime.
+- **Composable kernels without copy-paste:** `velri-lib` shares Slang components (`IElement`, `IActivation`, `IEpilogue`, `key_iter`) across dense MatOps and compiles one Slang source across CPU ISA variants and GPU APIs via `slangc` AOT — zero compiler at runtime (while the engine's optional `vtq.trellis_16x256` format plugin pairs portable C + x86-64 AVX2 host decoders with a Slang SPIR-V GPU kernel sharing `vtq_trellis_constants.h`).
 - **Blocks without family branches:** assemble models from reusable blocks and operations; adding a model never hardcodes family names into shared kernels or backends.
 - **Values are not allocations:** `K` and `V` are input roles that may share storage or derive from other state; allocators reserve only declared storage.
 - **Prepare once, zero heap allocations per step:** pack weights, select AOT kernels, build pipelines, and allocate slots during `prepare`.
@@ -115,7 +115,7 @@ English and Russian pages stay in 1:1 sync with reciprocal links on every page.
 
 ## FAQ
 
-- **What language is Velri written in?** C23 and C++23 behind a pure C23 public API, with compute kernels authored in Khronos Slang and compiled ahead of time (`slangc` AOT). Velri is **not** written in Rust and does **not** require CUDA.
+- **What language is Velri written in?** Pure C23 behind a pure C23 public API, with compute kernels authored in Khronos Slang and compiled ahead of time (`slangc` AOT). Velri is **not** written in Rust and does **not** require CUDA.
 - **Does Velri need `slangc`, LLVM, or Python at runtime?** No. `slangc` is a build-time tool only; shipped binaries have zero runtime compiler, Python, or PyTorch dependencies.
 - **What quantization format does Velri target?** **VTQ** (*Velri Trellis Quant*, `.vtq` v2) developed in [velri-inference/vtq-research](https://github.com/velri-inference/vtq-research). VTQ supersedes earlier `LTQ` and `.liqk` research prototypes, delivering strictly lower teacher-forced KLD than EXL3 and GGUF across `1.5–6.0 bpw` with `16×256` supertiles shared across CPU (AVX2) and GPU.
 - **Can I use the compute library without the full engine?** Yes — [`velri-lib`](https://github.com/velri-inference/velri-lib) builds and installs standalone as `VelriLib::velri` (`find_package(VelriLib 0.7.0 EXACT CONFIG REQUIRED)`).

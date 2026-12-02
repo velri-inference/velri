@@ -4,7 +4,7 @@
 
 This document covers two coupled parts of the Velri engine layer: composing model architectures from reusable blocks over `velri-lib` operations, and driving device placement via JSON configuration.
 
-**Status:** target C-engine specification. Target-schema examples live in [examples/example-dense.json](../../examples/example-dense.json) and [examples/example-moe.json](../../examples/example-moe.json).
+**Status:** runnable dense config lives in [examples/serve-dense.json](../../examples/serve-dense.json). Aspirational target-schema examples live in [examples/target-schema/example-dense.json](../../examples/target-schema/example-dense.json) and [examples/target-schema/example-moe.json](../../examples/target-schema/example-moe.json) (unimplemented scopes and options are rejected at parse time with `VELRI_RC_ERR_UNSUPPORTED`).
 
 ---
 
@@ -68,7 +68,7 @@ Attention descriptions separate five independent concerns:
 
 ## 2. Target Placement JSON Configuration
 
-Configuration is parsed once at load time via the built-in zero-dependency C23 streaming JSON scanner (`src/format/json.{h,c}`), validated, and lowered into a flat placement plan (`src/config/placement.{h,c}`). Kernels never see JSON.
+Configuration is parsed once at load time via the built-in zero-dependency C23 streaming JSON scanner (`include/velri/json.h`, `src/json/json.c`), validated, and lowered into a flat placement plan (`src/config/placement.{h,c}`). Kernels never see JSON.
 
 ### Placement fields and devices
 Any node in the model tree accepts three inheritable placement keys:
@@ -136,7 +136,7 @@ Backend-specific options sit at the top level under `backends.<name>`, do not in
 - Apply `backends.cpu` when creating the context with `velri_ctx_create_from_json`. A fixed positive `threads` sets the pool size directly. The automatic mode (`threads: 0` or omitted) subtracts `reserve-cores` (default 1) from the accessible physical core count and clamps the result to 1–256 workers. Linux uses the calling thread’s affinity mask and SMT topology. Windows supports a single process affinity group. If the topology is unavailable, the engine uses one worker.
 - `backends.cpu.variant` selects the CPU implementation when opening the context. Accepted values are `auto` (default), `base`, `avx2` and `avx512`. An explicit variant must be supported by the host CPU and the build.
 - The current pool runs unpinned. `affinity: "auto"` uses this fallback, `"none"` requests it explicitly, and `"required"` returns an unsupported-configuration error. Program inspection reports the effective worker count and pinning policy alongside the JSON settings.
-- Full dense and MoE target-schema examples: [examples/example-dense.json](../../examples/example-dense.json) and [examples/example-moe.json](../../examples/example-moe.json).
+- Runnable dense example: [examples/serve-dense.json](../../examples/serve-dense.json); full aspirational dense and MoE target-schema examples: [examples/target-schema/example-dense.json](../../examples/target-schema/example-dense.json) and [examples/target-schema/example-moe.json](../../examples/target-schema/example-moe.json).
 
 ### Separating parsing from capability checks
 Valid JSON syntax does not imply that a device supports every required op, dtype, or transfer path. Capability, transfer, and memory-budget checks run during `prepare`. Unknown backends, disabled-at-build backends, and missing hardware produce distinct diagnostics; `inspect` prints requested placement, resolved placement, and rule provenance.

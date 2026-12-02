@@ -3053,6 +3053,107 @@ static void test_wave3_w8a8_fast_decode_parity(void) {
            has_vk ? "CPU+Vulkan" : "CPU-only");
 }
 
+static char *read_text_file_alloc(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1U);
+    if (!buf) {
+        fclose(f);
+        return nullptr;
+    }
+    size_t got = fread(buf, 1U, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) {
+        free(buf);
+        return nullptr;
+    }
+    buf[sz] = '\0';
+    if (out_len) *out_len = (size_t)sz;
+    return buf;
+}
+
+static void test_runnable_example_config_dryrun(void) {
+    const char *ver = velri_version_string();
+    CHECK(ver != nullptr && ver[0] != '\0' && strchr(ver, '.') != nullptr,
+          "velri_version_string returns semantic version");
+    uint64_t t0 = velri_monotonic_ns();
+
+    const char *path = VELRI_SOURCE_DIR "/examples/serve-dense.json";
+    size_t json_len = 0U;
+    char *json = read_text_file_alloc(path, &json_len);
+    CHECK(json != nullptr && json_len > 0U, "read examples/serve-dense.json");
+
+    velri_config *cfg = nullptr;
+    char err[256] = {0};
+    CHECK_RC(velri_config_parse(json, json_len, &cfg, err, sizeof(err)),
+             "parse examples/serve-dense.json");
+    velri_server_config scfg;
+    CHECK_RC(velri_config_get_server(cfg, &scfg), "get server config from serve-dense.json");
+    CHECK(strcmp(scfg.host, "127.0.0.1") == 0 && scfg.port == 8080U &&
+              scfg.max_concurrent_requests == 1U && scfg.enable_thinking,
+          "serve-dense.json server defaults match");
+    velri_config_destroy(cfg);
+
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create_from_json(nullptr, json, json_len, &ctx, err, sizeof(err)),
+             "create ctx from serve-dense.json");
+
+    velri_model_desc md = {
+        .arch = VELRI_ARCH_LLAMA,
+        .vocab_size = 64U,
+        .max_position_embeddings = 4096U,
+        .hidden_size = 64U,
+        .num_hidden_layers = 2U,
+        .num_attention_heads = 4U,
+        .num_key_value_heads = 2U,
+        .head_dim = 16U,
+        .intermediate_size = 128U,
+        .norm_eps = 1e-5f,
+        .hidden_act = VELRI_ACTIVATION_SILU,
+        .weight_type = VELRI_TYPE_F32,
+        .rope_theta = 10000.0f,
+        .rotary_dim = 16U,
+        .rope_mode = VELRI_ROTARY_HALF,
+    };
+    velri_model *m = nullptr;
+    CHECK_RC(velri_model_create_synthetic(ctx, &md, &m), "synthetic model for example dry-run");
+
+    velri_program_options popts = {
+        .max_ctx = 256U,
+        .prefill_chunk_size = 64U,
+        .placement_json = json,
+        .placement_json_len = json_len,
+        .dry_run = true,
+    };
+    velri_program *prog = nullptr;
+    CHECK_RC(velri_program_prepare(ctx, m, &popts, &prog),
+             "dry-run prepare examples/serve-dense.json");
+
+    char inspect[2048] = {0};
+    CHECK(velri_program_inspect(prog, inspect, sizeof(inspect)) > 0U,
+          "inspect serve-dense.json dry-run program");
+    velri_program_mem_report rep;
+    CHECK_RC(velri_program_memory_report(prog, &rep), "memory report for serve-dense.json");
+    CHECK(rep.num_devices >= 1U && rep.devices[0].weight_bytes > 0U,
+          "serve-dense.json reports non-zero planned weights");
+
+    CHECK_RC(velri_program_destroy(prog), "destroy serve-dense dry-run program");
+    CHECK_RC(velri_model_destroy(m), "destroy serve-dense model");
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy serve-dense ctx");
+    free(json);
+    CHECK(velri_monotonic_ns() >= t0, "velri_monotonic_ns non-decreasing");
+    printf("  [PASS] Runnable example config examples/serve-dense.json dry-run prepare & inspect.\n");
+}
+
 int main(void) {
     printf("=== Velri Engine Public C23 Runtime Suite ===\n");
     test_sampler_unit();
@@ -3069,6 +3170,7 @@ int main(void) {
     test_wave7_prefix_rewind_and_paged_batching();
     test_wave1_universal_architectures();
     test_wave3_w8a8_fast_decode_parity();
+    test_runnable_example_config_dryrun();
     printf("=== All Engine Runtime Tests PASSED ===\n");
     return 0;
 }
