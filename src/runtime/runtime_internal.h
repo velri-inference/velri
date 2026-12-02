@@ -163,8 +163,10 @@ static inline uint64_t velri_rt_default_seed(const velri_program *prog, bool has
 /* Cross-TU runtime helpers (defined in context.c, weights.c, and program.c). */
 velri_rc velri_rt_rc_from_vl(velri_status st);
 velri_rc velri_rt_program_build_batch_plan(velri_program *prog, uint32_t max_batch_tokens,
-                                           uint32_t kv_cache_capacity, velri_manifest *out_manifest,
-                                           velri_plan **out_plan);
+                                           uint32_t kv_cache_capacity, bool force_dry_run,
+                                           velri_manifest *out_manifest, velri_plan **out_plan);
+velri_rc velri_rt_fill_batch_memory_report(const velri_program *prog, const velri_plan *batch_plan,
+                                           velri_program_mem_report *out_report);
 velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
                                         const velri_cfg_backend_option *req_opts,
                                         uint32_t num_req_opts, char *err_msg, size_t err_cap);

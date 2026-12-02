@@ -1,4 +1,5 @@
 #include "oai_internal.h"
+#include "oai_jinja.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -19,9 +20,11 @@ typedef struct {
 typedef struct {
     oai_socket sock;
     bool is_chat;
+    bool http_keep_alive;
     bool keep_alive;
     uint32_t reqs_served;
-    oai_buf tail; /* Any pipelined bytes already read past this request's body */
+    oai_buf raw_body; /* Unparsed HTTP body moved off the reactor thread */
+    oai_buf tail;     /* Any pipelined bytes already read past this request's body */
     uint64_t req_id;
     uint64_t t_req_start;
     char method[16];
@@ -82,6 +85,7 @@ typedef struct {
     oai_conn_phase phase;
     oai_buf raw;
     oai_buf body;
+    size_t hdr_scanned;
     oai_chunk_parser cp;
     char method[16];
     char path[256];
@@ -103,10 +107,23 @@ struct velri_oai_server {
     uint32_t max_ctx;
     char model_id[256];
     char chat_template[64];
+    oai_jinja_prog *compiled_tpl;
+    bool compiled_tpl_failed;
+    bool enable_thinking;
     int64_t created_ts;
 
     velri_oai_request_cb on_request;
     void *on_request_ctx;
+
+    /* Dedicated request-preparation queue/thread (JSON parse, Jinja render, BPE tokenize off reactor). */
+    oai_gen_job **prep_queue;
+    uint32_t prep_cap;
+    uint32_t prep_head;
+    uint32_t prep_tail;
+    uint32_t prep_count;
+    oai_mutex *prep_mtx;
+    oai_cond *prep_cv;
+    oai_thread *prep_thread;
 
     /* Shared paged KV continuous-batching engine (active when concurrency > 1). */
     velri_batch_engine *batch_eng;
@@ -398,6 +415,7 @@ static int advance_chunked_body(oai_chunk_parser *cp, oai_buf *raw, oai_buf *out
 static void free_gen_job(oai_gen_job *job) {
     if (!job) return;
     free(job->prompt_ids);
+    oai_buf_free(&job->raw_body);
     oai_buf_free(&job->tail);
     oai_gen_request_free(&job->greq);
     free(job);
@@ -915,6 +933,7 @@ static void conn_release(oai_conn *c, bool close_sock) {
     c->sock = OAI_INVALID_SOCKET;
     c->in_use = false;
     c->phase = OAI_CONN_HEADERS;
+    c->hdr_scanned = 0U;
     c->content_length = 0U;
     c->keep_alive = false;
     c->reqs_served = 0U;
@@ -931,6 +950,7 @@ static oai_conn *conn_acquire(velri_oai_server *srv, oai_socket sock, uint32_t r
             c->in_use = true;
             c->sock = sock;
             c->phase = OAI_CONN_HEADERS;
+            c->hdr_scanned = 0U;
             c->content_length = 0U;
             c->keep_alive = true;
             c->reqs_served = reqs_served;
@@ -947,25 +967,14 @@ static oai_conn *conn_acquire(velri_oai_server *srv, oai_socket sock, uint32_t r
     return nullptr;
 }
 
-/* Parse, validate, tokenize (once!) and enqueue a generation request from the reactor thread.
- * Returns:
- *   1 -> socket ownership handed off to a generation worker (caller must detach `conn`)
- *   0 -> synchronous error sent; keep-alive allowed if `*out_keep_alive` is true
- *  -1 -> error sent or write failed; caller must close `conn` */
-static int dispatch_generation_from_conn(velri_oai_server *srv, oai_conn *c, bool is_chat,
-                                         bool *out_keep_alive) {
-    *out_keep_alive = false;
-    uint64_t t_req_start = oai_monotonic_ns();
-    uint64_t req_id =
-        atomic_fetch_add_explicit(&srv->next_req_id, 1ULL, memory_order_relaxed) + 1ULL;
-
+/* Parse JSON, validate model ID, render chat template, tokenize, and hand off to generation
+ * workers/scheduler — runs on the dedicated prepare thread so the reactor never blocks. */
+static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
     velri_oai_request_stats stats;
     memset(&stats, 0, sizeof(stats));
-    stats.request_id = req_id;
-    snprintf(stats.method, sizeof(stats.method), "%.*s", (int)(sizeof(stats.method) - 1U),
-             c->method);
-    snprintf(stats.endpoint, sizeof(stats.endpoint), "%.*s", (int)(sizeof(stats.endpoint) - 1U),
-             c->path);
+    stats.request_id = job->req_id;
+    snprintf(stats.method, sizeof(stats.method), "%s", job->method);
+    snprintf(stats.endpoint, sizeof(stats.endpoint), "%s", job->endpoint);
 
     oai_buf prompt_buf;
     oai_buf_init(&prompt_buf);
@@ -976,24 +985,16 @@ static int dispatch_generation_from_conn(velri_oai_server *srv, oai_conn *c, boo
     bool err_ka = false;
     char emsg[600];
 
-    oai_gen_job *job = (oai_gen_job *)calloc(1U, sizeof(*job));
-    if (!job) goto fail_err;
-    job->sock = c->sock;
-    job->is_chat = is_chat;
-    job->reqs_served = c->reqs_served;
-    job->req_id = req_id;
-    job->t_req_start = t_req_start;
-    snprintf(job->method, sizeof(job->method), "%.*s", (int)(sizeof(job->method) - 1U), c->method);
-    snprintf(job->endpoint, sizeof(job->endpoint), "%.*s", (int)(sizeof(job->endpoint) - 1U),
-             c->path);
-
     char parse_err[256] = {0};
-    if (!oai_parse_gen_request(c->body.data ? c->body.data : "", c->body.len, is_chat,
-                               &srv->default_sampling, &job->greq, parse_err, sizeof(parse_err))) {
+    bool parsed = oai_parse_gen_request(job->raw_body.data ? job->raw_body.data : "",
+                                        job->raw_body.len, job->is_chat, &srv->default_sampling,
+                                        &job->greq, parse_err, sizeof(parse_err));
+    oai_buf_free(&job->raw_body);
+    if (!parsed) {
         err_status = 400;
         err_type = "invalid_request_error";
         err_msg = parse_err;
-        err_ka = c->keep_alive;
+        err_ka = job->http_keep_alive;
         goto fail_err;
     }
     stats.stream = job->greq.stream;
@@ -1005,15 +1006,16 @@ static int dispatch_generation_from_conn(velri_oai_server *srv, oai_conn *c, boo
         err_status = 404;
         err_type = "invalid_request_error";
         err_msg = emsg;
-        err_ka = c->keep_alive;
+        err_ka = job->http_keep_alive;
         goto fail_err;
     }
 
     bool add_bos = false;
-    if (is_chat) {
-        if (!oai_format_chat_prompt(srv->tok, srv->chat_template, job->greq.messages,
-                                    job->greq.num_messages, &prompt_buf, job->greq.stops,
-                                    &job->greq.num_stops, &add_bos)) {
+    if (job->is_chat) {
+        if (!oai_format_chat_prompt(srv->tok, srv->chat_template, srv->compiled_tpl,
+                                    srv->compiled_tpl_failed, srv->enable_thinking,
+                                    job->greq.messages, job->greq.num_messages, &prompt_buf,
+                                    job->greq.stops, &job->greq.num_stops, &add_bos)) {
             err_msg = "failed formatting chat prompt";
             goto fail_err;
         }
@@ -1054,18 +1056,18 @@ static int dispatch_generation_from_conn(velri_oai_server *srv, oai_conn *c, boo
         err_status = 400;
         err_type = "invalid_request_error";
         err_msg = emsg;
-        err_ka = c->keep_alive;
+        err_ka = job->http_keep_alive;
         goto fail_err;
     }
     if (trc != VELRI_RC_OK || prompt_tok_count == 0U) {
         err_status = (trc == VELRI_RC_OK) ? 400 : 500;
         err_type = (trc == VELRI_RC_OK) ? "invalid_request_error" : "server_error";
         err_msg = (trc == VELRI_RC_OK) ? "prompt encoded to 0 tokens" : "tokenization failed";
-        err_ka = c->keep_alive && err_status == 400;
+        err_ka = job->http_keep_alive && err_status == 400;
         goto fail_err;
     }
     job->prompt_tok_count = prompt_tok_count;
-    job->keep_alive = (!job->greq.stream && c->keep_alive);
+    job->keep_alive = (!job->greq.stream && job->http_keep_alive);
 
     /* Prefix-aware dispatch: route directly to best-prefix idle slot if one exists; else queue. */
     oai_mutex_lock(srv->gen_mtx);
@@ -1097,14 +1099,8 @@ static int dispatch_generation_from_conn(velri_oai_server *srv, oai_conn *c, boo
         err_status = 429;
         err_type = "rate_limit_error";
         err_msg = "generation queue full";
-        err_ka = c->keep_alive;
+        err_ka = job->http_keep_alive;
         goto fail_err;
-    }
-
-    /* Transfer any pipelined tail bytes so Keep-Alive preserves them across generation. */
-    if (c->raw.len > 0U) {
-        job->tail = c->raw;
-        oai_buf_init(&c->raw);
     }
 
     if (best_idle >= 0) {
@@ -1119,11 +1115,119 @@ static int dispatch_generation_from_conn(velri_oai_server *srv, oai_conn *c, boo
         }
     }
     oai_mutex_unlock(srv->gen_mtx);
-    return 1;
+    return;
 
 fail_err:
     oai_buf_free(&prompt_buf);
+    stats.http_status = err_status;
+    snprintf(stats.finish_reason, sizeof(stats.finish_reason), "%s", err_reason);
+    bool ka_ok = send_oai_error(job->sock, err_status, err_type, err_msg, err_ka) && err_ka;
+    stats.total_ms = (double)(oai_monotonic_ns() - job->t_req_start) * 1e-6;
+    if (srv->on_request) {
+        srv->on_request(srv->on_request_ctx, &stats);
+    }
+    oai_socket sock = job->sock;
+    uint32_t next_reqs = job->reqs_served + 1U;
+    oai_buf tail = job->tail;
+    oai_buf_init(&job->tail);
+    job->sock = OAI_INVALID_SOCKET;
     free_gen_job(job);
+    return_socket_to_reactor(srv, sock, &tail, next_reqs, ka_ok);
+}
+
+static void prep_worker_thread_main(void *raw) {
+    velri_oai_server *srv = (velri_oai_server *)raw;
+    for (;;) {
+        oai_mutex_lock(srv->prep_mtx);
+        while (srv->prep_count == 0U &&
+               !atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
+            oai_cond_wait(srv->prep_cv, srv->prep_mtx);
+        }
+        if (atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
+            oai_mutex_unlock(srv->prep_mtx);
+            return;
+        }
+        oai_gen_job *job = srv->prep_queue[srv->prep_head];
+        srv->prep_queue[srv->prep_head] = nullptr;
+        srv->prep_head = (srv->prep_head + 1U) % srv->prep_cap;
+        srv->prep_count--;
+        oai_mutex_unlock(srv->prep_mtx);
+
+        if (job) {
+            prepare_and_enqueue_job(srv, job);
+        }
+    }
+}
+
+/* O(1) reactor handoff: move raw HTTP body & pipelined tail into `prep_queue` without blocking
+ * the reactor on JSON parsing, Jinja evaluation, or BPE tokenization.
+ * Returns:
+ *   1 -> socket ownership handed off to prepare worker (caller must detach `conn`)
+ *   0 -> synchronous error sent; keep-alive allowed if `*out_keep_alive` is true
+ *  -1 -> error sent or write failed; caller must close `conn` */
+static int dispatch_generation_from_conn(velri_oai_server *srv, oai_conn *c, bool is_chat,
+                                         bool *out_keep_alive) {
+    *out_keep_alive = false;
+    uint64_t t_req_start = oai_monotonic_ns();
+    uint64_t req_id =
+        atomic_fetch_add_explicit(&srv->next_req_id, 1ULL, memory_order_relaxed) + 1ULL;
+
+    int err_status = 500;
+    const char *err_type = "server_error";
+    const char *err_msg = "out of memory";
+    const char *err_reason = "error";
+    bool err_ka = false;
+
+    oai_gen_job *job = (oai_gen_job *)calloc(1U, sizeof(*job));
+    if (!job) goto fail_err;
+    job->sock = c->sock;
+    job->is_chat = is_chat;
+    job->http_keep_alive = c->keep_alive;
+    job->reqs_served = c->reqs_served;
+    job->req_id = req_id;
+    job->t_req_start = t_req_start;
+    snprintf(job->method, sizeof(job->method), "%.*s", (int)(sizeof(job->method) - 1U), c->method);
+    snprintf(job->endpoint, sizeof(job->endpoint), "%.*s", (int)(sizeof(job->endpoint) - 1U),
+             c->path);
+
+    oai_mutex_lock(srv->prep_mtx);
+    if (atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
+        oai_mutex_unlock(srv->prep_mtx);
+        err_status = 503;
+        err_reason = "cancelled";
+        err_msg = "server shutting down";
+        goto fail_err;
+    }
+    if (srv->prep_count >= srv->prep_cap) {
+        oai_mutex_unlock(srv->prep_mtx);
+        err_status = 429;
+        err_type = "rate_limit_error";
+        err_msg = "generation queue full";
+        err_ka = c->keep_alive;
+        goto fail_err;
+    }
+    job->raw_body = c->body;
+    oai_buf_init(&c->body);
+    if (c->raw.len > 0U) {
+        job->tail = c->raw;
+        oai_buf_init(&c->raw);
+    }
+    srv->prep_queue[srv->prep_tail] = job;
+    srv->prep_tail = (srv->prep_tail + 1U) % srv->prep_cap;
+    srv->prep_count++;
+    oai_cond_signal(srv->prep_cv);
+    oai_mutex_unlock(srv->prep_mtx);
+    return 1;
+
+fail_err:
+    free_gen_job(job);
+    velri_oai_request_stats stats;
+    memset(&stats, 0, sizeof(stats));
+    stats.request_id = req_id;
+    snprintf(stats.method, sizeof(stats.method), "%.*s", (int)(sizeof(stats.method) - 1U),
+             c->method);
+    snprintf(stats.endpoint, sizeof(stats.endpoint), "%.*s", (int)(sizeof(stats.endpoint) - 1U),
+             c->path);
     stats.http_status = err_status;
     snprintf(stats.finish_reason, sizeof(stats.finish_reason), "%s", err_reason);
     *out_keep_alive = send_oai_error(c->sock, err_status, err_type, err_msg, err_ka) && err_ka;
@@ -1202,6 +1306,7 @@ static bool dispatch_http_request(velri_oai_server *srv, oai_conn *c) {
     if (sent && ka) {
         c->reqs_served++;
         c->phase = OAI_CONN_HEADERS;
+        c->hdr_scanned = 0U;
         c->content_length = 0U;
         c->method[0] = '\0';
         c->path[0] = '\0';
@@ -1330,7 +1435,8 @@ static void process_conn_buffer(velri_oai_server *srv, oai_conn *c) {
         if (c->phase == OAI_CONN_HEADERS) {
             if (c->raw.len < 4U) break;
             size_t hdr_end = 0U;
-            for (size_t i = 0U; i + 3U < c->raw.len; ++i) {
+            size_t scan_start = (c->hdr_scanned >= 3U) ? (c->hdr_scanned - 3U) : 0U;
+            for (size_t i = scan_start; i + 3U < c->raw.len; ++i) {
                 if (c->raw.data[i] == '\r' && c->raw.data[i + 1U] == '\n' &&
                     c->raw.data[i + 2U] == '\r' && c->raw.data[i + 3U] == '\n') {
                     hdr_end = i + 4U;
@@ -1338,6 +1444,7 @@ static void process_conn_buffer(velri_oai_server *srv, oai_conn *c) {
                 }
             }
             if (hdr_end == 0U) {
+                c->hdr_scanned = c->raw.len;
                 if (c->raw.len > (size_t)OAI_MAX_HEADER_BYTES) {
                     (void)send_oai_error(c->sock, 413, "invalid_request_error",
                                          "request headers too large", false);
@@ -1345,6 +1452,7 @@ static void process_conn_buffer(velri_oai_server *srv, oai_conn *c) {
                 }
                 break;
             }
+            c->hdr_scanned = 0U;
             if (hdr_end > (size_t)OAI_MAX_HEADER_BYTES) {
                 (void)send_oai_error(c->sock, 413, "invalid_request_error",
                                      "request headers too large", false);
@@ -1827,7 +1935,7 @@ static void batch_scheduler_thread_main(void *raw) {
             snprintf(a->cmpl_id, sizeof(a->cmpl_id), "%s-%" PRId64 "-%" PRIu64,
                      job->is_chat ? "chatcmpl" : "cmpl", a->created, job->req_id);
             a->step_samp = job->greq.sampling;
-            a->step_samp.skip_logits = false;
+            a->step_samp.skip_logits = true;
             a->step_samp.seed = seed;
             a->step_samp.reseed = true;
             uint32_t avail_gen = srv->max_ctx - (uint32_t)job->prompt_tok_count + 1U;
@@ -1888,7 +1996,7 @@ static void batch_scheduler_thread_main(void *raw) {
                 .token_ids = &a->next_tok,
                 .num_tokens = 1U,
                 .sampling = &a->step_samp,
-                .want_logits = true,
+                .want_logits = false,
             };
             n_batch++;
             tok_budget--;
@@ -1906,7 +2014,7 @@ static void batch_scheduler_thread_main(void *raw) {
                 .token_ids = a->job->prompt_ids + a->prefill_pos,
                 .num_tokens = take,
                 .sampling = last_chunk ? &a->step_samp : nullptr,
-                .want_logits = last_chunk,
+                .want_logits = false,
             };
             n_batch++;
             tok_budget -= take;
@@ -1945,7 +2053,7 @@ static void batch_scheduler_thread_main(void *raw) {
             if (!a->in_decode) {
                 a->prefill_pos += step_in[k].num_tokens;
                 a->prefill_ns_accum += step_ns;
-                if (step_in[k].want_logits) {
+                if (step_in[k].sampling != nullptr) {
                     a->in_decode = true;
                     a->step_samp.reseed = false;
                     a->next_tok = step_out[k].sampled_token;
@@ -2005,7 +2113,17 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
     }
 
     uint32_t conc = (cfg && cfg->max_concurrent_requests > 0U) ? cfg->max_concurrent_requests : 1U;
-    if (conc > OAI_MAX_CONCURRENCY) conc = OAI_MAX_CONCURRENCY;
+    if (conc > OAI_MAX_CONCURRENCY) {
+        if (err_msg && err_cap > 0U) {
+            snprintf(err_msg, err_cap,
+                     "oai: max_concurrent_requests (%u) exceeds maximum supported (%u)", conc,
+                     (unsigned)OAI_MAX_CONCURRENCY);
+        }
+        return VELRI_RC_ERR_INVALID;
+    }
+
+    velri_server_config def_sc;
+    (void)velri_config_get_server(nullptr, &def_sc);
 
     velri_oai_server *srv = (velri_oai_server *)calloc(1U, sizeof(*srv));
     if (!srv) return VELRI_RC_ERR_NOMEM;
@@ -2017,12 +2135,20 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
         srv->default_sampling.top_p = 1.0f;
     }
     snprintf(srv->host, sizeof(srv->host), "%s",
-             (cfg && cfg->host && cfg->host[0]) ? cfg->host : "127.0.0.1");
-    srv->requested_port = cfg ? cfg->port : 8080U;
+             (cfg && cfg->host && cfg->host[0]) ? cfg->host : def_sc.host);
+    srv->requested_port = cfg ? cfg->port : def_sc.port;
     srv->concurrency = conc;
     snprintf(srv->model_id, sizeof(srv->model_id), "%s",
              (cfg && cfg->model_id && cfg->model_id[0]) ? cfg->model_id : "velri-model");
     snprintf(srv->chat_template, sizeof(srv->chat_template), "%s", tpl);
+    srv->enable_thinking = !(cfg && cfg->disable_thinking);
+    if (strcmp(tpl, "auto") == 0) {
+        const char *raw_tpl = velri_tokenizer_chat_template(tok);
+        if (raw_tpl && raw_tpl[0]) {
+            srv->compiled_tpl = oai_jinja_compile(raw_tpl, strlen(raw_tpl));
+            srv->compiled_tpl_failed = (srv->compiled_tpl == nullptr);
+        }
+    }
     srv->created_ts = oai_unix_time_sec();
     srv->on_request = cfg ? cfg->on_request : nullptr;
     srv->on_request_ctx = cfg ? cfg->on_request_ctx : nullptr;
@@ -2033,17 +2159,21 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
     atomic_init(&srv->rng_nonce, 0ULL);
 
     srv->gen_cap = (conc * 4U > 32U) ? (conc * 4U) : 32U;
+    srv->prep_cap = srv->gen_cap;
     srv->ret_cap = OAI_MAX_CONNS + conc + 16U;
 
+    srv->prep_queue = (oai_gen_job **)calloc((size_t)srv->prep_cap, sizeof(oai_gen_job *));
     srv->gen_queue = (oai_gen_job **)calloc((size_t)srv->gen_cap, sizeof(oai_gen_job *));
     srv->ret_queue = (oai_returned_conn *)calloc((size_t)srv->ret_cap, sizeof(*srv->ret_queue));
     srv->conns = (oai_conn *)calloc((size_t)OAI_MAX_CONNS, sizeof(*srv->conns));
     srv->slots = (oai_session_slot *)calloc((size_t)conc, sizeof(*srv->slots));
     srv->gen_workers = (oai_thread **)calloc((size_t)conc, sizeof(oai_thread *));
     srv->gen_args = (oai_worker_arg *)calloc((size_t)conc, sizeof(oai_worker_arg));
-    if (!srv->gen_queue || !srv->ret_queue || !srv->conns || !srv->slots || !srv->gen_workers ||
-        !srv->gen_args || !oai_mutex_create(&srv->slot_mtx) || !oai_mutex_create(&srv->gen_mtx) ||
-        !oai_mutex_create(&srv->ret_mtx) || !oai_wakeup_create(&srv->wakeup)) {
+    if (!srv->prep_queue || !srv->gen_queue || !srv->ret_queue || !srv->conns || !srv->slots ||
+        !srv->gen_workers || !srv->gen_args || !oai_mutex_create(&srv->prep_mtx) ||
+        !oai_cond_create(&srv->prep_cv) || !oai_mutex_create(&srv->slot_mtx) ||
+        !oai_mutex_create(&srv->gen_mtx) || !oai_mutex_create(&srv->ret_mtx) ||
+        !oai_wakeup_create(&srv->wakeup)) {
         velri_oai_server_destroy(srv);
         if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "oai: out of memory");
         return VELRI_RC_ERR_NOMEM;
@@ -2162,6 +2292,11 @@ velri_rc velri_oai_server_start(velri_oai_server *srv, char *err_msg, size_t err
             }
         }
     }
+    if (!oai_thread_spawn(&srv->prep_thread, prep_worker_thread_main, srv)) {
+        if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "oai: failed spawning prepare worker");
+        velri_oai_server_stop(srv);
+        return VELRI_RC_ERR_EXEC;
+    }
     if (!oai_thread_spawn(&srv->reactor_thread, reactor_thread_main, srv)) {
         if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "oai: failed spawning HTTP reactor");
         velri_oai_server_stop(srv);
@@ -2195,6 +2330,11 @@ void velri_oai_server_stop(velri_oai_server *srv) {
 
     oai_wakeup_signal(srv->wakeup);
 
+    if (srv->prep_mtx) {
+        oai_mutex_lock(srv->prep_mtx);
+        if (srv->prep_cv) oai_cond_broadcast(srv->prep_cv);
+        oai_mutex_unlock(srv->prep_mtx);
+    }
     if (srv->gen_mtx) {
         oai_mutex_lock(srv->gen_mtx);
         if (srv->batch_cv) oai_cond_broadcast(srv->batch_cv);
@@ -2215,6 +2355,11 @@ void velri_oai_server_stop(velri_oai_server *srv) {
         srv->listen_sock = OAI_INVALID_SOCKET;
     }
 
+    if (srv->prep_thread) {
+        oai_thread_join(srv->prep_thread);
+        srv->prep_thread = nullptr;
+    }
+
     if (srv->batch_thread) {
         oai_thread_join(srv->batch_thread);
         srv->batch_thread = nullptr;
@@ -2229,6 +2374,18 @@ void velri_oai_server_stop(velri_oai_server *srv) {
     }
 
     /* All threads have exited; safely drain any unserved jobs & returned sockets. */
+    if (srv->prep_queue) {
+        while (srv->prep_count > 0U) {
+            oai_gen_job *job = srv->prep_queue[srv->prep_head];
+            srv->prep_queue[srv->prep_head] = nullptr;
+            srv->prep_head = (srv->prep_head + 1U) % srv->prep_cap;
+            srv->prep_count--;
+            if (job) {
+                oai_net_shutdown_close(job->sock);
+                free_gen_job(job);
+            }
+        }
+    }
     if (srv->slots) {
         for (uint32_t i = 0U; i < srv->concurrency; ++i) {
             if (srv->slots[i].assigned_job) {
@@ -2291,12 +2448,16 @@ void velri_oai_server_destroy(velri_oai_server *srv) {
     if (srv->batch_eng) {
         (void)velri_batch_engine_destroy(srv->batch_eng);
     }
+    oai_jinja_free(srv->compiled_tpl);
     oai_cond_destroy(srv->batch_cv);
+    oai_cond_destroy(srv->prep_cv);
+    free(srv->prep_queue);
     free(srv->gen_workers);
     free(srv->gen_args);
     free(srv->gen_queue);
     free(srv->ret_queue);
     oai_wakeup_destroy(srv->wakeup);
+    oai_mutex_destroy(srv->prep_mtx);
     oai_mutex_destroy(srv->ret_mtx);
     oai_mutex_destroy(srv->slot_mtx);
     oai_mutex_destroy(srv->gen_mtx);
@@ -2317,4 +2478,18 @@ const char *velri_oai_server_model_id(const velri_oai_server *srv) {
 
 uint32_t velri_oai_server_concurrency(const velri_oai_server *srv) {
     return srv ? srv->concurrency : 0U;
+}
+
+velri_rc velri_oai_server_memory_report(const velri_oai_server *srv,
+                                        velri_program_mem_report *out_report,
+                                        bool *out_uses_batch_engine) {
+    if (!srv || !out_report) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (srv->batch_eng) {
+        if (out_uses_batch_engine) *out_uses_batch_engine = true;
+        return velri_batch_engine_memory_report(srv->batch_eng, out_report);
+    }
+    if (out_uses_batch_engine) *out_uses_batch_engine = false;
+    return velri_program_memory_report(srv->prog, out_report);
 }

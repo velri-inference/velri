@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 enum {
-    OAI_MAX_CONCURRENCY = 64U,
+    OAI_MAX_CONCURRENCY = VELRI_SERVER_MAX_CONCURRENT_REQUESTS,
     OAI_MAX_CONNS = 256U,
     OAI_MAX_CLIENT_STOPS = 8U,
     OAI_MAX_STOPS = 12U, /* Up to 8 client stops + 4 reserved chat-template stops */
@@ -117,14 +117,9 @@ typedef struct {
     size_t cap_messages;
 
     velri_sampling_params sampling;
-    bool has_temperature;
-    bool has_top_p;
-    bool has_top_k;
-    bool has_min_p;
     bool has_seed;
 
     uint32_t max_tokens;
-    bool has_max_tokens;
     bool stream;
     bool include_usage;
 
@@ -141,9 +136,13 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
 
 /* ---- Chat Formatting, UTF-8 Streaming & Stop Matching (`oai_chat.c`) ---- */
 
+typedef struct oai_jinja_prog oai_jinja_prog;
+
 bool oai_chat_template_valid(const char *name);
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
-                            const oai_chat_message *msgs, size_t num_msgs, oai_buf *out_prompt,
+                            const oai_jinja_prog *compiled_tpl, bool compiled_tpl_failed,
+                            bool enable_thinking, const oai_chat_message *msgs, size_t num_msgs,
+                            oai_buf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
                             uint32_t *io_num_stops, bool *out_add_bos);
 

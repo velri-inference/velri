@@ -22,18 +22,6 @@ static velri_device_id select_default_device(const velri_ctx *ctx) {
     return 0U;
 }
 
-static bool scope_is_implemented(const char *scope_path) {
-    if (!scope_path) {
-        return false;
-    }
-    return scope_path[0] == '\0' || strcmp(scope_path, VELRI_SCOPE_INPUT_LAYER) == 0 ||
-           strcmp(scope_path, VELRI_SCOPE_LM_HEAD) == 0 ||
-           strcmp(scope_path, VELRI_SCOPE_HIDDEN_LAYERS) == 0 ||
-           strcmp(scope_path, VELRI_SCOPE_HL_ATTENTION) == 0 ||
-           strcmp(scope_path, VELRI_SCOPE_HL_KV_CACHE) == 0 ||
-           strcmp(scope_path, VELRI_SCOPE_HL_DENSE_MLP) == 0;
-}
-
 static velri_rc program_parse_and_validate_config(velri_program *prog,
                                                   const velri_program_options *opts) {
     velri_ctx *ctx = prog->ctx;
@@ -60,41 +48,6 @@ static velri_rc program_parse_and_validate_config(velri_program *prog,
         }
     }
 
-    if (prog->cfg.has_chat_template) {
-        velri_rt_ctx_set_error(
-            ctx, "program_prepare: 'chat-template' config overrides are not yet implemented");
-        return VELRI_RC_ERR_UNSUPPORTED;
-    }
-    if (prog->cfg.attn_mechanism == VELRI_ATTN_MECH_FLASH) {
-        velri_rt_ctx_set_error(
-            ctx,
-            "program_prepare: attention-mechanism='flash-attention' is not yet implemented as a "
-            "distinct option; omit or use 'auto'/'latent-kv'");
-        return VELRI_RC_ERR_UNSUPPORTED;
-    }
-    for (uint32_t i = 0U; i < prog->cfg.num_rules; ++i) {
-        const velri_placement_rule *r = &prog->cfg.rules[i];
-        if (!scope_is_implemented(r->scope_path)) {
-            velri_rt_ctx_set_error(ctx,
-                                   "program_prepare: placement scope '%s' is not yet implemented",
-                                   r->display_rule);
-            return VELRI_RC_ERR_UNSUPPORTED;
-        }
-        if (r->store.kind == VELRI_LOC_DISK) {
-            velri_rt_ctx_set_error(ctx,
-                                   "program_prepare: %s.store='disk' is not yet implemented",
-                                   r->display_rule);
-            return VELRI_RC_ERR_UNSUPPORTED;
-        }
-    }
-
-    bool custom_kv = prog->cfg.kv_k_bits != 0U || prog->cfg.kv_v_bits != 0U;
-    if (custom_kv && (prog->cfg.kv_k_bits != 16U || prog->cfg.kv_v_bits != 16U)) {
-        velri_rt_ctx_set_error(
-            ctx, "program_prepare: kv-quantization requires k-bits=16 and v-bits=16 (got %u, %u)",
-            prog->cfg.kv_k_bits, prog->cfg.kv_v_bits);
-        return VELRI_RC_ERR_UNSUPPORTED;
-    }
     velri_rc opt_rc = velri_rt_check_backend_options(
         ctx, prog->cfg.backend_options, prog->cfg.num_backend_options, err_buf, sizeof(err_buf));
     if (opt_rc != VELRI_RC_OK) {
@@ -363,7 +316,7 @@ static velri_rc build_program_graph(velri_program *prog, bool is_prefill, uint32
 }
 
 static velri_rc compile_program_plan(velri_program *prog, velri_graph *g, const char *phase,
-                                     bool allow_host_fb, bool pack_weights,
+                                     bool allow_host_fb, bool pack_weights, bool force_dry_run,
                                      velri_plan *share_weights_from, velri_plan **out_plan) {
     velri_plan_options popts = {
         .allow_host_fallback = allow_host_fb,
@@ -373,7 +326,7 @@ static velri_rc compile_program_plan(velri_program *prog, velri_graph *g, const 
     if (pack_weights && !share_weights_from && prog->model->desc.weight_type == VELRI_TYPE_W8A8) {
         plan_flags |= VELRI_PLAN_PACK_WEIGHTS;
     }
-    if (prog->dry_run) {
+    if (prog->dry_run || force_dry_run) {
         plan_flags |= VELRI_PLAN_DRY_RUN;
     }
     velri_status st = velri_plan_prepare_ex(prog->ctx->vl_ctx, g, &popts, plan_flags, out_plan);
@@ -411,15 +364,15 @@ static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool 
         bool allow_pack = !prefill_xfer_host_weight;
         if (rc == VELRI_RC_OK) {
             rc = compile_program_plan(prog, decode_graph, "decode", allow_host_fb, allow_pack,
-                                      nullptr, &prog->decode_plan);
+                                      false, nullptr, &prog->decode_plan);
         }
         if (rc == VELRI_RC_OK) {
-            rc = compile_program_plan(prog, chunk_graph, "prefill", allow_host_fb, false,
+            rc = compile_program_plan(prog, chunk_graph, "prefill", allow_host_fb, false, false,
                                       prog->decode_plan, &prog->prefill_plan);
         }
         velri_graph_destroy(decode_graph);
     } else {
-        rc = compile_program_plan(prog, chunk_graph, "decode", allow_host_fb, true, nullptr,
+        rc = compile_program_plan(prog, chunk_graph, "decode", allow_host_fb, true, false, nullptr,
                                   &prog->decode_plan);
     }
     velri_graph_destroy(chunk_graph);
@@ -427,8 +380,8 @@ static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool 
 }
 
 velri_rc velri_rt_program_build_batch_plan(velri_program *prog, uint32_t max_batch_tokens,
-                                           uint32_t kv_cache_capacity, velri_manifest *out_manifest,
-                                           velri_plan **out_plan) {
+                                           uint32_t kv_cache_capacity, bool force_dry_run,
+                                           velri_manifest *out_manifest, velri_plan **out_plan) {
     if (!prog || !out_manifest || !out_plan || max_batch_tokens == 0U || kv_cache_capacity == 0U) {
         return VELRI_RC_ERR_INVALID;
     }
@@ -441,8 +394,8 @@ velri_rc velri_rt_program_build_batch_plan(velri_program *prog, uint32_t max_bat
         velri_manifest_destroy(out_manifest);
         return rc;
     }
-    rc = compile_program_plan(prog, g, "batch", prog->allow_host_fallback, false, prog->decode_plan,
-                              out_plan);
+    rc = compile_program_plan(prog, g, "batch", prog->allow_host_fallback, false, force_dry_run,
+                              prog->decode_plan, out_plan);
     velri_graph_destroy(g);
     if (rc != VELRI_RC_OK) {
         velri_manifest_destroy(out_manifest);
@@ -782,8 +735,7 @@ static bool placement_has_offhost_store(const velri_program *prog) {
         return true;
     }
     for (uint32_t i = 0U; i < prog->cfg.num_rules; ++i) {
-        if (scope_is_implemented(prog->cfg.rules[i].scope_path) &&
-            prog->cfg.rules[i].store.kind == VELRI_LOC_VRAM) {
+        if (prog->cfg.rules[i].store.kind == VELRI_LOC_VRAM) {
             return true;
         }
     }
@@ -1352,6 +1304,80 @@ static velri_rc compute_program_memory_report(velri_program *prog) {
     return VELRI_RC_OK;
 }
 
+velri_rc velri_rt_fill_batch_memory_report(const velri_program *prog, const velri_plan *batch_plan,
+                                           velri_program_mem_report *out_report) {
+    if (!prog || !batch_plan || !out_report) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    velri_memory_report brep;
+    velri_status st = velri_plan_memory_report(batch_plan, &brep);
+    if (st != VELRI_OK) {
+        return velri_rt_rc_from_vl(st);
+    }
+    velri_memory_report drep;
+    st = velri_plan_memory_report(prog->decode_plan, &drep);
+    if (st != VELRI_OK) {
+        return velri_rt_rc_from_vl(st);
+    }
+
+    *out_report = prog->mem_report;
+    out_report->has_distinct_prefill_plan = false;
+    out_report->ram_staging_bytes = brep.ram_staging_bytes;
+    out_report->num_ram_transfers_decode = brep.num_ram_transfers;
+    out_report->num_ram_transfers_prefill = 0U;
+
+    /* Reset per-device runtime arenas (keep 1x physical weight_bytes from decode_plan). */
+    for (uint32_t d = 0U; d < out_report->num_devices; ++d) {
+        velri_program_device_mem *dm = &out_report->devices[d];
+        dm->state_bytes = 0U;
+        dm->input_output_bytes = 0U;
+        dm->scratch_packed_bytes = 0U;
+        dm->scratch_unpacked_bytes = 0U;
+        /* Keep only decode_plan's weight slab overhead (exclude decode state overhead). */
+        dm->allocator_overhead_bytes = 0U;
+    }
+    uint32_t dnd = (drep.num_devices <= VELRI_PROGRAM_MAX_DEVICES)
+                       ? drep.num_devices
+                       : (uint32_t)VELRI_PROGRAM_MAX_DEVICES;
+    for (uint32_t d = 0U; d < dnd; ++d) {
+        const velri_device_memory_report *ds = &drep.devices[d];
+        velri_program_device_mem *dm = find_or_add_device_mem(out_report, ds->device_id, ds->is_uma);
+        if (!dm) continue;
+        dm->weight_bytes = ds->weight_bytes;
+        size_t w_ovh = (ds->allocator_overhead_bytes > ds->state_overhead_bytes)
+                           ? (ds->allocator_overhead_bytes - ds->state_overhead_bytes)
+                           : 0U;
+        dm->allocator_overhead_bytes = velri_rt_sat_add_size(dm->allocator_overhead_bytes, w_ovh);
+    }
+
+    uint32_t bnd = (brep.num_devices <= VELRI_PROGRAM_MAX_DEVICES)
+                       ? brep.num_devices
+                       : (uint32_t)VELRI_PROGRAM_MAX_DEVICES;
+    for (uint32_t b = 0U; b < bnd; ++b) {
+        const velri_device_memory_report *bs = &brep.devices[b];
+        velri_program_device_mem *dm = find_or_add_device_mem(out_report, bs->device_id, bs->is_uma);
+        if (!dm) continue;
+        dm->state_bytes = bs->state_bytes;
+        dm->input_output_bytes = bs->input_output_bytes;
+        dm->scratch_packed_bytes = bs->scratch_packed_bytes;
+        dm->scratch_unpacked_bytes = bs->scratch_unpacked_bytes;
+        dm->allocator_overhead_bytes =
+            velri_rt_sat_add_size(dm->allocator_overhead_bytes, bs->allocator_overhead_bytes);
+    }
+
+    size_t total = out_report->ram_staging_bytes;
+    for (uint32_t d = 0U; d < out_report->num_devices; ++d) {
+        const velri_program_device_mem *dm = &out_report->devices[d];
+        total = velri_rt_sat_add_size(total, dm->weight_bytes);
+        total = velri_rt_sat_add_size(total, dm->state_bytes);
+        total = velri_rt_sat_add_size(total, dm->input_output_bytes);
+        total = velri_rt_sat_add_size(total, dm->scratch_packed_bytes);
+        total = velri_rt_sat_add_size(total, dm->allocator_overhead_bytes);
+    }
+    out_report->total_physical_bytes = total;
+    return VELRI_RC_OK;
+}
+
 static void program_cleanup_partial(velri_program *prog) {
     if (!prog) {
         return;
@@ -1377,27 +1403,6 @@ static void program_cleanup_partial(velri_program *prog) {
 }
 
 /* ---- Program Public API ---- */
-
-velri_rc velri_config_parse_server(const char *json, size_t json_len, velri_server_config *out_cfg,
-                                   char *err_msg, size_t err_cap) {
-    if (err_msg && err_cap > 0U) {
-        err_msg[0] = '\0';
-    }
-    if (!json || json_len == 0U || !out_cfg) {
-        if (err_msg && err_cap > 0U) {
-            snprintf(err_msg, err_cap, "config_parse_server: invalid arguments");
-        }
-        return VELRI_RC_ERR_INVALID;
-    }
-    velri_config *cfg = nullptr;
-    velri_rc rc = velri_config_parse(json, json_len, &cfg, err_msg, err_cap);
-    if (rc != VELRI_RC_OK) {
-        return rc;
-    }
-    rc = velri_config_get_server(cfg, out_cfg);
-    velri_config_destroy(cfg);
-    return rc;
-}
 
 velri_rc velri_program_prepare(velri_ctx *ctx, velri_model *model,
                                const velri_program_options *opts, velri_program **out_prog) {

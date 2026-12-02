@@ -274,17 +274,20 @@ typedef struct {
     void *progress_ctx;                    /* Borrowed user context passed to `progress_cb` */
 } velri_program_options;
 
+enum { VELRI_SERVER_MAX_CONCURRENT_REQUESTS = 64U };
+
 typedef struct {
     char host[256];                   /* Default: "127.0.0.1" */
     uint16_t port;                    /* Default: 8080 */
-    uint32_t max_concurrent_requests; /* Default: 1 */
+    uint32_t max_concurrent_requests; /* Default: 1 (max VELRI_SERVER_MAX_CONCURRENT_REQUESTS) */
     char model_path[512];             /* `model.path` from config (empty if omitted) */
+    char chat_template[64];           /* `chat-template.name` override (empty => "auto") */
+    bool enable_thinking;             /* `chat-template.kwargs.enable_thinking` (default: true) */
 } velri_server_config;
 
-/* Extract `server` and `model.path` settings from a pre-parsed config or raw JSON. */
+/* Extract `server`, `chat-template`, and `model.path` settings from a pre-parsed config.
+ * Passing `cfg == nullptr` populates the canonical server defaults. */
 velri_rc velri_config_get_server(const velri_config *cfg, velri_server_config *out_cfg);
-velri_rc velri_config_parse_server(const char *json, size_t json_len, velri_server_config *out_cfg,
-                                   char *err_msg, size_t err_cap);
 
 typedef struct {
     uint32_t device_id;
@@ -455,14 +458,14 @@ typedef struct {
     const int32_t *token_ids; /* Tokens to append for this sequence in this step (>= 1) */
     uint32_t num_tokens;
     const velri_sampling_params *sampling; /* Optional; nullptr skips sampling for this seq */
-    bool want_logits; /* True => sample / expose final-token logits for this sequence */
+    bool want_logits; /* True => expose final-token logits (suppressed if `sampling->skip_logits`) */
 } velri_batch_seq_step_in;
 
 typedef struct {
     uint32_t seq_id;
-    int32_t sampled_token; /* Sampled token ID (>= 0) when want_logits && sampling, else -1 */
+    int32_t sampled_token; /* Sampled token ID (>= 0) when `sampling != nullptr`, else -1 */
     uint32_t kv_len;       /* Updated committed KV length for this sequence */
-    const float *logits;   /* Borrowed [vocab_size] when want_logits, valid until next step */
+    const float *logits;   /* Borrowed [vocab_size] when requested and not skipped, else nullptr */
 } velri_batch_seq_step_out;
 
 /* Create a shared paged KV block pool and ragged batch execution engine sharing 100% of
@@ -472,6 +475,13 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
 velri_rc velri_batch_engine_destroy(velri_batch_engine *eng);
 velri_rc velri_batch_engine_stats(const velri_batch_engine *eng,
                                   velri_batch_pool_stats *out_stats);
+velri_rc velri_batch_engine_memory_report(const velri_batch_engine *eng,
+                                          velri_program_mem_report *out_report);
+
+/* Compute the exact per-device memory report for a shared paged-KV batch engine configured with
+ * `opts` against `prog` without allocating device memory (works on both dry-run and live programs). */
+velri_rc velri_program_batch_memory_report(velri_program *prog, const velri_batch_options *opts,
+                                           velri_program_mem_report *out_report);
 
 /* Allocate a logical sequence handle, immediately matching any full prefix blocks in the
  * shared LRU prefix cache (always leaving at least the last prompt token for forward eval).

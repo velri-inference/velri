@@ -415,12 +415,17 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
         derive_model_id(b.resolved_model_path, model_id, sizeof(model_id));
     }
 
+    const char *eff_chat_tpl = (override_chat_template && override_chat_template[0])
+                                   ? override_chat_template
+                                   : (b.srv_cfg.chat_template[0] ? b.srv_cfg.chat_template
+                                                                 : nullptr);
     velri_oai_config oai_cfg = {
         .host = (override_host && override_host[0]) ? override_host : b.srv_cfg.host,
         .port = has_override_port ? override_port : b.srv_cfg.port,
         .max_concurrent_requests = b.srv_cfg.max_concurrent_requests,
         .model_id = model_id,
-        .chat_template = override_chat_template,
+        .chat_template = eff_chat_tpl,
+        .disable_thinking = !b.srv_cfg.enable_thinking,
         .on_request = cli_oai_request_log_cb,
         .on_request_ctx = &use_color,
     };

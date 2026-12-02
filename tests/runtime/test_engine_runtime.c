@@ -1998,7 +1998,6 @@ static void test_wave1_prefill_dryrun_and_config_strictness(void) {
 
         /* 5) Unsupported features & unimplemented scopes hard-fail with VELRI_RC_ERR_UNSUPPORTED. */
         const char *unsupported_cfgs[] = {
-            "{\"model\":{},\"chat-template\":{\"kwargs\":{\"enable_thinking\":true}}}",
             "{\"model\":{},\"attention-mechanism\":\"flash-attention\"}",
             "{\"model\":{\"store\":\"disk\",\"compute\":\"cpu:0\"}}",
             "{\"model\":{\"ple\":{\"table\":{\"store\":\"ram:0\"}}}}",
@@ -2006,6 +2005,7 @@ static void test_wave1_prefill_dryrun_and_config_strictness(void) {
             "{\"model\":{\"hidden-layers\":{\"gdn\":{\"store\":\"ram:0\"}}}}",
             "{\"model\":{\"hidden-layers\":{\"conv\":{\"store\":\"ram:0\"}}}}",
             "{\"model\":{\"hidden-layers\":{\"moe\":{\"router\":{\"store\":\"ram:0\"}}}}}",
+            "{\"model\":{},\"kv-quantization\":{\"k-bits\":8,\"v-bits\":5}}",
         };
         for (size_t i = 0U; i < sizeof(unsupported_cfgs) / sizeof(unsupported_cfgs[0]); ++i) {
             velri_program_options uopts = {
@@ -2016,6 +2016,32 @@ static void test_wave1_prefill_dryrun_and_config_strictness(void) {
             CHECK(velri_program_prepare(ctx, model, &uopts, &up) == VELRI_RC_ERR_UNSUPPORTED &&
                       up == nullptr,
                   "unimplemented config feature/scope rejected with VELRI_RC_ERR_UNSUPPORTED");
+        }
+
+        /* 6) chat-template config is accepted by prepare and exposed via velri_config_get_server. */
+        {
+            const char *ct_json =
+                "{\"model\":{},\"chat-template\":{\"name\":\"chatml\","
+                "\"kwargs\":{\"enable_thinking\":false}}}";
+            velri_config *ct_cfg = nullptr;
+            char cerr[256] = {0};
+            CHECK_RC(velri_config_parse(ct_json, strlen(ct_json), &ct_cfg, cerr, sizeof(cerr)),
+                     "parse chat-template cfg");
+            velri_server_config csc;
+            CHECK_RC(velri_config_get_server(ct_cfg, &csc), "get server cfg with chat-template");
+            CHECK(strcmp(csc.chat_template, "chatml") == 0 && !csc.enable_thinking,
+                  "chat-template name and enable_thinking exposed");
+            velri_program_options cpopts = {.config = ct_cfg, .dry_run = true};
+            velri_program *ct_prog = nullptr;
+            CHECK_RC(velri_program_prepare(ctx, model, &cpopts, &ct_prog),
+                     "program_prepare accepts chat-template config");
+            velri_program_mem_report bmr;
+            velri_batch_options bopts = {.max_batch_seqs = 4U, .kv_block_size = 4U};
+            CHECK_RC(velri_program_batch_memory_report(ct_prog, &bopts, &bmr),
+                     "dry-run batch memory report succeeds");
+            CHECK(bmr.total_physical_bytes > 0U, "dry-run batch memory report non-zero");
+            CHECK_RC(velri_program_destroy(ct_prog), "destroy ct_prog");
+            velri_config_destroy(ct_cfg);
         }
 
         CHECK_RC(velri_session_destroy(s_bulk), "destroy s_bulk");
@@ -2423,6 +2449,34 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
         for (uint32_t i = 0U; i < V; ++i) {
             CHECK(fabsf(outD.logits[i] - srD.logits[i]) < 1e-3f, "LRU-cached seq D logits match");
         }
+
+        /* Verify batch_engine_memory_report matches dry-run program_batch_memory_report and
+         * sampling->skip_logits works identically in velri_batch_step (incl. 4B GPU argmax). */
+        velri_program_mem_report emr, pmr;
+        CHECK_RC(velri_batch_engine_memory_report(eng, &emr), "live batch memory report");
+        CHECK_RC(velri_program_batch_memory_report(prog, &bopts, &pmr),
+                 "program dry batch memory report");
+        CHECK(emr.total_physical_bytes == pmr.total_physical_bytes &&
+                  emr.total_physical_bytes > 0U,
+              "batch memory report matches dry-run estimate");
+
+        velri_sampling_params skip_greedy = {.temperature = 0.0f, .skip_logits = true};
+        velri_batch_seq_step_in inD_skip = {
+            .seq_id = sidD,
+            .token_ids = &outD.sampled_token,
+            .num_tokens = 1U,
+            .sampling = &skip_greedy,
+            .want_logits = true,
+        };
+        velri_batch_seq_step_out outD_skip;
+        CHECK_RC(velri_batch_step(eng, &inD_skip, 1U, nullptr, &outD_skip, &allocs),
+                 "batch step with skip_logits=true");
+        velri_step_result srD_next;
+        CHECK_RC(velri_session_step(rsD, &srD.sampled_token, 1U, &skip_greedy, nullptr, &srD_next),
+                 "ref D decode with skip_logits=true");
+        CHECK(outD_skip.sampled_token == srD_next.sampled_token && outD_skip.logits == nullptr &&
+                  srD_next.logits == nullptr && allocs == 0ULL,
+              "batch step honors sampling->skip_logits (exact greedy token, null logits, 0 allocs)");
         CHECK_RC(velri_session_destroy(rsD), "destroy ref D");
 
         CHECK_RC(velri_batch_seq_free(eng, sidD), "free D");

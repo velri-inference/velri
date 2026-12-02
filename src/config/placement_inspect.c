@@ -13,15 +13,7 @@ typedef struct {
 static const layer_scope_meta k_layer_scopes[] = {
     {VELRI_SCOPE_HL_ATTENTION, "attention", true},
     {VELRI_SCOPE_HL_KV_CACHE, "kv-cache", true},
-    {VELRI_SCOPE_HL_INDEXER, "attention.indexer", false},
-    {VELRI_SCOPE_HL_INDEXER_KEYS, "attention.indexer.keys", false},
     {VELRI_SCOPE_HL_DENSE_MLP, "dense-mlp", true},
-    {VELRI_SCOPE_HL_MOE, "moe", false},
-    {VELRI_SCOPE_HL_MOE_ROUTER, "moe.router", false},
-    {VELRI_SCOPE_HL_MOE_SHARED, "moe.shared-experts", false},
-    {VELRI_SCOPE_HL_MOE_ROUTED, "moe.routed-experts", false},
-    {VELRI_SCOPE_HL_GDN, "gdn", false},
-    {VELRI_SCOPE_HL_CONV, "conv", false},
 };
 
 enum { MAX_LAYER_SCOPES = VELRI_CFG_ARRAY_COUNT(k_layer_scopes) };
@@ -33,8 +25,7 @@ static bool spec_eq(const velri_device_spec *a, const velri_device_spec *b) {
 
 static bool resolved_eq(const velri_resolved_placement *a, const velri_resolved_placement *b) {
     return a->store_dev == b->store_dev && a->compute_dev == b->compute_dev &&
-           a->prefill_dev == b->prefill_dev && a->store_is_disk == b->store_is_disk &&
-           spec_eq(&a->store_spec, &b->store_spec) &&
+           a->prefill_dev == b->prefill_dev && spec_eq(&a->store_spec, &b->store_spec) &&
            spec_eq(&a->compute_spec, &b->compute_spec) &&
            spec_eq(&a->prefill_spec, &b->prefill_spec) &&
            strcmp(a->store_source, b->store_source) == 0 &&
@@ -146,8 +137,6 @@ static void format_resolved_scopes(velri_text_writer *sb, const velri_placement_
     static const root_display_entry k_root_disp[] = {
         {VELRI_SCOPE_INPUT_LAYER, "input-layer", false},
         {VELRI_SCOPE_LM_HEAD, "lm-head", false},
-        {VELRI_SCOPE_PLE, "ple", true},
-        {VELRI_SCOPE_PLE_TABLE, "ple.table", true},
     };
 
     velri_text_appendf(sb, "Resolved Placement:\n");

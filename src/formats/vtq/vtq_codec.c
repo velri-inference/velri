@@ -61,16 +61,16 @@ static velri_rc read_i32_array(velri_json_reader *r, int32_t *out, uint32_t max_
                                uint32_t *out_len, char *err_msg, size_t err_cap,
                                const char *field_name) {
     velri_json_iter ait;
-    if (velri_json_begin_array(r, &ait) != VELRI_OK) {
+    if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
         velri_set_errf(err_msg, err_cap, "vtq: %s: %s", field_name, r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
     uint32_t n = 0U;
     bool more = false;
-    velri_status st;
-    while ((st = velri_json_next_elem(r, &ait, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_elem(r, &ait, &more)) == VELRI_RC_OK && more) {
         int64_t v = 0;
-        if (velri_json_read_i64(r, &v) != VELRI_OK || v < INT32_MIN || v > INT32_MAX) {
+        if (velri_json_read_i64(r, &v) != VELRI_RC_OK || v < INT32_MIN || v > INT32_MAX) {
             velri_set_errf(err_msg, err_cap, "vtq: %s: invalid integer element", field_name);
             return VELRI_RC_ERR_INVALID;
         }
@@ -81,7 +81,7 @@ static velri_rc read_i32_array(velri_json_reader *r, int32_t *out, uint32_t max_
         }
         out[n++] = (int32_t)v;
     }
-    if (st != VELRI_OK) {
+    if (st != VELRI_RC_OK) {
         velri_set_errf(err_msg, err_cap, "vtq: %s: %s", field_name, r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
@@ -110,31 +110,31 @@ static velri_rc parse_hw_codebook(velri_json_reader *r, vtq_hw_cb_parsed *out, c
     out->tab_div = 64;
 
     velri_json_iter it;
-    if (velri_json_begin_object(r, &it) != VELRI_OK) {
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
         velri_set_errf(err_msg, err_cap, "vtq: hw_codebook: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
     bool more = false;
     velri_json_str k;
-    velri_status st;
-    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
         if (velri_json_str_eq(k, "type")) {
             size_t tlen = 0U;
             if (velri_json_read_string_buf(r, out->type_str, sizeof(out->type_str), &tlen) !=
-                VELRI_OK) {
+                VELRI_RC_OK) {
                 velri_set_errf(err_msg, err_cap, "vtq: invalid hw_codebook.type");
                 return VELRI_RC_ERR_INVALID;
             }
         } else if (velri_json_str_eq(k, "qmax")) {
             int64_t v = 0;
-            if (velri_json_read_i64(r, &v) != VELRI_OK || v <= 0 || v > 255) {
+            if (velri_json_read_i64(r, &v) != VELRI_RC_OK || v <= 0 || v > 255) {
                 velri_set_errf(err_msg, err_cap, "vtq: invalid hw_codebook.qmax");
                 return VELRI_RC_ERR_INVALID;
             }
             out->qmax = (int32_t)v;
         } else if (velri_json_str_eq(k, "tab_div")) {
             int64_t v = 0;
-            if (velri_json_read_i64(r, &v) != VELRI_OK || v <= 0 || v > 65536) {
+            if (velri_json_read_i64(r, &v) != VELRI_RC_OK || v <= 0 || v > 65536) {
                 velri_set_errf(err_msg, err_cap, "vtq: invalid hw_codebook.tab_div");
                 return VELRI_RC_ERR_INVALID;
             }
@@ -155,12 +155,12 @@ static velri_rc parse_hw_codebook(velri_json_reader *r, vtq_hw_cb_parsed *out, c
             velri_rc rc =
                 read_i32_array(r, out->tb_u8, 32U, &out->tb_u8_len, err_msg, err_cap, "TB_u8");
             if (rc != VELRI_RC_OK) return rc;
-        } else if (velri_json_skip(r) != VELRI_OK) {
+        } else if (velri_json_skip(r) != VELRI_RC_OK) {
             velri_set_errf(err_msg, err_cap, "vtq: hw_codebook: %s", r->err_msg);
             return VELRI_RC_ERR_INVALID;
         }
     }
-    return (st == VELRI_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+    return (st == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
 }
 
 static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
@@ -328,7 +328,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
 static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_reader *rd,
                                     char *err_msg, size_t err_cap) {
     velri_json_iter ait;
-    if (velri_json_begin_array(r, &ait) != VELRI_OK) {
+    if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
         velri_set_errf(err_msg, err_cap, "vtq: quantization.formats: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
@@ -342,8 +342,8 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
 
     uint32_t count = 0U;
     bool more = false;
-    velri_status st;
-    while ((st = velri_json_next_elem(r, &ait, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_elem(r, &ait, &more)) == VELRI_RC_OK && more) {
         if (count >= VTQ_TRELLIS_MAX_CODECS) {
             free(entries);
             velri_set_errf(err_msg, err_cap, "vtq: quantization.formats exceeds %u entries",
@@ -351,7 +351,7 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
             return VELRI_RC_ERR_UNSUPPORTED;
         }
         velri_json_iter oit;
-        if (velri_json_begin_object(r, &oit) != VELRI_OK) {
+        if (velri_json_begin_object(r, &oit) != VELRI_RC_OK) {
             free(entries);
             velri_set_errf(err_msg, err_cap, "vtq: format entry: %s", r->err_msg);
             return VELRI_RC_ERR_INVALID;
@@ -364,10 +364,10 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
         uint32_t gain_len = 0U;
         bool omore = false;
         velri_json_str k;
-        while ((st = velri_json_next_member(r, &oit, &k, &omore)) == VELRI_OK && omore) {
+        while ((st = velri_json_next_member(r, &oit, &k, &omore)) == VELRI_RC_OK && omore) {
             if (velri_json_str_eq(k, "fmt_code")) {
                 uint64_t fc = 0U;
-                if (velri_json_read_u64(r, &fc) != VELRI_OK || fc > UINT32_MAX) {
+                if (velri_json_read_u64(r, &fc) != VELRI_RC_OK || fc > UINT32_MAX) {
                     free(entries);
                     velri_set_errf(err_msg, err_cap, "vtq: invalid fmt_code");
                     return VELRI_RC_ERR_INVALID;
@@ -388,13 +388,13 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
                     free(entries);
                     return rc;
                 }
-            } else if (velri_json_skip(r) != VELRI_OK) {
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 free(entries);
                 velri_set_errf(err_msg, err_cap, "vtq: format entry: %s", r->err_msg);
                 return VELRI_RC_ERR_INVALID;
             }
         }
-        if (st != VELRI_OK || !has_fc || !has_hw || gain_len == 0U) {
+        if (st != VELRI_RC_OK || !has_fc || !has_hw || gain_len == 0U) {
             free(entries);
             velri_set_errf(err_msg, err_cap, "vtq: incomplete format entry %u", count);
             return VELRI_RC_ERR_INVALID;
@@ -407,7 +407,7 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
         }
         count++;
     }
-    if (st != VELRI_OK) {
+    if (st != VELRI_RC_OK) {
         free(entries);
         velri_set_errf(err_msg, err_cap, "vtq: quantization.formats: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
@@ -437,27 +437,27 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
 velri_rc velri_vtq_parse_quantization(velri_json_reader *r, struct velri_format_reader *rd,
                                       char *err_msg, size_t err_cap) {
     velri_json_iter it;
-    if (velri_json_begin_object(r, &it) != VELRI_OK) {
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
         velri_set_errf(err_msg, err_cap, "vtq: quantization: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
     bool more = false;
     velri_json_str k;
-    velri_status st;
-    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
         if (velri_json_str_eq(k, "quant_method")) {
             if (velri_json_peek(r) == VELRI_JSON_STRING) {
                 char qm[32];
                 size_t qlen = 0U;
-                velri_status qst = velri_json_read_string_buf(r, qm, sizeof(qm), &qlen);
-                if (qst != VELRI_OK) {
+                velri_rc qst = velri_json_read_string_buf(r, qm, sizeof(qm), &qlen);
+                if (qst != VELRI_RC_OK) {
                     velri_set_errf(err_msg, err_cap, "vtq: invalid quant_method string");
                     return VELRI_RC_ERR_INVALID;
                 }
                 if (strcmp(qm, "vtq") == 0) {
                     rd->meta.has_quantized_weights = true;
                 }
-            } else if (velri_json_skip(r) != VELRI_OK) {
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 velri_set_errf(err_msg, err_cap, "vtq: quant_method: %s", r->err_msg);
                 return VELRI_RC_ERR_INVALID;
             }
@@ -465,15 +465,15 @@ velri_rc velri_vtq_parse_quantization(velri_json_reader *r, struct velri_format_
             if (velri_json_peek(r) == VELRI_JSON_ARRAY) {
                 velri_rc rc = parse_formats_array(r, rd, err_msg, err_cap);
                 if (rc != VELRI_RC_OK) return rc;
-            } else if (velri_json_skip(r) != VELRI_OK) {
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 return VELRI_RC_ERR_INVALID;
             }
-        } else if (velri_json_skip(r) != VELRI_OK) {
+        } else if (velri_json_skip(r) != VELRI_RC_OK) {
             velri_set_errf(err_msg, err_cap, "vtq: quantization: %s", r->err_msg);
             return VELRI_RC_ERR_INVALID;
         }
     }
-    return (st == VELRI_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+    return (st == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
 }
 
 static bool map_raw_to_vl_dtype(velri_format_raw_dtype raw, velri_dtype *out) {

@@ -89,7 +89,9 @@ static void append_family_stops_from_tpl(const char *tpl, const char *eos_str,
 }
 
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
-                            const oai_chat_message *msgs, size_t num_msgs, oai_buf *out_prompt,
+                            const oai_jinja_prog *compiled_tpl, bool compiled_tpl_failed,
+                            bool enable_thinking, const oai_chat_message *msgs, size_t num_msgs,
+                            oai_buf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
                             uint32_t *io_num_stops, bool *out_add_bos) {
     oai_buf_clear(out_prompt);
@@ -103,6 +105,9 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
         (!template_override || !template_override[0] || strcmp(template_override, "auto") == 0);
     const char *tpl = tok ? velri_tokenizer_chat_template(tok) : nullptr;
     if (is_auto && tpl && tpl[0]) {
+        if (compiled_tpl_failed) {
+            return false;
+        }
         char bos_str[128] = {0};
         char eos_str[128] = {0};
         size_t blen = 0U, elen = 0U;
@@ -116,9 +121,12 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
             eos_str[0] = '\0';
             elen = 0U;
         }
-        if (!oai_jinja_render(tpl, strlen(tpl), msgs, num_msgs, true, bos_str, eos_str,
-                              out_prompt) ||
-            out_prompt->len == 0U) {
+        bool ok = compiled_tpl
+                      ? oai_jinja_eval(compiled_tpl, msgs, num_msgs, true, enable_thinking, bos_str,
+                                       eos_str, out_prompt)
+                      : oai_jinja_render(tpl, strlen(tpl), msgs, num_msgs, true, enable_thinking,
+                                         bos_str, eos_str, out_prompt);
+        if (!ok || out_prompt->len == 0U) {
             oai_buf_clear(out_prompt);
             return false;
         }

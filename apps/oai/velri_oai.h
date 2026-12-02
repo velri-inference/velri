@@ -47,13 +47,15 @@ typedef struct {
 typedef void (*velri_oai_request_cb)(void *user_ctx, const velri_oai_request_stats *stats);
 
 typedef struct {
-    const char *host;                 /* Default: "127.0.0.1" */
+    const char *host;                 /* Default from velri_config_get_server(nullptr) */
     uint16_t port;                    /* 0 => OS-assigned ephemeral port */
-    uint32_t max_concurrent_requests; /* Default: 1 (pre-allocates N independent sessions) */
+    uint32_t max_concurrent_requests; /* Default: 1 (1..VELRI_SERVER_MAX_CONCURRENT_REQUESTS;
+                                       * >1 uses a shared paged-KV continuous batch engine) */
     const char *model_id;             /* Model ID reported in /v1/models and responses */
     const char *chat_template;        /* Optional override: "auto" (default), "chatml", "llama3",
                                        * "llama2", "mistral", "gemma", "phi3", "deepseek",
                                        * "zephyr", or "raw" */
+    bool disable_thinking;            /* True => pass enable_thinking=false to Jinja templates */
     velri_oai_request_cb on_request;  /* Optional per-request Prefill/Decode stats callback */
     void *on_request_ctx;             /* Borrowed user context passed to `on_request` */
 } velri_oai_config;
@@ -77,6 +79,12 @@ uint16_t velri_oai_server_bound_port(const velri_oai_server *srv);
 const char *velri_oai_server_host(const velri_oai_server *srv);
 const char *velri_oai_server_model_id(const velri_oai_server *srv);
 uint32_t velri_oai_server_concurrency(const velri_oai_server *srv);
+
+/* Return the active server's exact per-device memory report (shared paged-KV batch engine when
+ * active, or single-session program report otherwise). */
+velri_rc velri_oai_server_memory_report(const velri_oai_server *srv,
+                                        velri_program_mem_report *out_report,
+                                        bool *out_uses_batch_engine);
 
 /* Shared app-layer helpers (RFC 8259 UTF-8-sanitizing JSON string writer & monotonic clock). */
 void velri_oai_fput_json_str(FILE *out, const char *s);
