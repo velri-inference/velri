@@ -37,6 +37,54 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+#if defined(_WIN32)
+typedef SOCKET oai_nsock;
+#define OAI_NSOCK_BAD INVALID_SOCKET
+#define OAI_TO_NSOCK(s) ((SOCKET)(s))
+#define OAI_SOCK_CLOSE(s) closesocket(s)
+#define OAI_SOCK_SHUT_RDWR SD_BOTH
+#define OAI_SOCK_ERR() ((int)WSAGetLastError())
+#define OAI_IS_EINTR(e) false
+#define OAI_IS_WOULDBLOCK(e) ((e) == WSAEWOULDBLOCK)
+#define OAI_POLLFD WSAPOLLFD
+#define OAI_POLL_CALL(p, n, t) WSAPoll((p), (ULONG)(n), (t))
+#define OAI_POLL_IN_EV POLLRDNORM
+#define OAI_POLL_OUT_EV POLLWRNORM
+#define OAI_POLL_RDHUP_EV 0
+#define OAI_SEND_FLAGS 0
+#define OAI_RECV_NB_FLAGS 0
+#define OAI_ADDRLEN(x) ((int)(x))
+#else
+typedef int oai_nsock;
+#define OAI_NSOCK_BAD (-1)
+#define OAI_TO_NSOCK(s) ((int)(s))
+#define OAI_SOCK_CLOSE(s) close(s)
+#define OAI_SOCK_SHUT_RDWR SHUT_RDWR
+#define OAI_SOCK_ERR() (errno)
+#define OAI_IS_EINTR(e) ((e) == EINTR)
+#define OAI_IS_WOULDBLOCK(e) ((e) == EAGAIN || (e) == EWOULDBLOCK)
+#define OAI_POLLFD struct pollfd
+#define OAI_POLL_CALL(p, n, t) poll((p), (nfds_t)(n), (t))
+#define OAI_POLL_IN_EV POLLIN
+#define OAI_POLL_OUT_EV POLLOUT
+#ifdef POLLRDHUP
+#define OAI_POLL_RDHUP_EV POLLRDHUP
+#else
+#define OAI_POLL_RDHUP_EV 0
+#endif
+#define OAI_SEND_FLAGS MSG_NOSIGNAL
+#define OAI_RECV_NB_FLAGS MSG_DONTWAIT
+#define OAI_ADDRLEN(x) (x)
+#endif
+
+static int oai_poll_retry(OAI_POLLFD *pfds, size_t count, int timeout_ms) {
+    int prc;
+    do {
+        prc = OAI_POLL_CALL(pfds, count, timeout_ms);
+    } while (prc < 0 && OAI_IS_EINTR(OAI_SOCK_ERR()));
+    return prc;
+}
+
 bool oai_net_global_init(void) {
 #if defined(_WIN32)
     static bool s_inited = false;
@@ -85,35 +133,19 @@ bool oai_net_listen(const char *host, uint16_t port, oai_socket *out_sock,
     oai_socket lsock = OAI_INVALID_SOCKET;
     int last_err = 0;
     for (struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
-#if defined(_WIN32)
-        SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (s == INVALID_SOCKET) {
-            last_err = (int)WSAGetLastError();
-            continue;
-        }
-        BOOL yes = TRUE;
-        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
-        if (bind(s, ai->ai_addr, (int)ai->ai_addrlen) == 0 && listen(s, 64) == 0) {
-            lsock = (oai_socket)s;
-            break;
-        }
-        last_err = (int)WSAGetLastError();
-        closesocket(s);
-#else
-        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (s < 0) {
-            last_err = errno;
+        oai_nsock s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == OAI_NSOCK_BAD) {
+            last_err = OAI_SOCK_ERR();
             continue;
         }
         int yes = 1;
-        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-        if (bind(s, ai->ai_addr, ai->ai_addrlen) == 0 && listen(s, 64) == 0) {
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+        if (bind(s, ai->ai_addr, OAI_ADDRLEN(ai->ai_addrlen)) == 0 && listen(s, 64) == 0) {
             lsock = (oai_socket)s;
             break;
         }
-        last_err = errno;
-        close(s);
-#endif
+        last_err = OAI_SOCK_ERR();
+        OAI_SOCK_CLOSE(s);
     }
     freeaddrinfo(res);
 
@@ -128,11 +160,7 @@ bool oai_net_listen(const char *host, uint16_t port, oai_socket *out_sock,
     uint16_t bound = port;
     struct sockaddr_storage ss;
     socklen_t sslen = (socklen_t)sizeof(ss);
-#if defined(_WIN32)
-    if (getsockname((SOCKET)lsock, (struct sockaddr *)&ss, &sslen) == 0) {
-#else
-    if (getsockname((int)lsock, (struct sockaddr *)&ss, &sslen) == 0) {
-#endif
+    if (getsockname(OAI_TO_NSOCK(lsock), (struct sockaddr *)&ss, &sslen) == 0) {
         if (ss.ss_family == AF_INET) {
             bound = ntohs(((const struct sockaddr_in *)&ss)->sin_port);
         } else if (ss.ss_family == AF_INET6) {
@@ -147,246 +175,115 @@ bool oai_net_listen(const char *host, uint16_t port, oai_socket *out_sock,
 
 int oai_net_accept_nb(oai_socket listen_sock, oai_socket *out_client) {
     if (out_client) *out_client = OAI_INVALID_SOCKET;
-    if (listen_sock == OAI_INVALID_SOCKET || !out_client) {
-        return -1;
-    }
-#if defined(_WIN32)
-    SOCKET cs = accept((SOCKET)listen_sock, nullptr, nullptr);
-    if (cs == INVALID_SOCKET) {
-        int e = (int)WSAGetLastError();
-        return (e == WSAEWOULDBLOCK) ? 0 : -1;
-    }
-    *out_client = (oai_socket)cs;
-    return 1;
-#else
+    if (listen_sock == OAI_INVALID_SOCKET || !out_client) return -1;
     for (;;) {
-        int cs = accept((int)listen_sock, nullptr, nullptr);
-        if (cs < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-            return -1;
+        oai_nsock cs = accept(OAI_TO_NSOCK(listen_sock), nullptr, nullptr);
+        if (cs == OAI_NSOCK_BAD) {
+            int e = OAI_SOCK_ERR();
+            if (OAI_IS_EINTR(e)) continue;
+            return OAI_IS_WOULDBLOCK(e) ? 0 : -1;
         }
         *out_client = (oai_socket)cs;
         return 1;
     }
-#endif
-}
-
-int oai_net_accept_poll(oai_socket listen_sock, int timeout_ms, oai_socket *out_client) {
-    if (out_client) *out_client = OAI_INVALID_SOCKET;
-    if (listen_sock == OAI_INVALID_SOCKET || !out_client) {
-        return -1;
-    }
-#if defined(_WIN32)
-    WSAPOLLFD pfd = {.fd = (SOCKET)listen_sock, .events = POLLRDNORM, .revents = 0};
-    int prc = WSAPoll(&pfd, 1U, timeout_ms);
-    if (prc == 0) return 0;
-    if (prc < 0 || (pfd.revents & (POLLERR | POLLNVAL)) != 0) return -1;
-    SOCKET cs = accept((SOCKET)listen_sock, nullptr, nullptr);
-    if (cs == INVALID_SOCKET) return -1;
-    *out_client = (oai_socket)cs;
-    return 1;
-#else
-    struct pollfd pfd = {.fd = (int)listen_sock, .events = POLLIN, .revents = 0};
-    int prc = poll(&pfd, 1U, timeout_ms);
-    if (prc == 0) return 0;
-    if (prc < 0) {
-        return (errno == EINTR) ? 0 : -1;
-    }
-    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        return -1;
-    }
-    int cs = accept((int)listen_sock, nullptr, nullptr);
-    if (cs < 0) {
-        return (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
-    }
-    *out_client = (oai_socket)cs;
-    return 1;
-#endif
 }
 
 void oai_net_configure_client(oai_socket sock, int recv_timeout_ms) {
-    if (sock == OAI_INVALID_SOCKET) {
-        return;
-    }
-#if defined(_WIN32)
-    BOOL nodelay = TRUE;
-    (void)setsockopt((SOCKET)sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay,
-                     sizeof(nodelay));
-    DWORD tv = (DWORD)(recv_timeout_ms > 0 ? recv_timeout_ms : 30000);
-    (void)setsockopt((SOCKET)sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
-    (void)setsockopt((SOCKET)sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
-#else
+    if (sock == OAI_INVALID_SOCKET) return;
     int nodelay = 1;
-    (void)setsockopt((int)sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    struct timeval tv = {
-        .tv_sec = (recv_timeout_ms > 0 ? recv_timeout_ms : 30000) / 1000,
-        .tv_usec = ((recv_timeout_ms > 0 ? recv_timeout_ms : 30000) % 1000) * 1000,
-    };
-    (void)setsockopt((int)sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    (void)setsockopt((int)sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(OAI_TO_NSOCK(sock), IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay,
+                     sizeof(nodelay));
+    int ms = recv_timeout_ms > 0 ? recv_timeout_ms : 30000;
+#if defined(_WIN32)
+    DWORD tv = (DWORD)ms;
+#else
+    struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
 #endif
+    (void)setsockopt(OAI_TO_NSOCK(sock), SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    (void)setsockopt(OAI_TO_NSOCK(sock), SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
 }
 
 bool oai_net_set_nonblock(oai_socket sock, bool nonblock) {
-    if (sock == OAI_INVALID_SOCKET) {
-        return false;
-    }
+    if (sock == OAI_INVALID_SOCKET) return false;
 #if defined(_WIN32)
     u_long mode = nonblock ? 1UL : 0UL;
     return ioctlsocket((SOCKET)sock, FIONBIO, &mode) == 0;
 #else
     int flags = fcntl((int)sock, F_GETFL, 0);
     if (flags < 0) return false;
-    if (nonblock) flags |= O_NONBLOCK;
-    else flags &= ~O_NONBLOCK;
+    flags = nonblock ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
     return fcntl((int)sock, F_SETFL, flags) == 0;
 #endif
 }
 
-ptrdiff_t oai_net_recv(oai_socket sock, void *dst, size_t cap) {
-    if (sock == OAI_INVALID_SOCKET || !dst || cap == 0U) {
-        return -1;
-    }
-#if defined(_WIN32)
-    int n = recv((SOCKET)sock, (char *)dst, (int)(cap > 65536U ? 65536U : cap), 0);
-    return (ptrdiff_t)n;
-#else
-    for (;;) {
-        ssize_t n = recv((int)sock, dst, cap, 0);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        return (ptrdiff_t)n;
-    }
-#endif
-}
-
 ptrdiff_t oai_net_recv_nb(oai_socket sock, void *dst, size_t cap) {
-    if (sock == OAI_INVALID_SOCKET || !dst || cap == 0U) {
-        return -2;
-    }
-#if defined(_WIN32)
-    int n = recv((SOCKET)sock, (char *)dst, (int)(cap > 65536U ? 65536U : cap), 0);
-    if (n > 0) return (ptrdiff_t)n;
-    if (n == 0) return 0;
-    int e = (int)WSAGetLastError();
-    return (e == WSAEWOULDBLOCK) ? -1 : -2;
-#else
+    if (sock == OAI_INVALID_SOCKET || !dst || cap == 0U) return -2;
     for (;;) {
-        ssize_t n = recv((int)sock, dst, cap, MSG_DONTWAIT);
-        if (n > 0) return (ptrdiff_t)n;
-        if (n == 0) return 0;
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return -1;
-        return -2;
-    }
+#if defined(_WIN32)
+        int n = recv((SOCKET)sock, (char *)dst, (int)(cap > 65536U ? 65536U : cap), 0);
+#else
+        ssize_t n = recv((int)sock, dst, cap, OAI_RECV_NB_FLAGS);
 #endif
+        if (n >= 0) return (ptrdiff_t)n;
+        int e = OAI_SOCK_ERR();
+        if (OAI_IS_EINTR(e)) continue;
+        return OAI_IS_WOULDBLOCK(e) ? -1 : -2;
+    }
 }
 
 bool oai_net_send_all(oai_socket sock, const void *src, size_t len) {
-    if (sock == OAI_INVALID_SOCKET || (len > 0U && !src)) {
-        return false;
-    }
+    if (sock == OAI_INVALID_SOCKET || (len > 0U && !src)) return false;
     const uint8_t *p = (const uint8_t *)src;
     size_t sent = 0U;
     while (sent < len) {
-#if defined(_WIN32)
         size_t rem = len - sent;
-        int chunk = (rem > 65536U) ? 65536 : (int)rem;
-        int n = send((SOCKET)sock, (const char *)(p + sent), chunk, 0);
-        if (n < 0) {
-            if (WSAGetLastError() == WSAEWOULDBLOCK) {
-                WSAPOLLFD pfd = {.fd = (SOCKET)sock, .events = POLLWRNORM, .revents = 0};
-                int prc = WSAPoll(&pfd, 1U, OAI_RECV_TIMEOUT_MS);
-                if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) continue;
-            }
-            return false;
-        }
-        if (n == 0) return false;
-        sent += (size_t)n;
+#if defined(_WIN32)
+        int n = send((SOCKET)sock, (const char *)(p + sent), (rem > 65536U) ? 65536 : (int)rem, 0);
 #else
-        ssize_t n = send((int)sock, p + sent, len - sent, MSG_NOSIGNAL);
+        ssize_t n = send((int)sock, p + sent, rem, OAI_SEND_FLAGS);
+#endif
         if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                struct pollfd pfd = {.fd = (int)sock, .events = POLLOUT, .revents = 0};
-                int prc = poll(&pfd, 1U, OAI_RECV_TIMEOUT_MS);
+            int e = OAI_SOCK_ERR();
+            if (OAI_IS_EINTR(e)) continue;
+            if (OAI_IS_WOULDBLOCK(e)) {
+                OAI_POLLFD pfd = {.fd = OAI_TO_NSOCK(sock), .events = OAI_POLL_OUT_EV, .revents = 0};
+                int prc = oai_poll_retry(&pfd, 1U, OAI_RECV_TIMEOUT_MS);
                 if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) continue;
-                if (prc < 0 && errno == EINTR) continue;
             }
             return false;
         }
         if (n == 0) return false;
         sent += (size_t)n;
-#endif
     }
     return true;
 }
 
 int oai_net_poll(oai_poll_item *items, size_t count, int timeout_ms) {
-    if (!items || count == 0U) {
-        return 0;
-    }
-#if defined(_WIN32)
-    WSAPOLLFD stack_pfds[64];
-    WSAPOLLFD *pfds = stack_pfds;
+    if (!items || count == 0U) return 0;
+    OAI_POLLFD stack_pfds[64];
+    OAI_POLLFD *pfds = stack_pfds;
     if (count > 64U) {
-        pfds = (WSAPOLLFD *)malloc(count * sizeof(*pfds));
+        pfds = (OAI_POLLFD *)malloc(count * sizeof(*pfds));
         if (!pfds) return -1;
     }
+    const short in_ev = (short)(OAI_POLL_IN_EV | OAI_POLL_RDHUP_EV);
     for (size_t i = 0U; i < count; ++i) {
-        pfds[i].fd = (SOCKET)items[i].fd;
-        pfds[i].events = (items[i].events & OAI_POLL_IN) ? POLLRDNORM : 0;
-        pfds[i].revents = 0;
-    }
-    int prc = WSAPoll(pfds, (ULONG)count, timeout_ms);
-    if (prc >= 0) {
-        for (size_t i = 0U; i < count; ++i) {
-            uint32_t rev = 0U;
-            if ((pfds[i].revents & POLLRDNORM) != 0) rev |= OAI_POLL_IN;
-            if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) rev |= OAI_POLL_ERR;
-            if ((pfds[i].revents & POLLHUP) != 0) rev |= OAI_POLL_HUP;
-            items[i].revents = rev;
-        }
-    }
-    if (pfds != stack_pfds) free(pfds);
-    return prc;
-#else
-    struct pollfd stack_pfds[64];
-    struct pollfd *pfds = stack_pfds;
-    if (count > 64U) {
-        pfds = (struct pollfd *)malloc(count * sizeof(*pfds));
-        if (!pfds) return -1;
-    }
-    short in_ev = POLLIN;
-#ifdef POLLRDHUP
-    in_ev |= POLLRDHUP;
-#endif
-    for (size_t i = 0U; i < count; ++i) {
-        pfds[i].fd = (int)items[i].fd;
+        pfds[i].fd = OAI_TO_NSOCK(items[i].fd);
         pfds[i].events = (items[i].events & OAI_POLL_IN) ? in_ev : 0;
         pfds[i].revents = 0;
     }
-    int prc;
-    do {
-        prc = poll(pfds, (nfds_t)count, timeout_ms);
-    } while (prc < 0 && errno == EINTR);
+    int prc = oai_poll_retry(pfds, count, timeout_ms);
     if (prc >= 0) {
         for (size_t i = 0U; i < count; ++i) {
             uint32_t rev = 0U;
-            if ((pfds[i].revents & POLLIN) != 0) rev |= OAI_POLL_IN;
+            if ((pfds[i].revents & OAI_POLL_IN_EV) != 0) rev |= OAI_POLL_IN;
             if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) rev |= OAI_POLL_ERR;
-            if ((pfds[i].revents & POLLHUP) != 0) rev |= OAI_POLL_HUP;
-#ifdef POLLRDHUP
-            if ((pfds[i].revents & POLLRDHUP) != 0) rev |= OAI_POLL_HUP;
-#endif
+            if ((pfds[i].revents & (POLLHUP | OAI_POLL_RDHUP_EV)) != 0) rev |= OAI_POLL_HUP;
             items[i].revents = rev;
         }
     }
     if (pfds != stack_pfds) free(pfds);
     return prc;
-#endif
 }
 
 struct oai_wakeup {
@@ -483,64 +380,41 @@ void oai_wakeup_drain(oai_wakeup *w) {
 }
 
 bool oai_net_peer_closed(oai_socket sock) {
-    if (sock == OAI_INVALID_SOCKET) {
-        return true;
-    }
+    if (sock == OAI_INVALID_SOCKET) return true;
+    OAI_POLLFD pfd = {
+        .fd = OAI_TO_NSOCK(sock),
+        .events = (short)(OAI_POLL_IN_EV | OAI_POLL_RDHUP_EV),
+        .revents = 0,
+    };
+    int prc = OAI_POLL_CALL(&pfd, 1U, 0);
+    if (prc <= 0) {
 #if defined(_WIN32)
-    WSAPOLLFD pfd = {.fd = (SOCKET)sock, .events = POLLRDNORM, .revents = 0};
-    int prc = WSAPoll(&pfd, 1U, 0);
-    if (prc <= 0) return prc < 0;
-    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return true;
-    if ((pfd.revents & POLLRDNORM) != 0) {
-        char b = 0;
-        int n = recv((SOCKET)sock, &b, 1, MSG_PEEK);
-        return n <= 0;
-    }
-    return false;
+        return prc < 0;
 #else
-    short ev = POLLIN;
-#ifdef POLLRDHUP
-    ev |= POLLRDHUP;
+        return false;
 #endif
-    struct pollfd pfd = {.fd = (int)sock, .events = ev, .revents = 0};
-    int prc = poll(&pfd, 1U, 0);
-    if (prc <= 0) return false;
-    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return true;
-#ifdef POLLRDHUP
-    if ((pfd.revents & POLLRDHUP) != 0) return true;
-#endif
-    if ((pfd.revents & POLLIN) != 0) {
+    }
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL | OAI_POLL_RDHUP_EV)) != 0) return true;
+    if ((pfd.revents & OAI_POLL_IN_EV) != 0) {
         char b = 0;
-        ssize_t n = recv((int)sock, &b, 1U, MSG_PEEK | MSG_DONTWAIT);
+        ptrdiff_t n = (ptrdiff_t)recv(OAI_TO_NSOCK(sock), &b, 1, MSG_PEEK | OAI_RECV_NB_FLAGS);
         if (n == 0) return true;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+        if (n < 0) {
+            int e = OAI_SOCK_ERR();
+            return !OAI_IS_WOULDBLOCK(e) && !OAI_IS_EINTR(e);
+        }
     }
     return false;
-#endif
 }
 
 void oai_net_shutdown(oai_socket sock) {
-    if (sock == OAI_INVALID_SOCKET) {
-        return;
-    }
-#if defined(_WIN32)
-    (void)shutdown((SOCKET)sock, SD_BOTH);
-#else
-    (void)shutdown((int)sock, SHUT_RDWR);
-#endif
+    if (sock != OAI_INVALID_SOCKET) (void)shutdown(OAI_TO_NSOCK(sock), OAI_SOCK_SHUT_RDWR);
 }
 
 void oai_net_shutdown_close(oai_socket sock) {
-    if (sock == OAI_INVALID_SOCKET) {
-        return;
-    }
-#if defined(_WIN32)
-    (void)shutdown((SOCKET)sock, SD_BOTH);
-    closesocket((SOCKET)sock);
-#else
-    (void)shutdown((int)sock, SHUT_RDWR);
-    close((int)sock);
-#endif
+    if (sock == OAI_INVALID_SOCKET) return;
+    (void)shutdown(OAI_TO_NSOCK(sock), OAI_SOCK_SHUT_RDWR);
+    OAI_SOCK_CLOSE(OAI_TO_NSOCK(sock));
 }
 
 uint64_t oai_monotonic_ns(void) {

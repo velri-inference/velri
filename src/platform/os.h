@@ -1,6 +1,8 @@
 #ifndef VELRI_ENGINE_PLATFORM_OS_H
 #define VELRI_ENGINE_PLATFORM_OS_H
 
+#include <velri_lib/platform.h>
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -8,40 +10,24 @@
  * Single OS Abstraction Boundary for Velri Engine (`src/platform/`).
  *
  * All OS-specific headers (<sys/mman.h>, <sys/stat.h>, <fcntl.h>, <unistd.h>,
- * <pthread.h>, <windows.h>, <malloc.h>, <cpuid.h>, <intrin.h>) and platform
- * `#ifdef`s live strictly inside `os_posix.c` and `os_win32.c`.
- *
- * Symbols are prefixed with `velri_sys_*` so they never collide with
- * `velri-lib`'s internal `velri_os_*` symbols when statically linked.
+ * <windows.h>) and platform `#ifdef`s live strictly inside `os_posix.c` and
+ * `os_win32.c`. Aligned memory, CPU relax, and thread/mutex/cond primitives
+ * delegate directly to `<velri_lib/platform.h>`.
  */
-
-/* Shared alignment/size validation helper for `velri_sys_aligned_alloc`. */
-static inline bool velri_sys_aligned_size(size_t align, size_t bytes, size_t *out_align,
-                                          size_t *out_sz) {
-    size_t eff = (align < sizeof(void *)) ? sizeof(void *) : align;
-    if ((eff & (eff - 1U)) != 0U) {
-        return false;
-    }
-    size_t req = bytes ? bytes : 1U;
-    if (req > SIZE_MAX - (eff - 1U)) {
-        return false;
-    }
-    *out_align = eff;
-    *out_sz = (req + (eff - 1U)) & ~(eff - 1U);
-    return true;
-}
 
 /* ---- Aligned Host Memory ---- */
 
-void *velri_sys_aligned_alloc(size_t align, size_t bytes);
-void velri_sys_aligned_free(void *ptr);
+static inline void *velri_sys_aligned_alloc(size_t align, size_t bytes) {
+    return velri_os_aligned_alloc(align, bytes);
+}
+static inline void velri_sys_aligned_free(void *ptr) { velri_os_aligned_free(ptr); }
 
 /* ---- System Page Size & CPU Pause Hint ---- */
 
 /* Returns the OS virtual memory page size in bytes (power of two, >= 4096). */
 size_t velri_sys_page_size(void);
 
-void velri_sys_cpu_relax(void);
+static inline void velri_sys_cpu_relax(void) { velri_os_cpu_relax(); }
 
 /* ---- Filesystem Path Helpers & Prefix Reading (UTF-8 paths on all OSes) ---- */
 
@@ -120,26 +106,34 @@ size_t velri_sys_mmap_size(const velri_sys_mmap *map);
  * Virtual addresses remain valid: subsequent reads transparently fault pages back from disk. */
 void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes);
 
-/* ---- Threads, Mutex, Condition Variable (for disk I/O workers & server) ---- */
+/* ---- Threads, Mutex, Condition Variable (delegated to velri-lib/platform.h) ---- */
 
-typedef struct velri_sys_thread velri_sys_thread;
-typedef struct velri_sys_mutex velri_sys_mutex;
-typedef struct velri_sys_cond velri_sys_cond;
+typedef velri_os_thread velri_sys_thread;
+typedef velri_os_mutex velri_sys_mutex;
+typedef velri_os_cond velri_sys_cond;
+typedef velri_os_thread_fn velri_sys_thread_fn;
 
-typedef void (*velri_sys_thread_fn)(void *arg);
+static inline bool velri_sys_thread_spawn(velri_sys_thread **out_thread, velri_sys_thread_fn fn,
+                                          void *arg) {
+    return velri_os_thread_spawn(out_thread, fn, arg);
+}
+static inline void velri_sys_thread_join(velri_sys_thread *thread) { velri_os_thread_join(thread); }
 
-bool velri_sys_thread_spawn(velri_sys_thread **out_thread, velri_sys_thread_fn fn, void *arg);
-void velri_sys_thread_join(velri_sys_thread *thread);
+static inline bool velri_sys_mutex_create(velri_sys_mutex **out_mtx) {
+    return velri_os_mutex_create(out_mtx);
+}
+static inline void velri_sys_mutex_destroy(velri_sys_mutex *mtx) { velri_os_mutex_destroy(mtx); }
+static inline void velri_sys_mutex_lock(velri_sys_mutex *mtx) { velri_os_mutex_lock(mtx); }
+static inline void velri_sys_mutex_unlock(velri_sys_mutex *mtx) { velri_os_mutex_unlock(mtx); }
 
-bool velri_sys_mutex_create(velri_sys_mutex **out_mtx);
-void velri_sys_mutex_destroy(velri_sys_mutex *mtx);
-void velri_sys_mutex_lock(velri_sys_mutex *mtx);
-void velri_sys_mutex_unlock(velri_sys_mutex *mtx);
-
-bool velri_sys_cond_create(velri_sys_cond **out_cv);
-void velri_sys_cond_destroy(velri_sys_cond *cv);
-void velri_sys_cond_wait(velri_sys_cond *cv, velri_sys_mutex *mtx);
-void velri_sys_cond_signal(velri_sys_cond *cv);
-void velri_sys_cond_broadcast(velri_sys_cond *cv);
+static inline bool velri_sys_cond_create(velri_sys_cond **out_cv) {
+    return velri_os_cond_create(out_cv);
+}
+static inline void velri_sys_cond_destroy(velri_sys_cond *cv) { velri_os_cond_destroy(cv); }
+static inline void velri_sys_cond_wait(velri_sys_cond *cv, velri_sys_mutex *mtx) {
+    velri_os_cond_wait(cv, mtx);
+}
+static inline void velri_sys_cond_signal(velri_sys_cond *cv) { velri_os_cond_signal(cv); }
+static inline void velri_sys_cond_broadcast(velri_sys_cond *cv) { velri_os_cond_broadcast(cv); }
 
 #endif /* VELRI_ENGINE_PLATFORM_OS_H */

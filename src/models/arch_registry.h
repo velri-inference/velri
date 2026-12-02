@@ -68,11 +68,14 @@ typedef struct {
 const velri_arch_ops *velri_arch_find(velri_arch arch);
 const velri_arch_ops *velri_arch_find_by_hf_type(const char *model_type);
 
-/* Shared architecture config/validation helpers. */
+/* Shared architecture config/validation/graph helpers. */
+void velri_arch_copy_hf_common(const velri_hf_config *raw, velri_model_desc *d);
 velri_rc velri_arch_parse_hf_activation(const char *hidden_act, velri_activation def_act,
                                         velri_activation *out, char *err_buf, size_t err_cap);
 velri_rc velri_arch_apply_hf_rotary(const velri_hf_config *raw, velri_model_desc *d, char *err_buf,
                                     size_t err_cap);
 velri_rc velri_arch_validate_rope_desc(velri_model_desc *norm, char *err_buf, size_t err_cap);
+velri_status velri_arch_build_rms_pre_norm_graph(velri_builder *b, const velri_model_params *p,
+                                                 bool force_rms_unit_offset);
 
 #endif /* VELRI_MODEL_ARCH_REGISTRY_H */

@@ -52,29 +52,6 @@ bool velri_tok_utf8_decode_cp(const char *s, size_t len, uint32_t *out_cp, size_
     return false;
 }
 
-size_t velri_tok_utf8_encode_cp(uint32_t cp, char out[4]) {
-    if (cp <= 0x7FU) {
-        out[0] = (char)cp;
-        return 1U;
-    }
-    if (cp <= 0x7FFU) {
-        out[0] = (char)(0xC0U | (cp >> 6U));
-        out[1] = (char)(0x80U | (cp & 0x3FU));
-        return 2U;
-    }
-    if (cp <= 0xFFFFU) {
-        out[0] = (char)(0xE0U | (cp >> 12U));
-        out[1] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
-        out[2] = (char)(0x80U | (cp & 0x3FU));
-        return 3U;
-    }
-    out[0] = (char)(0xF0U | (cp >> 18U));
-    out[1] = (char)(0x80U | ((cp >> 12U) & 0x3FU));
-    out[2] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
-    out[3] = (char)(0x80U | (cp & 0x3FU));
-    return 4U;
-}
-
 /* OpenAI GPT-2 `bytes_to_unicode()` injective mapping for all 256 byte values. */
 static uint32_t byte_to_unicode_cp(uint8_t b) {
     if ((b >= 33U && b <= 126U) || (b >= 161U && b <= 172U) || b >= 174U) {
@@ -214,6 +191,42 @@ static void peek_cp(const char *s, size_t rem, uint32_t *out_cp, size_t *out_ste
     (void)velri_tok_utf8_decode_cp(s, rem, out_cp, out_step);
 }
 
+static bool is_cp_symbol(uint32_t cp) {
+    return !is_cp_space(cp) && !is_cp_letter(cp) && !is_cp_digit(cp);
+}
+
+static size_t scan_cp_run(const char *p, size_t rem, size_t end, bool (*pred)(uint32_t),
+                          int max_extra) {
+    int count = 0;
+    while (end < rem && (max_extra == 0 || count < max_extra)) {
+        uint32_t c = 0U;
+        size_t st = 0U;
+        peek_cp(p + end, rem - end, &c, &st);
+        if (!pred(c)) break;
+        end += st;
+        count++;
+    }
+    return end;
+}
+
+static size_t scan_ws_run(const char *p, size_t rem, uint32_t cp0, size_t step0,
+                          bool split_newlines) {
+    size_t ws_end = step0;
+    size_t last_nl = (split_newlines && (cp0 == '\r' || cp0 == '\n')) ? step0 : 0U;
+    size_t prev_ws = 0U;
+    while (ws_end < rem) {
+        uint32_t c = 0U;
+        size_t st = 0U;
+        peek_cp(p + ws_end, rem - ws_end, &c, &st);
+        if (!is_cp_space(c)) break;
+        prev_ws = ws_end;
+        ws_end += st;
+        if (split_newlines && (c == '\r' || c == '\n')) last_nl = ws_end;
+    }
+    if (last_nl > 0U) return last_nl;
+    return (ws_end < rem && prev_ws > 0U) ? prev_ws : ws_end;
+}
+
 static velri_rc split_gpt2_regex(const char *text, size_t len, velri_pretok_emit_fn emit,
                                  void *user) {
     /* 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+ */
@@ -221,125 +234,35 @@ static velri_rc split_gpt2_regex(const char *text, size_t len, velri_pretok_emit
     while (pos < len) {
         size_t rem = len - pos;
         const char *p = text + pos;
+        size_t emit_len = match_contraction(p, rem, false);
+        if (emit_len == 0U) {
+            uint32_t cp0 = 0U;
+            size_t step0 = 0U;
+            peek_cp(p, rem, &cp0, &step0);
 
-        size_t clen = match_contraction(p, rem, false);
-        if (clen > 0U) {
-            velri_rc rc = emit(p, clen, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += clen;
-            continue;
-        }
-
-        uint32_t cp0 = 0U;
-        size_t step0 = 0U;
-        peek_cp(p, rem, &cp0, &step0);
-
-        /* Optional leading space followed by \p{L}+, \p{N}+, or [^\s\p{L}\p{N}]+ */
-        if (cp0 == ' ' && rem > 1U) {
-            uint32_t cp1 = 0U;
-            size_t step1 = 0U;
-            peek_cp(p + 1U, rem - 1U, &cp1, &step1);
-            if (is_cp_letter(cp1)) {
-                size_t end = 1U + step1;
-                while (end < rem) {
-                    uint32_t c = 0U;
-                    size_t st = 0U;
-                    peek_cp(p + end, rem - end, &c, &st);
-                    if (!is_cp_letter(c)) break;
-                    end += st;
+            size_t off = 0U;
+            uint32_t cp = cp0;
+            size_t step = step0;
+            if (cp0 == ' ' && rem > 1U) {
+                uint32_t cp1 = 0U;
+                size_t step1 = 0U;
+                peek_cp(p + 1U, rem - 1U, &cp1, &step1);
+                if (!is_cp_space(cp1)) {
+                    off = 1U;
+                    cp = cp1;
+                    step = step1;
                 }
-                velri_rc rc = emit(p, end, user);
-                if (rc != VELRI_RC_OK) return rc;
-                pos += end;
-                continue;
             }
-            if (is_cp_digit(cp1)) {
-                size_t end = 1U + step1;
-                while (end < rem) {
-                    uint32_t c = 0U;
-                    size_t st = 0U;
-                    peek_cp(p + end, rem - end, &c, &st);
-                    if (!is_cp_digit(c)) break;
-                    end += st;
-                }
-                velri_rc rc = emit(p, end, user);
-                if (rc != VELRI_RC_OK) return rc;
-                pos += end;
-                continue;
-            }
-            if (!is_cp_space(cp1)) {
-                size_t end = 1U + step1;
-                while (end < rem) {
-                    uint32_t c = 0U;
-                    size_t st = 0U;
-                    peek_cp(p + end, rem - end, &c, &st);
-                    if (is_cp_space(c) || is_cp_letter(c) || is_cp_digit(c)) break;
-                    end += st;
-                }
-                velri_rc rc = emit(p, end, user);
-                if (rc != VELRI_RC_OK) return rc;
-                pos += end;
-                continue;
+            if (is_cp_letter(cp)) {
+                emit_len = scan_cp_run(p, rem, off + step, is_cp_letter, 0);
+            } else if (is_cp_digit(cp)) {
+                emit_len = scan_cp_run(p, rem, off + step, is_cp_digit, 0);
+            } else if (!is_cp_space(cp)) {
+                emit_len = scan_cp_run(p, rem, off + step, is_cp_symbol, 0);
+            } else {
+                emit_len = scan_ws_run(p, rem, cp0, step0, false);
             }
         }
-
-        if (is_cp_letter(cp0)) {
-            size_t end = step0;
-            while (end < rem) {
-                uint32_t c = 0U;
-                size_t st = 0U;
-                peek_cp(p + end, rem - end, &c, &st);
-                if (!is_cp_letter(c)) break;
-                end += st;
-            }
-            velri_rc rc = emit(p, end, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += end;
-            continue;
-        }
-
-        if (is_cp_digit(cp0)) {
-            size_t end = step0;
-            while (end < rem) {
-                uint32_t c = 0U;
-                size_t st = 0U;
-                peek_cp(p + end, rem - end, &c, &st);
-                if (!is_cp_digit(c)) break;
-                end += st;
-            }
-            velri_rc rc = emit(p, end, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += end;
-            continue;
-        }
-
-        if (!is_cp_space(cp0)) {
-            size_t end = step0;
-            while (end < rem) {
-                uint32_t c = 0U;
-                size_t st = 0U;
-                peek_cp(p + end, rem - end, &c, &st);
-                if (is_cp_space(c) || is_cp_letter(c) || is_cp_digit(c)) break;
-                end += st;
-            }
-            velri_rc rc = emit(p, end, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += end;
-            continue;
-        }
-
-        /* Whitespace: \s+(?!\S)|\s+ — consume run, stopping 1 ws char before non-ws if len >= 2 */
-        size_t ws_end = step0;
-        size_t prev_ws_end = 0U;
-        while (ws_end < rem) {
-            uint32_t c = 0U;
-            size_t st = 0U;
-            peek_cp(p + ws_end, rem - ws_end, &c, &st);
-            if (!is_cp_space(c)) break;
-            prev_ws_end = ws_end;
-            ws_end += st;
-        }
-        size_t emit_len = (ws_end < rem && prev_ws_end > 0U) ? prev_ws_end : ws_end;
         velri_rc rc = emit(p, emit_len, user);
         if (rc != VELRI_RC_OK) return rc;
         pos += emit_len;
@@ -363,139 +286,7 @@ static bool is_cp_lower(uint32_t cp) {
     return false;
 }
 
-static velri_rc split_llama3_like_regex(const char *text, size_t len, int max_digits,
-                                        velri_pretok_emit_fn emit, void *user) {
-    /* Llama3: max_digits=3 (\p{N}{1,3}); Qwen2/Qwen3/DeepSeek: max_digits=1 (\p{N}). */
-    size_t pos = 0U;
-    while (pos < len) {
-        size_t rem = len - pos;
-        const char *p = text + pos;
-
-        size_t clen = match_contraction(p, rem, true);
-        if (clen > 0U) {
-            velri_rc rc = emit(p, clen, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += clen;
-            continue;
-        }
-
-        uint32_t cp0 = 0U;
-        size_t step0 = 0U;
-        peek_cp(p, rem, &cp0, &step0);
-
-        /* [^\r\n\p{L}\p{N}]?\p{L}+ */
-        if (is_cp_letter(cp0)) {
-            size_t end = step0;
-            while (end < rem) {
-                uint32_t c = 0U;
-                size_t st = 0U;
-                peek_cp(p + end, rem - end, &c, &st);
-                if (!is_cp_letter(c)) break;
-                end += st;
-            }
-            velri_rc rc = emit(p, end, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += end;
-            continue;
-        }
-        if (cp0 != '\r' && cp0 != '\n' && !is_cp_digit(cp0) && rem > step0) {
-            uint32_t cp1 = 0U;
-            size_t step1 = 0U;
-            peek_cp(p + step0, rem - step0, &cp1, &step1);
-            if (is_cp_letter(cp1)) {
-                size_t end = step0 + step1;
-                while (end < rem) {
-                    uint32_t c = 0U;
-                    size_t st = 0U;
-                    peek_cp(p + end, rem - end, &c, &st);
-                    if (!is_cp_letter(c)) break;
-                    end += st;
-                }
-                velri_rc rc = emit(p, end, user);
-                if (rc != VELRI_RC_OK) return rc;
-                pos += end;
-                continue;
-            }
-        }
-
-        /* \p{N}{1,max_digits} */
-        if (is_cp_digit(cp0)) {
-            size_t end = step0;
-            for (int k = 1; k < max_digits && end < rem; ++k) {
-                uint32_t c = 0U;
-                size_t st = 0U;
-                peek_cp(p + end, rem - end, &c, &st);
-                if (!is_cp_digit(c)) break;
-                end += st;
-            }
-            velri_rc rc = emit(p, end, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += end;
-            continue;
-        }
-
-        /*  ?[^\s\p{L}\p{N}]+[\r\n]* */
-        if (!is_cp_space(cp0) || (cp0 == ' ' && rem > 1U)) {
-            size_t start_sym = 0U;
-            uint32_t sym_cp = cp0;
-            size_t sym_step = step0;
-            if (cp0 == ' ') {
-                start_sym = 1U;
-                peek_cp(p + 1U, rem - 1U, &sym_cp, &sym_step);
-            }
-            if (!is_cp_space(sym_cp) && !is_cp_letter(sym_cp) && !is_cp_digit(sym_cp)) {
-                size_t end = start_sym + sym_step;
-                while (end < rem) {
-                    uint32_t c = 0U;
-                    size_t st = 0U;
-                    peek_cp(p + end, rem - end, &c, &st);
-                    if (is_cp_space(c) || is_cp_letter(c) || is_cp_digit(c)) break;
-                    end += st;
-                }
-                while (end < rem && (p[end] == '\r' || p[end] == '\n')) {
-                    end++;
-                }
-                velri_rc rc = emit(p, end, user);
-                if (rc != VELRI_RC_OK) return rc;
-                pos += end;
-                continue;
-            }
-        }
-
-        /* \s*[\r\n]+|\s+(?!\S)|\s+ */
-        size_t ws_end = step0;
-        size_t last_newline_end = (cp0 == '\r' || cp0 == '\n') ? step0 : 0U;
-        size_t prev_ws_end = 0U;
-        while (ws_end < rem) {
-            uint32_t c = 0U;
-            size_t st = 0U;
-            peek_cp(p + ws_end, rem - ws_end, &c, &st);
-            if (!is_cp_space(c)) break;
-            prev_ws_end = ws_end;
-            ws_end += st;
-            if (c == '\r' || c == '\n') {
-                last_newline_end = ws_end;
-            }
-        }
-        size_t emit_len = 0U;
-        if (last_newline_end > 0U) {
-            emit_len = last_newline_end;
-        } else if (ws_end < rem && prev_ws_end > 0U) {
-            emit_len = prev_ws_end;
-        } else {
-            emit_len = ws_end;
-        }
-        velri_rc rc = emit(p, emit_len, user);
-        if (rc != VELRI_RC_OK) return rc;
-        pos += emit_len;
-    }
-    return VELRI_RC_OK;
-}
-
 static size_t match_o200k_word(const char *p, size_t rem, size_t start_off) {
-    /* Match o200k case-aware letter runs:
-     *   alt1: [upper/other]*[lower/other]+(?i:'s|...)?
-     *   alt2: [upper/other]+[lower/other]*(?i:'s|...)? */
     size_t pos = start_off;
     size_t n_upper = 0U;
     while (pos < rem) {
@@ -515,106 +306,69 @@ static size_t match_o200k_word(const char *p, size_t rem, size_t start_off) {
         pos += st;
         n_lower++;
     }
-    if (n_upper == 0U && n_lower == 0U) {
-        return 0U;
-    }
-    size_t clen = match_contraction(p + pos, rem - pos, true);
-    pos += clen;
-    return pos;
+    if (n_upper == 0U && n_lower == 0U) return 0U;
+    return pos + match_contraction(p + pos, rem - pos, true);
 }
 
-static velri_rc split_o200k_regex(const char *text, size_t len, velri_pretok_emit_fn emit,
-                                  void *user) {
+static velri_rc split_modern_regex(const char *text, size_t len, int max_digits,
+                                   bool case_aware_words, velri_pretok_emit_fn emit, void *user) {
+    /* Unified matcher for Llama3 (max_digits=3), Qwen2/DeepSeek (max_digits=1),
+     * and o200k (max_digits=3, case_aware_words=true). */
     size_t pos = 0U;
     while (pos < len) {
         size_t rem = len - pos;
         const char *p = text + pos;
+        size_t emit_len = case_aware_words ? 0U : match_contraction(p, rem, true);
 
-        uint32_t cp0 = 0U;
-        size_t step0 = 0U;
-        peek_cp(p, rem, &cp0, &step0);
+        if (emit_len == 0U) {
+            uint32_t cp0 = 0U;
+            size_t step0 = 0U;
+            peek_cp(p, rem, &cp0, &step0);
 
-        if (is_cp_letter(cp0)) {
-            size_t end = match_o200k_word(p, rem, 0U);
-            if (end > 0U) {
-                velri_rc rc = emit(p, end, user);
-                if (rc != VELRI_RC_OK) return rc;
-                pos += end;
-                continue;
-            }
-        }
-        if (cp0 != '\r' && cp0 != '\n' && !is_cp_digit(cp0) && rem > step0) {
-            uint32_t cp1 = 0U;
-            size_t step1 = 0U;
-            peek_cp(p + step0, rem - step0, &cp1, &step1);
-            if (is_cp_letter(cp1)) {
-                size_t end = match_o200k_word(p, rem, step0);
-                if (end > step0) {
-                    velri_rc rc = emit(p, end, user);
-                    if (rc != VELRI_RC_OK) return rc;
-                    pos += end;
-                    continue;
+            /* [^\r\n\p{L}\p{N}]?<letter-run> */
+            if (is_cp_letter(cp0)) {
+                emit_len = case_aware_words ? match_o200k_word(p, rem, 0U)
+                                            : scan_cp_run(p, rem, step0, is_cp_letter, 0);
+            } else if (cp0 != '\r' && cp0 != '\n' && !is_cp_digit(cp0) && rem > step0) {
+                uint32_t cp1 = 0U;
+                size_t step1 = 0U;
+                peek_cp(p + step0, rem - step0, &cp1, &step1);
+                if (is_cp_letter(cp1)) {
+                    size_t wend =
+                        case_aware_words ? match_o200k_word(p, rem, step0)
+                                         : scan_cp_run(p, rem, step0 + step1, is_cp_letter, 0);
+                    if (wend > step0) emit_len = wend;
                 }
             }
-        }
 
-        if (is_cp_digit(cp0)) {
-            size_t end = step0;
-            for (int k = 1; k < 3 && end < rem; ++k) {
-                uint32_t c = 0U;
-                size_t st = 0U;
-                peek_cp(p + end, rem - end, &c, &st);
-                if (!is_cp_digit(c)) break;
-                end += st;
+            /* \p{N}{1,max_digits} */
+            if (emit_len == 0U && is_cp_digit(cp0)) {
+                emit_len = (max_digits > 1)
+                               ? scan_cp_run(p, rem, step0, is_cp_digit, max_digits - 1)
+                               : step0;
             }
-            velri_rc rc = emit(p, end, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += end;
-            continue;
-        }
 
-        if (!is_cp_space(cp0) || (cp0 == ' ' && rem > 1U)) {
-            size_t start_sym = 0U;
-            uint32_t sym_cp = cp0;
-            size_t sym_step = step0;
-            if (cp0 == ' ') {
-                start_sym = 1U;
-                peek_cp(p + 1U, rem - 1U, &sym_cp, &sym_step);
-            }
-            if (!is_cp_space(sym_cp) && !is_cp_letter(sym_cp) && !is_cp_digit(sym_cp)) {
-                size_t end = start_sym + sym_step;
-                while (end < rem) {
-                    uint32_t c = 0U;
-                    size_t st = 0U;
-                    peek_cp(p + end, rem - end, &c, &st);
-                    if (is_cp_space(c) || is_cp_letter(c) || is_cp_digit(c)) break;
-                    end += st;
+            /*  ?[^\s\p{L}\p{N}]+[\r\n]* */
+            if (emit_len == 0U && (!is_cp_space(cp0) || (cp0 == ' ' && rem > 1U))) {
+                size_t start_sym = 0U;
+                uint32_t sym_cp = cp0;
+                size_t sym_step = step0;
+                if (cp0 == ' ') {
+                    start_sym = 1U;
+                    peek_cp(p + 1U, rem - 1U, &sym_cp, &sym_step);
                 }
-                while (end < rem && (p[end] == '\r' || p[end] == '\n')) {
-                    end++;
+                if (is_cp_symbol(sym_cp)) {
+                    size_t end = scan_cp_run(p, rem, start_sym + sym_step, is_cp_symbol, 0);
+                    while (end < rem && (p[end] == '\r' || p[end] == '\n')) end++;
+                    emit_len = end;
                 }
-                velri_rc rc = emit(p, end, user);
-                if (rc != VELRI_RC_OK) return rc;
-                pos += end;
-                continue;
+            }
+
+            /* \s*[\r\n]+|\s+(?!\S)|\s+ */
+            if (emit_len == 0U) {
+                emit_len = scan_ws_run(p, rem, cp0, step0, true);
             }
         }
-
-        size_t ws_end = step0;
-        size_t last_newline_end = (cp0 == '\r' || cp0 == '\n') ? step0 : 0U;
-        size_t prev_ws_end = 0U;
-        while (ws_end < rem) {
-            uint32_t c = 0U;
-            size_t st = 0U;
-            peek_cp(p + ws_end, rem - ws_end, &c, &st);
-            if (!is_cp_space(c)) break;
-            prev_ws_end = ws_end;
-            ws_end += st;
-            if (c == '\r' || c == '\n') last_newline_end = ws_end;
-        }
-        size_t emit_len = (last_newline_end > 0U)
-                              ? last_newline_end
-                              : ((ws_end < rem && prev_ws_end > 0U) ? prev_ws_end : ws_end);
         velri_rc rc = emit(p, emit_len, user);
         if (rc != VELRI_RC_OK) return rc;
         pos += emit_len;
@@ -669,12 +423,12 @@ velri_rc velri_pretok_split(velri_pretok_mode mode, bool individual_digits, cons
     case VELRI_PRETOK_GPT2:
         return split_gpt2_regex(text, len, eff_emit, eff_user);
     case VELRI_PRETOK_LLAMA3:
-        return split_llama3_like_regex(text, len, 3, eff_emit, eff_user);
+        return split_modern_regex(text, len, 3, false, eff_emit, eff_user);
     case VELRI_PRETOK_QWEN2:
     case VELRI_PRETOK_DEEPSEEK:
-        return split_llama3_like_regex(text, len, 1, eff_emit, eff_user);
+        return split_modern_regex(text, len, 1, false, eff_emit, eff_user);
     case VELRI_PRETOK_O200K:
-        return split_o200k_regex(text, len, eff_emit, eff_user);
+        return split_modern_regex(text, len, 3, true, eff_emit, eff_user);
     case VELRI_PRETOK_METASPACE:
     case VELRI_PRETOK_NONE:
     default:

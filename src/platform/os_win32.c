@@ -4,44 +4,21 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include "platform/os.h"
+#include "util/errf.h"
 
 #include <limits.h>
-#include <malloc.h>
-#include <stdarg.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-#endif
-
-static void set_errf(char *err_msg, size_t err_cap, const char *fmt, ...) {
-    if (!err_msg || err_cap == 0U || err_msg[0] != '\0') {
-        return;
-    }
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(err_msg, err_cap, fmt, ap);
-    va_end(ap);
-    err_msg[err_cap - 1U] = '\0';
-}
-
 /* Convert a NUL-terminated UTF-8 path into a heap-allocated UTF-16LE wide string for `*W` APIs. */
 static wchar_t *utf8_to_wide(const char *utf8) {
-    if (!utf8 || utf8[0] == '\0') {
-        return nullptr;
-    }
+    if (!utf8 || utf8[0] == '\0') return nullptr;
     int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, nullptr, 0);
-    if (needed <= 0) {
-        return nullptr;
-    }
+    if (needed <= 0) return nullptr;
     wchar_t *wide = (wchar_t *)malloc((size_t)needed * sizeof(wchar_t));
-    if (!wide) {
-        return nullptr;
-    }
+    if (!wide) return nullptr;
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, needed) != needed) {
         free(wide);
         return nullptr;
@@ -49,19 +26,7 @@ static wchar_t *utf8_to_wide(const char *utf8) {
     return wide;
 }
 
-/* ---- Aligned Host Memory ---- */
-
-void *velri_sys_aligned_alloc(size_t align, size_t bytes) {
-    size_t eff_align = 0U, sz = 0U;
-    if (!velri_sys_aligned_size(align, bytes, &eff_align, &sz)) {
-        return nullptr;
-    }
-    return _aligned_malloc(sz, eff_align);
-}
-
-void velri_sys_aligned_free(void *ptr) { _aligned_free(ptr); }
-
-/* ---- System Page Size & CPU Pause Hint ---- */
+/* ---- System Page Size ---- */
 
 size_t velri_sys_page_size(void) {
     static _Atomic size_t g_page_size = 0U;
@@ -70,61 +35,63 @@ size_t velri_sys_page_size(void) {
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         size_t v = (size_t)si.dwPageSize;
-        if (v >= 4096U && (v & (v - 1U)) == 0U) {
-            ps = v;
-        } else {
-            ps = 4096U;
-        }
+        ps = (v >= 4096U && (v & (v - 1U)) == 0U) ? v : 4096U;
         atomic_store_explicit(&g_page_size, ps, memory_order_relaxed);
     }
     return ps;
 }
 
-void velri_sys_cpu_relax(void) {
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-    _mm_pause();
-#elif defined(_MSC_VER) && defined(_M_ARM64)
-    __yield();
-#elif defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile("pause" ::: "memory");
-#elif defined(__aarch64__)
-    __asm__ volatile("yield" ::: "memory");
-#else
-    YieldProcessor();
-#endif
+/* Open a regular UTF-8 file read-only (optionally attempting unbuffered overlapped I/O). */
+static velri_sys_io_status win32_open_regular_ro(const char *path, bool direct_io, HANDLE *out_fh,
+                                                 bool *out_direct, char *err_msg, size_t err_cap) {
+    wchar_t *wpath = utf8_to_wide(path);
+    if (!wpath) {
+        velri_set_errf(err_msg, err_cap, "invalid UTF-8 path '%s'", path);
+        return VELRI_SYS_IO_ERR_INVALID;
+    }
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
+        free(wpath);
+        velri_set_errf(err_msg, err_cap, "'%s' is a directory", path);
+        return VELRI_SYS_IO_ERR_IS_DIR;
+    }
+    HANDLE fh = INVALID_HANDLE_VALUE;
+    bool used_direct = false;
+    if (direct_io) {
+        fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+                         nullptr);
+        if (fh != INVALID_HANDLE_VALUE) used_direct = true;
+    }
+    if (fh == INVALID_HANDLE_VALUE) {
+        fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    DWORD open_err = GetLastError();
+    free(wpath);
+    if (fh == INVALID_HANDLE_VALUE) {
+        velri_set_errf(err_msg, err_cap, "cannot open '%s' (win32 error %lu)", path,
+                       (unsigned long)open_err);
+        return VELRI_SYS_IO_ERR_IO;
+    }
+    *out_fh = fh;
+    if (out_direct) *out_direct = used_direct;
+    return VELRI_SYS_IO_OK;
 }
 
 /* ---- Filesystem Prefix Reading (UTF-8 -> UTF-16LE `*W` APIs) ---- */
 
 velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size_t max_bytes,
                                                size_t *out_read, char *err_msg, size_t err_cap) {
-    if (out_read) {
-        *out_read = 0U;
-    }
+    if (out_read) *out_read = 0U;
     if (!path || path[0] == '\0' || (!buf && max_bytes > 0U)) {
-        set_errf(err_msg, err_cap, "invalid arguments");
+        velri_set_errf(err_msg, err_cap, "invalid arguments");
         return VELRI_SYS_IO_ERR_INVALID;
     }
-    wchar_t *wpath = utf8_to_wide(path);
-    if (!wpath) {
-        set_errf(err_msg, err_cap, "invalid UTF-8 path '%s'", path);
-        return VELRI_SYS_IO_ERR_INVALID;
-    }
-    DWORD attrs = GetFileAttributesW(wpath);
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
-        free(wpath);
-        set_errf(err_msg, err_cap, "'%s' is a directory", path);
-        return VELRI_SYS_IO_ERR_IS_DIR;
-    }
-    HANDLE fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    DWORD open_err = GetLastError();
-    free(wpath);
-    if (fh == INVALID_HANDLE_VALUE) {
-        set_errf(err_msg, err_cap, "cannot open '%s' (win32 error %lu)", path,
-                 (unsigned long)open_err);
-        return VELRI_SYS_IO_ERR_IO;
-    }
+    HANDLE fh = INVALID_HANDLE_VALUE;
+    velri_sys_io_status st_rc =
+        win32_open_regular_ro(path, false, &fh, nullptr, err_msg, err_cap);
+    if (st_rc != VELRI_SYS_IO_OK) return st_rc;
     size_t total = 0U;
     uint8_t *dst = (uint8_t *)buf;
     while (total < max_bytes) {
@@ -134,19 +101,15 @@ velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size
         if (!ReadFile(fh, dst + total, chunk, &got, nullptr)) {
             DWORD rerr = GetLastError();
             CloseHandle(fh);
-            set_errf(err_msg, err_cap, "cannot read '%s' (win32 error %lu)", path,
-                     (unsigned long)rerr);
+            velri_set_errf(err_msg, err_cap, "cannot read '%s' (win32 error %lu)", path,
+                           (unsigned long)rerr);
             return VELRI_SYS_IO_ERR_IO;
         }
-        if (got == 0U) {
-            break;
-        }
+        if (got == 0U) break;
         total += (size_t)got;
     }
     CloseHandle(fh);
-    if (out_read) {
-        *out_read = total;
-    }
+    if (out_read) *out_read = total;
     return VELRI_SYS_IO_OK;
 }
 
@@ -161,60 +124,31 @@ struct velri_sys_file {
 velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
                                            velri_sys_file **out_file, char *err_msg,
                                            size_t err_cap) {
-    if (!out_file) {
-        return VELRI_SYS_IO_ERR_INVALID;
-    }
+    if (!out_file) return VELRI_SYS_IO_ERR_INVALID;
     *out_file = nullptr;
     if (!path || path[0] == '\0') {
-        set_errf(err_msg, err_cap, "empty file path");
+        velri_set_errf(err_msg, err_cap, "empty file path");
         return VELRI_SYS_IO_ERR_INVALID;
     }
-    wchar_t *wpath = utf8_to_wide(path);
-    if (!wpath) {
-        set_errf(err_msg, err_cap, "invalid UTF-8 path '%s'", path);
-        return VELRI_SYS_IO_ERR_INVALID;
-    }
-    DWORD attrs = GetFileAttributesW(wpath);
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
-        free(wpath);
-        set_errf(err_msg, err_cap, "'%s' is a directory", path);
-        return VELRI_SYS_IO_ERR_IS_DIR;
-    }
-
     HANDLE fh = INVALID_HANDLE_VALUE;
     bool used_direct = false;
-    if (direct_io) {
-        fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
-                         nullptr);
-        if (fh != INVALID_HANDLE_VALUE) {
-            used_direct = true;
-        }
-    }
-    if (fh == INVALID_HANDLE_VALUE) {
-        fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL, nullptr);
-    }
-    DWORD open_err = GetLastError();
-    free(wpath);
-    if (fh == INVALID_HANDLE_VALUE) {
-        set_errf(err_msg, err_cap, "cannot open '%s' (win32 error %lu)", path,
-                 (unsigned long)open_err);
-        return VELRI_SYS_IO_ERR_IO;
-    }
+    velri_sys_io_status st_rc =
+        win32_open_regular_ro(path, direct_io, &fh, &used_direct, err_msg, err_cap);
+    if (st_rc != VELRI_SYS_IO_OK) return st_rc;
 
     LARGE_INTEGER fsz;
     if (!GetFileSizeEx(fh, &fsz) || fsz.QuadPart < 0) {
         DWORD serr = GetLastError();
         CloseHandle(fh);
-        set_errf(err_msg, err_cap, "cannot stat '%s' (win32 error %lu)", path, (unsigned long)serr);
+        velri_set_errf(err_msg, err_cap, "cannot stat '%s' (win32 error %lu)", path,
+                       (unsigned long)serr);
         return VELRI_SYS_IO_ERR_IO;
     }
 
     velri_sys_file *f = (velri_sys_file *)calloc(1U, sizeof(*f));
     if (!f) {
         CloseHandle(fh);
-        set_errf(err_msg, err_cap, "out of memory allocating file handle");
+        velri_set_errf(err_msg, err_cap, "out of memory allocating file handle");
         return VELRI_SYS_IO_ERR_IO;
     }
     f->handle = fh;
@@ -321,53 +255,38 @@ struct velri_sys_mmap {
 
 velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **out_map,
                                              char *err_msg, size_t err_cap) {
-    if (!out_map) {
-        return VELRI_SYS_MMAP_ERR_INVALID;
-    }
+    if (!out_map) return VELRI_SYS_MMAP_ERR_INVALID;
     *out_map = nullptr;
     if (!path || path[0] == '\0') {
-        set_errf(err_msg, err_cap, "empty file path");
+        velri_set_errf(err_msg, err_cap, "empty file path");
         return VELRI_SYS_MMAP_ERR_INVALID;
     }
 
-    wchar_t *wpath = utf8_to_wide(path);
-    if (!wpath) {
-        set_errf(err_msg, err_cap, "invalid UTF-8 path '%s'", path);
-        return VELRI_SYS_MMAP_ERR_INVALID;
-    }
-
-    DWORD attrs = GetFileAttributesW(wpath);
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
-        free(wpath);
-        set_errf(err_msg, err_cap, "'%s' is a directory", path);
-        return VELRI_SYS_MMAP_ERR_IS_DIR;
-    }
-
-    HANDLE fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    DWORD open_err = GetLastError();
-    free(wpath);
-    if (fh == INVALID_HANDLE_VALUE) {
-        set_errf(err_msg, err_cap, "cannot open '%s' (win32 error %lu)", path,
-                 (unsigned long)open_err);
-        return VELRI_SYS_MMAP_ERR_IO;
+    HANDLE fh = INVALID_HANDLE_VALUE;
+    velri_sys_io_status st_rc =
+        win32_open_regular_ro(path, false, &fh, nullptr, err_msg, err_cap);
+    if (st_rc != VELRI_SYS_IO_OK) {
+        if (st_rc == VELRI_SYS_IO_ERR_INVALID) return VELRI_SYS_MMAP_ERR_INVALID;
+        return (st_rc == VELRI_SYS_IO_ERR_IS_DIR) ? VELRI_SYS_MMAP_ERR_IS_DIR
+                                                  : VELRI_SYS_MMAP_ERR_IO;
     }
 
     LARGE_INTEGER fsz;
     if (!GetFileSizeEx(fh, &fsz)) {
         DWORD err = GetLastError();
         CloseHandle(fh);
-        set_errf(err_msg, err_cap, "cannot stat '%s' (win32 error %lu)", path, (unsigned long)err);
+        velri_set_errf(err_msg, err_cap, "cannot stat '%s' (win32 error %lu)", path,
+                       (unsigned long)err);
         return VELRI_SYS_MMAP_ERR_IO;
     }
     if (fsz.QuadPart == 0) {
         CloseHandle(fh);
-        set_errf(err_msg, err_cap, "'%s' is empty", path);
+        velri_set_errf(err_msg, err_cap, "'%s' is empty", path);
         return VELRI_SYS_MMAP_ERR_EMPTY;
     }
     if (fsz.QuadPart < 0 || (uint64_t)fsz.QuadPart > (uint64_t)SIZE_MAX) {
         CloseHandle(fh);
-        set_errf(err_msg, err_cap, "file size out of range for '%s'", path);
+        velri_set_errf(err_msg, err_cap, "file size out of range for '%s'", path);
         return VELRI_SYS_MMAP_ERR_TOO_LARGE;
     }
 
@@ -375,8 +294,8 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     if (!mh) {
         DWORD err = GetLastError();
         CloseHandle(fh);
-        set_errf(err_msg, err_cap, "CreateFileMapping failed for '%s' (win32 error %lu)", path,
-                 (unsigned long)err);
+        velri_set_errf(err_msg, err_cap, "CreateFileMapping failed for '%s' (win32 error %lu)",
+                       path, (unsigned long)err);
         return VELRI_SYS_MMAP_ERR_IO;
     }
 
@@ -385,8 +304,8 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
         DWORD err = GetLastError();
         CloseHandle(mh);
         CloseHandle(fh);
-        set_errf(err_msg, err_cap, "MapViewOfFile failed for '%s' (win32 error %lu)", path,
-                 (unsigned long)err);
+        velri_set_errf(err_msg, err_cap, "MapViewOfFile failed for '%s' (win32 error %lu)", path,
+                       (unsigned long)err);
         return VELRI_SYS_MMAP_ERR_IO;
     }
 
@@ -395,7 +314,7 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
         UnmapViewOfFile(view);
         CloseHandle(mh);
         CloseHandle(fh);
-        set_errf(err_msg, err_cap, "out of memory allocating mmap handle");
+        velri_set_errf(err_msg, err_cap, "out of memory allocating mmap handle");
         return VELRI_SYS_MMAP_ERR_NOMEM;
     }
     m->file = fh;
@@ -435,100 +354,3 @@ void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes
     (void)offset;
     (void)bytes;
 }
-
-/* ---- Threads, Mutex, Condition Variable ---- */
-
-struct velri_sys_thread {
-    HANDLE handle;
-    velri_sys_thread_fn fn;
-    void *arg;
-};
-
-struct velri_sys_mutex {
-    SRWLOCK handle;
-};
-
-struct velri_sys_cond {
-    CONDITION_VARIABLE handle;
-};
-
-static DWORD WINAPI win32_thread_trampoline(LPVOID raw) {
-    velri_sys_thread *t = (velri_sys_thread *)raw;
-    t->fn(t->arg);
-    return 0U;
-}
-
-bool velri_sys_thread_spawn(velri_sys_thread **out_thread, velri_sys_thread_fn fn, void *arg) {
-    if (!out_thread || !fn) {
-        return false;
-    }
-    *out_thread = nullptr;
-    velri_sys_thread *t = (velri_sys_thread *)calloc(1U, sizeof(*t));
-    if (!t) {
-        return false;
-    }
-    t->fn = fn;
-    t->arg = arg;
-    t->handle = CreateThread(nullptr, 0U, win32_thread_trampoline, t, 0U, nullptr);
-    if (!t->handle) {
-        free(t);
-        return false;
-    }
-    *out_thread = t;
-    return true;
-}
-
-void velri_sys_thread_join(velri_sys_thread *thread) {
-    if (!thread) {
-        return;
-    }
-    if (thread->handle) {
-        WaitForSingleObject(thread->handle, INFINITE);
-        CloseHandle(thread->handle);
-    }
-    free(thread);
-}
-
-bool velri_sys_mutex_create(velri_sys_mutex **out_mtx) {
-    if (!out_mtx) {
-        return false;
-    }
-    *out_mtx = nullptr;
-    velri_sys_mutex *m = (velri_sys_mutex *)calloc(1U, sizeof(*m));
-    if (!m) {
-        return false;
-    }
-    InitializeSRWLock(&m->handle);
-    *out_mtx = m;
-    return true;
-}
-
-void velri_sys_mutex_destroy(velri_sys_mutex *mtx) { free(mtx); }
-
-void velri_sys_mutex_lock(velri_sys_mutex *mtx) { AcquireSRWLockExclusive(&mtx->handle); }
-
-void velri_sys_mutex_unlock(velri_sys_mutex *mtx) { ReleaseSRWLockExclusive(&mtx->handle); }
-
-bool velri_sys_cond_create(velri_sys_cond **out_cv) {
-    if (!out_cv) {
-        return false;
-    }
-    *out_cv = nullptr;
-    velri_sys_cond *c = (velri_sys_cond *)calloc(1U, sizeof(*c));
-    if (!c) {
-        return false;
-    }
-    InitializeConditionVariable(&c->handle);
-    *out_cv = c;
-    return true;
-}
-
-void velri_sys_cond_destroy(velri_sys_cond *cv) { free(cv); }
-
-void velri_sys_cond_wait(velri_sys_cond *cv, velri_sys_mutex *mtx) {
-    SleepConditionVariableSRW(&cv->handle, &mtx->handle, INFINITE, 0U);
-}
-
-void velri_sys_cond_signal(velri_sys_cond *cv) { WakeConditionVariable(&cv->handle); }
-
-void velri_sys_cond_broadcast(velri_sys_cond *cv) { WakeAllConditionVariable(&cv->handle); }

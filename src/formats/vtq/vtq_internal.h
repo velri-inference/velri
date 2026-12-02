@@ -297,10 +297,56 @@ typedef struct {
     alignas(64) uint8_t ham_lut[256][16];
 } vtq_trellis_luts;
 
-void velri_vtq_set_errf(char *err_msg, size_t err_cap, const char *fmt, ...);
+#include "util/errf.h"
+
+#define velri_vtq_set_errf velri_set_errf
 bool velri_vtq_has_suffix(const char *s, const char *suffix);
 velri_rc velri_vtq_find_tensor(const velri_format_reader *reader, const char *name,
                                velri_format_tensor_desc *out_desc, const void **out_data);
+
+static inline void vtq_trellis_load_drow_band(const void *d_row, bool d_row_f16, uint32_t row_base,
+                                              uint32_t n_rows, float *out) {
+    for (uint32_t r = 0U; r < n_rows; ++r) {
+        uint32_t row_idx = row_base + r;
+        if (d_row_f16) {
+            uint16_t bits = 0U;
+            memcpy(&bits, (const uint8_t *)d_row + (size_t)row_idx * 2U, sizeof(bits));
+            out[r] = velri_f16_to_f32(bits);
+        } else {
+            out[r] = ((const float *)d_row)[row_idx];
+        }
+    }
+}
+
+static inline void vtq_trellis_apply_epilogue(float *y, uint32_t y_stride, uint32_t rows,
+                                              uint32_t row_base, uint32_t n_rows,
+                                              const float *dr_band, const float *bias) {
+    for (uint32_t t = 0U; t < rows; ++t) {
+        float *yt = y + (size_t)t * y_stride + row_base;
+        for (uint32_t r = 0U; r < n_rows; ++r) {
+            float v = yt[r] * dr_band[r];
+            if (bias) v += bias[row_base + r];
+            yt[r] = v;
+        }
+    }
+}
+
+static inline void vtq_trellis_read_hdr_g(const uint8_t *st, uint32_t hdr_off, uint32_t h_bits,
+                                          uint32_t g, uint16_t hdr_g[3]) {
+    hdr_g[0] = hdr_g[1] = hdr_g[2] = 0U;
+    for (uint32_t hb = 0U; hb < h_bits; ++hb) {
+        uint32_t pos = hdr_off + (g * h_bits + hb) * 2U;
+        hdr_g[hb] = (uint16_t)((uint16_t)st[pos] | ((uint16_t)st[pos + 1U] << 8U));
+    }
+}
+
+static inline uint32_t vtq_trellis_gain_idx(const uint16_t hdr_g[3], uint32_t h_bits, uint32_t r) {
+    uint32_t g_idx = 0U;
+    for (uint32_t hb = 0U; hb < h_bits; ++hb) {
+        g_idx |= (((uint32_t)hdr_g[hb] >> r) & 1U) << hb;
+    }
+    return g_idx;
+}
 
 /* vtq_codec.c */
 velri_rc velri_vtq_parse_quantization(velri_json_reader *r, struct velri_format_reader *rd,

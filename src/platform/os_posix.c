@@ -10,48 +10,19 @@
 #endif
 
 #include "platform/os.h"
+#include "util/errf.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <pthread.h>
-#include <stdarg.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-static void set_errf(char *err_msg, size_t err_cap, const char *fmt, ...) {
-    if (!err_msg || err_cap == 0U || err_msg[0] != '\0') {
-        return;
-    }
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(err_msg, err_cap, fmt, ap);
-    va_end(ap);
-    err_msg[err_cap - 1U] = '\0';
-}
-
-/* ---- Aligned Host Memory ---- */
-
-void *velri_sys_aligned_alloc(size_t align, size_t bytes) {
-    size_t eff_align = 0U, sz = 0U;
-    if (!velri_sys_aligned_size(align, bytes, &eff_align, &sz)) {
-        return nullptr;
-    }
-    void *p = nullptr;
-    if (posix_memalign(&p, eff_align, sz) != 0) {
-        return nullptr;
-    }
-    return p;
-}
-
-void velri_sys_aligned_free(void *ptr) { free(ptr); }
-
-/* ---- System Page Size & CPU Pause Hint ---- */
+/* ---- System Page Size ---- */
 
 size_t velri_sys_page_size(void) {
     static _Atomic size_t g_page_size = 0U;
@@ -68,65 +39,74 @@ size_t velri_sys_page_size(void) {
     return ps;
 }
 
-void velri_sys_cpu_relax(void) {
-#if defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile("pause" ::: "memory");
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ volatile("yield" ::: "memory");
+/* Open a regular file read-only (optionally attempting O_DIRECT), fstat it, and reject dirs. */
+static velri_sys_io_status posix_open_regular_ro(const char *path, bool direct_io, int *out_fd,
+                                                 struct stat *out_st, bool *out_direct,
+                                                 char *err_msg, size_t err_cap) {
+    int flags = O_RDONLY | O_CLOEXEC;
+    bool used_direct = false;
+    int fd = -1;
+#if defined(O_DIRECT)
+    if (direct_io) {
+        fd = open(path, flags | O_DIRECT);
+        if (fd >= 0) used_direct = true;
+    }
+#else
+    (void)direct_io;
 #endif
-}
-
-/* ---- Filesystem Prefix Reading ---- */
-
-velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size_t max_bytes,
-                                               size_t *out_read, char *err_msg, size_t err_cap) {
-    if (out_read) {
-        *out_read = 0U;
-    }
-    if (!path || path[0] == '\0' || (!buf && max_bytes > 0U)) {
-        set_errf(err_msg, err_cap, "invalid arguments");
-        return VELRI_SYS_IO_ERR_INVALID;
-    }
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) fd = open(path, flags);
     if (fd < 0) {
-        set_errf(err_msg, err_cap, "cannot open '%s': %s", path, strerror(errno));
+        velri_set_errf(err_msg, err_cap, "cannot open '%s': %s", path, strerror(errno));
         return VELRI_SYS_IO_ERR_IO;
     }
     struct stat st;
     if (fstat(fd, &st) != 0) {
         int e = errno;
         close(fd);
-        set_errf(err_msg, err_cap, "cannot stat '%s': %s", path, strerror(e));
+        velri_set_errf(err_msg, err_cap, "cannot stat '%s': %s", path, strerror(e));
         return VELRI_SYS_IO_ERR_IO;
     }
     if (S_ISDIR(st.st_mode)) {
         close(fd);
-        set_errf(err_msg, err_cap, "'%s' is a directory", path);
+        velri_set_errf(err_msg, err_cap, "'%s' is a directory", path);
         return VELRI_SYS_IO_ERR_IS_DIR;
     }
+    *out_fd = fd;
+    if (out_st) *out_st = st;
+    if (out_direct) *out_direct = used_direct;
+    return VELRI_SYS_IO_OK;
+}
+
+/* ---- Filesystem Prefix Reading ---- */
+
+velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size_t max_bytes,
+                                               size_t *out_read, char *err_msg, size_t err_cap) {
+    if (out_read) *out_read = 0U;
+    if (!path || path[0] == '\0' || (!buf && max_bytes > 0U)) {
+        velri_set_errf(err_msg, err_cap, "invalid arguments");
+        return VELRI_SYS_IO_ERR_INVALID;
+    }
+    int fd = -1;
+    velri_sys_io_status st_rc =
+        posix_open_regular_ro(path, false, &fd, nullptr, nullptr, err_msg, err_cap);
+    if (st_rc != VELRI_SYS_IO_OK) return st_rc;
 
     size_t total = 0U;
     uint8_t *dst = (uint8_t *)buf;
     while (total < max_bytes) {
         ssize_t n = read(fd, dst + total, max_bytes - total);
         if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+            if (errno == EINTR) continue;
             int e = errno;
             close(fd);
-            set_errf(err_msg, err_cap, "cannot read '%s': %s", path, strerror(e));
+            velri_set_errf(err_msg, err_cap, "cannot read '%s': %s", path, strerror(e));
             return VELRI_SYS_IO_ERR_IO;
         }
-        if (n == 0) {
-            break;
-        }
+        if (n == 0) break;
         total += (size_t)n;
     }
     close(fd);
-    if (out_read) {
-        *out_read = total;
-    }
+    if (out_read) *out_read = total;
     return VELRI_SYS_IO_OK;
 }
 
@@ -141,58 +121,29 @@ struct velri_sys_file {
 velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
                                            velri_sys_file **out_file, char *err_msg,
                                            size_t err_cap) {
-    if (!out_file) {
-        return VELRI_SYS_IO_ERR_INVALID;
-    }
+    if (!out_file) return VELRI_SYS_IO_ERR_INVALID;
     *out_file = nullptr;
     if (!path || path[0] == '\0') {
-        set_errf(err_msg, err_cap, "empty file path");
+        velri_set_errf(err_msg, err_cap, "empty file path");
         return VELRI_SYS_IO_ERR_INVALID;
     }
 
-    int flags = O_RDONLY | O_CLOEXEC;
-    bool used_direct = false;
     int fd = -1;
-#if defined(O_DIRECT)
-    if (direct_io) {
-        fd = open(path, flags | O_DIRECT);
-        if (fd >= 0) {
-            used_direct = true;
-        }
-    }
-#else
-    (void)direct_io;
-#endif
-    if (fd < 0) {
-        fd = open(path, flags);
-    }
-    if (fd < 0) {
-        set_errf(err_msg, err_cap, "cannot open '%s': %s", path, strerror(errno));
-        return VELRI_SYS_IO_ERR_IO;
-    }
-
     struct stat st;
-    if (fstat(fd, &st) != 0) {
-        int e = errno;
-        close(fd);
-        set_errf(err_msg, err_cap, "cannot stat '%s': %s", path, strerror(e));
-        return VELRI_SYS_IO_ERR_IO;
-    }
-    if (S_ISDIR(st.st_mode)) {
-        close(fd);
-        set_errf(err_msg, err_cap, "'%s' is a directory", path);
-        return VELRI_SYS_IO_ERR_IS_DIR;
-    }
+    bool used_direct = false;
+    velri_sys_io_status st_rc =
+        posix_open_regular_ro(path, direct_io, &fd, &st, &used_direct, err_msg, err_cap);
+    if (st_rc != VELRI_SYS_IO_OK) return st_rc;
     if (st.st_size < 0) {
         close(fd);
-        set_errf(err_msg, err_cap, "invalid file size for '%s'", path);
+        velri_set_errf(err_msg, err_cap, "invalid file size for '%s'", path);
         return VELRI_SYS_IO_ERR_IO;
     }
 
     velri_sys_file *f = (velri_sys_file *)calloc(1U, sizeof(*f));
     if (!f) {
         close(fd);
-        set_errf(err_msg, err_cap, "out of memory allocating file handle");
+        velri_set_errf(err_msg, err_cap, "out of memory allocating file handle");
         return VELRI_SYS_IO_ERR_IO;
     }
     f->fd = fd;
@@ -274,41 +225,29 @@ struct velri_sys_mmap {
 
 velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **out_map,
                                              char *err_msg, size_t err_cap) {
-    if (!out_map) {
-        return VELRI_SYS_MMAP_ERR_INVALID;
-    }
+    if (!out_map) return VELRI_SYS_MMAP_ERR_INVALID;
     *out_map = nullptr;
     if (!path || path[0] == '\0') {
-        set_errf(err_msg, err_cap, "empty file path");
+        velri_set_errf(err_msg, err_cap, "empty file path");
         return VELRI_SYS_MMAP_ERR_INVALID;
     }
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        set_errf(err_msg, err_cap, "cannot open '%s': %s", path, strerror(errno));
-        return VELRI_SYS_MMAP_ERR_IO;
-    }
-
+    int fd = -1;
     struct stat st;
-    if (fstat(fd, &st) != 0) {
-        int e = errno;
-        close(fd);
-        set_errf(err_msg, err_cap, "cannot stat '%s': %s", path, strerror(e));
-        return VELRI_SYS_MMAP_ERR_IO;
-    }
-    if (S_ISDIR(st.st_mode)) {
-        close(fd);
-        set_errf(err_msg, err_cap, "'%s' is a directory", path);
-        return VELRI_SYS_MMAP_ERR_IS_DIR;
+    velri_sys_io_status st_rc =
+        posix_open_regular_ro(path, false, &fd, &st, nullptr, err_msg, err_cap);
+    if (st_rc != VELRI_SYS_IO_OK) {
+        return (st_rc == VELRI_SYS_IO_ERR_IS_DIR) ? VELRI_SYS_MMAP_ERR_IS_DIR
+                                                  : VELRI_SYS_MMAP_ERR_IO;
     }
     if (st.st_size == 0) {
         close(fd);
-        set_errf(err_msg, err_cap, "'%s' is empty", path);
+        velri_set_errf(err_msg, err_cap, "'%s' is empty", path);
         return VELRI_SYS_MMAP_ERR_EMPTY;
     }
     if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
         close(fd);
-        set_errf(err_msg, err_cap, "file size out of range for '%s'", path);
+        velri_set_errf(err_msg, err_cap, "file size out of range for '%s'", path);
         return VELRI_SYS_MMAP_ERR_TOO_LARGE;
     }
 
@@ -317,7 +256,7 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     if (mapped == MAP_FAILED) {
         int e = errno;
         close(fd);
-        set_errf(err_msg, err_cap, "mmap failed for '%s': %s", path, strerror(e));
+        velri_set_errf(err_msg, err_cap, "mmap failed for '%s': %s", path, strerror(e));
         return VELRI_SYS_MMAP_ERR_IO;
     }
 
@@ -325,7 +264,7 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     if (!m) {
         (void)munmap(mapped, file_size);
         close(fd);
-        set_errf(err_msg, err_cap, "out of memory allocating mmap handle");
+        velri_set_errf(err_msg, err_cap, "out of memory allocating mmap handle");
         return VELRI_SYS_MMAP_ERR_NOMEM;
     }
     m->base = (const uint8_t *)mapped;
@@ -405,114 +344,3 @@ void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes
     }
 #endif
 }
-
-/* ---- Threads, Mutex, Condition Variable ---- */
-
-struct velri_sys_thread {
-    pthread_t handle;
-    velri_sys_thread_fn fn;
-    void *arg;
-};
-
-struct velri_sys_mutex {
-    pthread_mutex_t handle;
-};
-
-struct velri_sys_cond {
-    pthread_cond_t handle;
-};
-
-static void *posix_thread_trampoline(void *raw) {
-    velri_sys_thread *t = (velri_sys_thread *)raw;
-    t->fn(t->arg);
-    return nullptr;
-}
-
-bool velri_sys_thread_spawn(velri_sys_thread **out_thread, velri_sys_thread_fn fn, void *arg) {
-    if (!out_thread || !fn) {
-        return false;
-    }
-    *out_thread = nullptr;
-    velri_sys_thread *t = (velri_sys_thread *)calloc(1U, sizeof(*t));
-    if (!t) {
-        return false;
-    }
-    t->fn = fn;
-    t->arg = arg;
-    if (pthread_create(&t->handle, nullptr, posix_thread_trampoline, t) != 0) {
-        free(t);
-        return false;
-    }
-    *out_thread = t;
-    return true;
-}
-
-void velri_sys_thread_join(velri_sys_thread *thread) {
-    if (!thread) {
-        return;
-    }
-    (void)pthread_join(thread->handle, nullptr);
-    free(thread);
-}
-
-bool velri_sys_mutex_create(velri_sys_mutex **out_mtx) {
-    if (!out_mtx) {
-        return false;
-    }
-    *out_mtx = nullptr;
-    velri_sys_mutex *m = (velri_sys_mutex *)calloc(1U, sizeof(*m));
-    if (!m) {
-        return false;
-    }
-    if (pthread_mutex_init(&m->handle, nullptr) != 0) {
-        free(m);
-        return false;
-    }
-    *out_mtx = m;
-    return true;
-}
-
-void velri_sys_mutex_destroy(velri_sys_mutex *mtx) {
-    if (!mtx) {
-        return;
-    }
-    pthread_mutex_destroy(&mtx->handle);
-    free(mtx);
-}
-
-void velri_sys_mutex_lock(velri_sys_mutex *mtx) { pthread_mutex_lock(&mtx->handle); }
-
-void velri_sys_mutex_unlock(velri_sys_mutex *mtx) { pthread_mutex_unlock(&mtx->handle); }
-
-bool velri_sys_cond_create(velri_sys_cond **out_cv) {
-    if (!out_cv) {
-        return false;
-    }
-    *out_cv = nullptr;
-    velri_sys_cond *c = (velri_sys_cond *)calloc(1U, sizeof(*c));
-    if (!c) {
-        return false;
-    }
-    if (pthread_cond_init(&c->handle, nullptr) != 0) {
-        free(c);
-        return false;
-    }
-    *out_cv = c;
-    return true;
-}
-
-void velri_sys_cond_destroy(velri_sys_cond *cv) {
-    if (!cv) {
-        return;
-    }
-    pthread_cond_destroy(&cv->handle);
-    free(cv);
-}
-
-void velri_sys_cond_wait(velri_sys_cond *cv, velri_sys_mutex *mtx) {
-    pthread_cond_wait(&cv->handle, &mtx->handle);
-}
-
-void velri_sys_cond_signal(velri_sys_cond *cv) { pthread_cond_signal(&cv->handle); }
-
-void velri_sys_cond_broadcast(velri_sys_cond *cv) { pthread_cond_broadcast(&cv->handle); }

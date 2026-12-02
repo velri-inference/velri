@@ -218,7 +218,10 @@ def main():
     parser.add_argument("--vk-header", type=Path, default=Path(__file__).resolve().parents[2]
                         / "velri-lib/src/backend/vulkan/backend.h")
     args = parser.parse_args()
-    pipeline_names = re.findall(r"^    PIPE_(\w+)(?: = 0)?,", args.vk_header.read_text(), re.M)
+    hdr_text = args.vk_header.read_text()
+    pipeline_names = re.findall(r"^\s*X\((\w+),", hdr_text, re.M) or re.findall(
+        r"^    PIPE_(\w+)(?: = 0)?,", hdr_text, re.M
+    )
     pipelines = dict(enumerate(pipeline_names))
     pipelines.update({-1: "CPU", -2: "empty_bracket", -3: "logit_readback", -4: "host_sampler"})
     totals = defaultdict(Work)

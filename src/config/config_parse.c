@@ -1,7 +1,6 @@
 #include "config/placement_internal.h"
 #include "config/sampling_limits.h"
 
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,16 +27,6 @@ static bool lookup_enum_str(const cfg_enum_entry *table, size_t count, const cha
         }
     }
     return false;
-}
-
-void velri_cfg_set_errf(char *err_msg, size_t err_cap, const char *fmt, ...) {
-    if (!err_msg || err_cap == 0U || err_msg[0] != '\0') {
-        return;
-    }
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(err_msg, err_cap, fmt, ap);
-    va_end(ap);
 }
 
 void velri_cfg_join_label4(char *dst, size_t cap, const char *a, const char *b, const char *c,

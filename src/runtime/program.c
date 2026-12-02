@@ -666,6 +666,8 @@ typedef struct {
     const velri_format_vtable *fmt_vt;
     void *fmt_stream;
     const char *lookup;
+    const void *mmap_src;
+    size_t mmap_src_bytes;
     weight_conv_kind conv;
     uint8_t **tmp_conv;
     size_t *tmp_conv_cap;
@@ -682,9 +684,7 @@ typedef struct {
 } program_weight_stream_ctx;
 
 static bool ensure_tmp_conv(uint8_t **buf, size_t *cap, size_t need) {
-    if (need <= *cap) {
-        return true;
-    }
+    if (need <= *cap) return true;
     velri_rt_aligned_free(*buf);
     *buf = (uint8_t *)velri_rt_aligned_alloc(64U, need);
     if (!*buf) {
@@ -695,25 +695,26 @@ static bool ensure_tmp_conv(uint8_t **buf, size_t *cap, size_t need) {
     return true;
 }
 
+static void report_weight_progress(program_weight_stream_ctx *sc, size_t delta_bytes) {
+    if (!sc->bytes_done) return;
+    *sc->bytes_done += (uint64_t)delta_bytes;
+    if (sc->progress_cb) {
+        sc->progress_cb(sc->progress_ctx, VELRI_PREPARE_STAGE_WEIGHTS, *sc->bytes_done,
+                        sc->bytes_total, sc->tensors_done, sc->tensors_total);
+    }
+}
+
 static velri_rc program_weight_chunk_cb(void *raw_ctx, size_t src_offset, const void *data,
                                         size_t bytes) {
     program_weight_stream_ctx *sc = (program_weight_stream_ctx *)raw_ctx;
-    if (bytes == 0U) {
-        return VELRI_RC_OK;
-    }
+    if (bytes == 0U) return VELRI_RC_OK;
     if (sc->conv == WCONV_NONE) {
         velri_status wst = sc->write_chunk(sc->write_ctx, src_offset, data, bytes);
         if (wst != VELRI_OK) {
             sc->write_status = wst;
             return velri_rt_rc_from_vl(wst);
         }
-        if (sc->bytes_done) {
-            *sc->bytes_done += (uint64_t)bytes;
-            if (sc->progress_cb) {
-                sc->progress_cb(sc->progress_ctx, VELRI_PREPARE_STAGE_WEIGHTS, *sc->bytes_done,
-                                sc->bytes_total, sc->tensors_done, sc->tensors_total);
-            }
-        }
+        report_weight_progress(sc, bytes);
         return VELRI_RC_OK;
     }
 
@@ -742,9 +743,7 @@ static velri_rc program_weight_chunk_cb(void *raw_ctx, size_t src_offset, const 
     size_t done_elems = 0U;
     while (done_elems < total_elems) {
         size_t chunk_elems = total_elems - done_elems;
-        if (chunk_elems > max_chunk_elems) {
-            chunk_elems = max_chunk_elems;
-        }
+        if (chunk_elems > max_chunk_elems) chunk_elems = max_chunk_elems;
         size_t out_bytes = chunk_elems * dst_eb;
         size_t out_offset = (src_elem_off + done_elems) * dst_eb;
         apply_weight_conv(sc->conv, src_bytes + done_elems * src_eb, *sc->tmp_conv, chunk_elems);
@@ -753,13 +752,7 @@ static velri_rc program_weight_chunk_cb(void *raw_ctx, size_t src_offset, const 
             sc->write_status = wst;
             return velri_rt_rc_from_vl(wst);
         }
-        if (sc->bytes_done) {
-            *sc->bytes_done += (uint64_t)out_bytes;
-            if (sc->progress_cb) {
-                sc->progress_cb(sc->progress_ctx, VELRI_PREPARE_STAGE_WEIGHTS, *sc->bytes_done,
-                                sc->bytes_total, sc->tensors_done, sc->tensors_total);
-            }
-        }
+        report_weight_progress(sc, out_bytes);
         done_elems += chunk_elems;
     }
     return VELRI_RC_OK;
@@ -772,64 +765,15 @@ static velri_status program_weight_stream_cb(void *raw_ctx, size_t total_bytes,
     sc->write_chunk = write_chunk;
     sc->write_ctx = write_ctx;
     sc->write_status = VELRI_OK;
-    sc->stream_rc =
-        sc->fmt_vt->stream_tensor(sc->fmt_stream, sc->lookup, program_weight_chunk_cb, sc);
+    if (sc->mmap_src) {
+        sc->stream_rc = program_weight_chunk_cb(sc, 0U, sc->mmap_src, sc->mmap_src_bytes);
+    } else {
+        sc->stream_rc =
+            sc->fmt_vt->stream_tensor(sc->fmt_stream, sc->lookup, program_weight_chunk_cb, sc);
+    }
     if (sc->stream_rc != VELRI_RC_OK) {
-        if (sc->write_status != VELRI_OK) {
-            return sc->write_status;
-        }
+        if (sc->write_status != VELRI_OK) return sc->write_status;
         return (sc->stream_rc == VELRI_RC_ERR_NOT_FOUND) ? VELRI_ERR_UNSUPPORTED : VELRI_ERR_EXEC;
-    }
-    return VELRI_OK;
-}
-
-typedef struct {
-    const void *src;
-    size_t src_bytes;
-    weight_conv_kind conv;
-    uint8_t **tmp_conv;
-    size_t *tmp_conv_cap;
-    velri_prepare_progress_fn progress_cb;
-    void *progress_ctx;
-    uint64_t *bytes_done;
-    uint64_t bytes_total;
-    uint32_t tensors_done;
-    uint32_t tensors_total;
-} mmap_conv_stream_ctx;
-
-static velri_status mmap_conv_stream_cb(void *raw_ctx, size_t total_bytes,
-                                        velri_weight_write_fn write_chunk, void *write_ctx) {
-    (void)total_bytes;
-    mmap_conv_stream_ctx *mc = (mmap_conv_stream_ctx *)raw_ctx;
-    size_t src_eb = weight_conv_src_elem_bytes(mc->conv);
-    size_t dst_eb = weight_conv_dst_elem_bytes(mc->conv);
-    size_t total_elems = mc->src_bytes / src_eb;
-    size_t max_chunk_elems = PROGRAM_CONV_CHUNK_BYTES / dst_eb;
-    size_t alloc_bytes = (total_elems < max_chunk_elems ? total_elems : max_chunk_elems) * dst_eb;
-    if (!ensure_tmp_conv(mc->tmp_conv, mc->tmp_conv_cap, alloc_bytes)) {
-        return VELRI_ERR_NOMEM;
-    }
-    const uint8_t *src_b = (const uint8_t *)mc->src;
-    size_t done_elems = 0U;
-    while (done_elems < total_elems) {
-        size_t chunk_elems = total_elems - done_elems;
-        if (chunk_elems > max_chunk_elems) {
-            chunk_elems = max_chunk_elems;
-        }
-        size_t out_bytes = chunk_elems * dst_eb;
-        apply_weight_conv(mc->conv, src_b + done_elems * src_eb, *mc->tmp_conv, chunk_elems);
-        velri_status wst = write_chunk(write_ctx, done_elems * dst_eb, *mc->tmp_conv, out_bytes);
-        if (wst != VELRI_OK) {
-            return wst;
-        }
-        if (mc->bytes_done) {
-            *mc->bytes_done += (uint64_t)out_bytes;
-            if (mc->progress_cb) {
-                mc->progress_cb(mc->progress_ctx, VELRI_PREPARE_STAGE_WEIGHTS, *mc->bytes_done,
-                                mc->bytes_total, mc->tensors_done, mc->tensors_total);
-            }
-        }
-        done_elems += chunk_elems;
     }
     return VELRI_OK;
 }
@@ -1037,9 +981,9 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                     /* Bounded 4 MiB chunked streaming conversion from mmap directly to device
                      * (eliminates multi-GB temporary host buffers on large matrices). */
                     uint64_t saved_done = bytes_done;
-                    mmap_conv_stream_ctx mc = {
-                        .src = mw->host_ptr,
-                        .src_bytes = mw->byte_size,
+                    program_weight_stream_ctx mc = {
+                        .mmap_src = mw->host_ptr,
+                        .mmap_src_bytes = mw->byte_size,
                         .conv = conv,
                         .tmp_conv = &tmp_conv,
                         .tmp_conv_cap = &tmp_conv_cap,
@@ -1051,7 +995,8 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                         .tensors_total = m->num_weights,
                     };
                     velri_status sst = velri_plan_bind_weight_stream(
-                        prog->decode_plan, e->storage_id, target_bytes, mmap_conv_stream_cb, &mc);
+                        prog->decode_plan, e->storage_id, target_bytes, program_weight_stream_cb,
+                        &mc);
                     if (sst == VELRI_OK) {
                         streamed_via_mmap = true;
                         bytes = target_bytes;

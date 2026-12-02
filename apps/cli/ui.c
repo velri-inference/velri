@@ -78,6 +78,11 @@ static void fmt_bytes(uint64_t bytes, char *buf, size_t cap) {
     }
 }
 
+static void fmt_mem_or_host(uint64_t bytes, char *out, size_t cap) {
+    if (bytes > 0ULL) fmt_bytes(bytes, out, cap);
+    else snprintf(out, cap, "shared/host");
+}
+
 static const char *arch_name(velri_arch a) {
     const char *n = velri_arch_name(a);
     return (n && n[0]) ? n : "custom";
@@ -352,11 +357,7 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
         char store_s[24];
         format_store_label(di.is_host_memory, &seen_ram, &vram_idx, "-", store_s, sizeof(store_s));
         char mem_s[32];
-        if (di.total_memory_bytes > 0ULL) {
-            fmt_bytes(di.total_memory_bytes, mem_s, sizeof(mem_s));
-        } else {
-            snprintf(mem_s, sizeof(mem_s), "shared/host");
-        }
+        fmt_mem_or_host(di.total_memory_bytes, mem_s, sizeof(mem_s));
         if (di.worker_count > 0U) {
             fprintf(stderr, "  Device [%u]     : %s:%u (store=%s) — %s (%s, workers=%u)\n",
                     di.device_id, di.backend_name, di.local_index, store_s, di.device_name, mem_s,
@@ -510,58 +511,62 @@ void cli_oai_request_log_cb(void *user_ctx, const velri_oai_request_stats *st) {
 
 /* ---- Pure Data Output for `velri inspect` (stdout only) ---- */
 
-void cli_ui_print_inspect_devices(const velri_ctx *ctx, bool as_json) {
+static void fput_devices_json(FILE *out, const velri_ctx *ctx, bool include_spec) {
     uint32_t ndev = velri_ctx_device_count(ctx);
     uint32_t vram_idx = 0U;
     bool seen_ram = false;
-    if (as_json) {
-        fputs("{\"devices\":[", stdout);
-        for (uint32_t d = 0U; d < ndev; ++d) {
-            velri_device_info di;
-            if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
-            if (d > 0U) fputc(',', stdout);
-            char store_s[24];
-            format_store_label(di.is_host_memory, &seen_ram, &vram_idx, "", store_s, sizeof(store_s));
-            fprintf(stdout, "{\"device_id\":%u,\"spec\":", di.device_id);
+    bool first = true;
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
+        if (!first) fputc(',', out);
+        first = false;
+        char store_s[24];
+        format_store_label(di.is_host_memory, &seen_ram, &vram_idx, "", store_s, sizeof(store_s));
+        fprintf(out, "{\"device_id\":%u", di.device_id);
+        if (include_spec) {
             char spec[64];
             snprintf(spec, sizeof(spec), "%s:%u", di.backend_name, di.local_index);
-            fput_json_str(stdout, spec);
-            fputs(",\"store\":", stdout);
-            fput_json_str(stdout, store_s);
-            fputs(",\"backend\":", stdout);
-            fput_json_str(stdout, di.backend_name);
-            fprintf(stdout, ",\"local_index\":%u,\"name\":", di.local_index);
-            fput_json_str(stdout, di.device_name);
-            fprintf(stdout,
-                    ",\"is_host_memory\":%s,\"is_uma\":%s,\"total_memory_bytes\":%" PRIu64
-                    ",\"worker_count\":%u}",
-                    di.is_host_memory ? "true" : "false", di.is_uma ? "true" : "false",
-                    di.total_memory_bytes, di.worker_count);
+            fputs(",\"spec\":", out);
+            fput_json_str(out, spec);
         }
+        fputs(",\"store\":", out);
+        fput_json_str(out, store_s);
+        fputs(",\"backend\":", out);
+        fput_json_str(out, di.backend_name);
+        fprintf(out, ",\"local_index\":%u,\"name\":", di.local_index);
+        fput_json_str(out, di.device_name);
+        fprintf(out,
+                ",\"is_host_memory\":%s,\"is_uma\":%s,\"total_memory_bytes\":%" PRIu64
+                ",\"worker_count\":%u}",
+                di.is_host_memory ? "true" : "false", di.is_uma ? "true" : "false",
+                di.total_memory_bytes, di.worker_count);
+    }
+}
+
+void cli_ui_print_inspect_devices(const velri_ctx *ctx, bool as_json) {
+    if (as_json) {
+        fputs("{\"devices\":[", stdout);
+        fput_devices_json(stdout, ctx, true);
         fputs("]}\n", stdout);
         fflush(stdout);
         return;
     }
 
+    uint32_t ndev = velri_ctx_device_count(ctx);
+    uint32_t vram_idx = 0U;
+    bool seen_ram = false;
     printf("Velri Devices (%u):\n", ndev);
     for (uint32_t d = 0U; d < ndev; ++d) {
         velri_device_info di;
         if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
-        char spec[64];
+        char spec[64], store_s[24], mem_s[32];
         snprintf(spec, sizeof(spec), "%s:%u", di.backend_name, di.local_index);
-        char store_s[24];
         format_store_label(di.is_host_memory, &seen_ram, &vram_idx, "-", store_s, sizeof(store_s));
-        char mem_s[32];
-        if (di.total_memory_bytes > 0ULL) {
-            fmt_bytes(di.total_memory_bytes, mem_s, sizeof(mem_s));
-        } else {
-            snprintf(mem_s, sizeof(mem_s), "shared/host");
-        }
+        fmt_mem_or_host(di.total_memory_bytes, mem_s, sizeof(mem_s));
         printf("  [%u] %-10s store=%-7s %s (mem=%s, host=%s, uma=%s", di.device_id, spec, store_s,
                di.device_name, mem_s, di.is_host_memory ? "yes" : "no", di.is_uma ? "yes" : "no");
-        if (di.worker_count > 0U) {
-            printf(", workers=%u", di.worker_count);
-        }
+        if (di.worker_count > 0U) printf(", workers=%u", di.worker_count);
         printf(")\n");
     }
     fflush(stdout);
@@ -608,27 +613,7 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
                 srv_cfg ? (unsigned)srv_cfg->port : 8080U,
                 srv_cfg ? srv_cfg->max_concurrent_requests : 1U);
 
-        uint32_t ndev = velri_ctx_device_count(ctx);
-        uint32_t vram_idx = 0U;
-        bool seen_ram = false;
-        for (uint32_t d = 0U; d < ndev; ++d) {
-            velri_device_info di;
-            if (velri_ctx_device_info(ctx, d, &di) != VELRI_RC_OK) continue;
-            if (d > 0U) fputc(',', stdout);
-            char store_s[24];
-            format_store_label(di.is_host_memory, &seen_ram, &vram_idx, "", store_s, sizeof(store_s));
-            fprintf(stdout, "{\"device_id\":%u,\"store\":", di.device_id);
-            fput_json_str(stdout, store_s);
-            fputs(",\"backend\":", stdout);
-            fput_json_str(stdout, di.backend_name);
-            fprintf(stdout, ",\"local_index\":%u,\"name\":", di.local_index);
-            fput_json_str(stdout, di.device_name);
-            fprintf(stdout,
-                    ",\"is_host_memory\":%s,\"is_uma\":%s,\"total_memory_bytes\":%" PRIu64
-                    ",\"worker_count\":%u}",
-                    di.is_host_memory ? "true" : "false", di.is_uma ? "true" : "false",
-                    di.total_memory_bytes, di.worker_count);
-        }
+        fput_devices_json(stdout, ctx, false);
 
         uint32_t srv_slots =
             (srv_cfg && srv_cfg->max_concurrent_requests > 0U) ? srv_cfg->max_concurrent_requests : 1U;

@@ -187,48 +187,14 @@ bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n) {
 
 void velri_oai_fput_json_str(FILE *out, const char *s) {
     if (!out) return;
-    static const char k_fffd[3] = {'\xEF', '\xBF', '\xBD'};
-    fputc('"', out);
-    if (s) {
-        size_t n = strlen(s);
-        for (size_t i = 0U; i < n;) {
-            size_t run = i;
-            while (run < n) {
-                unsigned char ch = (unsigned char)s[run];
-                if (ch < 0x20U || ch >= 0x80U || ch == '"' || ch == '\\') break;
-                run++;
-            }
-            if (run > i) {
-                fwrite(s + i, 1U, run - i, out);
-                i = run;
-                continue;
-            }
-            unsigned char c = (unsigned char)s[i];
-            if (c < 0x80U) {
-                switch (c) {
-                case '"':  fputs("\\\"", out); break;
-                case '\\': fputs("\\\\", out); break;
-                case '\b': fputs("\\b", out);  break;
-                case '\f': fputs("\\f", out);  break;
-                case '\n': fputs("\\n", out);  break;
-                case '\r': fputs("\\r", out);  break;
-                case '\t': fputs("\\t", out);  break;
-                default:   fprintf(out, "\\u%04x", (unsigned)c); break;
-                }
-                i++;
-            } else {
-                size_t ulen = valid_utf8_seq_len((const unsigned char *)(s + i), n - i);
-                if (ulen > 0U) {
-                    fwrite(s + i, 1U, ulen, out);
-                    i += ulen;
-                } else {
-                    fwrite(k_fffd, 1U, sizeof(k_fffd), out);
-                    i++;
-                }
-            }
-        }
+    oai_buf tmp;
+    oai_buf_init(&tmp);
+    if (oai_buf_append_json_str(&tmp, s ? s : "", s ? strlen(s) : 0U) && tmp.data) {
+        fwrite(tmp.data, 1U, tmp.len, out);
+    } else {
+        fputs("\"\"", out);
     }
-    fputc('"', out);
+    oai_buf_free(&tmp);
 }
 
 /* ---- Minimal Zero-Dependency RFC 8259 JSON Scanner ---- */
@@ -578,6 +544,45 @@ static bool j_read_i64(jscan *j, int64_t *out) {
     return true;
 }
 
+/* Advance inside an already-opened `[` or `{` container: 1=next item, 0=closed, -1=error. */
+static int j_next_elem(jscan *j, char close_ch, bool *first, const char *err_msg) {
+    char c = '\0';
+    if (!j_peek(j, &c)) {
+        j_err(j, err_msg);
+        return -1;
+    }
+    if (*first) {
+        *first = false;
+        if (c == close_ch) {
+            j->pos++;
+            return 0;
+        }
+        return 1;
+    }
+    if (c == ',') {
+        j->pos++;
+        return 1;
+    }
+    if (c == close_ch) {
+        j->pos++;
+        return 0;
+    }
+    j_err(j, err_msg);
+    return -1;
+}
+
+static int j_next_member(jscan *j, oai_buf *key, bool *first, const char *err_msg) {
+    int st = j_next_elem(j, '}', first, err_msg);
+    if (st <= 0) return st;
+    char c = '\0';
+    if (!j_read_string(j, key) || !j_peek(j, &c) || c != ':') {
+        j_err(j, err_msg);
+        return -1;
+    }
+    j->pos++;
+    return 1;
+}
+
 static bool j_skip_value(jscan *j) {
     if (j->depth >= 64U) {
         j_err(j, "JSON nesting too deep");
@@ -588,9 +593,7 @@ static bool j_skip_value(jscan *j) {
         j_err(j, "unexpected end of JSON");
         return false;
     }
-    if (c == '"') {
-        return j_read_string(j, nullptr);
-    }
+    if (c == '"') return j_read_string(j, nullptr);
     if (c == 't' || c == 'f') {
         bool b = false;
         return j_read_bool(j, &b);
@@ -606,69 +609,19 @@ static bool j_skip_value(jscan *j) {
         char tok[96];
         return j_read_number_token(j, tok, sizeof(tok));
     }
-    if (c == '[') {
+    if (c == '[' || c == '{') {
+        bool is_obj = (c == '{');
         j->pos++;
         j->depth++;
-        if (j_peek(j, &c) && c == ']') {
-            j->pos++;
-            j->depth--;
-            return true;
-        }
-        for (;;) {
+        bool first = true;
+        int st = 0;
+        while ((st = is_obj ? j_next_member(j, nullptr, &first, "invalid object")
+                            : j_next_elem(j, ']', &first, "invalid array")) > 0) {
             if (!j_skip_value(j)) return false;
-            if (!j_peek(j, &c)) {
-                j_err(j, "unterminated array");
-                return false;
-            }
-            if (c == ',') {
-                j->pos++;
-                continue;
-            }
-            if (c == ']') {
-                j->pos++;
-                j->depth--;
-                return true;
-            }
-            j_err(j, "expected ',' or ']' in array");
-            return false;
         }
-    }
-    if (c == '{') {
-        j->pos++;
-        j->depth++;
-        if (j_peek(j, &c) && c == '}') {
-            j->pos++;
-            j->depth--;
-            return true;
-        }
-        for (;;) {
-            if (!j_read_string(j, nullptr)) {
-                return false;
-            }
-            if (!j_peek(j, &c) || c != ':') {
-                j_err(j, "expected ':' in object");
-                return false;
-            }
-            j->pos++;
-            if (!j_skip_value(j)) {
-                return false;
-            }
-            if (!j_peek(j, &c)) {
-                j_err(j, "unterminated object");
-                return false;
-            }
-            if (c == ',') {
-                j->pos++;
-                continue;
-            }
-            if (c == '}') {
-                j->pos++;
-                j->depth--;
-                return true;
-            }
-            j_err(j, "expected ',' or '}' in object");
-            return false;
-        }
+        if (st < 0) return false;
+        j->depth--;
+        return true;
     }
     j_err(j, "unexpected JSON token");
     return false;
@@ -721,47 +674,26 @@ static bool parse_stop_field(jscan *j, oai_gen_request *req) {
     if (c == 'n') return j_read_null(j);
     oai_buf tmp;
     oai_buf_init(&tmp);
+    bool ok = false;
     if (c == '"') {
-        bool ok = j_read_string(j, &tmp);
-        if (ok) ok = add_stop_str(j, req, tmp.data ? tmp.data : "", tmp.len);
-        oai_buf_free(&tmp);
-        return ok;
-    }
-    if (c == '[') {
+        ok = j_read_string(j, &tmp) && add_stop_str(j, req, tmp.data ? tmp.data : "", tmp.len);
+    } else if (c == '[') {
         j->pos++;
-        if (j_peek(j, &c) && c == ']') {
-            j->pos++;
-            oai_buf_free(&tmp);
-            return true;
-        }
-        for (;;) {
+        bool first = true;
+        int st = 0;
+        while ((st = j_next_elem(j, ']', &first, "invalid stop array")) > 0) {
             if (!j_read_string(j, &tmp) ||
                 !add_stop_str(j, req, tmp.data ? tmp.data : "", tmp.len)) {
-                oai_buf_free(&tmp);
-                return false;
+                st = -1;
+                break;
             }
-            if (!j_peek(j, &c)) {
-                oai_buf_free(&tmp);
-                j_err(j, "unterminated stop array");
-                return false;
-            }
-            if (c == ',') {
-                j->pos++;
-                continue;
-            }
-            if (c == ']') {
-                j->pos++;
-                oai_buf_free(&tmp);
-                return true;
-            }
-            oai_buf_free(&tmp);
-            j_err(j, "invalid stop array");
-            return false;
         }
+        ok = (st == 0);
+    } else {
+        j_err(j, "'stop' must be string, array of strings, or null");
     }
     oai_buf_free(&tmp);
-    j_err(j, "'stop' must be string, array of strings, or null");
-    return false;
+    return ok;
 }
 
 static bool parse_stream_options(jscan *j, oai_gen_request *req) {
@@ -773,139 +705,104 @@ static bool parse_stream_options(jscan *j, oai_gen_request *req) {
         return false;
     }
     j->pos++;
-    if (j_peek(j, &c) && c == '}') {
-        j->pos++;
-        return true;
-    }
     oai_buf k;
     oai_buf_init(&k);
-    for (;;) {
-        if (!j_read_string(j, &k) || !j_peek(j, &c) || c != ':') {
-            oai_buf_free(&k);
-            j_err(j, "invalid stream_options object");
-            return false;
+    bool first = true;
+    int st = 0;
+    while ((st = j_next_member(j, &k, &first, "invalid stream_options object")) > 0) {
+        bool ok = (k.data && strcmp(k.data, "include_usage") == 0)
+                      ? j_read_bool(j, &req->include_usage)
+                      : j_skip_value(j);
+        if (!ok) {
+            st = -1;
+            break;
         }
-        j->pos++;
-        if (k.data && strcmp(k.data, "include_usage") == 0) {
-            if (!j_read_bool(j, &req->include_usage)) {
-                oai_buf_free(&k);
-                return false;
-            }
-        } else if (!j_skip_value(j)) {
-            oai_buf_free(&k);
-            return false;
-        }
-        if (!j_peek(j, &c)) {
-            oai_buf_free(&k);
-            return false;
-        }
-        if (c == ',') {
-            j->pos++;
-            continue;
-        }
-        if (c == '}') {
-            j->pos++;
-            oai_buf_free(&k);
-            return true;
-        }
-        oai_buf_free(&k);
-        j_err(j, "invalid stream_options object");
+    }
+    oai_buf_free(&k);
+    return st == 0;
+}
+
+static bool parse_response_format(jscan *j) {
+    if (j_read_null(j)) return true;
+    char c = '\0';
+    if (!j_peek(j, &c) || c != '{') {
+        j_err(j, "'response_format' must be an object or null");
         return false;
     }
+    j->pos++;
+    oai_buf rk, rv;
+    oai_buf_init(&rk);
+    oai_buf_init(&rv);
+    bool is_plain_text = false;
+    bool first = true;
+    int st = 0;
+    while ((st = j_next_member(j, &rk, &first, "invalid response_format object")) > 0) {
+        if (rk.data && strcmp(rk.data, "type") == 0) {
+            if (!j_read_string(j, &rv)) {
+                st = -1;
+                break;
+            }
+            is_plain_text = (rv.data && strcmp(rv.data, "text") == 0);
+        } else if (!j_skip_value(j)) {
+            st = -1;
+            break;
+        }
+    }
+    oai_buf_free(&rk);
+    oai_buf_free(&rv);
+    if (st != 0 || !is_plain_text) {
+        j_err(j, "unsupported 'response_format' (only type=\"text\" is supported)");
+        return false;
+    }
+    return true;
 }
 
 static bool parse_message_content(jscan *j, oai_buf *out_content) {
     oai_buf_clear(out_content);
     char c = '\0';
     if (!j_peek(j, &c)) return false;
-    if (c == 'n') {
-        return j_read_null(j);
-    }
-    if (c == '"') {
-        return j_read_string(j, out_content);
+    if (c == 'n') return j_read_null(j);
+    if (c == '"') return j_read_string(j, out_content);
+    if (c != '[') {
+        j_err(j, "message.content must be string, array, or null");
+        return false;
     }
     /* Support OpenAI structured content arrays: [{"type":"text","text":"..."}] */
-    if (c == '[') {
-        j->pos++;
-        if (j_peek(j, &c) && c == ']') {
-            j->pos++;
-            return true;
+    j->pos++;
+    oai_buf k, v;
+    oai_buf_init(&k);
+    oai_buf_init(&v);
+    bool arr_first = true;
+    int ast = 0;
+    while ((ast = j_next_elem(j, ']', &arr_first, "expected ',' or ']' in content array")) > 0) {
+        if (!j_peek(j, &c) || c != '{') {
+            j_err(j, "content array item must be an object");
+            ast = -1;
+            break;
         }
-        oai_buf k, v;
-        oai_buf_init(&k);
-        oai_buf_init(&v);
-        for (;;) {
-            if (!j_peek(j, &c) || c != '{') {
-                oai_buf_free(&k);
-                oai_buf_free(&v);
-                j_err(j, "content array item must be an object");
-                return false;
-            }
-            j->pos++;
-            if (!(j_peek(j, &c) && c == '}')) {
-                for (;;) {
-                    if (!j_read_string(j, &k) || !j_peek(j, &c) || c != ':') {
-                        oai_buf_free(&k);
-                        oai_buf_free(&v);
-                        return false;
-                    }
-                    j->pos++;
-                    if (k.data && strcmp(k.data, "text") == 0) {
-                        if (!j_read_string(j, &v)) {
-                            oai_buf_free(&k);
-                            oai_buf_free(&v);
-                            return false;
-                        }
-                        if (!oai_buf_append(out_content, v.data ? v.data : "", v.len)) {
-                            oai_buf_free(&k);
-                            oai_buf_free(&v);
-                            return false;
-                        }
-                    } else if (!j_skip_value(j)) {
-                        oai_buf_free(&k);
-                        oai_buf_free(&v);
-                        return false;
-                    }
-                    if (!j_peek(j, &c)) {
-                        oai_buf_free(&k);
-                        oai_buf_free(&v);
-                        return false;
-                    }
-                    if (c == ',') {
-                        j->pos++;
-                        continue;
-                    }
-                    if (c == '}') break;
-                    oai_buf_free(&k);
-                    oai_buf_free(&v);
-                    j_err(j, "invalid content part object");
-                    return false;
+        j->pos++;
+        bool obj_first = true;
+        int ost = 0;
+        while ((ost = j_next_member(j, &k, &obj_first, "invalid content part object")) > 0) {
+            if (k.data && strcmp(k.data, "text") == 0) {
+                if (!j_read_string(j, &v) ||
+                    !oai_buf_append(out_content, v.data ? v.data : "", v.len)) {
+                    ost = -1;
+                    break;
                 }
+            } else if (!j_skip_value(j)) {
+                ost = -1;
+                break;
             }
-            j->pos++; /* consume '}' */
-            if (!j_peek(j, &c)) {
-                oai_buf_free(&k);
-                oai_buf_free(&v);
-                return false;
-            }
-            if (c == ',') {
-                j->pos++;
-                continue;
-            }
-            if (c == ']') {
-                j->pos++;
-                oai_buf_free(&k);
-                oai_buf_free(&v);
-                return true;
-            }
-            oai_buf_free(&k);
-            oai_buf_free(&v);
-            j_err(j, "expected ',' or ']' in content array");
-            return false;
+        }
+        if (ost < 0) {
+            ast = -1;
+            break;
         }
     }
-    j_err(j, "message.content must be string, array, or null");
-    return false;
+    oai_buf_free(&k);
+    oai_buf_free(&v);
+    return ast == 0;
 }
 
 static bool parse_messages_array(jscan *j, oai_gen_request *req) {
@@ -915,17 +812,13 @@ static bool parse_messages_array(jscan *j, oai_gen_request *req) {
         return false;
     }
     j->pos++;
-    if (j_peek(j, &c) && c == ']') {
-        j->pos++;
-        j_err(j, "'messages' must not be empty");
-        return false;
-    }
     oai_buf k, role_b, content_b;
     oai_buf_init(&k);
     oai_buf_init(&role_b);
     oai_buf_init(&content_b);
-
-    for (;;) {
+    bool arr_first = true;
+    int ast = 0;
+    while ((ast = j_next_elem(j, ']', &arr_first, "expected ',' or ']' in messages")) > 0) {
         if (!j_peek(j, &c) || c != '{') {
             j_err(j, "each message must be a JSON object");
             goto fail;
@@ -934,36 +827,23 @@ static bool parse_messages_array(jscan *j, oai_gen_request *req) {
         oai_buf_clear(&role_b);
         oai_buf_clear(&content_b);
         bool has_role = false;
-        if (!(j_peek(j, &c) && c == '}')) {
-            for (;;) {
-                if (!j_read_string(j, &k) || !j_peek(j, &c) || c != ':') {
-                    goto fail;
-                }
-                j->pos++;
-                if (k.data && strcmp(k.data, "role") == 0) {
-                    if (!j_read_string(j, &role_b)) goto fail;
-                    has_role = true;
-                } else if (k.data && strcmp(k.data, "content") == 0) {
-                    if (!parse_message_content(j, &content_b)) goto fail;
-                } else if (!j_skip_value(j)) {
-                    goto fail;
-                }
-                if (!j_peek(j, &c)) goto fail;
-                if (c == ',') {
-                    j->pos++;
-                    continue;
-                }
-                if (c == '}') break;
-                j_err(j, "expected ',' or '}' in message");
+        bool obj_first = true;
+        int ost = 0;
+        while ((ost = j_next_member(j, &k, &obj_first, "expected ',' or '}' in message")) > 0) {
+            if (k.data && strcmp(k.data, "role") == 0) {
+                if (!j_read_string(j, &role_b)) goto fail;
+                has_role = true;
+            } else if (k.data && strcmp(k.data, "content") == 0) {
+                if (!parse_message_content(j, &content_b)) goto fail;
+            } else if (!j_skip_value(j)) {
                 goto fail;
             }
         }
-        j->pos++; /* consume '}' */
+        if (ost < 0) goto fail;
         if (!has_role || role_b.len == 0U) {
             j_err(j, "message missing required 'role'");
             goto fail;
         }
-
         if (req->num_messages == req->cap_messages) {
             size_t nc = req->cap_messages ? req->cap_messages * 2U : 8U;
             oai_chat_message *nm =
@@ -983,31 +863,20 @@ static bool parse_messages_array(jscan *j, oai_gen_request *req) {
             j_err(j, "out of memory");
             goto fail;
         }
-        if (content_b.len > 0U && content_b.data) {
-            memcpy(dst->content, content_b.data, content_b.len);
-        }
+        if (content_b.len > 0U && content_b.data) memcpy(dst->content, content_b.data, content_b.len);
         dst->content[content_b.len] = '\0';
         dst->content_len = content_b.len;
         req->num_messages++;
-
-        if (!j_peek(j, &c)) {
-            j_err(j, "unterminated messages array");
-            goto fail;
-        }
-        if (c == ',') {
-            j->pos++;
-            continue;
-        }
-        if (c == ']') {
-            j->pos++;
-            oai_buf_free(&k);
-            oai_buf_free(&role_b);
-            oai_buf_free(&content_b);
-            return true;
-        }
-        j_err(j, "expected ',' or ']' in messages");
+    }
+    if (ast < 0) goto fail;
+    if (req->num_messages == 0U) {
+        j_err(j, "'messages' must not be empty");
         goto fail;
     }
+    oai_buf_free(&k);
+    oai_buf_free(&role_b);
+    oai_buf_free(&content_b);
+    return true;
 
 fail:
     oai_buf_free(&k);
@@ -1021,50 +890,65 @@ static bool parse_prompt_field(jscan *j, oai_gen_request *req) {
     if (!j_peek(j, &c)) return false;
     oai_buf tmp;
     oai_buf_init(&tmp);
+    bool ok = false;
     if (c == '"') {
-        if (!j_read_string(j, &tmp)) {
-            oai_buf_free(&tmp);
-            return false;
-        }
+        ok = j_read_string(j, &tmp);
     } else if (c == '[') {
         j->pos++;
         if (j_peek(j, &c) && c == ']') {
             j->pos++;
-            oai_buf_free(&tmp);
             j_err(j, "'prompt' array must not be empty");
-            return false;
+        } else if (j_read_string(j, &tmp)) {
+            if (j_peek(j, &c) && c == ',') {
+                j_err(j, "only a single prompt is supported");
+            } else if (!j_peek(j, &c) || c != ']') {
+                j_err(j, "unterminated prompt array");
+            } else {
+                j->pos++;
+                ok = true;
+            }
         }
-        if (!j_read_string(j, &tmp)) {
-            oai_buf_free(&tmp);
-            return false;
-        }
-        if (j_peek(j, &c) && c == ',') {
-            oai_buf_free(&tmp);
-            j_err(j, "only a single prompt is supported");
-            return false;
-        }
-        if (!j_peek(j, &c) || c != ']') {
-            oai_buf_free(&tmp);
-            j_err(j, "unterminated prompt array");
-            return false;
-        }
-        j->pos++;
     } else {
-        oai_buf_free(&tmp);
         j_err(j, "'prompt' must be a string or non-empty string array");
-        return false;
     }
-    free(req->prompt);
-    req->prompt = (char *)malloc(tmp.len + 1U);
-    if (!req->prompt) {
-        oai_buf_free(&tmp);
-        j_err(j, "out of memory");
-        return false;
+    if (ok) {
+        free(req->prompt);
+        req->prompt = (char *)malloc(tmp.len + 1U);
+        if (!req->prompt) {
+            j_err(j, "out of memory");
+            ok = false;
+        } else {
+            if (tmp.len > 0U && tmp.data) memcpy(req->prompt, tmp.data, tmp.len);
+            req->prompt[tmp.len] = '\0';
+            req->prompt_len = tmp.len;
+        }
     }
-    if (tmp.len > 0U && tmp.data) memcpy(req->prompt, tmp.data, tmp.len);
-    req->prompt[tmp.len] = '\0';
-    req->prompt_len = tmp.len;
     oai_buf_free(&tmp);
+    return ok;
+}
+
+static bool j_read_opt_pos_f32(jscan *j, double hi, float *out, bool *has, const char *err_msg) {
+    if (j_read_null(j)) return true;
+    double v = 0.0;
+    if (!j_read_double(j, &v) || v < 0.0 || v > hi || (v > 0.0 && (float)v == 0.0f)) {
+        j_err(j, err_msg);
+        return false;
+    }
+    *out = (float)v;
+    *has = true;
+    return true;
+}
+
+static bool j_read_opt_u32(jscan *j, int64_t lo, int64_t hi, uint32_t *out, bool *has,
+                           const char *err_msg) {
+    if (j_read_null(j)) return true;
+    int64_t v = 0;
+    if (!j_read_i64(j, &v) || v < lo || v > hi) {
+        j_err(j, err_msg);
+        return false;
+    }
+    if (out) *out = (uint32_t)v;
+    if (has) *has = true;
     return true;
 }
 
@@ -1074,6 +958,9 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
     if (err_msg && err_cap > 0U) err_msg[0] = '\0';
     oai_gen_request tmp;
     oai_gen_request_init(&tmp, is_chat, defaults);
+    oai_buf key, mb;
+    oai_buf_init(&key);
+    oai_buf_init(&mb);
 
     jscan j = {.s = json, .len = json_len, .pos = 0U, .depth = 0U, .err = {0}};
     char c = '\0';
@@ -1083,307 +970,137 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
     }
     j.pos++;
 
-    oai_buf key;
-    oai_buf_init(&key);
-    if (!(j_peek(&j, &c) && c == '}')) {
-        for (;;) {
-            if (!j_read_string(&j, &key) || !j_peek(&j, &c) || c != ':') {
-                oai_buf_free(&key);
-                j_err(&j, "expected object key and ':'");
+    bool first = true;
+    int st = 0;
+    while ((st = j_next_member(&j, &key, &first, "expected ',' or '}'")) > 0) {
+        const char *ks = key.data ? key.data : "";
+        if (strcmp(ks, "model") == 0) {
+            if (!j_read_null(&j)) {
+                if (!j_read_string(&j, &mb)) goto fail;
+                if (mb.len == 0U || mb.len >= sizeof(tmp.model)) {
+                    j_err(&j, "'model' must be a non-empty string under 256 bytes");
+                    goto fail;
+                }
+                memcpy(tmp.model, mb.data, mb.len);
+                tmp.model[mb.len] = '\0';
+                tmp.has_model = true;
+            }
+        } else if (!is_chat && strcmp(ks, "prompt") == 0) {
+            if (!parse_prompt_field(&j, &tmp)) goto fail;
+        } else if (is_chat && strcmp(ks, "messages") == 0) {
+            if (!parse_messages_array(&j, &tmp)) goto fail;
+        } else if (strcmp(ks, "max_tokens") == 0 || strcmp(ks, "max_completion_tokens") == 0) {
+            if (!j_read_opt_u32(&j, 1, 1048576, &tmp.max_tokens, &tmp.has_max_tokens,
+                                "max_tokens must be integer in 1..1048576")) {
                 goto fail;
             }
-            j.pos++;
-            const char *ks = key.data ? key.data : "";
-
-            if (strcmp(ks, "model") == 0) {
-                if (!j_read_null(&j)) {
-                    oai_buf mb;
-                    oai_buf_init(&mb);
-                    if (!j_read_string(&j, &mb)) {
-                        oai_buf_free(&mb);
-                        oai_buf_free(&key);
-                        goto fail;
-                    }
-                    if (mb.len == 0U || mb.len >= sizeof(tmp.model)) {
-                        oai_buf_free(&mb);
-                        oai_buf_free(&key);
-                        j_err(&j, "'model' must be a non-empty string under 256 bytes");
-                        goto fail;
-                    }
-                    memcpy(tmp.model, mb.data, mb.len);
-                    tmp.model[mb.len] = '\0';
-                    tmp.has_model = true;
-                    oai_buf_free(&mb);
-                }
-            } else if (!is_chat && strcmp(ks, "prompt") == 0) {
-                if (!parse_prompt_field(&j, &tmp)) {
-                    oai_buf_free(&key);
-                    goto fail;
-                }
-            } else if (is_chat && strcmp(ks, "messages") == 0) {
-                if (!parse_messages_array(&j, &tmp)) {
-                    oai_buf_free(&key);
-                    goto fail;
-                }
-            } else if (strcmp(ks, "max_tokens") == 0 || strcmp(ks, "max_completion_tokens") == 0) {
-                if (!j_read_null(&j)) {
-                    int64_t v = 0;
-                    if (!j_read_i64(&j, &v) || v < 1 || v > 1048576) {
-                        oai_buf_free(&key);
-                        j_err(&j, "max_tokens must be integer in 1..1048576");
-                        goto fail;
-                    }
-                    tmp.max_tokens = (uint32_t)v;
-                    tmp.has_max_tokens = true;
-                }
-            } else if (strcmp(ks, "temperature") == 0) {
-                if (!j_read_null(&j)) {
-                    double v = 0.0;
-                    if (!j_read_double(&j, &v) || v < 0.0 || v > 100.0 ||
-                        (v > 0.0 && (float)v == 0.0f)) {
-                        oai_buf_free(&key);
-                        j_err(&j, "temperature must be 0 or representable positive float in 0..100");
-                        goto fail;
-                    }
-                    tmp.sampling.temperature = (float)v;
-                    tmp.has_temperature = true;
-                }
-            } else if (strcmp(ks, "top_p") == 0) {
-                if (!j_read_null(&j)) {
-                    double v = 0.0;
-                    if (!j_read_double(&j, &v) || v < 0.0 || v > 1.0 ||
-                        (v > 0.0 && (float)v == 0.0f)) {
-                        oai_buf_free(&key);
-                        j_err(&j, "top_p must be 0 or representable positive float in 0..1");
-                        goto fail;
-                    }
-                    tmp.sampling.top_p = (float)v;
-                    tmp.has_top_p = true;
-                }
-            } else if (strcmp(ks, "top_k") == 0) {
-                if (!j_read_null(&j)) {
-                    int64_t v = 0;
-                    if (!j_read_i64(&j, &v) || v < 0 || v > (int64_t)UINT32_MAX) {
-                        oai_buf_free(&key);
-                        j_err(&j, "top_k must be non-negative integer");
-                        goto fail;
-                    }
-                    tmp.sampling.top_k = (uint32_t)v;
-                    tmp.has_top_k = true;
-                }
-            } else if (strcmp(ks, "min_p") == 0) {
-                if (!j_read_null(&j)) {
-                    double v = 0.0;
-                    if (!j_read_double(&j, &v) || v < 0.0 || v > 1.0 ||
-                        (v > 0.0 && (float)v == 0.0f)) {
-                        oai_buf_free(&key);
-                        j_err(&j, "min_p must be 0 or representable positive float in 0..1");
-                        goto fail;
-                    }
-                    tmp.sampling.min_p = (float)v;
-                    tmp.has_min_p = true;
-                }
-            } else if (strcmp(ks, "seed") == 0) {
-                if (!j_read_null(&j)) {
-                    int64_t v = 0;
-                    if (!j_read_i64(&j, &v)) {
-                        oai_buf_free(&key);
-                        goto fail;
-                    }
-                    tmp.sampling.seed = (uint64_t)v;
-                    tmp.sampling.reseed = true;
-                    tmp.has_seed = true;
-                }
-            } else if (strcmp(ks, "stream") == 0) {
-                if (!j_read_null(&j) && !j_read_bool(&j, &tmp.stream)) {
-                    oai_buf_free(&key);
-                    goto fail;
-                }
-            } else if (strcmp(ks, "stream_options") == 0) {
-                if (!parse_stream_options(&j, &tmp)) {
-                    oai_buf_free(&key);
-                    goto fail;
-                }
-            } else if (strcmp(ks, "stop") == 0) {
-                if (!parse_stop_field(&j, &tmp)) {
-                    oai_buf_free(&key);
-                    goto fail;
-                }
-            } else if (strcmp(ks, "n") == 0) {
-                if (!j_read_null(&j)) {
-                    int64_t v = 1;
-                    if (!j_read_i64(&j, &v) || v != 1) {
-                        oai_buf_free(&key);
-                        j_err(&j, "only n=1 is supported");
-                        goto fail;
-                    }
-                }
-            } else if (strcmp(ks, "best_of") == 0) {
-                if (!j_read_null(&j)) {
-                    int64_t v = 1;
-                    if (!j_read_i64(&j, &v) || v != 1) {
-                        oai_buf_free(&key);
-                        j_err(&j, "only best_of=1 is supported");
-                        goto fail;
-                    }
-                }
-            } else if (strcmp(ks, "presence_penalty") == 0 ||
-                       strcmp(ks, "frequency_penalty") == 0) {
-                if (!j_read_null(&j)) {
-                    double v = 0.0;
-                    if (!j_read_double(&j, &v)) {
-                        oai_buf_free(&key);
-                        goto fail;
-                    }
-                    if (v != 0.0) {
-                        char ebuf[128];
-                        snprintf(ebuf, sizeof(ebuf),
-                                 "unsupported non-zero parameter '%s'", ks);
-                        oai_buf_free(&key);
-                        j_err(&j, ebuf);
-                        goto fail;
-                    }
-                }
-            } else if (strcmp(ks, "logprobs") == 0) {
-                if (!j_read_null(&j)) {
-                    char pc = '\0';
-                    bool ok_noop = false;
-                    if (j_peek(&j, &pc)) {
-                        if (pc == 'f') {
-                            bool bv = false;
-                            if (j_read_bool(&j, &bv) && !bv) ok_noop = true;
-                        } else if (pc == '0') {
-                            int64_t iv = -1;
-                            if (j_read_i64(&j, &iv) && iv == 0) ok_noop = true;
-                        }
-                    }
-                    if (!ok_noop) {
-                        oai_buf_free(&key);
-                        j_err(&j, "unsupported parameter 'logprobs'");
-                        goto fail;
-                    }
-                }
-            } else if (strcmp(ks, "echo") == 0) {
-                if (!j_read_null(&j)) {
-                    bool bv = false;
-                    if (!j_read_bool(&j, &bv) || bv) {
-                        oai_buf_free(&key);
-                        j_err(&j, "unsupported parameter 'echo'");
-                        goto fail;
-                    }
-                }
-            } else if (strcmp(ks, "response_format") == 0) {
-                if (!j_read_null(&j)) {
-                    /* Allow default {"type":"text"}; reject json_object / json_schema explicitly. */
-                    char pc = '\0';
-                    if (!j_peek(&j, &pc) || pc != '{') {
-                        oai_buf_free(&key);
-                        j_err(&j, "'response_format' must be an object or null");
-                        goto fail;
-                    }
-                    j.pos++;
-                    oai_buf rk, rv;
-                    oai_buf_init(&rk);
-                    oai_buf_init(&rv);
-                    bool is_plain_text = false;
-                    bool ok_obj = true;
-                    if (!(j_peek(&j, &pc) && pc == '}')) {
-                        for (;;) {
-                            if (!j_read_string(&j, &rk) || !j_peek(&j, &pc) || pc != ':') {
-                                ok_obj = false;
-                                break;
-                            }
-                            j.pos++;
-                            if (rk.data && strcmp(rk.data, "type") == 0) {
-                                if (!j_read_string(&j, &rv)) {
-                                    ok_obj = false;
-                                    break;
-                                }
-                                is_plain_text = (rv.data && strcmp(rv.data, "text") == 0);
-                            } else if (!j_skip_value(&j)) {
-                                ok_obj = false;
-                                break;
-                            }
-                            if (!j_peek(&j, &pc)) {
-                                ok_obj = false;
-                                break;
-                            }
-                            if (pc == ',') {
-                                j.pos++;
-                                continue;
-                            }
-                            if (pc == '}') break;
-                            ok_obj = false;
-                            break;
-                        }
-                    }
-                    if (ok_obj) j.pos++;
-                    oai_buf_free(&rk);
-                    oai_buf_free(&rv);
-                    if (!ok_obj || !is_plain_text) {
-                        oai_buf_free(&key);
-                        j_err(&j, "unsupported 'response_format' (only type=\"text\" is supported)");
-                        goto fail;
-                    }
-                }
-            } else if (strcmp(ks, "tools") == 0 || strcmp(ks, "tool_choice") == 0 ||
-                       strcmp(ks, "functions") == 0 || strcmp(ks, "function_call") == 0 ||
-                       strcmp(ks, "top_logprobs") == 0 || strcmp(ks, "logit_bias") == 0 ||
-                       strcmp(ks, "suffix") == 0) {
-                if (!j_read_null(&j)) {
+        } else if (strcmp(ks, "temperature") == 0) {
+            if (!j_read_opt_pos_f32(&j, 100.0, &tmp.sampling.temperature, &tmp.has_temperature,
+                                    "temperature must be 0 or representable positive float in 0..100")) {
+                goto fail;
+            }
+        } else if (strcmp(ks, "top_p") == 0) {
+            if (!j_read_opt_pos_f32(&j, 1.0, &tmp.sampling.top_p, &tmp.has_top_p,
+                                    "top_p must be 0 or representable positive float in 0..1")) {
+                goto fail;
+            }
+        } else if (strcmp(ks, "top_k") == 0) {
+            if (!j_read_opt_u32(&j, 0, (int64_t)UINT32_MAX, &tmp.sampling.top_k, &tmp.has_top_k,
+                                "top_k must be non-negative integer")) {
+                goto fail;
+            }
+        } else if (strcmp(ks, "min_p") == 0) {
+            if (!j_read_opt_pos_f32(&j, 1.0, &tmp.sampling.min_p, &tmp.has_min_p,
+                                    "min_p must be 0 or representable positive float in 0..1")) {
+                goto fail;
+            }
+        } else if (strcmp(ks, "seed") == 0) {
+            if (!j_read_null(&j)) {
+                int64_t v = 0;
+                if (!j_read_i64(&j, &v)) goto fail;
+                tmp.sampling.seed = (uint64_t)v;
+                tmp.sampling.reseed = true;
+                tmp.has_seed = true;
+            }
+        } else if (strcmp(ks, "stream") == 0) {
+            if (!j_read_null(&j) && !j_read_bool(&j, &tmp.stream)) goto fail;
+        } else if (strcmp(ks, "stream_options") == 0) {
+            if (!parse_stream_options(&j, &tmp)) goto fail;
+        } else if (strcmp(ks, "stop") == 0) {
+            if (!parse_stop_field(&j, &tmp)) goto fail;
+        } else if (strcmp(ks, "n") == 0) {
+            if (!j_read_opt_u32(&j, 1, 1, nullptr, nullptr, "only n=1 is supported")) goto fail;
+        } else if (strcmp(ks, "best_of") == 0) {
+            if (!j_read_opt_u32(&j, 1, 1, nullptr, nullptr, "only best_of=1 is supported")) {
+                goto fail;
+            }
+        } else if (strcmp(ks, "presence_penalty") == 0 || strcmp(ks, "frequency_penalty") == 0) {
+            if (!j_read_null(&j)) {
+                double v = 0.0;
+                if (!j_read_double(&j, &v)) goto fail;
+                if (v != 0.0) {
                     char ebuf[128];
-                    snprintf(ebuf, sizeof(ebuf), "unsupported parameter '%s'", ks);
-                    oai_buf_free(&key);
+                    snprintf(ebuf, sizeof(ebuf), "unsupported non-zero parameter '%s'", ks);
                     j_err(&j, ebuf);
                     goto fail;
                 }
-            } else {
-                if (!j_skip_value(&j)) {
-                    oai_buf_free(&key);
+            }
+        } else if (strcmp(ks, "logprobs") == 0) {
+            if (!j_read_null(&j)) {
+                char pc = '\0';
+                bool bv = false;
+                int64_t iv = -1;
+                bool ok_noop = j_peek(&j, &pc) &&
+                               ((pc == 'f' && j_read_bool(&j, &bv) && !bv) ||
+                                (pc == '0' && j_read_i64(&j, &iv) && iv == 0));
+                if (!ok_noop) {
+                    j_err(&j, "unsupported parameter 'logprobs'");
                     goto fail;
                 }
             }
-
-            if (!j_peek(&j, &c)) {
-                oai_buf_free(&key);
-                j_err(&j, "unterminated JSON object");
+        } else if (strcmp(ks, "echo") == 0) {
+            bool bv = false;
+            if (!j_read_null(&j) && (!j_read_bool(&j, &bv) || bv)) {
+                j_err(&j, "unsupported parameter 'echo'");
                 goto fail;
             }
-            if (c == ',') {
-                j.pos++;
-                continue;
+        } else if (strcmp(ks, "response_format") == 0) {
+            if (!parse_response_format(&j)) goto fail;
+        } else if (strcmp(ks, "tools") == 0 || strcmp(ks, "tool_choice") == 0 ||
+                   strcmp(ks, "functions") == 0 || strcmp(ks, "function_call") == 0 ||
+                   strcmp(ks, "top_logprobs") == 0 || strcmp(ks, "logit_bias") == 0 ||
+                   strcmp(ks, "suffix") == 0) {
+            if (!j_read_null(&j)) {
+                char ebuf[128];
+                snprintf(ebuf, sizeof(ebuf), "unsupported parameter '%s'", ks);
+                j_err(&j, ebuf);
+                goto fail;
             }
-            if (c == '}') break;
-            oai_buf_free(&key);
-            j_err(&j, "expected ',' or '}'");
+        } else if (!j_skip_value(&j)) {
             goto fail;
         }
     }
-    j.pos++; /* consume '}' */
-    oai_buf_free(&key);
+    if (st < 0) goto fail;
 
     j_ws(&j);
     if (j.pos != j.len) {
         j_err(&j, "trailing data after JSON object");
         goto fail;
     }
-
-    if (is_chat) {
-        if (tmp.num_messages == 0U) {
-            j_err(&j, "missing required field 'messages'");
-            goto fail;
-        }
-    } else {
-        if (!tmp.prompt) {
-            j_err(&j, "missing required field 'prompt'");
-            goto fail;
-        }
+    if (is_chat ? (tmp.num_messages == 0U) : !tmp.prompt) {
+        j_err(&j, is_chat ? "missing required field 'messages'"
+                          : "missing required field 'prompt'");
+        goto fail;
     }
 
+    oai_buf_free(&mb);
+    oai_buf_free(&key);
     *out_req = tmp;
     return true;
 
 fail:
+    oai_buf_free(&mb);
+    oai_buf_free(&key);
     oai_gen_request_free(&tmp);
     if (err_msg && err_cap > 0U) {
         snprintf(err_msg, err_cap, "%s", j.err[0] ? j.err : "invalid JSON request");

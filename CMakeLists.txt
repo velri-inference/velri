@@ -243,7 +243,7 @@ if(BUILD_TESTING)
 
     add_executable(test_platform_os tests/platform/test_platform_os.c)
     target_include_directories(test_platform_os PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(test_platform_os PRIVATE velri_engine)
+    target_link_libraries(test_platform_os PRIVATE velri_engine VelriLib::velri)
     velri_apply_warnings(test_platform_os)
     add_test(NAME platform_os COMMAND test_platform_os)
 
