@@ -138,6 +138,9 @@ typedef enum {
  * for an unknown name and writes out_arch only on success. */
 velri_rc velri_arch_from_name(const char *name, velri_arch *out_arch);
 
+/* Return the canonical registered name for `arch`, or nullptr if unknown. */
+const char *velri_arch_name(velri_arch arch);
+
 typedef enum {
     VELRI_TYPE_F32 = 0,
     VELRI_TYPE_F16 = 1,
@@ -151,7 +154,9 @@ typedef enum {
 typedef enum {
     VELRI_ACTIVATION_SILU = 0,
     VELRI_ACTIVATION_GELU_TANH = 1,
-    VELRI_ACTIVATION_RELU2 = 2
+    VELRI_ACTIVATION_RELU2 = 2,
+    VELRI_ACTIVATION_GELU_EXACT = 3,
+    VELRI_ACTIVATION_RELU = 4
 } velri_activation;
 
 typedef enum {
@@ -162,7 +167,9 @@ typedef enum {
 typedef enum {
     VELRI_ROPE_SCALING_NONE = 0,
     VELRI_ROPE_SCALING_LINEAR = 1,
-    VELRI_ROPE_SCALING_LLAMA3 = 2
+    VELRI_ROPE_SCALING_LLAMA3 = 2,
+    VELRI_ROPE_SCALING_YARN = 3,
+    VELRI_ROPE_SCALING_DYNAMIC = 4
 } velri_rope_scaling_type;
 
 typedef struct {
@@ -182,7 +189,7 @@ typedef struct {
     velri_type weight_type;
     bool is_quantized; /* True for container-quantized models (e.g. VTQ Trellis) */
 
-    /* RoPE and Q/K/V bias options (used by `VELRI_ARCH_LLAMA`). */
+    /* RoPE and Q/K/V bias options (used by RoPE architectures). */
     float rope_theta;             /* 0.0f => 10000.0f */
     uint32_t rotary_dim;          /* 0 => head_dim */
     velri_rotary_mode rope_mode;
@@ -190,8 +197,26 @@ typedef struct {
     float rope_scaling_factor;       /* > 0 when scaling != NONE */
     float rope_low_freq_factor;      /* Llama-3 scaling (default 1.0) */
     float rope_high_freq_factor;     /* Llama-3 scaling (default 4.0) */
-    uint32_t rope_original_max_pos;  /* Llama-3 scaling (e.g. 8192) */
+    uint32_t rope_original_max_pos;  /* Llama-3 / YaRN / Dynamic scaling */
     bool qkv_bias;
+
+    /* Extended zero-default geometry options (Qwen3, Gemma-2/3, Phi-3/4, YaRN, hybrid sliding). */
+    bool o_bias;
+    bool mlp_bias;
+    bool fused_qkv;
+    bool qk_norm;                    /* Per-head RMSNorm on Q and K before RoPE */
+    bool rms_unit_offset;            /* (1 + w) * rms(x) convention (Gemma family) */
+    bool post_layer_norms;           /* 4 norms/layer: pre+post attn and pre+post MLP (Gemma-2/3) */
+    float embed_scale;               /* 0.0f or 1.0f => disabled; e.g. sqrt(hidden_size) */
+    float mlp_clamp;                 /* 0.0f => disabled; symmetric activation clamp */
+    float attn_logit_softcap;        /* 0.0f => disabled */
+    float final_logit_softcap;       /* 0.0f => disabled */
+    float query_pre_attn_scalar;     /* 0.0f => head_dim (scale = 1/sqrt(scalar)) */
+    float rope_local_theta;          /* 0.0f => same as rope_theta (dual local/global RoPE) */
+    uint32_t sliding_window_pattern; /* 0 => uniform; N => every N-th layer is global full-attn */
+    float rope_yarn_beta_fast;       /* 0.0f => 32.0f */
+    float rope_yarn_beta_slow;       /* 0.0f => 1.0f */
+    float rope_yarn_mscale;          /* 0.0f => auto */
 } velri_model_desc;
 
 velri_rc velri_model_create_synthetic(velri_ctx *ctx, const velri_model_desc *desc,

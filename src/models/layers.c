@@ -26,6 +26,7 @@ velri_tensor velri_layer_embedding(velri_builder *b, const velri_model_params *p
         .dim = p->hidden_size,
         .max_seq_len = p->max_seq_len,
         .dtype = p->dtype == VELRI_DTYPE_I8 ? VELRI_DTYPE_F32 : p->dtype,
+        .embed_scale = p->embed_scale,
     };
     return velri_block_embedding(b, &spec);
 }
@@ -45,12 +46,17 @@ velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
         return VELRI_TENSOR_NONE;
     }
 
+    const float attn_scale = (p->query_pre_attn_scalar > 0.0f)
+                                 ? (1.0f / sqrtf(p->query_pre_attn_scalar))
+                                 : 0.0f;
     velri_layer_spec spec = {
         .scope = VELRI_SCOPE_HIDDEN_LAYERS,
         .attn_scope = VELRI_SCOPE_KEY_ATTENTION,
         .mlp_scope = VELRI_SCOPE_KEY_DENSE_MLP,
         .norm1_name = desc->norm1,
         .norm2_name = desc->norm2,
+        .post_attn_norm_name = desc->post_attn_norm,
+        .post_mlp_norm_name = desc->post_mlp_norm,
         .norm = {
             .kind = desc->norm_kind,
             .eps = p->norm_eps,
@@ -73,6 +79,7 @@ velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
             .kv_cache_capacity = p->kv_cache_capacity,
             .sliding_window = p->sliding_window,
             .kv_ring_step_tokens = p->kv_ring_step_tokens,
+            .scale = attn_scale,
             .causal = true,
             .fused_qkv = desc->fused_qkv,
             .qkv_bias = desc->qkv_bias,
@@ -87,6 +94,14 @@ velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
                 .sin_name = VELRI_WEIGHT_ROPE_SIN,
             },
             .dtype = p->dtype,
+            .q_norm_name = desc->q_norm,
+            .k_norm_name = desc->k_norm,
+            .qk_norm = {
+                .kind = VELRI_NORM_RMS,
+                .eps = p->norm_eps,
+                .has_bias = false,
+                .rms_unit_offset = desc->rms_unit_offset,
+            },
         },
         .mlp = {
             .scope = nullptr,
@@ -102,7 +117,16 @@ velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
         },
     };
 
+    const bool has_local_rope = (p->rope_local_theta > 0.0f && p->rope_local_theta != p->rope_theta);
     for (uint32_t i = 0U; i < p->num_hidden_layers; ++i) {
+        const bool is_global =
+            (p->sliding_window_pattern > 0U) && (((i + 1U) % p->sliding_window_pattern) == 0U);
+        spec.attn.sliding_window = is_global ? 0U : p->sliding_window;
+        if (desc->has_rope) {
+            const bool use_local = has_local_rope && !is_global && spec.attn.sliding_window > 0U;
+            spec.attn.rope.cos_name = use_local ? VELRI_WEIGHT_ROPE_LOCAL_COS : VELRI_WEIGHT_ROPE_COS;
+            spec.attn.rope.sin_name = use_local ? VELRI_WEIGHT_ROPE_LOCAL_SIN : VELRI_WEIGHT_ROPE_SIN;
+        }
         spec.last_row_only = last_row_only && !p->full_seq_logits &&
                              i + 1U == p->num_hidden_layers && p->max_seq_len > 1U;
         x = velri_layer_pre_norm(b, x, desc->prefix, i, &spec);
@@ -158,6 +182,12 @@ velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t 
     double sc_high = (scaling && scaling->high_freq_factor > 0.0f) ? (double)scaling->high_freq_factor
                                                                     : 4.0;
     double sc_orig = scaling ? (double)scaling->original_max_pos : 0.0;
+    double yarn_bfast = (scaling && scaling->yarn_beta_fast > 0.0f) ? (double)scaling->yarn_beta_fast
+                                                                     : 32.0;
+    double yarn_bslow = (scaling && scaling->yarn_beta_slow > 0.0f) ? (double)scaling->yarn_beta_slow
+                                                                     : 1.0;
+    double yarn_mscale = (scaling && scaling->yarn_mscale > 0.0f) ? (double)scaling->yarn_mscale
+                                                                   : 0.0;
     if (sc_type != 0U) {
         if (!isfinite(sc_factor) || sc_factor <= 0.0) {
             return VELRI_ERR_INVALID;
@@ -167,7 +197,12 @@ velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t 
                 sc_orig <= 0.0) {
                 return VELRI_ERR_INVALID;
             }
-        } else if (sc_type != 1U) {
+        } else if (sc_type == 3U) {
+            if (!isfinite(yarn_bfast) || !isfinite(yarn_bslow) || yarn_bslow <= 0.0 ||
+                yarn_bfast <= yarn_bslow) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (sc_type != 1U && sc_type != 4U) {
             return VELRI_ERR_UNSUPPORTED;
         }
     }
@@ -191,8 +226,32 @@ velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t 
     const double two_pi = 6.283185307179586476925286766559;
     const double low_wavelen = (sc_type == 2U) ? (sc_orig / sc_low) : 0.0;
     const double high_wavelen = (sc_type == 2U) ? (sc_orig / sc_high) : 0.0;
+    double eff_base = base;
+    if (sc_type == 4U && rotary_dim > 2U) {
+        double orig_d = (sc_orig > 0.0) ? sc_orig : (double)max_ctx;
+        double ntk_scale = ((double)max_ctx > orig_d)
+                               ? (sc_factor * (double)max_ctx / orig_d - (sc_factor - 1.0))
+                               : sc_factor;
+        if (ntk_scale > 1.0) {
+            eff_base = base * pow(ntk_scale, (double)rotary_dim / (double)(rotary_dim - 2U));
+        }
+    }
+    double yarn_low_dim = 0.0, yarn_high_dim = 0.0, attn_factor = 1.0;
+    if (sc_type == 3U) {
+        double orig_d = (sc_orig > 0.0) ? sc_orig : (double)max_ctx;
+        double log_base = log(base);
+        yarn_low_dim = floor((double)rotary_dim * log(orig_d / (yarn_bfast * two_pi)) / (2.0 * log_base));
+        yarn_high_dim = ceil((double)rotary_dim * log(orig_d / (yarn_bslow * two_pi)) / (2.0 * log_base));
+        if (yarn_low_dim < 0.0) yarn_low_dim = 0.0;
+        if (yarn_high_dim > (double)(half - 1U)) yarn_high_dim = (double)(half - 1U);
+        if (yarn_mscale > 0.0) {
+            attn_factor = yarn_mscale;
+        } else if (sc_factor > 1.0) {
+            attn_factor = 0.1 * log(sc_factor) + 1.0;
+        }
+    }
     for (uint32_t i = 0U; i < half; ++i) {
-        double f = pow(base, -2.0 * (double)i / (double)rotary_dim);
+        double f = pow(eff_base, -2.0 * (double)i / (double)rotary_dim);
         if (sc_type == 1U) {
             f /= sc_factor;
         } else if (sc_type == 2U) {
@@ -203,6 +262,13 @@ velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t 
                 double smooth = (sc_orig / wavelen - sc_low) / (sc_high - sc_low);
                 f = (1.0 - smooth) * (f / sc_factor) + smooth * f;
             }
+        } else if (sc_type == 3U) {
+            double span = yarn_high_dim - yarn_low_dim;
+            if (span < 1e-3) span = 1e-3;
+            double ramp = ((double)i - yarn_low_dim) / span;
+            if (ramp < 0.0) ramp = 0.0;
+            if (ramp > 1.0) ramp = 1.0;
+            f = (f / sc_factor) * ramp + f * (1.0 - ramp);
         }
         inv_freq[i] = f;
     }
@@ -212,8 +278,8 @@ velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t 
         double dpos = (double)pos;
         for (uint32_t i = 0U; i < half; ++i) {
             double angle = dpos * inv_freq[i];
-            cos_out[row + i] = (float)cos(angle);
-            sin_out[row + i] = (float)sin(angle);
+            cos_out[row + i] = (float)(cos(angle) * attn_factor);
+            sin_out[row + i] = (float)(sin(angle) * attn_factor);
         }
     }
     if (inv_freq != stack_inv) {

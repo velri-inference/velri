@@ -91,7 +91,9 @@ def convert_array(arr: np.ndarray, src_vtq_dt: str, target: str) -> tuple[np.nda
 
 
 def normalize_tensor_name(model_type: str, raw_name: str) -> tuple[str | None, bool]:
-    """Return `(canonical_name, transpose_2d)` or `(None, False)` to skip non-weight masks."""
+    """Return `(canonical_name, transpose_2d)` or `(None, False)` to skip non-weight buffers."""
+    if raw_name.endswith((".rotary_emb.inv_freq", ".self_attn.rotary_emb.inv_freq")):
+        return None, False
     if model_type == "gpt2":
         if raw_name.endswith((".attn.bias", ".attn.masked_bias")):
             return None, False
@@ -100,10 +102,6 @@ def normalize_tensor_name(model_type: str, raw_name: str) -> tuple[str | None, b
             (".attn.c_attn.weight", ".attn.c_proj.weight", ".mlp.c_fc.weight", ".mlp.c_proj.weight")
         )
         return name, transpose
-    if model_type in ("llama", "qwen2") and raw_name.endswith(
-        (".rotary_emb.inv_freq", ".self_attn.rotary_emb.inv_freq")
-    ):
-        return None, False
     return raw_name, False
 
 
@@ -219,13 +217,18 @@ def convert_to_vtq(model_dir: Path, out_path: Path, target_dtype: str, max_shard
     meta = source_metadata(model_dir)
     if "config" not in meta:
         raise FileNotFoundError(f"missing config.json in {model_dir}")
-    model_type = meta["config"].get("model_type", "")
+    cfg = meta["config"]
+    model_type = cfg.get("model_type", "")
+    if not model_type and isinstance(cfg.get("text_config"), dict):
+        model_type = cfg["text_config"].get("model_type", "")
 
     entries = []
     for sf, data_base, raw_name, info in iter_safetensors(model_dir):
         canon_name, transpose = normalize_tensor_name(model_type, raw_name)
         if canon_name is None:
             continue
+        if info["dtype"] not in SAFETENSORS_DTYPE:
+            raise ValueError(f"unsupported safetensors dtype {info['dtype']!r} for tensor {raw_name!r}")
         entries.append((sf, data_base, raw_name, info, canon_name, transpose))
 
     buckets: list[list[tuple]] = [[]]

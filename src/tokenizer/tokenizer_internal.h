@@ -11,7 +11,10 @@ typedef enum {
     VELRI_PRETOK_NONE = 0,
     VELRI_PRETOK_GPT2 = 1,
     VELRI_PRETOK_LLAMA3 = 2,
-    VELRI_PRETOK_METASPACE = 3
+    VELRI_PRETOK_QWEN2 = 3,
+    VELRI_PRETOK_DEEPSEEK = 4,
+    VELRI_PRETOK_O200K = 5,
+    VELRI_PRETOK_METASPACE = 6
 } velri_pretok_mode;
 
 typedef enum {
@@ -67,9 +70,16 @@ struct velri_tokenizer {
 
     velri_pretok_mode pretok_mode;
     velri_dec_mode dec_mode;
+    bool split_digits_individual;
+    char metaspace_repl[16];
+    size_t metaspace_repl_len;
     bool add_prefix_space;
     bool dec_strip_prefix;
     bool byte_fallback;
+    bool eos_from_explicit;
+    bool bos_explicit_null;
+    bool has_add_bos_token;
+    bool add_bos_token;
 
     int32_t unk_id;
     int32_t bos_id;
@@ -81,8 +91,8 @@ struct velri_tokenizer {
 /* Pre-tokenizer callback receives one raw UTF-8 span to run BPE over. */
 typedef velri_rc (*velri_pretok_emit_fn)(const char *piece, size_t piece_len, void *user);
 
-velri_rc velri_pretok_split(velri_pretok_mode mode, const char *text, size_t len,
-                            velri_pretok_emit_fn emit, void *user);
+velri_rc velri_pretok_split(velri_pretok_mode mode, bool individual_digits, const char *text,
+                            size_t len, velri_pretok_emit_fn emit, void *user);
 
 /* GPT-2 / Llama-3 ByteLevel byte <-> UTF-8 mapping & UTF-8 codepoint helpers. */
 size_t velri_tok_utf8_char_len(uint8_t first_byte);

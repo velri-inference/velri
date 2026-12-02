@@ -6,6 +6,8 @@
 /* Canonical synthetic/precomputed RoPE table weight names shared between layers & runtime. */
 #define VELRI_WEIGHT_ROPE_COS "model.rope.cos"
 #define VELRI_WEIGHT_ROPE_SIN "model.rope.sin"
+#define VELRI_WEIGHT_ROPE_LOCAL_COS "model.rope.local.cos"
+#define VELRI_WEIGHT_ROPE_LOCAL_SIN "model.rope.local.sin"
 
 /*
  * Velri Engine Model Metadata Parameters, Placement Scope Conventions, and
@@ -31,11 +33,22 @@ typedef struct {
     bool tie_word_embeddings;
     velri_dtype dtype;
 
-    /* RoPE & optional Q/K/V bias parameters (Llama / Qwen / Mistral). */
+    /* RoPE & optional Q/K/V bias parameters (Llama / Qwen / Mistral / Gemma / Phi). */
     float rope_theta;          /* 0.0f => 10000.0f */
+    float rope_local_theta;    /* 0.0f => same as rope_theta (dual local/global RoPE) */
     uint32_t rotary_dim;       /* 0 => head_dim */
     velri_rope_mode rope_mode; /* VELRI_ROPE_HALF (0) or VELRI_ROPE_INTERLEAVED (1) */
     bool qkv_bias;             /* Optional Q/K/V projection bias (e.g. true for Qwen2, false for Llama) */
+    bool o_bias;
+    bool mlp_bias;
+    bool fused_qkv;
+    bool qk_norm;
+    bool rms_unit_offset;
+    bool post_layer_norms;
+    float embed_scale;
+    float mlp_clamp;
+    float query_pre_attn_scalar;
+    uint32_t sliding_window_pattern; /* 0 => uniform; N => every N-th layer is global */
 
     /* Runtime execution & memory-policy knobs (from placement/session config). */
     uint32_t max_seq_len;
@@ -63,6 +76,10 @@ typedef struct {
     const char *state_prefix; /* Optional KV state prefix inside layer (nullptr => "attn") */
     const char *norm1;        /* e.g. "ln_1" or "input_layernorm" */
     const char *norm2;        /* e.g. "ln_2" or "post_attention_layernorm" */
+    const char *post_attn_norm; /* Optional post-attention norm (4-norm layers) */
+    const char *post_mlp_norm;  /* Optional post-MLP norm (4-norm layers) */
+    const char *q_norm;       /* Optional per-head Q-Norm (e.g. "self_attn.q_norm") */
+    const char *k_norm;       /* Optional per-head K-Norm (e.g. "self_attn.k_norm") */
     const char *qkv;          /* Fused QKV projection prefix (when fused_qkv) */
     const char *q_proj;       /* Split Q/K/V prefixes (when !fused_qkv) */
     const char *k_proj;
@@ -95,11 +112,14 @@ velri_tensor velri_layer_lm_head(velri_builder *b, velri_tensor x, const velri_m
                                  const velri_lm_head_desc *desc);
 
 typedef struct {
-    uint32_t type; /* 0=none, 1=linear, 2=llama3 (matches velri_rope_scaling_type) */
+    uint32_t type; /* 0=none, 1=linear, 2=llama3, 3=yarn, 4=dynamic (matches velri_rope_scaling_type) */
     float factor;
     float low_freq_factor;
     float high_freq_factor;
     uint32_t original_max_pos;
+    float yarn_beta_fast;
+    float yarn_beta_slow;
+    float yarn_mscale;
 } velri_rope_scaling_cfg;
 
 /* Populate precomputed RoPE cos/sin tables (`[max_ctx, rotary_dim / 2]` F32) in FP64 precision. */
