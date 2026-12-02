@@ -9,8 +9,8 @@ Every change in this repository MUST obey these hard boundaries. They are enforc
 - **Velri-lib Core** (`velri-lib/src/{platform,core,ops,graph,plan,runtime}/`): **zero** `#ifdef VELRI_CORE_HAS_*`, **zero** hardcoded backend vtables, **zero** secret side-vtables (`velri_device_hooks` is forbidden). Must compile and pass `test_core_contract` with `-DVELRI_BACKENDS=""`.
 - **Velri-lib Shared Math** (`velri-lib/src/math/slang/`): portable hardware-agnostic Slang primitives only (`IElement`, `IActivation`, `IEpilogue`, `key_iter`, generic reductions). Forbidden: `CoopMat`, `WaveActive`, `groupshared`, `_cpu`, `vk_`, ISA intrinsics.
 
-## 2. `ops/` = Pure Mathematical Operations (MatOps) Only
-- `velri_op_kind` and `velri-lib/src/ops/` contain **only** pure MatOps (`LINEAR`, `BATCHED_MATMUL`, `RMSNORM`, `LAYERNORM`, `ROPE`, `ACTIVATION`, `SOFTMAX`, `MASK`, `VEC_AXPBY`, `VEC_MUL`, `FWHT`, `QUANTIZE_ROW`, `GATHER`, `SLICE_READ`, `SLICE_WRITE`).
+## 2. `ops/` = Pure Mathematical Operations (MatOps) + Sanctioned `VELRI_OP_CUSTOM`
+- `velri_op_kind` and `velri-lib/src/ops/` contain **only** the 15 pure MatOps (`LINEAR`, `BATCHED_MATMUL`, `RMSNORM`, `LAYERNORM`, `ROPE`, `ACTIVATION`, `SOFTMAX`, `MASK`, `VEC_AXPBY`, `VEC_MUL`, `FWHT`, `QUANTIZE_ROW`, `GATHER`, `SLICE_READ`, `SLICE_WRITE`) plus `VELRI_OP_CUSTOM` (the sanctioned opaque extension op registered via `ext_op.h` and implemented by per-backend providers; core treats it as an opaque node).
 - **NEVER** add composite/model blocks (`ATTENTION`, `FLASH_ATTENTION`, `GATED_MLP`, `FUSED_ADD_RMSNORM`) or backend precision flags to `velri_op_kind`.
 - High-speed fused execution (FlashAttention, Split-KV, fused W8A8 decode projections) lives **exclusively inside each backend brick** via optional `velri_backend_vtable.prepare_region` / batch lowering — never inside `ops/`, `blocks/`, or `core/`.
 

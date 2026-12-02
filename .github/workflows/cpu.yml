@@ -22,7 +22,7 @@ jobs:
       - name: Configure library and engine consumer
         run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_C_COMPILER=clang-18 -DCMAKE_C_FLAGS=-Werror
+          -DCMAKE_C_COMPILER=clang-18 -DVELRI_WERROR=ON
       - run: cmake --build build --parallel 2
       - run: ctest --test-dir build --output-on-failure
       - name: Install library package
@@ -30,7 +30,7 @@ jobs:
       - name: Build engine against installed package
         run: >-
           cmake -S . -B build-package -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_C_COMPILER=clang-18 -DVELRI_LIB_SOURCE_DIR=
+          -DCMAKE_C_COMPILER=clang-18 -DVELRI_WERROR=ON -DVELRI_LIB_SOURCE_DIR=
           -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/velri-lib-install"
       - run: cmake --build build-package --parallel 2
       - run: ctest --test-dir build-package --output-on-failure

@@ -71,23 +71,13 @@ static const velri_arch_ops *const k_arch_table[] = {
 };
 ]=] @ONLY)
 
-function(velri_apply_warnings target)
-    if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-        target_compile_options(${target} PRIVATE /W4 /fp:precise /std:clatest)
-    else()
-        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -fno-fast-math)
-    endif()
-    if(UNIX)
-        target_link_libraries(${target} PRIVATE m)
-    endif()
-endfunction()
-
-# Optional `.vtq` SPIR-V compute plugin shaders (compiled via slangc when available).
+# Optional `.vtq` SPIR-V compute plugin shaders (compiled via velri-lib's shared slangc + embed_spv
+# only when the Vulkan backend brick is enabled).
 set(VELRI_VTQ_HAS_SPIRV 0)
 set(VELRI_VTQ_SPV_HEADER "")
-find_program(VELRI_ENGINE_SLANGC NAMES slangc HINTS "$ENV{HOME}/.local/opt/slang/bin" "$ENV{SLANG_DIR}/bin")
-find_program(VELRI_ENGINE_SPIRV_VAL NAMES spirv-val)
-if(VELRI_ENGINE_SLANGC)
+if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
+    velri_require_slangc()
+    velri_find_spirv_val()
     set(_vtq_spv_dir "${velri_generated_include_dir}/vtq_spv")
     file(MAKE_DIRECTORY "${_vtq_spv_dir}")
     set(_vtq_slang "${CMAKE_CURRENT_SOURCE_DIR}/src/formats/vtq/kernels/vtq_trellis.slang")
@@ -96,13 +86,13 @@ if(VELRI_ENGINE_SLANGC)
     foreach(_e IN LISTS _vtq_entries)
         set(_spv "${_vtq_spv_dir}/${_e}.spv")
         set(_val_cmd)
-        if(VELRI_ENGINE_SPIRV_VAL)
-            set(_val_cmd COMMAND "${VELRI_ENGINE_SPIRV_VAL}" --target-env vulkan1.3 "${_spv}")
+        if(VELRI_SPIRV_VAL)
+            set(_val_cmd COMMAND "${VELRI_SPIRV_VAL}" --target-env vulkan1.3 "${_spv}")
         endif()
         add_custom_command(
             OUTPUT "${_spv}"
-            COMMAND "${VELRI_ENGINE_SLANGC}" "${_vtq_slang}"
-                -target spirv -profile spirv_1_6 -Wno-41012 -fvk-use-c-layout -O3
+            COMMAND "${VELRI_SLANGC}" "${_vtq_slang}"
+                ${VELRI_SPIRV_SLANGC_FLAGS}
                 -entry "${_e}" -stage compute -o "${_spv}"
             ${_val_cmd}
             DEPENDS "${_vtq_slang}"
@@ -119,8 +109,8 @@ if(VELRI_ENGINE_SLANGC)
             "-DINPUT_DIR=${_vtq_spv_dir}"
             "-DOUTPUT_HEADER=${VELRI_VTQ_SPV_HEADER}"
             "-DENTRY_LIST=${_vtq_entry_arg}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.cmake"
-        DEPENDS ${_vtq_spvs} "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.cmake"
+            -P "${VELRI_EMBED_SPV_SCRIPT}"
+        DEPENDS ${_vtq_spvs} "${VELRI_EMBED_SPV_SCRIPT}"
         COMMENT "Embedding VTQ SPIR-V plugin shaders -> ${VELRI_VTQ_SPV_HEADER}"
         VERBATIM
     )
@@ -184,7 +174,7 @@ if(VELRI_VTQ_X86_AVX2)
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${velri_generated_include_dir}")
     target_link_libraries(velri_vtq_trellis_avx2 PRIVATE VelriLib::velri)
-    velri_apply_warnings(velri_vtq_trellis_avx2)
+    velri_strict_target(velri_vtq_trellis_avx2)
     if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
         target_compile_options(velri_vtq_trellis_avx2 PRIVATE /arch:AVX2)
     else()
@@ -204,7 +194,7 @@ target_link_libraries(velri_engine PRIVATE VelriLib::velri)
 if(NOT WIN32)
     target_link_libraries(velri_engine PRIVATE Threads::Threads)
 endif()
-velri_apply_warnings(velri_engine)
+velri_strict_target(velri_engine)
 
 if(VELRI_BUILD_APPS)
     add_subdirectory(apps/oai)
@@ -215,7 +205,7 @@ if(VELRI_BUILD_BENCHMARKS AND VELRI_LIB_SOURCE_DIR)
     add_executable(bench_session tools/bench_session.c)
     target_include_directories(bench_session PRIVATE tests/runtime "${VELRI_LIB_SOURCE_DIR}/src/platform")
     target_link_libraries(bench_session PRIVATE velri_engine VelriLib::velri)
-    velri_apply_warnings(bench_session)
+    velri_strict_target(bench_session)
 endif()
 
 if(VELRI_BUILD_PROFILER AND TARGET bench_session AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -224,27 +214,27 @@ endif()
 
 # Integration, Module, Runtime & Architectural Boundary Tests
 if(BUILD_TESTING)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
-    if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_architecture.py")
-        add_test(NAME arch_boundaries
-            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_architecture.py")
-    endif()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME arch_boundaries
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_architecture.py")
+    add_test(NAME check_architecture_unit
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_check_architecture.py")
 
     add_executable(test_velri_lib tests/integration/velri_lib.c)
     target_link_libraries(test_velri_lib PRIVATE VelriLib::velri)
-    velri_apply_warnings(test_velri_lib)
+    velri_strict_target(test_velri_lib)
     add_test(NAME velri_lib_integration COMMAND test_velri_lib)
 
     add_executable(test_gpt2_blocks tests/models/test_gpt2_blocks.c)
     target_include_directories(test_gpt2_blocks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_gpt2_blocks PRIVATE velri_engine VelriLib::velri)
-    velri_apply_warnings(test_gpt2_blocks)
+    velri_strict_target(test_gpt2_blocks)
     add_test(NAME gpt2_blocks COMMAND test_gpt2_blocks)
 
     add_executable(test_platform_os tests/platform/test_platform_os.c)
     target_include_directories(test_platform_os PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_platform_os PRIVATE velri_engine VelriLib::velri)
-    velri_apply_warnings(test_platform_os)
+    velri_strict_target(test_platform_os)
     add_test(NAME platform_os COMMAND test_platform_os)
 
     add_executable(test_config_placement tests/config/test_config_placement.c)
@@ -253,25 +243,25 @@ if(BUILD_TESTING)
     target_compile_definitions(test_config_placement PRIVATE
         VELRI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
-    velri_apply_warnings(test_config_placement)
+    velri_strict_target(test_config_placement)
     add_test(NAME config_placement COMMAND test_config_placement)
 
     add_executable(test_engine_runtime tests/runtime/test_engine_runtime.c)
     target_include_directories(test_engine_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_engine_runtime PRIVATE velri_engine)
-    velri_apply_warnings(test_engine_runtime)
+    velri_strict_target(test_engine_runtime)
     add_test(NAME engine_runtime COMMAND test_engine_runtime)
 
     add_executable(test_vtq_tokenizer tests/formats/test_vtq_tokenizer.c)
     target_include_directories(test_vtq_tokenizer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_vtq_tokenizer PRIVATE velri_engine)
-    velri_apply_warnings(test_vtq_tokenizer)
+    velri_strict_target(test_vtq_tokenizer)
     add_test(NAME vtq_tokenizer COMMAND test_vtq_tokenizer)
 
     add_executable(test_vtq_quant tests/formats/test_vtq_quant.c)
     target_include_directories(test_vtq_quant PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_vtq_quant PRIVATE velri_engine VelriLib::velri)
-    velri_apply_warnings(test_vtq_quant)
+    velri_strict_target(test_vtq_quant)
     add_test(NAME vtq_quant COMMAND test_vtq_quant)
 
     if(VELRI_BUILD_APPS)
@@ -280,7 +270,7 @@ if(BUILD_TESTING)
         if(WIN32)
             target_link_libraries(test_oai_server PRIVATE ws2_32)
         endif()
-        velri_apply_warnings(test_oai_server)
+        velri_strict_target(test_oai_server)
         add_test(NAME oai_server COMMAND test_oai_server)
     endif()
 endif()

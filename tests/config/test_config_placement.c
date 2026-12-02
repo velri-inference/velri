@@ -471,7 +471,6 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         const char *json;
         const char *expected_substr;
     } cases[] = {
-        {"{\"model\":{\"compute\":\"cuda:0\"}}", "migrate"},
         {"{\"model\":{\"compute\":\"vram:0\"}}", "store-only"},
         {"{\"model\":{\"prefill-compute\":\"vram:0\"}}", "store-only"},
         {"{\"model\":{\"store\":\"vulkan:0\"}}", "storage location"},
@@ -568,18 +567,26 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
 
     /* Missing backend / device index out of range at bind time. */
     {
-        const char *bad_dev = "{\"model\":{\"compute\":\"nonexistent:0\"}}";
-        velri_engine_config cfg;
-        velri_engine_config_init(&cfg);
-        char err[VELRI_CFG_ERR_MAX] = {0};
-        CHECK_OK(velri_engine_config_parse(bad_dev, strlen(bad_dev), &cfg, err, sizeof(err)),
-                 "parse unknown backend");
-        velri_placement_plan plan;
-        CHECK(velri_placement_plan_bind(&cfg, ctx, cpu_dev, &plan, err, sizeof(err)) ==
-                  VELRI_ERR_NOT_FOUND,
-              "missing backend fails at bind time");
-        CHECK(strstr(err, "not available") != nullptr, "missing backend diagnostic");
-        velri_engine_config_destroy(&cfg);
+        const char *missing_backends[] = {"nonexistent:0", "cuda:0"};
+        for (size_t bi = 0U; bi < 2U; ++bi) {
+            if (bi == 1U && velri_builtin_backend_exists("cuda")) {
+                continue;
+            }
+            char bad_dev[96];
+            snprintf(bad_dev, sizeof(bad_dev), "{\"model\":{\"compute\":\"%s\"}}",
+                     missing_backends[bi]);
+            velri_engine_config cfg;
+            velri_engine_config_init(&cfg);
+            char err[VELRI_CFG_ERR_MAX] = {0};
+            CHECK_OK(velri_engine_config_parse(bad_dev, strlen(bad_dev), &cfg, err, sizeof(err)),
+                     "parse unknown backend");
+            velri_placement_plan plan;
+            CHECK(velri_placement_plan_bind(&cfg, ctx, cpu_dev, &plan, err, sizeof(err)) ==
+                      VELRI_ERR_NOT_FOUND,
+                  "missing backend fails at bind time");
+            CHECK(strstr(err, "not available") != nullptr, "missing backend diagnostic");
+            velri_engine_config_destroy(&cfg);
+        }
     }
     {
         const char *bad_idx = "{\"model\":{\"compute\":\"cpu:99\"}}";

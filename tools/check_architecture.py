@@ -5,7 +5,7 @@ Enforces the invariants documented in AGENTS.md:
   1. Strict layer include / import DAG (no upward or cross-backend includes).
   2. Zero concrete backend leaks (vulkan / cpu / vk_ / device_hooks / allow_f16_matmul)
      in public headers, velri-lib core/ops/graph/blocks/layers/plan/runtime, or Velri engine.
-  3. Pure MatOps only in `velri_op_kind` (no ATTENTION / FLASH_ATTENTION / GATED_MLP / FUSED_ADD_RMSNORM).
+  3. Pure MatOps + sanctioned `VELRI_OP_CUSTOM` only in `velri_op_kind` (16-op allowlist).
   4. Shared math (`velri-lib/src/math/slang/`) stays hardware-agnostic.
   5. Canonical symmetric file layout for every backend brick in `velri-lib/src/backend/<name>/`.
   6. Zero orphaned `.c` / `.slang` files under `velri-lib/src/` and `src/`.
@@ -30,28 +30,44 @@ CANONICAL_BACKEND_FILES = [
     "dispatch.c",
 ]
 
-FORBIDDEN_OP_KINDS = [
-    "VELRI_OP_ATTENTION",
-    "VELRI_OP_FLASH_ATTENTION",
-    "VELRI_OP_SDPA",
-    "VELRI_OP_FLASH_SDPA",
-    "VELRI_OP_GATED_MLP",
-    "VELRI_OP_FUSED_ADD_RMSNORM",
-]
+ALLOWED_OP_KINDS = frozenset({
+    "VELRI_OP_LINEAR",
+    "VELRI_OP_BATCHED_MATMUL",
+    "VELRI_OP_RMSNORM",
+    "VELRI_OP_LAYERNORM",
+    "VELRI_OP_ROPE",
+    "VELRI_OP_ACTIVATION",
+    "VELRI_OP_SOFTMAX",
+    "VELRI_OP_MASK",
+    "VELRI_OP_VEC_AXPBY",
+    "VELRI_OP_VEC_MUL",
+    "VELRI_OP_FWHT",
+    "VELRI_OP_QUANTIZE_ROW",
+    "VELRI_OP_GATHER",
+    "VELRI_OP_SLICE_READ",
+    "VELRI_OP_SLICE_WRITE",
+    "VELRI_OP_CUSTOM",
+})
+
+OP_KIND_ENUM_RE = re.compile(
+    r"\btypedef\s+enum(?:\s+\w+)?\s*\{([^}]*)\}\s*velri_op_kind\s*;",
+    re.DOTALL,
+)
+OP_KIND_ITEM_RE = re.compile(r"\b(VELRI_OP_[A-Z0-9_]+)\b")
 
 BACKEND_LEAK_PATTERNS = [
-    (re.compile(r"\bVELRI_CORE_HAS_VULKAN\b"), "hardcoded VELRI_CORE_HAS_VULKAN macro"),
+    (re.compile(r"\bVELRI_CORE_HAS_\w+\b"), "hardcoded VELRI_CORE_HAS_* macro"),
     (re.compile(r"\bvelri_device_hooks\b"), "hidden velri_device_hooks backdoor"),
-    (re.compile(r"\bvelri_(?:cpu|vulkan)_device_hooks\b"), "hardcoded backend device_hooks"),
-    (re.compile(r"\bvelri_(?:cpu|vulkan)_backend_vtable\b"), "direct backend vtable reference"),
-    (re.compile(r"\bVELRI_PLAN_PACK_CPU_WEIGHTS\b"), "CPU-specific weight pack flag"),
+    (re.compile(r"\bvelri_(?:cpu|vulkan|metal|cuda)_device_hooks\b"), "hardcoded backend device_hooks"),
+    (re.compile(r"\bvelri_(?:cpu|vulkan|metal|cuda)_backend_vtable\b"), "direct backend vtable reference"),
+    (re.compile(r"\bVELRI_PLAN_PACK_CPU_\w+\b"), "CPU-specific weight pack flag"),
     (re.compile(r"\ballow_f16(?:_attention)?_matmul\b"), "Vulkan precision flag in generic layer"),
     (re.compile(r"\bvulkan_requested\b"), "hardcoded vulkan_requested field"),
-    (re.compile(r"\bvelri_(?:cpu|vulkan)_backend_cfg\b"), "hardcoded backend config struct"),
+    (re.compile(r"\bvelri_(?:cpu|vulkan|metal|cuda)_backend_cfg\b"), "hardcoded backend config struct"),
     (re.compile(r"\benable_vulkan\b"), "hardcoded enable_vulkan field"),
     (re.compile(r"\bcpu_threads\b|\bcpu_workers\b|\bcpu_reserve_cores\b|\bcpu_variant\b"), "hardcoded CPU config field"),
     (re.compile(r"\bvelri_cpu_(?:info|variant|resolve_variant|variant_supported)\b"), "CPU-specific symbol in generic API/core"),
-    (re.compile(r'"vulkan"|"cpu"'), "hardcoded backend name literal"),
+    (re.compile(r'"(?:vulkan|cpu|metal|cuda)"'), "hardcoded backend name literal"),
 ]
 
 SHARED_MATH_FORBIDDEN = [
@@ -85,8 +101,8 @@ def has_filename_ref(text: str, filename: str) -> bool:
     return re.search(pat, text, re.MULTILINE) is not None
 
 
-def rel(path: Path) -> str:
-    return path.relative_to(ROOT).as_posix()
+def rel(path: Path, root: Path = ROOT) -> str:
+    return path.relative_to(root).as_posix()
 
 
 def iter_files(base: Path, exts: tuple[str, ...]) -> list[Path]:
@@ -95,8 +111,8 @@ def iter_files(base: Path, exts: tuple[str, ...]) -> list[Path]:
     return sorted(p for p in base.rglob("*") if p.is_file() and p.suffix in exts)
 
 
-def check_velri_lib_boundaries(errors: list[str]) -> None:
-    vl = ROOT / "velri-lib"
+def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
+    vl = root / "velri-lib"
 
     # 1. Public headers and core/ops/graph/blocks/layers/plan/runtime must have zero backend leaks.
     generic_dirs = [
@@ -115,33 +131,42 @@ def check_velri_lib_boundaries(errors: list[str]) -> None:
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for pat, desc in BACKEND_LEAK_PATTERNS:
                 if pat.search(code):
-                    errors.append(f"[backend-leak] {rel(f)}: {desc}")
+                    errors.append(f"[backend-leak] {rel(f, root)}: {desc}")
             for inc in INCLUDE_RE.findall(code):
                 if "backend/" in inc or inc.startswith("vulkan/") or inc in ("backend.h", "vk_internal.h", "cpu_internal.h"):
-                    errors.append(f"[illegal-include] {rel(f)}: includes '{inc}'")
+                    errors.append(f"[illegal-include] {rel(f, root)}: includes '{inc}'")
 
-    # 2. Pure MatOps only in velri_op_kind.
+    # 2. Pure MatOps + VELRI_OP_CUSTOM allowlist in velri_op_kind.
     backend_h = vl / "include" / "velri_lib" / "backend.h"
     if backend_h.exists():
         code = strip_c_comments(backend_h.read_text(encoding="utf-8"))
-        for bad_op in FORBIDDEN_OP_KINDS:
-            if re.search(rf"\b{bad_op}\b", code):
-                errors.append(f"[impure-ops] {rel(backend_h)}: forbidden composite op '{bad_op}' in velri_op_kind")
+        m = OP_KIND_ENUM_RE.search(code)
+        if not m:
+            errors.append(f"[impure-ops] {rel(backend_h, root)}: could not locate 'typedef enum {{ ... }} velri_op_kind;'")
+        else:
+            found_ops = set(OP_KIND_ITEM_RE.findall(m.group(1)))
+            for bad_op in sorted(found_ops - ALLOWED_OP_KINDS):
+                errors.append(
+                    f"[impure-ops] {rel(backend_h, root)}: disallowed op '{bad_op}' in velri_op_kind "
+                    f"(not in the 15 pure MatOps + VELRI_OP_CUSTOM allowlist)"
+                )
+            if not found_ops:
+                errors.append(f"[impure-ops] {rel(backend_h, root)}: velri_op_kind enum is empty")
 
     # 3. Shared math location & purity.
     old_slang_dir = vl / "src" / "kernels" / "slang"
     if old_slang_dir.exists() and any(old_slang_dir.rglob("*.slang")):
-        errors.append(f"[legacy-layout] {rel(old_slang_dir)}: legacy mixed slang directory still exists (move shared math to src/math/slang/ and backend kernels to src/backend/<name>/kernels/)")
+        errors.append(f"[legacy-layout] {rel(old_slang_dir, root)}: legacy mixed slang directory still exists (move shared math to src/math/slang/ and backend kernels to src/backend/<name>/kernels/)")
 
     math_dir = vl / "src" / "math" / "slang"
     if not math_dir.exists():
-        errors.append(f"[missing-layer] {rel(math_dir)}: shared portable Slang math directory missing")
+        errors.append(f"[missing-layer] {rel(math_dir, root)}: shared portable Slang math directory missing")
     else:
         for f in iter_files(math_dir, (".slang",)):
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for pat, desc in SHARED_MATH_FORBIDDEN:
                 if pat.search(code):
-                    errors.append(f"[impure-math] {rel(f)}: {desc}")
+                    errors.append(f"[impure-math] {rel(f, root)}: {desc}")
 
     # 4. Canonical symmetric backend brick structure + zero cross-backend includes.
     be_root = vl / "src" / "backend"
@@ -150,16 +175,16 @@ def check_velri_lib_boundaries(errors: list[str]) -> None:
     for bdir in backends:
         for req in CANONICAL_BACKEND_FILES:
             if not (bdir / req).is_file():
-                errors.append(f"[backend-layout] {rel(bdir)}: missing canonical file '{req}'")
+                errors.append(f"[backend-layout] {rel(bdir, root)}: missing canonical file '{req}'")
         if not (bdir / "kernels").is_dir():
-            errors.append(f"[backend-layout] {rel(bdir)}: missing canonical directory 'kernels/'")
+            errors.append(f"[backend-layout] {rel(bdir, root)}: missing canonical directory 'kernels/'")
         other_names = [n for n in backend_names if n != bdir.name]
         for f in iter_files(bdir, (".c", ".h", ".slang")):
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for inc in INCLUDE_RE.findall(code):
                 for other in other_names:
                     if f"backend/{other}" in inc or inc.startswith(f"{other}_"):
-                        errors.append(f"[cross-backend] {rel(f)}: includes '{inc}' from backend '{other}'")
+                        errors.append(f"[cross-backend] {rel(f, root)}: includes '{inc}' from backend '{other}'")
 
     # 5. Zero orphan .c / .slang files inside velri-lib/src/.
     cmake_texts = ""
@@ -172,11 +197,11 @@ def check_velri_lib_boundaries(errors: list[str]) -> None:
 
     for cf in iter_files(vl / "src", (".c",)):
         if not has_filename_ref(cmake_texts, cf.name):
-            errors.append(f"[orphan-source] {rel(cf)}: not referenced in any velri-lib CMakeLists.txt / .cmake")
+            errors.append(f"[orphan-source] {rel(cf, root)}: not referenced in any velri-lib CMakeLists.txt / .cmake")
     for sf in iter_files(vl / "src", (".slang",)):
         stem = sf.stem
         if not has_filename_ref(cmake_texts, sf.name) and stem not in imported_modules:
-            errors.append(f"[orphan-shader] {rel(sf)}: not referenced by CMake or any Slang import")
+            errors.append(f"[orphan-shader] {rel(sf, root)}: not referenced by CMake or any Slang import")
 
 
 OS_LEAK_HEADERS = (
@@ -201,13 +226,13 @@ OS_LEAK_PATTERNS = [
 ]
 
 
-def check_velri_engine_boundaries(errors: list[str]) -> None:
+def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
     # 1. Public engine header & engine src must not hardcode backend names or private velri-lib internals.
     #    OS-specific headers and platform macros are restricted strictly to src/platform/.
-    engine_dirs = [ROOT / "include" / "velri", ROOT / "src"]
+    engine_dirs = [root / "include" / "velri", root / "src"]
     for d in engine_dirs:
         for f in iter_files(d, (".c", ".h")):
-            rpath = rel(f)
+            rpath = rel(f, root)
             in_platform = rpath.startswith("src/platform/")
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for pat, desc in BACKEND_LEAK_PATTERNS:
@@ -225,42 +250,43 @@ def check_velri_engine_boundaries(errors: list[str]) -> None:
 
     # 2. Expected clean engine module layout: src/platform/, src/util/, src/json/, src/config/, src/formats/, src/models/, src/runtime/.
     for req_dir in ("platform", "util", "json", "config", "formats", "models", "runtime"):
-        p = ROOT / "src" / req_dir
+        p = root / "src" / req_dir
         if not p.is_dir():
-            errors.append(f"[engine-layout] {rel(p)}: missing canonical engine module directory")
+            errors.append(f"[engine-layout] {rel(p, root)}: missing canonical engine module directory")
     for legacy_dir in ("format", "model"):
-        p = ROOT / "src" / legacy_dir
+        p = root / "src" / legacy_dir
         if p.exists():
-            errors.append(f"[engine-layout] {rel(p)}: legacy directory still exists")
+            errors.append(f"[engine-layout] {rel(p, root)}: legacy directory still exists")
 
     # 3. Apps (if present) must only include public include/velri/ headers.
-    apps_dir = ROOT / "apps"
+    apps_dir = root / "apps"
     if apps_dir.exists():
         for f in iter_files(apps_dir, (".c", ".h")):
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for inc in INCLUDE_RE.findall(code):
                 if inc.startswith(("velri_lib/", "platform/", "util/", "runtime/", "config/", "models/", "formats/", "json/")):
-                    errors.append(f"[app-boundary] {rel(f)}: app includes internal/lib header '{inc}'")
+                    errors.append(f"[app-boundary] {rel(f, root)}: app includes internal/lib header '{inc}'")
 
     # 4. Zero orphan .c files in src/ (excluding arch/*.c which are globbed).
-    root_cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    for cf in iter_files(ROOT / "src", (".c",)):
-        if "models/arch/" in rel(cf) or "model/arch/" in rel(cf):
+    root_cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+    for cf in iter_files(root / "src", (".c",)):
+        if "models/arch/" in rel(cf, root) or "model/arch/" in rel(cf, root):
             continue
         if not has_filename_ref(root_cmake, cf.name):
-            errors.append(f"[orphan-engine-source] {rel(cf)}: not referenced in root CMakeLists.txt")
+            errors.append(f"[orphan-engine-source] {rel(cf, root)}: not referenced in root CMakeLists.txt")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Velri & Velri-lib architectural boundaries.")
     parser.add_argument("--scope", choices=("all", "velri-lib", "velri"), default="all")
+    parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args()
 
     errors: list[str] = []
     if args.scope in ("all", "velri-lib"):
-        check_velri_lib_boundaries(errors)
+        check_velri_lib_boundaries(errors, args.root)
     if args.scope in ("all", "velri"):
-        check_velri_engine_boundaries(errors)
+        check_velri_engine_boundaries(errors, args.root)
 
     if errors:
         print(f"Architecture check FAILED ({len(errors)} violation(s)):")

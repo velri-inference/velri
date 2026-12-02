@@ -28,7 +28,7 @@ description: >-
    - `kernels/` — required pure MatOp `.slang` (or native) kernels importing `velri-lib/src/math/slang/`, plus optional `kernels/fused/` for subgraph fusions (FlashAttention/Split-KV SDPA, fused decode projections).
 2. Enable it with `-DVELRI_BACKENDS="cpu;<name>"` (or `-DVELRI_BACKENDS="<name>"`).
 3. **Zero edits required** in `velri-lib/src/core/`, `ops/`, `graph/`, `blocks/`, `plan/`, `runtime/`, or upper `Velri/`.
-4. Implement the ~15 pure MatOps first: every atomic block (`Attention`, `MLP`, `Norm`, `PreNormLayer`) and every model will immediately run end-to-end. Add `prepare_region` / fusion optimizations in `lowering.c` afterward.
+4. Implement the 15 pure MatOps first (plus optional `VELRI_OP_CUSTOM` extension provider support via `ext_op.h`, which core treats as an opaque node): every atomic block (`Attention`, `MLP`, `Norm`, `PreNormLayer`) and every model will immediately run end-to-end. Add `prepare_region` / fusion optimizations in `lowering.c` afterward.
 
 ## 3. How to Add a New Atomic Block or Model
 - **Atomic block (`velri-lib/src/blocks/`):** compose purely from `velri_b_*` MatOps builders. If a backend can profitably fuse the subgraph (like `Attention`), wrap the MatOp sequence with `velri_graph_add_region` — the block MUST still execute identically when `prepare_region` returns `VELRI_ERR_UNSUPPORTED`.
