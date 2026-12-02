@@ -137,6 +137,18 @@ class TestCheckArchitecture(unittest.TestCase):
             arch.check_velri_engine_boundaries(errors, root)
             self.assertTrue(any("[app-boundary]" in e for e in errors), errors)
 
+    def test_backend_private_core_include_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root / "velri-lib" / "src" / "backend" / "alpha" / "backend.h",
+                '#include "core_internal.h"\n',
+            )
+            errors: list[str] = []
+            arch.check_velri_lib_boundaries(errors, root)
+            self.assertTrue(any("[backend-private-inc]" in e for e in errors), errors)
+
     def test_real_repo_passes(self) -> None:
         errors: list[str] = []
         arch.check_velri_lib_boundaries(errors, REPO_ROOT)

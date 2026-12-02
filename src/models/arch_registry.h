@@ -49,12 +49,16 @@ typedef struct {
     bool has_qk_norm;
 } velri_hf_config;
 
+typedef bool (*velri_arch_has_tensor_fn)(const void *ctx, const char *name);
+
 typedef struct {
     bool has_auto_rope;
     bool enforces_max_pos_ctx;
     const char *const *hf_model_types; /* Null-terminated list of HF model_type strings */
     velri_rc (*parse_hf_config)(const velri_hf_config *raw, velri_model_desc *out, char *err_buf,
                                 size_t err_cap);
+    void (*detect_from_tensors)(const velri_hf_config *raw, velri_arch_has_tensor_fn has_tensor,
+                                const void *tensor_ctx, velri_model_desc *io_desc);
     velri_rc (*validate_desc)(velri_model_desc *norm, char *err_buf, size_t err_cap);
 } velri_arch_policy;
 
@@ -77,5 +81,8 @@ velri_rc velri_arch_apply_hf_rotary(const velri_hf_config *raw, velri_model_desc
 velri_rc velri_arch_validate_rope_desc(velri_model_desc *norm, char *err_buf, size_t err_cap);
 velri_status velri_arch_build_rms_pre_norm_graph(velri_builder *b, const velri_model_params *p,
                                                  bool force_rms_unit_offset);
+void velri_arch_detect_rms_pre_norm_tensors(const velri_hf_config *raw,
+                                            velri_arch_has_tensor_fn has_tensor,
+                                            const void *tensor_ctx, velri_model_desc *io_desc);
 
 #endif /* VELRI_MODEL_ARCH_REGISTRY_H */

@@ -182,6 +182,8 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
         for f in iter_files(bdir, (".c", ".h", ".slang")):
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for inc in INCLUDE_RE.findall(code):
+                if inc in ("core_internal.h", "ops_internal.h", "plan_internal.h", "runtime_internal.h"):
+                    errors.append(f"[backend-private-inc] {rel(f, root)}: backend brick includes core-private header '{inc}'")
                 for other in other_names:
                     if f"backend/{other}" in inc or inc.startswith(f"{other}_"):
                         errors.append(f"[cross-backend] {rel(f, root)}: includes '{inc}' from backend '{other}'")

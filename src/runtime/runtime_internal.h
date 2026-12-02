@@ -75,7 +75,7 @@ struct velri_program {
     bool has_distinct_prefill;
     bool dry_run;
     bool latent_kv;
-    bool allow_cpu_fallback;
+    bool allow_host_fallback;
     velri_manifest prefill_manifest;
     velri_plan *prefill_plan;
 

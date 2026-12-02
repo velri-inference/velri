@@ -1,7 +1,18 @@
 #include "formats/vtq/vtq_internal.h"
 
-#if VELRI_VTQ_HAS_SPIRV
+#if __has_include(<velri_lib/backend_cpu_ext.h>)
+#include <velri_lib/backend_cpu_ext.h>
+#define VELRI_VTQ_HAS_HOST_EXT 1
+#else
+#define VELRI_VTQ_HAS_HOST_EXT 0
+#endif
+
+#if VELRI_VTQ_HAS_SPIRV && __has_include(<velri_lib/backend_vulkan_ext.h>)
+#include <velri_lib/backend_vulkan_ext.h>
 #include "vtq_trellis_spv.h"
+#define VELRI_VTQ_HAS_SPIRV_EXT 1
+#else
+#define VELRI_VTQ_HAS_SPIRV_EXT 0
 #endif
 
 #include <string.h>
@@ -14,7 +25,7 @@
  * keeping `velri-lib` 100% format-agnostic and `Velri/src/` 100% backend-name-free.
  */
 
-#if VELRI_VTQ_HAS_SPIRV
+#if VELRI_VTQ_HAS_SPIRV_EXT
 typedef struct {
     uint64_t x;
     uint64_t w_data;
@@ -85,11 +96,13 @@ static inline bool vtq_mul_overflow_size(size_t a, size_t b, size_t *out) {
     *out = a * b;
     return false;
 }
-#endif /* VELRI_VTQ_HAS_SPIRV */
+#endif /* VELRI_VTQ_HAS_SPIRV_EXT */
 
+#if VELRI_VTQ_HAS_HOST_EXT || VELRI_VTQ_HAS_SPIRV_EXT
 static inline uint32_t vtq_div_ceil_u32(uint32_t a, uint32_t b) {
     return (a == 0U) ? 0U : 1U + (a - 1U) / b;
 }
+#endif
 
 static bool vtq_read_custom_params(const velri_resolved_op *op, void *out, size_t sz) {
     if (!op || op->raw.attr.custom.params_size != sz) return false;
@@ -212,6 +225,7 @@ static velri_status vtq_trellis_validate_bind(const velri_ext_bind_check_ctx *ct
                                             p.padded_m, p.padded_k);
 }
 
+#if VELRI_VTQ_HAS_HOST_EXT
 static void vtq_trellis_host_exec(const velri_ext_host_exec_ctx *ctx, size_t worker_id,
                                   size_t num_workers) {
     if (!ctx || !ctx->op || num_workers == 0U || worker_id >= num_workers) {
@@ -270,8 +284,9 @@ static void vtq_trellis_host_exec(const velri_ext_host_exec_ctx *ctx, size_t wor
                                     slice_cols, codecs, y, ys, ctx->active_rows, orig_m, p.padded_k,
                                     bg0, bg1);
 }
+#endif /* VELRI_VTQ_HAS_HOST_EXT */
 
-#if VELRI_VTQ_HAS_SPIRV
+#if VELRI_VTQ_HAS_SPIRV_EXT
 static const velri_ext_spirv_shader k_vtq_trellis_shaders[2] = {
     {
         .entry_name = "main",
@@ -431,12 +446,14 @@ static const velri_ext_op_desc k_vtq_trellis_ext_op = {
     .validate_bind = vtq_trellis_validate_bind,
 };
 
+#if VELRI_VTQ_HAS_HOST_EXT
 static const velri_ext_host_provider_v1 k_vtq_trellis_host_provider = {
     .query = nullptr,
     .exec = vtq_trellis_host_exec,
 };
+#endif
 
-#if VELRI_VTQ_HAS_SPIRV
+#if VELRI_VTQ_HAS_SPIRV_EXT
 static const velri_ext_spirv_provider_v1 k_vtq_trellis_spirv_provider = {
     .shaders = k_vtq_trellis_shaders,
     .num_shaders = 2U,
@@ -447,30 +464,49 @@ static const velri_ext_spirv_provider_v1 k_vtq_trellis_spirv_provider = {
 
 static velri_status vtq_register_ext_op_providers(velri_context *vl_ctx,
                                                   const velri_ext_op_desc *desc,
-                                                  const velri_ext_host_provider_v1 *host_prov,
-                                                  const velri_ext_spirv_provider_v1 *spv_prov,
+                                                  const void *host_prov, size_t host_size,
+                                                  const void *spv_prov, size_t spv_size,
                                                   velri_ext_op_id *out_id) {
+    (void)host_prov;
+    (void)host_size;
+    (void)spv_prov;
+    (void)spv_size;
     velri_ext_op_id id = VELRI_EXT_OP_INVALID_ID;
     velri_status st = velri_context_register_ext_op(vl_ctx, desc, &id);
     if (st != VELRI_OK) return st;
-    st = velri_context_register_ext_op_provider(vl_ctx, id, VELRI_EXT_ABI_HOST_V1, host_prov,
-                                                sizeof(*host_prov));
+#if VELRI_VTQ_HAS_HOST_EXT
+    if (host_prov) {
+        st = velri_context_register_ext_op_provider(vl_ctx, id, VELRI_EXT_ABI_HOST_V1, host_prov,
+                                                    host_size);
+    }
+#endif
+#if VELRI_VTQ_HAS_SPIRV_EXT
     if (st == VELRI_OK && spv_prov) {
         st = velri_context_register_ext_op_provider(vl_ctx, id, VELRI_EXT_ABI_SPIRV_BDA_V1,
-                                                    spv_prov, sizeof(*spv_prov));
+                                                    spv_prov, spv_size);
     }
+#endif
     if (st == VELRI_OK && out_id) *out_id = id;
     return st;
 }
 
 velri_status velri_vtq_register_ext_ops(velri_context *vl_ctx, velri_ext_op_id *out_trellis_id) {
-#if VELRI_VTQ_HAS_SPIRV
-    const velri_ext_spirv_provider_v1 *spv = &k_vtq_trellis_spirv_provider;
+#if VELRI_VTQ_HAS_HOST_EXT
+    const void *host = &k_vtq_trellis_host_provider;
+    const size_t host_sz = sizeof(k_vtq_trellis_host_provider);
 #else
-    const velri_ext_spirv_provider_v1 *spv = nullptr;
+    const void *host = nullptr;
+    const size_t host_sz = 0U;
 #endif
-    return vtq_register_ext_op_providers(vl_ctx, &k_vtq_trellis_ext_op,
-                                         &k_vtq_trellis_host_provider, spv, out_trellis_id);
+#if VELRI_VTQ_HAS_SPIRV_EXT
+    const void *spv = &k_vtq_trellis_spirv_provider;
+    const size_t spv_sz = sizeof(k_vtq_trellis_spirv_provider);
+#else
+    const void *spv = nullptr;
+    const size_t spv_sz = 0U;
+#endif
+    return vtq_register_ext_op_providers(vl_ctx, &k_vtq_trellis_ext_op, host, host_sz, spv, spv_sz,
+                                         out_trellis_id);
 }
 
 /* ---- Trellis Gather External Operation (`vtq.trellis_gather_16x256`) ---- */
@@ -513,6 +549,7 @@ static velri_status vtq_trellis_gather_validate_bind(const velri_ext_bind_check_
     return vtq_trellis_validate_bind_common(ctx, 3U, 4U, p.orig_m, p.padded_m, p.padded_k);
 }
 
+#if VELRI_VTQ_HAS_HOST_EXT
 static void vtq_trellis_gather_host_exec(const velri_ext_host_exec_ctx *ctx, size_t worker_id,
                                          size_t num_workers) {
     if (!ctx || !ctx->op || num_workers == 0U || worker_id >= num_workers) {
@@ -536,8 +573,9 @@ static void vtq_trellis_gather_host_exec(const velri_ext_host_exec_ctx *ctx, siz
         (const vtq_trellis_codec_entry *)ctx->inputs[4], (float *)ctx->outputs[0],
         (uint32_t)ctx->op->outputs[0].strides[0], p.orig_m, p.padded_k, t0, t1);
 }
+#endif /* VELRI_VTQ_HAS_HOST_EXT */
 
-#if VELRI_VTQ_HAS_SPIRV
+#if VELRI_VTQ_HAS_SPIRV_EXT
 static const velri_ext_spirv_shader k_vtq_trellis_gather_shaders[1] = {
     {
         .entry_name = "main",
@@ -604,12 +642,14 @@ static const velri_ext_op_desc k_vtq_trellis_gather_ext_op = {
     .validate_bind = vtq_trellis_gather_validate_bind,
 };
 
+#if VELRI_VTQ_HAS_HOST_EXT
 static const velri_ext_host_provider_v1 k_vtq_trellis_gather_host_provider = {
     .query = nullptr,
     .exec = vtq_trellis_gather_host_exec,
 };
+#endif
 
-#if VELRI_VTQ_HAS_SPIRV
+#if VELRI_VTQ_HAS_SPIRV_EXT
 static const velri_ext_spirv_provider_v1 k_vtq_trellis_gather_spirv_provider = {
     .shaders = k_vtq_trellis_gather_shaders,
     .num_shaders = 1U,
@@ -620,13 +660,22 @@ static const velri_ext_spirv_provider_v1 k_vtq_trellis_gather_spirv_provider = {
 
 velri_status velri_vtq_register_gather_ext_op(velri_context *vl_ctx,
                                               velri_ext_op_id *out_gather_id) {
-#if VELRI_VTQ_HAS_SPIRV
-    const velri_ext_spirv_provider_v1 *spv = &k_vtq_trellis_gather_spirv_provider;
+#if VELRI_VTQ_HAS_HOST_EXT
+    const void *host = &k_vtq_trellis_gather_host_provider;
+    const size_t host_sz = sizeof(k_vtq_trellis_gather_host_provider);
 #else
-    const velri_ext_spirv_provider_v1 *spv = nullptr;
+    const void *host = nullptr;
+    const size_t host_sz = 0U;
 #endif
-    return vtq_register_ext_op_providers(vl_ctx, &k_vtq_trellis_gather_ext_op,
-                                         &k_vtq_trellis_gather_host_provider, spv, out_gather_id);
+#if VELRI_VTQ_HAS_SPIRV_EXT
+    const void *spv = &k_vtq_trellis_gather_spirv_provider;
+    const size_t spv_sz = sizeof(k_vtq_trellis_gather_spirv_provider);
+#else
+    const void *spv = nullptr;
+    const size_t spv_sz = 0U;
+#endif
+    return vtq_register_ext_op_providers(vl_ctx, &k_vtq_trellis_gather_ext_op, host, host_sz, spv,
+                                         spv_sz, out_gather_id);
 }
 
 typedef struct {

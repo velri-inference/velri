@@ -45,6 +45,7 @@ static const velri_arch_policy arch_policy = {
     .has_auto_rope = true,
     .hf_model_types = k_gemma_hf_types,
     .parse_hf_config = parse_hf_config,
+    .detect_from_tensors = velri_arch_detect_rms_pre_norm_tensors,
     .validate_desc = validate_desc,
 };
 

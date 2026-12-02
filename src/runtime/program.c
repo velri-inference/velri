@@ -122,28 +122,6 @@ static velri_rc program_parse_and_validate_config(velri_program *prog,
     return VELRI_RC_OK;
 }
 
-static bool parse_backend_prefill_chunk(const velri_program *prog, velri_device_id dev,
-                                        uint32_t *out_explicit, uint32_t *out_preferred) {
-    *out_explicit = 0U;
-    *out_preferred = 0U;
-    velri_device_caps caps;
-    if (velri_context_device_caps(prog->ctx->vl_ctx, dev, &caps) != VELRI_OK) {
-        return false;
-    }
-    *out_preferred = caps.preferred_prefill_chunk;
-    const char *opt_chunk =
-        velri_engine_config_find_backend_opt(&prog->cfg, caps.backend_name, "prefill-chunk-size");
-    if (opt_chunk && opt_chunk[0] >= '0' && opt_chunk[0] <= '9') {
-        errno = 0;
-        char *end = nullptr;
-        unsigned long v = strtoul(opt_chunk, &end, 10);
-        if (errno == 0 && end && *end == '\0' && v > 0UL && v <= (unsigned long)UINT32_MAX) {
-            *out_explicit = (uint32_t)v;
-        }
-    }
-    return true;
-}
-
 static void add_unique_dev(velri_device_id *devs, uint32_t *count, uint32_t cap,
                            velri_device_id dev) {
     if (dev == VELRI_INVALID_ID) {
@@ -209,21 +187,39 @@ static velri_rc program_resolve_limits(velri_program *prog, const velri_program_
             add_unique_dev(active_devs, &num_active, VELRI_PROGRAM_MAX_DEVICES, root_dev);
         }
 
-        uint32_t explicit_chunk = 0U;
-        uint32_t preferred_chunk = 0U;
-        for (uint32_t i = 0U; i < num_active; ++i) {
-            uint32_t exp_c = 0U, pref_c = 0U;
-            if (!parse_backend_prefill_chunk(prog, active_devs[i], &exp_c, &pref_c)) {
-                continue;
-            }
-            if (exp_c > 0U && (explicit_chunk == 0U || exp_c < explicit_chunk)) {
-                explicit_chunk = exp_c;
-            }
-            if (pref_c > 0U && (preferred_chunk == 0U || pref_c < preferred_chunk)) {
-                preferred_chunk = pref_c;
+        velri_backend_option stack_opts[32];
+        velri_backend_option *vl_opts = stack_opts;
+        uint32_t n_opts = prog->cfg.num_backend_options;
+        if (n_opts > 32U) {
+            vl_opts = (velri_backend_option *)malloc((size_t)n_opts * sizeof(*vl_opts));
+            if (!vl_opts) {
+                velri_rt_ctx_set_error(prog->ctx, "program_prepare: out of memory");
+                return VELRI_RC_ERR_NOMEM;
             }
         }
-        uint32_t backend_chunk = (explicit_chunk > 0U) ? explicit_chunk : preferred_chunk;
+        for (uint32_t i = 0U; i < n_opts; ++i) {
+            vl_opts[i] = (velri_backend_option){
+                .backend_name = prog->cfg.backend_options[i].backend_name,
+                .key = prog->cfg.backend_options[i].key,
+                .value = prog->cfg.backend_options[i].value,
+            };
+        }
+
+        uint32_t backend_chunk = 0U;
+        for (uint32_t i = 0U; i < num_active; ++i) {
+            velri_device_caps caps;
+            if (velri_context_device_caps_with_options(prog->ctx->vl_ctx, active_devs[i], vl_opts,
+                                                       n_opts, &caps) != VELRI_OK) {
+                continue;
+            }
+            if (caps.preferred_prefill_chunk > 0U &&
+                (backend_chunk == 0U || caps.preferred_prefill_chunk < backend_chunk)) {
+                backend_chunk = caps.preferred_prefill_chunk;
+            }
+        }
+        if (vl_opts != stack_opts) {
+            free(vl_opts);
+        }
         if (backend_chunk > 0U) {
             chunk = backend_chunk;
             if (prog->cfg.prefill_chunk_size > 0U && chunk > prog->cfg.prefill_chunk_size) {
@@ -360,10 +356,10 @@ static velri_rc build_program_graph(velri_program *prog, bool is_prefill, uint32
 }
 
 static velri_rc compile_program_plan(velri_program *prog, velri_graph *g, const char *phase,
-                                     bool allow_cpu_fb, bool pack_weights,
+                                     bool allow_host_fb, bool pack_weights,
                                      velri_plan *share_weights_from, velri_plan **out_plan) {
     velri_plan_options popts = {
-        .allow_cpu_fallback = allow_cpu_fb,
+        .allow_host_fallback = allow_host_fb,
         .share_weights_from = share_weights_from,
     };
     uint32_t plan_flags = 0U;
@@ -382,7 +378,7 @@ static velri_rc compile_program_plan(velri_program *prog, velri_graph *g, const 
     return VELRI_RC_OK;
 }
 
-static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool allow_cpu_fb) {
+static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool allow_host_fb) {
     /* Build the chunk-sized graph once. If every requested compute device is also the decode
      * device, this same graph serves both phases. A single-token context only uses decode. */
     bool can_prefill = prog->max_ctx > 1U;
@@ -415,16 +411,16 @@ static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool 
          * without a wasted compile-fail-retry round. */
         bool allow_pack = !prefill_xfer_host_weight;
         if (rc == VELRI_RC_OK) {
-            rc = compile_program_plan(prog, decode_graph, "decode", allow_cpu_fb, allow_pack,
+            rc = compile_program_plan(prog, decode_graph, "decode", allow_host_fb, allow_pack,
                                       nullptr, &prog->decode_plan);
         }
         if (rc == VELRI_RC_OK) {
-            rc = compile_program_plan(prog, chunk_graph, "prefill", allow_cpu_fb, false,
+            rc = compile_program_plan(prog, chunk_graph, "prefill", allow_host_fb, false,
                                       prog->decode_plan, &prog->prefill_plan);
         }
         velri_graph_destroy(decode_graph);
     } else {
-        rc = compile_program_plan(prog, chunk_graph, "decode", allow_cpu_fb, true, nullptr,
+        rc = compile_program_plan(prog, chunk_graph, "decode", allow_host_fb, true, nullptr,
                                   &prog->decode_plan);
     }
     velri_graph_destroy(chunk_graph);
@@ -446,7 +442,7 @@ velri_rc velri_rt_program_build_batch_plan(velri_program *prog, uint32_t max_bat
         velri_manifest_destroy(out_manifest);
         return rc;
     }
-    rc = compile_program_plan(prog, g, "batch", prog->allow_cpu_fallback, false, prog->decode_plan,
+    rc = compile_program_plan(prog, g, "batch", prog->allow_host_fallback, false, prog->decode_plan,
                               out_plan);
     velri_graph_destroy(g);
     if (rc != VELRI_RC_OK) {
@@ -1065,22 +1061,6 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
         }
 
         if (!streamed_via_mmap) {
-            /* File-backed read-only container mmaps are rejected by VK_EXT_external_memory_host;
-             * promote host-offloaded DMA-UVA weights to page-aligned anonymous RW RAM before
-             * binding and evict the file mmap below (1x RAM peak, full zero-copy PCIe DMA BW). */
-            if (is_host && mw && mw->from_container && !did_copy_or_convert && bytes > 0U &&
-                !velri_plan_weight_is_packed(prog->decode_plan, e->storage_id) &&
-                velri_plan_weight_wants_dma_uva(prog->decode_plan, e->storage_id)) {
-                size_t alloc_bytes = (bytes + 4095U) & ~(size_t)4095U;
-                void *hbuf = velri_rt_aligned_alloc(4096U, alloc_bytes);
-                if (hbuf && push_owned_host_weight(prog, hbuf)) {
-                    memcpy(hbuf, ptr, bytes);
-                    ptr = hbuf;
-                    did_copy_or_convert = true;
-                } else {
-                    velri_rt_aligned_free(hbuf);
-                }
-            }
             velri_status st =
                 velri_plan_bind_weight_host(prog->decode_plan, e->storage_id, ptr, bytes);
             if (st != VELRI_OK) {
@@ -1092,12 +1072,12 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
             }
         }
 
-        /* A host-resident tensor that was NOT copied/converted borrows the container mmap directly;
-         * if it WAS copied/converted (or uploaded off-host, or packed into a separate heap slab),
-         * its clean file-backed mmap pages can be evicted immediately to prevent 2x-3x RAM peaks. */
+        /* A host-resident tensor that was NOT copied/converted and is still borrowed by the plan
+         * keeps the container mmap directly; if it was uploaded off-host, packed, or copied/promoted
+         * by the plan, its clean file-backed mmap pages can be evicted immediately. */
         bool host_borrows_mmap =
             (is_host && mw && mw->from_container && !did_copy_or_convert &&
-             !velri_plan_weight_is_packed(prog->decode_plan, e->storage_id));
+             velri_plan_weight_is_borrowed(prog->decode_plan, e->storage_id));
         if (host_borrows_mmap) {
             any_host_direct_mmap = true;
         }
@@ -1482,9 +1462,9 @@ velri_rc velri_program_prepare(velri_ctx *ctx, velri_model *model,
 
     bool latent_kv =
         (opts && opts->latent_kv) || (prog->cfg.attn_mechanism == VELRI_ATTN_MECH_LATENT_KV);
-    bool allow_cpu_fb = opts ? opts->allow_cpu_fallback : false;
+    bool allow_host_fb = opts ? opts->allow_host_fallback : false;
     prog->latent_kv = latent_kv;
-    prog->allow_cpu_fallback = allow_cpu_fb;
+    prog->allow_host_fallback = allow_host_fb;
     prog->dry_run = opts ? opts->dry_run : false;
     velri_prepare_progress_fn progress_cb = opts ? opts->progress_cb : nullptr;
     void *progress_ctx = opts ? opts->progress_ctx : nullptr;
@@ -1500,7 +1480,7 @@ velri_rc velri_program_prepare(velri_ctx *ctx, velri_model *model,
         early_stream = prog->model->format_vt->stream_begin(prog->model->format_reader,
                                                             prog->cfg.disk_io_threads);
     }
-    fail_rc = prepare_program_plans(prog, latent_kv, allow_cpu_fb);
+    fail_rc = prepare_program_plans(prog, latent_kv, allow_host_fb);
     if (fail_rc != VELRI_RC_OK) {
         if (early_stream) {
             prog->model->format_vt->stream_end(early_stream);

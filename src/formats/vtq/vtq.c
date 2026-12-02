@@ -978,6 +978,11 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
     return VELRI_RC_OK;
 }
 
+static bool vtq_has_tensor_cb(const void *ctx, const char *name) {
+    const velri_format_reader *reader = (const velri_format_reader *)ctx;
+    return velri_vtq_find_tensor(reader, name, nullptr, nullptr) == VELRI_RC_OK;
+}
+
 static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_desc *out_desc,
                             char *err_msg, size_t err_cap) {
     if (!reader || !out_desc) {
@@ -1020,16 +1025,8 @@ static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_des
         return rc;
     }
 
-    /* Data-driven QK-Norm and fused-QKV detection from container tensors when config omits them. */
-    if (!cfg.has_qk_norm && !d.qk_norm &&
-        velri_vtq_find_tensor(reader, "model.layers.0.self_attn.q_norm.weight", nullptr, nullptr) ==
-            VELRI_RC_OK) {
-        d.qk_norm = true;
-    }
-    if (!d.fused_qkv &&
-        velri_vtq_find_tensor(reader, "model.layers.0.self_attn.qkv_proj.weight", nullptr,
-                              nullptr) == VELRI_RC_OK) {
-        d.fused_qkv = true;
+    if (arch->policy->detect_from_tensors) {
+        arch->policy->detect_from_tensors(&cfg, vtq_has_tensor_cb, reader, &d);
     }
 
     /* Deterministic weight_type detection independent of footer JSON key / shard ordering:
