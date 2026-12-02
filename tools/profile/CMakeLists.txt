@@ -27,7 +27,9 @@ if("vulkan" IN_LIST VELRI_BACKENDS)
         "${VELRI_VULKAN_INCLUDE_DIR}"
     )
     target_link_options(profile_session PRIVATE
-        "LINKER:--wrap=velri_vk_fuse_decode"
+        "LINKER:--wrap=velri_vk_try_fuse_items"
         "LINKER:--wrap=velri_vk_record_readback"
+        "LINKER:--wrap=velri_vk_capture_graph"
+        "LINKER:--wrap=velri_vk_record_stage"
     )
 endif()

@@ -162,7 +162,10 @@ velri_rc __wrap_velri_session_step(velri_session *session, const int32_t *ids, u
     if (count > 1) ++run;
     position = velri_session_kv_len(session);
     const char *pick = getenv("VELRI_TRACE_RUN");
-    trace_active = count == 1 && (!pick || strtoul(pick, NULL, 10) == run);
+    const char *pf = getenv("VELRI_TRACE_PREFILL");
+    bool want_pf = (pf && pf[0] == '1');
+    trace_active = (want_pf ? (count > 1U) : (count == 1U)) &&
+                   (!pick || strtoul(pick, NULL, 10) == run);
 #ifdef TRACE_CPU
     length = 0;
 #endif
