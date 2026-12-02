@@ -30,10 +30,6 @@ static velri_rc parse_hf_config(const velri_hf_config *raw, velri_model_desc *d,
 }
 
 static velri_rc validate_desc(velri_model_desc *norm, char *err_buf, size_t err_cap) {
-    if (norm->attn_logit_softcap > 0.0f || norm->final_logit_softcap > 0.0f) {
-        snprintf(err_buf, err_cap, "logit softcapping is not yet supported");
-        return VELRI_RC_ERR_UNSUPPORTED;
-    }
     return velri_arch_validate_rope_desc(norm, err_buf, err_cap);
 }
 

@@ -142,6 +142,16 @@ velri_rc velri_model_create_synthetic(velri_ctx *ctx, const velri_model_desc *de
         velri_rt_ctx_set_error(ctx, "model_create_synthetic: norm_eps must be finite and > 0");
         goto fail;
     }
+    if (!isfinite(norm.attn_logit_softcap) || norm.attn_logit_softcap < 0.0f ||
+        !isfinite(norm.final_logit_softcap) || norm.final_logit_softcap < 0.0f) {
+        velri_rt_ctx_set_error(ctx, "model_create_synthetic: logit softcap must be finite and >= 0");
+        goto fail;
+    }
+    if (norm.attn_logit_softcap > 0.0f || norm.final_logit_softcap > 0.0f) {
+        velri_rt_ctx_set_error(ctx, "model_create_synthetic: logit softcapping is not yet supported");
+        rc = VELRI_RC_ERR_UNSUPPORTED;
+        goto fail;
+    }
     if (arch_ops->policy->validate_desc) {
         char arch_err[192] = {0};
         rc = arch_ops->policy->validate_desc(&norm, arch_err, sizeof(arch_err));

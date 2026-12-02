@@ -188,19 +188,11 @@ int oai_net_accept_nb(oai_socket listen_sock, oai_socket *out_client) {
     }
 }
 
-void oai_net_configure_client(oai_socket sock, int recv_timeout_ms) {
+void oai_net_configure_client(oai_socket sock) {
     if (sock == OAI_INVALID_SOCKET) return;
     int nodelay = 1;
     (void)setsockopt(OAI_TO_NSOCK(sock), IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay,
                      sizeof(nodelay));
-    int ms = recv_timeout_ms > 0 ? recv_timeout_ms : 30000;
-#if defined(_WIN32)
-    DWORD tv = (DWORD)ms;
-#else
-    struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
-#endif
-    (void)setsockopt(OAI_TO_NSOCK(sock), SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
-    (void)setsockopt(OAI_TO_NSOCK(sock), SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
 }
 
 bool oai_net_set_nonblock(oai_socket sock, bool nonblock) {
@@ -247,7 +239,7 @@ bool oai_net_send_all(oai_socket sock, const void *src, size_t len) {
             if (OAI_IS_EINTR(e)) continue;
             if (OAI_IS_WOULDBLOCK(e)) {
                 OAI_POLLFD pfd = {.fd = OAI_TO_NSOCK(sock), .events = OAI_POLL_OUT_EV, .revents = 0};
-                int prc = oai_poll_retry(&pfd, 1U, OAI_RECV_TIMEOUT_MS);
+                int prc = oai_poll_retry(&pfd, 1U, OAI_SEND_STALL_TIMEOUT_MS);
                 if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) continue;
             }
             return false;

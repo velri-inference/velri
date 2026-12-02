@@ -189,12 +189,8 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     memset(sess->token_ids_buf, 0, sess->token_ids_bytes);
     memset(sess->logits_buf, 0, sess->logits_bytes);
 
-    uint64_t seed = 0x56454C52495F3031ULL; /* Deterministic default ("VELRI_01") */
-    if (opts && opts->has_prng_seed) {
-        seed = opts->prng_seed;
-    } else if (prog->has_default_seed) {
-        seed = prog->default_seed;
-    }
+    uint64_t seed =
+        velri_rt_default_seed(prog, opts && opts->has_prng_seed, opts ? opts->prng_seed : 0ULL);
     fail_rc = velri_sampler_init(&sess->sampler, prog->vocab_size, seed);
     if (fail_rc != VELRI_RC_OK) {
         velri_rt_ctx_set_error(prog->ctx, "session_create: sampler init failed");
