@@ -409,23 +409,7 @@ void oai_net_shutdown_close(oai_socket sock) {
     OAI_SOCK_CLOSE(OAI_TO_NSOCK(sock));
 }
 
-uint64_t oai_monotonic_ns(void) {
-#if defined(_WIN32)
-    static LARGE_INTEGER s_freq = {0};
-    if (s_freq.QuadPart == 0) {
-        QueryPerformanceFrequency(&s_freq);
-    }
-    LARGE_INTEGER now = {0};
-    QueryPerformanceCounter(&now);
-    return (uint64_t)(((double)now.QuadPart * 1e9) / (double)s_freq.QuadPart);
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
-#endif
-}
-
-uint64_t velri_oai_monotonic_ns(void) { return oai_monotonic_ns(); }
+uint64_t oai_monotonic_ns(void) { return velri_monotonic_ns(); }
 
 int64_t oai_unix_time_sec(void) { return (int64_t)time(nullptr); }
 

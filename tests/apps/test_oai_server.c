@@ -5,6 +5,7 @@
 #include "oai_internal.h"
 #include "oai_jinja.h"
 #include "velri_oai.h"
+#include <velri/json.h>
 #include <velri/velri.h>
 
 #include <ctype.h>
@@ -238,23 +239,26 @@ static void test_server_config_parser(void) {
     CHECK(velri_config_parse(j_conc, strlen(j_conc), &cfg, err, sizeof(err)) == VELRI_RC_ERR_INVALID,
           "reject concurrency > 64 at config parse time");
 
-    /* Verify shared UTF-8-sanitizing JSON string writer and monotonic clock helper. */
-    uint64_t t0 = velri_oai_monotonic_ns();
+    /* Verify public version string, UTF-8-sanitizing JSON writer, and monotonic clock helper. */
+    const char *ver = velri_version_string();
+    CHECK(ver != nullptr && ver[0] != '\0' && strchr(ver, '.') != nullptr,
+          "velri_version_string returns non-empty semantic version");
+    uint64_t t0 = velri_monotonic_ns();
     FILE *tf = tmpfile();
     CHECK(tf != nullptr, "tmpfile for json str");
     if (tf) {
         const char bad_utf8[] = {'a', '"', '\n', (char)0xFF, 'b', '\0'};
-        velri_oai_fput_json_str(tf, bad_utf8);
+        velri_json_fput_str(tf, bad_utf8);
         rewind(tf);
         char buf[64] = {0};
         size_t rn = fread(buf, 1U, sizeof(buf) - 1U, tf);
         fclose(tf);
         const char expect[] = "\"a\\\"\\n\xEF\xBF\xBD" "b\"";
         CHECK(rn == strlen(expect) && memcmp(buf, expect, rn) == 0,
-              "velri_oai_fput_json_str escapes ASCII and replaces invalid UTF-8 with U+FFFD");
+              "velri_json_fput_str escapes ASCII and replaces invalid UTF-8 with U+FFFD");
     }
-    uint64_t t1 = velri_oai_monotonic_ns();
-    CHECK(t1 >= t0, "velri_oai_monotonic_ns is non-decreasing");
+    uint64_t t1 = velri_monotonic_ns();
+    CHECK(t1 >= t0, "velri_monotonic_ns is non-decreasing");
     printf("  [PASS] velri_config_get_server defaults, chat-template, overrides, and validation\n");
 }
 

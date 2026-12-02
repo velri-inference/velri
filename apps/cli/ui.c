@@ -4,6 +4,8 @@
 
 #include "ui.h"
 
+#include <velri/json.h>
+
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,7 +54,7 @@ static void log_unlock(void) {
 #endif
 }
 
-uint64_t cli_monotonic_ns(void) { return velri_oai_monotonic_ns(); }
+uint64_t cli_monotonic_ns(void) { return velri_monotonic_ns(); }
 
 void cli_ui_init_term(bool no_color, bool *out_is_tty, bool *out_use_color) {
 #if defined(_WIN32)
@@ -98,14 +100,14 @@ static const char *dtype_name(velri_type t) {
     }
 }
 
-static void fput_json_str(FILE *out, const char *s) { velri_oai_fput_json_str(out, s); }
+static void fput_json_str(FILE *out, const char *s) { velri_json_fput_str(out, s); }
 
 void cli_ui_print_banner(const char *subcmd, const char *config_label, bool use_color) {
     const char *b = use_color ? C_BOLD C_CYAN : "";
     const char *d = use_color ? C_DIM : "";
     const char *r = use_color ? C_RESET : "";
-    fprintf(stderr, "\n%sVelri v0.2.0%s %s(%s) — Native C23 & Khronos Slang LLM Engine%s\n", b, r,
-            d, subcmd ? subcmd : "cli", r);
+    fprintf(stderr, "\n%sVelri v%s%s %s(%s) — Native C23 & Khronos Slang LLM Engine%s\n", b,
+            velri_version_string(), r, d, subcmd ? subcmd : "cli", r);
     if (config_label && config_label[0]) {
         fprintf(stderr, "Config: %s\n", config_label);
     }

@@ -6,7 +6,6 @@ add_executable(profile_session
 target_include_directories(profile_session PRIVATE
     "${CMAKE_SOURCE_DIR}/tests/runtime"
     "${CMAKE_SOURCE_DIR}/src"
-    "${VELRI_LIB_SOURCE_DIR}/src/platform"
 )
 target_link_libraries(profile_session PRIVATE velri_engine VelriLib::velri)
 target_link_options(profile_session PRIVATE
@@ -24,7 +23,9 @@ if("vulkan" IN_LIST VELRI_BACKENDS)
         "${VELRI_LIB_SOURCE_DIR}/src/backend/vulkan"
         "${VELRI_LIB_SOURCE_DIR}/src/core"
         "${VELRI_LIB_SOURCE_DIR}/src/ops"
+        "${VELRI_LIB_SOURCE_DIR}/src/platform"
         "${VELRI_LIB_SOURCE_DIR}/src/math/slang"
+        "${CMAKE_BINARY_DIR}/velri-lib/generated/slang/vulkan"
         "${VELRI_VULKAN_INCLUDE_DIR}"
     )
     target_link_options(profile_session PRIVATE

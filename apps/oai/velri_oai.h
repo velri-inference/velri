@@ -5,7 +5,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,8 +59,9 @@ typedef struct {
     void *on_request_ctx;             /* Borrowed user context passed to `on_request` */
 } velri_oai_config;
 
-/* Pre-create session pool and initialize server state (does not bind socket yet).
- * `prog` and `tok` are borrowed and must outlive the server. */
+/* Initialize server state and allocate the execution backend (single `velri_session` when
+ * `max_concurrent_requests == 1`, or shared paged-KV `velri_batch_engine` when > 1). Does not
+ * bind the listening socket yet. `prog` and `tok` are borrowed and must outlive the server. */
 velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok,
                                  const velri_oai_config *cfg, velri_oai_server **out_srv,
                                  char *err_msg, size_t err_cap);
@@ -72,7 +72,7 @@ velri_rc velri_oai_server_start(velri_oai_server *srv, char *err_msg, size_t err
 /* Signal shutdown, cancel active generations, join all threads, and close listening socket. */
 void velri_oai_server_stop(velri_oai_server *srv);
 
-/* Stop (if running) and free all server resources including pre-created `velri_session`s. */
+/* Stop (if running) and free all server resources including the execution session or batch engine. */
 void velri_oai_server_destroy(velri_oai_server *srv);
 
 uint16_t velri_oai_server_bound_port(const velri_oai_server *srv);
@@ -85,10 +85,6 @@ uint32_t velri_oai_server_concurrency(const velri_oai_server *srv);
 velri_rc velri_oai_server_memory_report(const velri_oai_server *srv,
                                         velri_program_mem_report *out_report,
                                         bool *out_uses_batch_engine);
-
-/* Shared app-layer helpers (RFC 8259 UTF-8-sanitizing JSON string writer & monotonic clock). */
-void velri_oai_fput_json_str(FILE *out, const char *s);
-uint64_t velri_oai_monotonic_ns(void);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,49 @@
+{
+  "model": {
+    "path": "models/model.vtq",
+    "store": "ram:0",
+    "compute": "cpu:0",
+    "input-layer": {
+      "store": "ram:0"
+    },
+    "hidden-layers": {
+      "dense-mlp": {
+        "store": "ram:0",
+        "compute": "cpu:0"
+      }
+    },
+    "sampling": {
+      "temperature": 0.6,
+      "top-p": 0.95,
+      "top-k": 20,
+      "min-p": 0.0
+    }
+  },
+
+  "chat-template": {
+    "name": "auto",
+    "kwargs": {
+      "enable_thinking": true
+    }
+  },
+
+  "context": {
+    "size": 4096
+  },
+
+  "backends": {
+    "cpu": {
+      "threads": 0,
+      "reserve-cores": 1,
+      "affinity": "auto"
+    }
+  },
+
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "max-concurrent-requests": 1
+  },
+
+  "attention-mechanism": "auto"
+}

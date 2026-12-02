@@ -4,7 +4,7 @@
 
 Этот документ задаёт единые правила замеров для `Velri` и `Velri-lib`, чтобы сравнения кернелов (включая сравнение нативных C23/SIMD-ядер с новыми ядрами на **Slang CPU** и **Vulkan**) оставались честными и воспроизводимыми.
 
-**Что есть сейчас:** в `velri-lib/` работают верификаторы и бенчмарки `bench_slang_cpu` (Slang AOT CPU поверх `velri_pool`) и `bench_vulkan` (SPIR-V 1.6 при `-DVELRI_ENABLE_VULKAN=ON`, см. [kernels.md](../../velri-lib/docs/RU/kernels.md)). Прежний ручной C23/SIMD-набор сохранён для исторических сравнений на ветке `archive/c23-cpu-legacy`. Сырые отчёты и профили хранятся локально в игнорируемом `docs/benchmarks/`.
+**Что есть сейчас:** в `velri-lib/` работают верификаторы и бенчмарки `bench_slang_cpu` (Slang AOT CPU поверх `velri_pool`) и `bench_vulkan` (SPIR-V 1.6 при `vulkan` в `-DVELRI_BACKENDS`, см. [kernels.md](../../velri-lib/docs/RU/kernels.md)). Прежний ручной C23/SIMD-набор сохранён для исторических сравнений на ветке `archive/c23-cpu-legacy`. Сырые отчёты и профили хранятся локально в игнорируемом `docs/benchmarks/`.
 
 ---
 

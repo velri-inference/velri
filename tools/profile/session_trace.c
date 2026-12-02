@@ -1,7 +1,7 @@
 /* Benchmark-only observers. The timed executable links the ordinary backend directly. */
 #include "session_trace.h"
 #include "velri/velri.h"
-#include "os.h"
+#include <velri_lib/platform.h>
 #include "runtime/sampler.h"
 
 #include <inttypes.h>
