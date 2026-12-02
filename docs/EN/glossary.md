@@ -8,7 +8,7 @@ Concise reference of terms specific to Velri, `velri-lib`, Slang, and target mod
 
 ## Architecture and API
 
-- **`Velri-lib`** — C23/C++23 computation library in `velri-lib/`. Owns tensors, storage, operation/launch graphs, Slang kernels, and device backends.
+- **`Velri-lib`** — C23 computation library in `velri-lib/`. Owns tensors, storage, operation/launch graphs, Slang kernels, and device backends.
 - **`Context` / `Model` / `Program` / `Session`** — target opaque C API handles in the engine:
   - `Context` — devices, thread pool, and platform resources;
   - `Model` — configuration, weights, and immutable prepared representations;

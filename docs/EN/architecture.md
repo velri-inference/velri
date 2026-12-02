@@ -74,7 +74,6 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 
 ### Languages and standards
 - **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — public headers (`include/velri/`, `include/velri_lib/`), internal backend contract, and core runtime code.
-- **C++23** (`CXX_STANDARD=23`, `CXX_STANDARD_REQUIRED=ON`, `CXX_EXTENSIONS=OFF`) — allowed inside implementations (e.g., VMA integration or build tools) behind an `extern "C"` boundary. C++ types and exceptions never cross public headers.
 - **Khronos Slang** — unified language for optimized GPU and CPU compute kernels ([velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md)).
 - **Build tools:** CMake 3.21+, Ninja, **Clang 18+** or **GCC 14+**, and **Khronos Slang (`slangc`)** (required at build time). With a compatible Clang, the primary **`slangc -target llvm-ir` → `Clang`** pipeline lowers target-neutral IR without OS/CPU triple hardcoding (covering **Linux** x86-64 / AArch64 / RISC-V 64 / RVV, **Windows** x86-64 / ARM64, **Android** `arm64-v8a` / `x86_64`, and **macOS**); for GCC and older Clang, `AUTO` automatically falls back to `slangc -target host-object-code` (x86-64, AArch64). See [velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md).
 

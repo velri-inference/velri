@@ -2,7 +2,7 @@
 
 [Русский](../RU/roadmap.md)
 
-The goal is a verifiable, maintainable, fast native C23/C++23 engine (with zero Python or PyTorch at runtime) powered by a unified library of composable **Khronos Slang (`slangc` AOT)** kernels and **CPU + Vulkan** as the first backends. Every new or migrated piece is accepted only after checking correctness, memory cost, and full execution time.
+The goal is a verifiable, maintainable, fast native C23 engine (with zero Python or PyTorch at runtime) powered by a unified library of composable **Khronos Slang (`slangc` AOT)** kernels and **CPU + Vulkan** as the first backends. Every new or migrated piece is accepted only after checking correctness, memory cost, and full execution time.
 
 Stages express dependencies; independent tracks (e.g., weight container formats and Slang PoC) may progress in parallel.
 
