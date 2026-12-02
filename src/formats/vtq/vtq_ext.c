@@ -689,8 +689,9 @@ static_assert(sizeof(vtq_builder_attach_state) <= sizeof(velri_format_builder_ct
 
 static velri_tensor vtq_weight_or_shared(velri_builder *b, const char *name, velri_dtype dtype,
                                          uint32_t rank, const size_t *dims, bool allow_shared) {
-    return (b->manifest && allow_shared) ? velri_b_weight_shared(b, name, dtype, rank, dims)
-                                         : velri_b_weight(b, name, dtype, rank, dims);
+    return (velri_b_has_manifest(b) && allow_shared)
+               ? velri_b_weight_shared(b, name, dtype, rank, dims)
+               : velri_b_weight(b, name, dtype, rank, dims);
 }
 
 static bool vtq_bind_trellis_weights(velri_builder *b, const vtq_trellis_weight_info *qi,

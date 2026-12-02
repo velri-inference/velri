@@ -145,12 +145,6 @@ static inline bool velri_rt_try_acquire_exclusive(_Atomic uint32_t *counter) {
                                                    memory_order_acq_rel, memory_order_acquire);
 }
 
-static inline void *velri_rt_aligned_alloc(size_t align, size_t bytes) {
-    return velri_sys_aligned_alloc(align, bytes);
-}
-
-static inline void velri_rt_aligned_free(void *ptr) { velri_sys_aligned_free(ptr); }
-
 static inline size_t velri_rt_sat_add_size(size_t a, size_t b) {
     return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
 }

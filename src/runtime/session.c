@@ -13,8 +13,8 @@ static void session_cleanup_partial(velri_session *sess) {
         velri_slot_destroy(sess->decode_slot);
     }
     velri_sampler_destroy(&sess->sampler);
-    velri_rt_aligned_free(sess->token_ids_buf);
-    velri_rt_aligned_free(sess->logits_buf);
+    velri_os_aligned_free(sess->token_ids_buf);
+    velri_os_aligned_free(sess->logits_buf);
     free(sess->committed_tokens);
     free(sess);
 }
@@ -178,8 +178,8 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     atomic_init(&sess->needs_reset, false);
     atomic_init(&sess->in_step, false);
 
-    sess->token_ids_buf = (int32_t *)velri_rt_aligned_alloc(64U, sess->token_ids_bytes);
-    sess->logits_buf = (float *)velri_rt_aligned_alloc(64U, sess->logits_bytes);
+    sess->token_ids_buf = (int32_t *)velri_os_aligned_alloc(64U, sess->token_ids_bytes);
+    sess->logits_buf = (float *)velri_os_aligned_alloc(64U, sess->logits_bytes);
     sess->committed_tokens = (int32_t *)calloc((size_t)sess->max_ctx, sizeof(int32_t));
     if (!sess->token_ids_buf || !sess->logits_buf || !sess->committed_tokens) {
         velri_rt_ctx_set_error(prog->ctx, "session_create: out of memory allocating IO buffers");

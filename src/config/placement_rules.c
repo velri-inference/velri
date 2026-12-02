@@ -12,14 +12,14 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
         err_msg[0] = '\0';
     }
     if (!text || text[0] == '\0' || !out_spec) {
-        velri_cfg_set_errf(err_msg, err_cap, "empty device specification");
+        velri_set_errf(err_msg, err_cap, "empty device specification");
         return VELRI_ERR_INVALID;
     }
     memset(out_spec, 0, sizeof(*out_spec));
 
     if (strcmp(text, "disk") == 0) {
         if (!is_store) {
-            velri_cfg_set_errf(err_msg, err_cap, "'disk' is store-only and cannot be used for compute");
+            velri_set_errf(err_msg, err_cap, "'disk' is store-only and cannot be used for compute");
             return VELRI_ERR_INVALID;
         }
         out_spec->kind = VELRI_LOC_DISK;
@@ -29,11 +29,11 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
     const char *colon = strchr(text, ':');
     if (!colon || colon == text || colon[1] == '\0' || strchr(colon + 1, ':') != nullptr) {
         if (is_store) {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "invalid store location '%s': expected 'vram:<index>', 'ram:0', or 'disk'",
                                text);
         } else {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "invalid compute device spec '%s': expected '<backend>:<index>'",
                                text);
         }
@@ -42,11 +42,11 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
 
     size_t blen = (size_t)(colon - text);
     if (blen >= VELRI_CFG_BACKEND_NAME_MAX) {
-        velri_cfg_set_errf(err_msg, err_cap, "device spec prefix too long in '%s'", text);
+        velri_set_errf(err_msg, err_cap, "device spec prefix too long in '%s'", text);
         return VELRI_ERR_OVERFLOW;
     }
     if (!velri_cfg_is_valid_ident(text, blen)) {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid character in device spec '%s'", text);
+        velri_set_errf(err_msg, err_cap, "invalid character in device spec '%s'", text);
         return VELRI_ERR_INVALID;
     }
     char bname[VELRI_CFG_BACKEND_NAME_MAX];
@@ -56,27 +56,27 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
     const char *idx_s = colon + 1;
     uint64_t idx = 0U;
     if (idx_s[0] == '0' && idx_s[1] != '\0') {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid device index in '%s' (leading zero)", text);
+        velri_set_errf(err_msg, err_cap, "invalid device index in '%s' (leading zero)", text);
         return VELRI_ERR_INVALID;
     }
     for (const char *p = idx_s; *p != '\0'; ++p) {
         if (*p < '0' || *p > '9') {
-            velri_cfg_set_errf(err_msg, err_cap, "invalid device index in '%s'", text);
+            velri_set_errf(err_msg, err_cap, "invalid device index in '%s'", text);
             return VELRI_ERR_INVALID;
         }
         idx = idx * 10U + (uint64_t)(*p - '0');
         if (idx > (uint64_t)UINT32_MAX) {
-            velri_cfg_set_errf(err_msg, err_cap, "device index overflow in '%s'", text);
+            velri_set_errf(err_msg, err_cap, "device index overflow in '%s'", text);
             return VELRI_ERR_OVERFLOW;
         }
     }
 
     if (strcmp(bname, "disk") == 0) {
         if (!is_store) {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "'%s' is store-only and cannot be used for compute", text);
         } else {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "use 'disk' without a device index (got '%s')", text);
         }
         return VELRI_ERR_INVALID;
@@ -85,7 +85,7 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
     if (is_store) {
         if (strcmp(bname, "ram") == 0) {
             if (idx != 0U) {
-                velri_cfg_set_errf(err_msg, err_cap,
+                velri_set_errf(err_msg, err_cap,
                                    "only 'ram:0' is supported for host RAM storage (got '%s')",
                                    text);
                 return VELRI_ERR_INVALID;
@@ -98,7 +98,7 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
             out_spec->local_index = (uint32_t)idx;
             return VELRI_OK;
         }
-        velri_cfg_set_errf(err_msg, err_cap,
+        velri_set_errf(err_msg, err_cap,
                            "'store' expects a storage location ('vram:<index>', 'ram:0', or 'disk'), "
                            "not '%s'",
                            text);
@@ -106,13 +106,13 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
     }
 
     if (strcmp(bname, "ram") == 0 || strcmp(bname, "vram") == 0) {
-        velri_cfg_set_errf(err_msg, err_cap,
+        velri_set_errf(err_msg, err_cap,
                            "'%s' is store-only; specify a compute backend ('<backend>:%u')", text,
                            (uint32_t)idx);
         return VELRI_ERR_INVALID;
     }
     if (strcmp(bname, "device") == 0) {
-        velri_cfg_set_errf(err_msg, err_cap,
+        velri_set_errf(err_msg, err_cap,
                            "ambiguous device name '%s' is disallowed; specify explicit '<backend>:%u'",
                            text, (uint32_t)idx);
         return VELRI_ERR_INVALID;
@@ -177,7 +177,7 @@ static velri_status parse_layer_range_segment(const char *seg, size_t seg_len, c
                                               velri_layer_range *out_range, char *err_msg,
                                               size_t err_cap) {
     if (seg_len == 0U) {
-        velri_cfg_set_errf(err_msg, err_cap, "empty segment in layer selector '%s'", key);
+        velri_set_errf(err_msg, err_cap, "empty segment in layer selector '%s'", key);
         return VELRI_ERR_INVALID;
     }
     const char *dash = (const char *)memchr(seg, '-', seg_len);
@@ -185,7 +185,7 @@ static velri_status parse_layer_range_segment(const char *seg, size_t seg_len, c
     uint32_t hi = 0U;
     if (!dash) {
         if (!parse_u32_slice(seg, seg_len, &lo)) {
-            velri_cfg_set_errf(err_msg, err_cap, "invalid layer index in selector '%s'", key);
+            velri_set_errf(err_msg, err_cap, "invalid layer index in selector '%s'", key);
             return VELRI_ERR_INVALID;
         }
         hi = lo;
@@ -194,7 +194,7 @@ static velri_status parse_layer_range_segment(const char *seg, size_t seg_len, c
         size_t right = seg_len - left - 1U;
         if (memchr(dash + 1, '-', right) != nullptr || !parse_u32_slice(seg, left, &lo) ||
             !parse_u32_slice(dash + 1, right, &hi) || lo > hi) {
-            velri_cfg_set_errf(err_msg, err_cap, "invalid layer range in selector '%s'", key);
+            velri_set_errf(err_msg, err_cap, "invalid layer range in selector '%s'", key);
             return VELRI_ERR_INVALID;
         }
     }
@@ -209,7 +209,7 @@ static velri_status check_range_overlaps(const velri_engine_config *cfg,
     uint32_t dup = 0U;
     for (uint32_t i = 0U; i < num_ranges; ++i) {
         if (ranges_overlap(ranges[i], nr, &dup)) {
-            velri_cfg_set_errf(err_msg, err_cap, "layer %u duplicated inside selector '%s'", dup,
+            velri_set_errf(err_msg, err_cap, "layer %u duplicated inside selector '%s'", dup,
                                key);
             return VELRI_ERR_INVALID;
         }
@@ -218,7 +218,7 @@ static velri_status check_range_overlaps(const velri_engine_config *cfg,
         const velri_layer_selector *other = &cfg->selectors[s];
         for (uint32_t j = 0U; j < other->num_ranges; ++j) {
             if (ranges_overlap(other->ranges[j], nr, &dup)) {
-                velri_cfg_set_errf(err_msg, err_cap,
+                velri_set_errf(err_msg, err_cap,
                                    "overlapping layer selectors '%s' and '%s' at layer %u",
                                    other->raw_key, key, dup);
                 return VELRI_ERR_INVALID;
@@ -232,7 +232,7 @@ static velri_status parse_layer_selector(const char *key, velri_engine_config *c
                                          int32_t *out_sel_idx, char *err_msg, size_t err_cap) {
     size_t klen = strlen(key);
     if (klen == 0U || klen >= sizeof(cfg->selectors[0].raw_key)) {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid layer selector '%s'", key);
+        velri_set_errf(err_msg, err_cap, "invalid layer selector '%s'", key);
         return VELRI_ERR_INVALID;
     }
 
@@ -267,7 +267,7 @@ static velri_status parse_layer_selector(const char *key, velri_engine_config *c
         if (pos < klen) {
             pos++;
             if (pos == klen) {
-                velri_cfg_set_errf(err_msg, err_cap, "trailing comma in layer selector '%s'", key);
+                velri_set_errf(err_msg, err_cap, "trailing comma in layer selector '%s'", key);
                 st = VELRI_ERR_INVALID;
                 break;
             }
@@ -327,7 +327,7 @@ static velri_status read_placement_field(velri_json_reader *r, const char *field
                                          bool is_store, velri_device_spec *target,
                                          const char *display_rule, char *err_msg, size_t err_cap) {
     if (target->kind != VELRI_LOC_UNSET) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: duplicate '%s' key", display_rule, field_name);
+        velri_set_errf(err_msg, err_cap, "%s: duplicate '%s' key", display_rule, field_name);
         return VELRI_ERR_INVALID;
     }
     char path[VELRI_CFG_RULE_LABEL_MAX + 32];
@@ -340,7 +340,7 @@ static velri_status read_placement_field(velri_json_reader *r, const char *field
     }
     st = velri_device_spec_parse(val, is_store, target, spec_err, sizeof(spec_err));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", path, spec_err);
+        velri_set_errf(err_msg, err_cap, "%s: %s", path, spec_err);
     }
     return st;
 }
@@ -365,7 +365,7 @@ static bool try_read_placement_field(velri_json_reader *r, velri_json_str key,
     }
     if (velri_json_str_eq(key, "compute")) {
         if (store_only) {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "%s.compute: scope is store-only and does not accept 'compute'",
                                display_rule);
             *out_st = VELRI_ERR_INVALID;
@@ -377,7 +377,7 @@ static bool try_read_placement_field(velri_json_reader *r, velri_json_str key,
     }
     if (velri_json_str_eq(key, "prefill-compute")) {
         if (store_only) {
-            velri_cfg_set_errf(
+            velri_set_errf(
                 err_msg, err_cap,
                 "%s.prefill-compute: scope is store-only and does not accept 'prefill-compute'",
                 display_rule);
@@ -476,7 +476,7 @@ static velri_status parse_placement_node(velri_json_reader *r, velri_engine_conf
     velri_json_iter it;
     velri_status st = velri_json_begin_object(r, &it);
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", display_rule, r->err_msg);
+        velri_set_errf(err_msg, err_cap, "%s: %s", display_rule, r->err_msg);
         return st;
     }
     uint32_t rule_idx = 0U;
@@ -562,7 +562,7 @@ static velri_status parse_placement_node(velri_json_reader *r, velri_engine_conf
         return velri_cfg_fail_unknown_key(key, display_rule, err_msg, err_cap);
     }
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", display_rule, r->err_msg);
+        velri_set_errf(err_msg, err_cap, "%s: %s", display_rule, r->err_msg);
     }
     return st;
 }
@@ -580,7 +580,7 @@ velri_status velri_engine_config_validate_layers(const velri_engine_config *cfg,
         err_msg[0] = '\0';
     }
     if (!cfg || num_hidden_layers == 0U) {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid arguments to validate_layers");
+        velri_set_errf(err_msg, err_cap, "invalid arguments to validate_layers");
         return VELRI_ERR_INVALID;
     }
     if (!strict) {
@@ -590,7 +590,7 @@ velri_status velri_engine_config_validate_layers(const velri_engine_config *cfg,
         const velri_layer_selector *sel = &cfg->selectors[i];
         for (uint32_t r = 0U; r < sel->num_ranges; ++r) {
             if (sel->ranges[r].end >= num_hidden_layers) {
-                velri_cfg_set_errf(err_msg, err_cap,
+                velri_set_errf(err_msg, err_cap,
                                    "layer selector '%s' references layer %u, out of range for %u layers",
                                    sel->raw_key, sel->ranges[r].end, num_hidden_layers);
                 return VELRI_ERR_INVALID;

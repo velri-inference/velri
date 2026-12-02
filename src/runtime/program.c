@@ -1,7 +1,6 @@
 #include "runtime/runtime_internal.h"
 #include "config/inspect.h"
 #include "config/placement_scopes.h"
-#include "models/manifest.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -261,16 +260,23 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
     velri_placement_builder_adapter ad = {.plan = &prog->placement, .is_prefill = is_prefill};
     velri_format_builder_ctx fmt_bctx;
     memset(&fmt_bctx, 0, sizeof(fmt_bctx));
-    velri_builder b;
-    velri_b_init_checked(&b, g, out_manifest, prog->placement.default_store_dev,
-                         prog->placement.default_compute_dev, velri_placement_builder_cb, &ad);
+    velri_builder *b = nullptr;
+    st = velri_b_create(g, out_manifest, prog->placement.default_store_dev,
+                        prog->placement.default_compute_dev, velri_placement_builder_cb, &ad, &b);
+    if (st != VELRI_OK) {
+        velri_rt_ctx_set_error(prog->ctx, "program_prepare: builder creation failed (%s)",
+                               velri_rc_str(velri_rt_rc_from_vl(st)));
+        velri_graph_destroy(g);
+        return velri_rt_rc_from_vl(st);
+    }
     if (prog->model->format_vt && prog->model->format_reader &&
         prog->model->format_vt->attach_builder) {
         velri_rc arc = prog->model->format_vt->attach_builder(
-            prog->model->format_reader, prog->ctx->vl_ctx, &b, &fmt_bctx);
+            prog->model->format_reader, prog->ctx->vl_ctx, b, &fmt_bctx);
         if (arc != VELRI_RC_OK) {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: format plugin attach failed (%s)",
                                    velri_rc_str(arc));
+            velri_b_destroy(b);
             velri_graph_destroy(g);
             return arc;
         }
@@ -317,7 +323,8 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
     };
 
     const char *phase = is_prefill ? "prefill" : "decode";
-    st = m->arch_ops->build_graph(&b, &mp);
+    st = m->arch_ops->build_graph(b, &mp);
+    velri_b_destroy(b);
     if (st != VELRI_OK) {
         if (ad.err_msg[0] != '\0') {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: %s", ad.err_msg);
@@ -398,14 +405,6 @@ static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool 
         velri_graph *decode_graph = nullptr;
         rc = build_program_graph(prog, false, 1U, latent_kv, &prog->decode_manifest,
                                  &decode_graph, nullptr, nullptr);
-        char err[VELRI_CFG_ERR_MAX];
-        if (rc == VELRI_RC_OK &&
-            !velri_model_check_shared_manifest(&prog->decode_manifest, &prog->prefill_manifest,
-                                               velri_context_device_count(prog->ctx->vl_ctx),
-                                               err, sizeof(err))) {
-            velri_rt_ctx_set_error(prog->ctx, "program_prepare: %s", err);
-            rc = VELRI_RC_ERR_INVALID;
-        }
         /* Decide upfront whether host W8A8 weights can be packed: if prefill transfers any
          * host-stored weight off-host, keep host weights raw so both plans share one layout
          * without a wasted compile-fail-retry round. */
@@ -471,11 +470,11 @@ static velri_rc ensure_auto_rope_pair(velri_program *prog, bool is_local) {
         return VELRI_RC_ERR_OVERFLOW;
     }
     size_t bytes = elems * sizeof(float);
-    float *c = (float *)velri_rt_aligned_alloc(64U, bytes);
-    float *s = (float *)velri_rt_aligned_alloc(64U, bytes);
+    float *c = (float *)velri_os_aligned_alloc(64U, bytes);
+    float *s = (float *)velri_os_aligned_alloc(64U, bytes);
     if (!c || !s) {
-        velri_rt_aligned_free(c);
-        velri_rt_aligned_free(s);
+        velri_os_aligned_free(c);
+        velri_os_aligned_free(s);
         velri_rt_ctx_set_error(prog->ctx,
                                "program_prepare: out of memory allocating auto RoPE tables");
         return VELRI_RC_ERR_NOMEM;
@@ -496,8 +495,8 @@ static velri_rc ensure_auto_rope_pair(velri_program *prog, bool is_local) {
     velri_status st = velri_fill_rope_tables_ex(c, s, prog->max_ctx, md->rotary_dim, use_theta,
                                                 is_local ? nullptr : &rsc);
     if (st != VELRI_OK) {
-        velri_rt_aligned_free(c);
-        velri_rt_aligned_free(s);
+        velri_os_aligned_free(c);
+        velri_os_aligned_free(s);
         velri_rt_ctx_set_error(prog->ctx, "program_prepare: failed generating RoPE tables");
         return velri_rt_rc_from_vl(st);
     }
@@ -529,6 +528,7 @@ typedef struct {
     uint32_t file_shard;
     uint64_t file_offset;
     bool from_container;
+    bool host_direct_cand;
 } weight_bind_item;
 
 static int compare_weight_bind_items(const void *pa, const void *pb) {
@@ -681,8 +681,8 @@ typedef struct {
 
 static bool ensure_tmp_conv(uint8_t **buf, size_t *cap, size_t need) {
     if (need <= *cap) return true;
-    velri_rt_aligned_free(*buf);
-    *buf = (uint8_t *)velri_rt_aligned_alloc(64U, need);
+    velri_os_aligned_free(*buf);
+    *buf = (uint8_t *)velri_os_aligned_alloc(64U, need);
     if (!*buf) {
         *cap = 0U;
         return false;
@@ -801,6 +801,7 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
     size_t tmp_conv_cap = 0U;
     void *fmt_stream = early_stream;
     weight_bind_item *order = nullptr;
+    uint32_t *direct_host_refs = nullptr;
 
     bool has_auto_rope = prog->model->arch_ops->policy->has_auto_rope;
     if (has_auto_rope) {
@@ -839,6 +840,15 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
             rc = VELRI_RC_ERR_NOMEM;
             goto out;
         }
+        if (prog->model->cap_weights > 0U && prog->model->format_vt &&
+            prog->model->format_vt->release_host_pages) {
+            direct_host_refs = (uint32_t *)calloc(prog->model->cap_weights, sizeof(uint32_t));
+            if (!direct_host_refs) {
+                velri_rt_ctx_set_error(prog->ctx, "program_prepare: out of memory tracking host refs");
+                rc = VELRI_RC_ERR_NOMEM;
+                goto out;
+            }
+        }
         uint64_t auto_rope_est = (uint64_t)prog->max_ctx *
                                  (uint64_t)(prog->model->desc.rotary_dim / 2U) * sizeof(float);
         for (uint32_t i = 0U; i < m->num_weights; ++i) {
@@ -849,23 +859,32 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
             bool is_host =
                 (velri_context_device_caps(prog->ctx->vl_ctx, e->device_id, &caps) != VELRI_OK ||
                  caps.is_host_memory);
-            order[i] = (weight_bind_item){
-                .manifest_idx = i,
-                .file_shard = (mw && mw->from_container) ? mw->file_shard : 0U,
-                .file_offset = (mw && mw->from_container) ? mw->file_offset : 0ULL,
-                .from_container = (mw && mw->from_container),
-            };
+            bool host_direct_cand = false;
             if (mw) {
                 weight_conv_kind conv = WCONV_NONE;
                 size_t tbytes = mw->byte_size;
                 if (weight_classify_conv(e, mw, &conv, &tbytes)) {
                     total_weight_bytes += (uint64_t)tbytes;
+                    if (is_host && mw->from_container && conv == WCONV_NONE &&
+                        !velri_plan_weight_is_packed(prog->decode_plan, e->storage_id)) {
+                        host_direct_cand = true;
+                        if (direct_host_refs) {
+                            direct_host_refs[(size_t)(mw - prog->model->weights)]++;
+                        }
+                    }
                 } else {
                     total_weight_bytes += (uint64_t)mw->byte_size;
                 }
             } else if (has_auto_rope) {
                 total_weight_bytes += auto_rope_est;
             }
+            order[i] = (weight_bind_item){
+                .manifest_idx = i,
+                .file_shard = (mw && mw->from_container) ? mw->file_shard : 0U,
+                .file_offset = (mw && mw->from_container) ? mw->file_offset : 0ULL,
+                .from_container = (mw && mw->from_container),
+                .host_direct_cand = host_direct_cand,
+            };
             if (!is_host && mw && mw->from_container) {
                 any_offhost_container = true;
             }
@@ -1015,9 +1034,9 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                         goto out;
                     }
                 } else {
-                    void *hbuf = velri_rt_aligned_alloc(64U, target_bytes);
+                    void *hbuf = velri_os_aligned_alloc(64U, target_bytes);
                     if (!hbuf || !push_owned_host_weight(prog, hbuf)) {
-                        velri_rt_aligned_free(hbuf);
+                        velri_os_aligned_free(hbuf);
                         velri_rt_ctx_set_error(prog->ctx,
                                                "program_prepare: out of memory converting '%s'",
                                                lookup);
@@ -1080,35 +1099,16 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
              velri_plan_weight_is_borrowed(prog->decode_plan, e->storage_id));
         if (host_borrows_mmap) {
             any_host_direct_mmap = true;
+        } else if (mw && mw->from_container && order[oi].host_direct_cand && direct_host_refs) {
+            size_t mw_idx = (size_t)(mw - prog->model->weights);
+            if (direct_host_refs[mw_idx] > 0U) {
+                direct_host_refs[mw_idx]--;
+            }
         }
         if (!host_borrows_mmap && mw && mw->from_container && prog->model->format_vt &&
             prog->model->format_vt->release_host_pages) {
-            bool also_direct_on_host = false;
-            for (uint32_t j = 0U; j < m->num_weights; ++j) {
-                if (j == i) {
-                    continue;
-                }
-                const velri_manifest_entry *other = &m->weights[j];
-                if (strcmp(velri_manifest_weight_source(other), lookup) != 0) {
-                    continue;
-                }
-                velri_device_caps ocaps;
-                if (velri_context_device_caps(prog->ctx->vl_ctx, other->device_id, &ocaps) !=
-                        VELRI_OK ||
-                    ocaps.is_host_memory) {
-                    weight_conv_kind oconv = WCONV_NONE;
-                    size_t obytes = 0U;
-                    bool other_already_promoted =
-                        (j < i && velri_plan_weight_is_uva_imported(prog->decode_plan,
-                                                                    other->storage_id));
-                    if (weight_classify_conv(other, mw, &oconv, &obytes) && oconv == WCONV_NONE &&
-                        !velri_plan_weight_is_packed(prog->decode_plan, other->storage_id) &&
-                        !other_already_promoted) {
-                        also_direct_on_host = true;
-                        break;
-                    }
-                }
-            }
+            size_t mw_idx = (size_t)(mw - prog->model->weights);
+            bool also_direct_on_host = (direct_host_refs && direct_host_refs[mw_idx] > 0U);
             if (!also_direct_on_host) {
                 const uint8_t *wptr = (const uint8_t *)mw->host_ptr;
                 size_t wbytes = mw->byte_size;
@@ -1162,10 +1162,10 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
 
     if (!auto_rope_on_host && (prog->auto_rope_cos || prog->auto_rope_sin ||
                                prog->auto_rope_local_cos || prog->auto_rope_local_sin)) {
-        velri_rt_aligned_free(prog->auto_rope_cos);
-        velri_rt_aligned_free(prog->auto_rope_sin);
-        velri_rt_aligned_free(prog->auto_rope_local_cos);
-        velri_rt_aligned_free(prog->auto_rope_local_sin);
+        velri_os_aligned_free(prog->auto_rope_cos);
+        velri_os_aligned_free(prog->auto_rope_sin);
+        velri_os_aligned_free(prog->auto_rope_local_cos);
+        velri_os_aligned_free(prog->auto_rope_local_sin);
         prog->auto_rope_cos = nullptr;
         prog->auto_rope_sin = nullptr;
         prog->auto_rope_bytes = 0U;
@@ -1178,8 +1178,9 @@ out:
     if (fmt_stream) {
         prog->model->format_vt->stream_end(fmt_stream);
     }
+    free(direct_host_refs);
     free(order);
-    velri_rt_aligned_free(tmp_conv);
+    velri_os_aligned_free(tmp_conv);
     return rc;
 }
 
@@ -1287,12 +1288,9 @@ static velri_rc compute_program_memory_report(velri_program *prog) {
             continue;
         }
         uint32_t src_dev = e->device_id;
-        for (uint32_t j = 0U; j < dm->num_weights; ++j) {
-            if ((!dm->weights[j].source_name || dm->weights[j].source_name[0] == '\0') &&
-                strcmp(dm->weights[j].name, e->source_name) == 0) {
-                src_dev = dm->weights[j].device_id;
-                break;
-            }
+        const velri_manifest_entry *src_e = velri_manifest_find_weight(dm, e->source_name);
+        if (src_e && (!src_e->source_name || src_e->source_name[0] == '\0')) {
+            src_dev = src_e->device_id;
         }
         size_t elem_sz = velri_dtype_bytes(e->dtype);
         size_t wbytes = elem_sz;
@@ -1366,12 +1364,12 @@ static void program_cleanup_partial(velri_program *prog) {
     }
     velri_manifest_destroy(&prog->prefill_manifest);
     velri_manifest_destroy(&prog->decode_manifest);
-    velri_rt_aligned_free(prog->auto_rope_cos);
-    velri_rt_aligned_free(prog->auto_rope_sin);
-    velri_rt_aligned_free(prog->auto_rope_local_cos);
-    velri_rt_aligned_free(prog->auto_rope_local_sin);
+    velri_os_aligned_free(prog->auto_rope_cos);
+    velri_os_aligned_free(prog->auto_rope_sin);
+    velri_os_aligned_free(prog->auto_rope_local_cos);
+    velri_os_aligned_free(prog->auto_rope_local_sin);
     for (uint32_t i = 0U; i < prog->num_owned_host_weights; ++i) {
-        velri_rt_aligned_free(prog->owned_host_weights[i]);
+        velri_os_aligned_free(prog->owned_host_weights[i]);
     }
     free(prog->owned_host_weights);
     velri_engine_config_destroy(&prog->cfg);
@@ -1558,14 +1556,11 @@ static void format_dev_store_name(const velri_context *ctx, uint32_t dev_id, cha
         return;
     }
     uint32_t vram_idx = 0U;
-    uint32_t nd = velri_context_device_count(ctx);
-    for (uint32_t d = 0U; d < dev_id && d < nd; ++d) {
-        velri_device_caps dc;
-        if (velri_context_device_caps(ctx, d, &dc) == VELRI_OK && !dc.is_host_memory) {
-            vram_idx++;
-        }
+    if (velri_placement_vram_index(ctx, dev_id, &vram_idx)) {
+        snprintf(out, cap, "vram:%u", vram_idx);
+    } else {
+        snprintf(out, cap, "dev:%u", dev_id);
     }
-    snprintf(out, cap, "vram:%u", vram_idx);
 }
 
 size_t velri_program_inspect(const velri_program *prog, char *out_buf, size_t out_cap) {

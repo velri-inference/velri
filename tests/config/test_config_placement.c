@@ -388,15 +388,17 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
                  "bind disk store");
         velri_graph *g = nullptr;
         CHECK_OK(velri_graph_create(&g), "disk builder graph");
-        velri_builder b;
+        velri_builder *b = nullptr;
         velri_placement_builder_adapter ad = {.plan = &plan};
-        velri_b_init_checked(&b, g, nullptr, cpu_dev, cpu_dev, velri_placement_builder_cb, &ad);
+        CHECK_OK(velri_b_create(g, nullptr, cpu_dev, cpu_dev, velri_placement_builder_cb, &ad, &b),
+                 "create builder");
         const size_t dims[] = {2U};
-        CHECK(velri_b_scratch(&b, VELRI_DTYPE_F32, 1U, dims).valid,
+        CHECK(velri_b_scratch(b, VELRI_DTYPE_F32, 1U, dims).valid,
               "compute-only scratch does not request disk storage");
-        CHECK(!velri_b_state(&b, "kv", VELRI_DTYPE_F32, 1U, dims).valid &&
-                  velri_b_status(&b) == VELRI_ERR_UNSUPPORTED && strstr(ad.err_msg, "disk"),
+        CHECK(!velri_b_state(b, "kv", VELRI_DTYPE_F32, 1U, dims).valid &&
+                  velri_b_status(b) == VELRI_ERR_UNSUPPORTED && strstr(ad.err_msg, "disk"),
               "disk state retains resolver status and diagnostic");
+        velri_b_destroy(b);
         velri_graph_destroy(g);
         velri_engine_config_destroy(&cfg);
     }
@@ -664,16 +666,18 @@ static bool run_json_gpt2(velri_context *ctx, const velri_placement_plan *pplan,
     velri_manifest manifest;
     velri_manifest_init(&manifest);
 
-    velri_builder b;
+    velri_builder *b = nullptr;
     velri_placement_builder_adapter ad = {
         .plan = pplan,
         .is_prefill = is_prefill,
     };
-    velri_b_init_checked(&b, g, &manifest, pplan->default_store_dev, pplan->default_compute_dev,
-                         velri_placement_builder_cb, &ad);
+    CHECK_OK(velri_b_create(g, &manifest, pplan->default_store_dev, pplan->default_compute_dev,
+                            velri_placement_builder_cb, &ad, &b),
+             "create builder");
     const velri_arch_ops *ops = velri_arch_find(VELRI_ARCH_GPT2);
     CHECK(ops && ops->build_graph, "registered GPT-2 graph builder");
-    CHECK_OK(ops->build_graph(&b, meta), "build gpt2 from placement plan");
+    CHECK_OK(ops->build_graph(b, meta), "build gpt2 from placement plan");
+    velri_b_destroy(b);
 
     velri_plan *plan = nullptr;
     CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare gpt2");
@@ -867,46 +871,16 @@ static void test_json_driven_gpt2_hybrid(velri_context *ctx, velri_device_id cpu
     velri_engine_config_destroy(&cpu_cfg);
 }
 
-static bool dummy_fmt_probe(const uint8_t *magic, size_t len) {
-    return len >= 4U && memcmp(magic, "VTQ1", 4U) == 0;
-}
-static velri_rc dummy_fmt_open(const char *path, velri_format_reader **out, char *err, size_t cap) {
-    (void)path; (void)out; (void)err; (void)cap;
-    return VELRI_RC_ERR_UNSUPPORTED;
-}
-static velri_rc dummy_fmt_desc(const velri_format_reader *r, velri_model_desc *out, char *err, size_t cap) {
-    (void)r; (void)out; (void)err; (void)cap;
-    return VELRI_RC_ERR_UNSUPPORTED;
-}
-static velri_rc dummy_fmt_find(const velri_format_reader *r, const char *n, velri_format_tensor_desc *d,
-                               const void **p) {
-    (void)r; (void)n; (void)d; (void)p;
-    return VELRI_RC_ERR_NOT_FOUND;
-}
-static void dummy_fmt_close(velri_format_reader *r) { (void)r; }
-
 static void test_format_registry(void) {
-    static const velri_format_vtable k_vt = {
-        .name = "vtq-test",
-        .probe = dummy_fmt_probe,
-        .open = dummy_fmt_open,
-        .read_desc = dummy_fmt_desc,
-        .find_tensor = dummy_fmt_find,
-        .close = dummy_fmt_close,
-    };
-    uint32_t before = velri_format_count();
-    CHECK(velri_format_register(&k_vt) == VELRI_RC_OK, "register format");
-    CHECK(velri_format_register(&k_vt) == VELRI_RC_ERR_INVALID, "reject duplicate format");
-    CHECK(velri_format_count() == before + 1U, "format count incremented");
-    CHECK(velri_format_find("vtq-test") == &k_vt, "find registered format");
-    const uint8_t magic_ok[4] = {'V', 'T', 'Q', '1'};
+    CHECK(velri_format_count() >= 1U, "static format table has built-in vtq");
+    const velri_format_vtable *vtq = velri_format_find("vtq");
+    CHECK(vtq != nullptr && strcmp(vtq->name, "vtq") == 0, "find built-in vtq format");
+    CHECK(velri_format_find("unknown-fmt") == nullptr, "unknown format returns nullptr");
+    const uint8_t magic_ok[4] = {'V', 'T', 'Q', '\0'};
     const uint8_t magic_no[4] = {'G', 'G', 'U', 'F'};
-    CHECK(velri_format_probe(magic_ok, sizeof(magic_ok)) == &k_vt, "probe matching magic");
+    CHECK(velri_format_probe(magic_ok, sizeof(magic_ok)) == vtq, "probe matching VTQ magic");
     CHECK(velri_format_probe(magic_no, sizeof(magic_no)) == nullptr, "probe non-matching magic");
-    CHECK(velri_format_unregister("vtq-test") == VELRI_RC_OK, "unregister format");
-    CHECK(velri_format_unregister("vtq-test") == VELRI_RC_ERR_NOT_FOUND, "double unregister fails");
-    CHECK(velri_format_count() == before, "format count restored");
-    printf("  [PASS] pluggable format registry (register, probe, find, unregister)\n");
+    printf("  [PASS] static built-in format table (count, find, probe)\n");
 }
 
 int main(void) {

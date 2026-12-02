@@ -5,6 +5,62 @@
 
 /* ---- Context Binding & Cascading Resolution ---- */
 
+bool velri_placement_vram_index(const velri_context *ctx, velri_device_id dev,
+                                uint32_t *out_vram_idx) {
+    if (!ctx) {
+        return false;
+    }
+    uint32_t n_dev = velri_context_device_count(ctx);
+    if (dev >= n_dev) {
+        return false;
+    }
+    uint32_t vram_cnt = 0U;
+    for (uint32_t d = 0U; d < n_dev; ++d) {
+        velri_device_caps caps;
+        if (velri_context_device_caps(ctx, d, &caps) != VELRI_OK || caps.is_host_memory) {
+            continue;
+        }
+        if (d == dev) {
+            if (out_vram_idx) {
+                *out_vram_idx = vram_cnt;
+            }
+            return true;
+        }
+        vram_cnt++;
+    }
+    return false;
+}
+
+bool velri_placement_vram_dev(const velri_context *ctx, uint32_t vram_idx,
+                              velri_device_id *out_dev, uint32_t *out_vram_count) {
+    if (!ctx) {
+        if (out_vram_count) {
+            *out_vram_count = 0U;
+        }
+        return false;
+    }
+    uint32_t n_dev = velri_context_device_count(ctx);
+    uint32_t vram_cnt = 0U;
+    bool found = false;
+    for (uint32_t d = 0U; d < n_dev; ++d) {
+        velri_device_caps caps;
+        if (velri_context_device_caps(ctx, d, &caps) != VELRI_OK || caps.is_host_memory) {
+            continue;
+        }
+        if (vram_cnt == vram_idx) {
+            if (out_dev) {
+                *out_dev = d;
+            }
+            found = true;
+        }
+        vram_cnt++;
+    }
+    if (out_vram_count) {
+        *out_vram_count = vram_cnt;
+    }
+    return found;
+}
+
 static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_id host_ram_dev,
                                         bool has_host_ram_dev, const velri_device_spec *spec,
                                         const char *rule_label, const char *field_name,
@@ -27,7 +83,7 @@ static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_i
     }
     if (spec->kind == VELRI_LOC_RAM) {
         if (!has_host_ram_dev) {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "%s.%s: 'ram:0' requires a host-memory device in context",
                                rule_label, field_name);
             return VELRI_ERR_NOT_FOUND;
@@ -38,23 +94,13 @@ static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_i
         return VELRI_OK;
     }
     if (spec->kind == VELRI_LOC_VRAM) {
-        uint32_t n_dev = velri_context_device_count(ctx);
         uint32_t vram_cnt = 0U;
-        for (uint32_t d = 0U; d < n_dev; ++d) {
-            velri_device_caps caps;
-            if (velri_context_device_caps(ctx, d, &caps) == VELRI_OK && !caps.is_host_memory) {
-                if (vram_cnt == spec->local_index) {
-                    if (out_dev) {
-                        *out_dev = d;
-                    }
-                    return VELRI_OK;
-                }
-                vram_cnt++;
-            }
+        if (velri_placement_vram_dev(ctx, spec->local_index, out_dev, &vram_cnt)) {
+            return VELRI_OK;
         }
-        velri_cfg_set_errf(err_msg, err_cap,
-                           "%s.%s: 'vram:%u' not found (%u VRAM device(s) available)",
-                           rule_label, field_name, spec->local_index, vram_cnt);
+        velri_set_errf(err_msg, err_cap,
+                       "%s.%s: 'vram:%u' not found (%u VRAM device(s) available)",
+                       rule_label, field_name, spec->local_index, vram_cnt);
         return VELRI_ERR_NOT_FOUND;
     }
 
@@ -70,11 +116,11 @@ static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_i
             }
         }
         if (cnt == 0U) {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "%s.%s: backend '%s' is not available or not enabled in this build/context",
                                rule_label, field_name, spec->backend_name);
         } else {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "%s.%s: device '%s:%u' not found (%u '%s' device(s) available)",
                                rule_label, field_name, spec->backend_name, spec->local_index, cnt,
                                spec->backend_name);
@@ -94,12 +140,12 @@ velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const vel
         err_msg[0] = '\0';
     }
     if (!cfg || !ctx || !out_plan) {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid arguments to velri_placement_plan_bind");
+        velri_set_errf(err_msg, err_cap, "invalid arguments to velri_placement_plan_bind");
         return VELRI_ERR_INVALID;
     }
     uint32_t n_dev = velri_context_device_count(ctx);
     if (fallback_dev >= n_dev) {
-        velri_cfg_set_errf(err_msg, err_cap,
+        velri_set_errf(err_msg, err_cap,
                            "fallback device %u out of range (context has %u devices)", fallback_dev,
                            n_dev);
         return VELRI_ERR_NOT_FOUND;
@@ -253,15 +299,10 @@ static void fill_device_spec(const velri_context *ctx, velri_device_id dev, bool
                 spec->local_index = 0U;
             } else {
                 uint32_t vram_idx = 0U;
-                uint32_t n_dev = velri_context_device_count(ctx);
-                for (uint32_t d = 0U; d < dev && d < n_dev; ++d) {
-                    velri_device_caps dc;
-                    if (velri_context_device_caps(ctx, d, &dc) == VELRI_OK && !dc.is_host_memory) {
-                        vram_idx++;
-                    }
+                if (velri_placement_vram_index(ctx, dev, &vram_idx)) {
+                    spec->kind = VELRI_LOC_VRAM;
+                    spec->local_index = vram_idx;
                 }
-                spec->kind = VELRI_LOC_VRAM;
-                spec->local_index = vram_idx;
             }
         } else {
             spec->kind = VELRI_LOC_BACKEND;
@@ -284,7 +325,7 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
         err_msg[0] = '\0';
     }
     if (!plan || !plan->cfg || !plan->ctx || !out) {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid arguments to velri_placement_resolve");
+        velri_set_errf(err_msg, err_cap, "invalid arguments to velri_placement_resolve");
         return VELRI_ERR_INVALID;
     }
     memset(out, 0, sizeof(*out));
@@ -389,7 +430,7 @@ velri_status velri_placement_builder_cb(const char *scope_path, int32_t layer_id
     }
     if (out_store) {
         if (res.store_is_disk) {
-            velri_cfg_set_errf(ad->err_msg, sizeof(ad->err_msg),
+            velri_set_errf(ad->err_msg, sizeof(ad->err_msg),
                                "scope '%s' (layer %d): 'disk' storage streaming is not yet implemented",
                                scope_path ? scope_path : "", layer_idx);
             return VELRI_ERR_UNSUPPORTED;
