@@ -123,6 +123,22 @@ velri_status velri_arch_build_rms_pre_norm_graph(velri_builder *b, const velri_m
     return velri_b_status(b);
 }
 
+void velri_arch_detect_rms_pre_norm_tensors(const velri_hf_config *raw,
+                                            velri_arch_has_tensor_fn has_tensor,
+                                            const void *tensor_ctx, velri_model_desc *io_desc) {
+    if (!has_tensor || !io_desc) {
+        return;
+    }
+    if ((!raw || !raw->has_qk_norm) && !io_desc->qk_norm &&
+        has_tensor(tensor_ctx, "model.layers.0.self_attn.q_norm.weight")) {
+        io_desc->qk_norm = true;
+    }
+    if (!io_desc->fused_qkv &&
+        has_tensor(tensor_ctx, "model.layers.0.self_attn.qkv_proj.weight")) {
+        io_desc->fused_qkv = true;
+    }
+}
+
 velri_rc velri_arch_parse_hf_activation(const char *hidden_act, velri_activation def_act,
                                         velri_activation *out, char *err_buf, size_t err_cap) {
     if (!out) {

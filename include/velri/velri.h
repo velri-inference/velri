@@ -263,7 +263,7 @@ typedef void (*velri_prepare_progress_fn)(void *user_ctx, velri_prepare_stage st
 typedef struct {
     uint32_t max_ctx;            /* 0 => from JSON config or model `max_position_embeddings` */
     uint32_t prefill_chunk_size; /* 0 => from JSON config or default `min(max_ctx, 64)` */
-    bool allow_cpu_fallback;     /* Default false: unsupported op on chosen device returns error */
+    bool allow_host_fallback;    /* Default false: unsupported op on chosen device returns error */
     bool strict_layer_selectors; /* Default false: selectors beyond model layers are noted, not fatal */
     bool latent_kv;              /* Enable weight-absorbed single-cache latent KV attention */
     bool dry_run;                /* True => compute placement & memory report with 0 B device allocs / weight I/O */
