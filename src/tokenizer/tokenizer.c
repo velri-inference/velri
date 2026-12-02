@@ -1,5 +1,5 @@
 #include "formats/format.h"
-#include "json/json.h"
+#include <velri/json.h>
 #include "tokenizer/tokenizer_internal.h"
 #include "util/errf.h"
 
@@ -197,7 +197,7 @@ static velri_rc decode_json_alloc(velri_json_str s, char **out_buf, size_t *out_
     char *buf = (char *)malloc(cap);
     if (!buf) return VELRI_RC_ERR_NOMEM;
     size_t dec = 0U;
-    if (velri_json_str_decode(s, buf, cap, &dec) != VELRI_OK) {
+    if (velri_json_str_decode(s, buf, cap, &dec) != VELRI_RC_OK) {
         free(buf);
         return VELRI_RC_ERR_INVALID;
     }
@@ -220,7 +220,7 @@ static velri_rc decode_json_reuse(velri_json_str s, char **buf, size_t *cap, siz
         *cap = nc;
     }
     size_t dec = 0U;
-    if (velri_json_str_decode(s, *buf, *cap, &dec) != VELRI_OK) {
+    if (velri_json_str_decode(s, *buf, *cap, &dec) != VELRI_RC_OK) {
         return VELRI_RC_ERR_INVALID;
     }
     *out_len = dec;
@@ -272,7 +272,7 @@ static velri_rc raw_merge_arena_append(raw_merge_store *ms, const char *s, size_
 static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokenizer *t,
                                       raw_merge_store *ms, char *err_msg, size_t err_cap) {
     velri_json_iter it;
-    if (velri_json_begin_object(r, &it) != VELRI_OK) {
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
         velri_set_errf(err_msg, err_cap, "tokenizer.model: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
@@ -284,26 +284,26 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
 
     bool more = false;
     velri_json_str k;
-    velri_status st;
-    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
         if (velri_json_str_eq(k, "type")) {
             if (velri_json_peek(r) == VELRI_JSON_STRING) {
                 char typ[32];
                 size_t tlen = 0U;
-                if (velri_json_read_string_buf(r, typ, sizeof(typ), &tlen) != VELRI_OK ||
+                if (velri_json_read_string_buf(r, typ, sizeof(typ), &tlen) != VELRI_RC_OK ||
                     strcmp(typ, "BPE") != 0) {
                     velri_set_errf(err_msg, err_cap, "tokenizer: only BPE models supported");
                     fail_rc = VELRI_RC_ERR_UNSUPPORTED;
                     goto fail;
                 }
-            } else if (velri_json_skip(r) != VELRI_OK) {
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
             }
         } else if (velri_json_str_eq(k, "byte_fallback")) {
             if (velri_json_peek(r) == VELRI_JSON_BOOL) {
                 (void)velri_json_read_bool(r, &t->byte_fallback);
-            } else if (velri_json_skip(r) != VELRI_OK) {
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
             }
@@ -311,7 +311,7 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
             velri_json_type ut = velri_json_peek(r);
             if (ut == VELRI_JSON_STRING) {
                 velri_json_str us;
-                if (velri_json_read_string(r, &us) != VELRI_OK) {
+                if (velri_json_read_string(r, &us) != VELRI_RC_OK) {
                     fail_rc = VELRI_RC_ERR_INVALID;
                     goto fail;
                 }
@@ -323,22 +323,22 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
                     fail_rc = rc;
                     goto fail;
                 }
-            } else if (velri_json_skip(r) != VELRI_OK) {
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
             }
         } else if (velri_json_str_eq(k, "vocab")) {
             velri_json_iter vit;
-            if (velri_json_begin_object(r, &vit) != VELRI_OK) {
+            if (velri_json_begin_object(r, &vit) != VELRI_RC_OK) {
                 velri_set_errf(err_msg, err_cap, "tokenizer.model.vocab: %s", r->err_msg);
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
             }
             bool vmore = false;
             velri_json_str vk;
-            while ((st = velri_json_next_member(r, &vit, &vk, &vmore)) == VELRI_OK && vmore) {
+            while ((st = velri_json_next_member(r, &vit, &vk, &vmore)) == VELRI_RC_OK && vmore) {
                 int64_t vid = -1;
-                if (velri_json_read_i64(r, &vid) != VELRI_OK || vid < 0 || vid > INT32_MAX) {
+                if (velri_json_read_i64(r, &vid) != VELRI_RC_OK || vid < 0 || vid > INT32_MAX) {
                     fail_rc = VELRI_RC_ERR_INVALID;
                     goto fail;
                 }
@@ -354,26 +354,26 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
                     goto fail;
                 }
             }
-            if (st != VELRI_OK) {
+            if (st != VELRI_RC_OK) {
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
             }
         } else if (velri_json_str_eq(k, "merges")) {
             velri_json_iter mit;
-            if (velri_json_begin_array(r, &mit) != VELRI_OK) {
+            if (velri_json_begin_array(r, &mit) != VELRI_RC_OK) {
                 velri_set_errf(err_msg, err_cap, "tokenizer.model.merges: %s", r->err_msg);
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
             }
             bool mmore = false;
-            while ((st = velri_json_next_elem(r, &mit, &mmore)) == VELRI_OK && mmore) {
+            while ((st = velri_json_next_elem(r, &mit, &mmore)) == VELRI_RC_OK && mmore) {
                 const char *aptr = nullptr;
                 const char *bptr = nullptr;
                 size_t alen = 0U, blen = 0U;
                 velri_json_type mt = velri_json_peek(r);
                 if (mt == VELRI_JSON_STRING) {
                     velri_json_str mstr;
-                    if (velri_json_read_string(r, &mstr) != VELRI_OK) {
+                    if (velri_json_read_string(r, &mstr) != VELRI_RC_OK) {
                         fail_rc = VELRI_RC_ERR_INVALID;
                         goto fail;
                     }
@@ -393,17 +393,17 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
                     blen = flen - alen - 1U;
                 } else if (mt == VELRI_JSON_ARRAY) {
                     velri_json_iter pit;
-                    if (velri_json_begin_array(r, &pit) != VELRI_OK) {
+                    if (velri_json_begin_array(r, &pit) != VELRI_RC_OK) {
                         fail_rc = VELRI_RC_ERR_INVALID;
                         goto fail;
                     }
                     bool pmore = false;
                     velri_json_str sa = {0}, sb = {0};
-                    if (velri_json_next_elem(r, &pit, &pmore) != VELRI_OK || !pmore ||
-                        velri_json_read_string(r, &sa) != VELRI_OK ||
-                        velri_json_next_elem(r, &pit, &pmore) != VELRI_OK || !pmore ||
-                        velri_json_read_string(r, &sb) != VELRI_OK ||
-                        velri_json_next_elem(r, &pit, &pmore) != VELRI_OK || pmore) {
+                    if (velri_json_next_elem(r, &pit, &pmore) != VELRI_RC_OK || !pmore ||
+                        velri_json_read_string(r, &sa) != VELRI_RC_OK ||
+                        velri_json_next_elem(r, &pit, &pmore) != VELRI_RC_OK || !pmore ||
+                        velri_json_read_string(r, &sb) != VELRI_RC_OK ||
+                        velri_json_next_elem(r, &pit, &pmore) != VELRI_RC_OK || pmore) {
                         fail_rc = VELRI_RC_ERR_INVALID;
                         goto fail;
                     }
@@ -449,16 +449,16 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
                     .b_len = (uint32_t)blen,
                 };
             }
-            if (st != VELRI_OK) {
+            if (st != VELRI_RC_OK) {
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
             }
-        } else if (velri_json_skip(r) != VELRI_OK) {
+        } else if (velri_json_skip(r) != VELRI_RC_OK) {
             fail_rc = VELRI_RC_ERR_INVALID;
             goto fail;
         }
     }
-    if (st != VELRI_OK) {
+    if (st != VELRI_RC_OK) {
         fail_rc = VELRI_RC_ERR_INVALID;
         goto fail;
     }
@@ -474,12 +474,12 @@ fail:
 
 static velri_rc parse_added_tokens(velri_json_reader *r, struct velri_tokenizer *t) {
     velri_json_iter it;
-    if (velri_json_begin_array(r, &it) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+    if (velri_json_begin_array(r, &it) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
     bool more = false;
-    velri_status st;
-    while ((st = velri_json_next_elem(r, &it, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_elem(r, &it, &more)) == VELRI_RC_OK && more) {
         velri_json_iter oit;
-        if (velri_json_begin_object(r, &oit) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+        if (velri_json_begin_object(r, &oit) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         int32_t id = -1;
         char *content = nullptr;
         size_t clen = 0U;
@@ -487,17 +487,17 @@ static velri_rc parse_added_tokens(velri_json_reader *r, struct velri_tokenizer 
         bool omore = false;
         velri_json_str k;
         velri_rc rc = VELRI_RC_OK;
-        while ((st = velri_json_next_member(r, &oit, &k, &omore)) == VELRI_OK && omore) {
+        while ((st = velri_json_next_member(r, &oit, &k, &omore)) == VELRI_RC_OK && omore) {
             if (velri_json_str_eq(k, "id")) {
                 int64_t v = -1;
-                if (velri_json_read_i64(r, &v) != VELRI_OK || v < 0 || v > INT32_MAX) {
+                if (velri_json_read_i64(r, &v) != VELRI_RC_OK || v < 0 || v > INT32_MAX) {
                     rc = VELRI_RC_ERR_INVALID;
                     break;
                 }
                 id = (int32_t)v;
             } else if (velri_json_str_eq(k, "content")) {
                 velri_json_str cs;
-                if (velri_json_read_string(r, &cs) != VELRI_OK) {
+                if (velri_json_read_string(r, &cs) != VELRI_RC_OK) {
                     rc = VELRI_RC_ERR_INVALID;
                     break;
                 }
@@ -508,17 +508,17 @@ static velri_rc parse_added_tokens(velri_json_reader *r, struct velri_tokenizer 
                     break;
                 }
             } else if (velri_json_str_eq(k, "special")) {
-                if (velri_json_read_bool(r, &special) != VELRI_OK) { rc = VELRI_RC_ERR_INVALID; break; }
+                if (velri_json_read_bool(r, &special) != VELRI_RC_OK) { rc = VELRI_RC_ERR_INVALID; break; }
             } else if (velri_json_str_eq(k, "lstrip")) {
-                if (velri_json_read_bool(r, &lstrip) != VELRI_OK) { rc = VELRI_RC_ERR_INVALID; break; }
+                if (velri_json_read_bool(r, &lstrip) != VELRI_RC_OK) { rc = VELRI_RC_ERR_INVALID; break; }
             } else if (velri_json_str_eq(k, "rstrip")) {
-                if (velri_json_read_bool(r, &rstrip) != VELRI_OK) { rc = VELRI_RC_ERR_INVALID; break; }
-            } else if (velri_json_skip(r) != VELRI_OK) {
+                if (velri_json_read_bool(r, &rstrip) != VELRI_RC_OK) { rc = VELRI_RC_ERR_INVALID; break; }
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 rc = VELRI_RC_ERR_INVALID;
                 break;
             }
         }
-        if (rc == VELRI_RC_OK && (st != VELRI_OK || id < 0 || !content || clen == 0U)) {
+        if (rc == VELRI_RC_OK && (st != VELRI_RC_OK || id < 0 || !content || clen == 0U)) {
             rc = VELRI_RC_ERR_INVALID;
         }
         if (rc == VELRI_RC_OK) rc = add_piece(t, id, content, clen, true, special);
@@ -550,7 +550,7 @@ static velri_rc parse_added_tokens(velri_json_reader *r, struct velri_tokenizer 
             add_eos_id(t, id);
         }
     }
-    return (st == VELRI_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+    return (st == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
 }
 
 static void set_metaspace_repl(struct velri_tokenizer *t, const char *s, size_t len) {
@@ -643,84 +643,84 @@ typedef void (*tok_pipe_visit_fn)(const tok_pipe_fields *f, void *user);
 static velri_rc parse_tok_pipe_tree(velri_json_reader *r, const char *child_array_key,
                                     bool *out_root_null, tok_pipe_visit_fn visit, void *user,
                                     uint32_t depth) {
-    if (depth > 8U) return (velri_json_skip(r) == VELRI_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+    if (depth > 8U) return (velri_json_skip(r) == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
     velri_json_type rt = velri_json_peek(r);
     if (rt == VELRI_JSON_NULL) {
         if (depth == 0U && out_root_null) *out_root_null = true;
-        return (velri_json_read_null(r) == VELRI_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+        return (velri_json_read_null(r) == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
     }
     if (rt != VELRI_JSON_OBJECT) {
-        return (velri_json_skip(r) == VELRI_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+        return (velri_json_skip(r) == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
     }
     velri_json_iter it;
-    if (velri_json_begin_object(r, &it) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
     tok_pipe_fields f;
     memset(&f, 0, sizeof(f));
     bool more = false;
     velri_json_str k;
-    velri_status st;
-    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
         velri_json_type vt = velri_json_peek(r);
         if (velri_json_str_eq(k, "type") && vt == VELRI_JSON_STRING) {
             size_t tlen = 0U;
-            if (velri_json_read_string_buf(r, f.typ, sizeof(f.typ), &tlen) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_read_string_buf(r, f.typ, sizeof(f.typ), &tlen) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         } else if (velri_json_str_eq(k, "content") && vt == VELRI_JSON_STRING) {
-            if (velri_json_read_string_buf(r, f.content, sizeof(f.content), &f.content_len) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_read_string_buf(r, f.content, sizeof(f.content), &f.content_len) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         } else if (velri_json_str_eq(k, "prepend") && vt == VELRI_JSON_STRING) {
-            if (velri_json_read_string_buf(r, f.prepend, sizeof(f.prepend), &f.prepend_len) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_read_string_buf(r, f.prepend, sizeof(f.prepend), &f.prepend_len) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         } else if (velri_json_str_eq(k, "replacement") && vt == VELRI_JSON_STRING) {
-            if (velri_json_read_string_buf(r, f.repl, sizeof(f.repl), &f.repl_len) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_read_string_buf(r, f.repl, sizeof(f.repl), &f.repl_len) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         } else if (velri_json_str_eq(k, "prepend_scheme") && vt == VELRI_JSON_STRING) {
             char ps[32] = {0};
             size_t pslen = 0U;
-            if (velri_json_read_string_buf(r, ps, sizeof(ps), &pslen) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_read_string_buf(r, ps, sizeof(ps), &pslen) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
             if (strcmp(ps, "never") == 0) f.prepend_never = true;
         } else if (velri_json_str_eq(k, "add_prefix_space") && vt == VELRI_JSON_BOOL) {
-            if (velri_json_read_bool(r, &f.aps_val) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_read_bool(r, &f.aps_val) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
             f.aps_set = true;
         } else if (velri_json_str_eq(k, "individual_digits") && vt == VELRI_JSON_BOOL) {
-            if (velri_json_read_bool(r, &f.indiv_digits) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_read_bool(r, &f.indiv_digits) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         } else if (velri_json_str_eq(k, "start") && vt == VELRI_JSON_NUMBER) {
-            if (velri_json_read_i64(r, &f.strip_start) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_read_i64(r, &f.strip_start) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         } else if (velri_json_str_eq(k, "pattern") && vt == VELRI_JSON_OBJECT) {
             velri_json_iter pit;
-            if (velri_json_begin_object(r, &pit) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_begin_object(r, &pit) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
             bool pmore = false;
             velri_json_str pk;
-            while ((st = velri_json_next_member(r, &pit, &pk, &pmore)) == VELRI_OK && pmore) {
+            while ((st = velri_json_next_member(r, &pit, &pk, &pmore)) == VELRI_RC_OK && pmore) {
                 if (velri_json_str_eq(pk, "String") && velri_json_peek(r) == VELRI_JSON_STRING) {
-                    if (velri_json_read_string_buf(r, f.pat_str, sizeof(f.pat_str), &f.pat_len) != VELRI_OK) {
+                    if (velri_json_read_string_buf(r, f.pat_str, sizeof(f.pat_str), &f.pat_len) != VELRI_RC_OK) {
                         return VELRI_RC_ERR_INVALID;
                     }
                 } else if (velri_json_str_eq(pk, "Regex") && velri_json_peek(r) == VELRI_JSON_STRING) {
                     velri_json_str rs;
-                    if (velri_json_read_string(r, &rs) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+                    if (velri_json_read_string(r, &rs) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
                     char *rbuf = nullptr;
                     size_t rlen = 0U;
                     velri_rc rc = decode_json_alloc(rs, &rbuf, &rlen);
                     if (rc != VELRI_RC_OK) return rc;
                     f.regex_mode = classify_pretok_regex(rbuf);
                     free(rbuf);
-                } else if (velri_json_skip(r) != VELRI_OK) {
+                } else if (velri_json_skip(r) != VELRI_RC_OK) {
                     return VELRI_RC_ERR_INVALID;
                 }
             }
-            if (st != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (st != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         } else if (velri_json_str_eq(k, child_array_key) && vt == VELRI_JSON_ARRAY) {
             velri_json_iter ait;
-            if (velri_json_begin_array(r, &ait) != VELRI_OK) return VELRI_RC_ERR_INVALID;
+            if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
             bool amore = false;
-            while ((st = velri_json_next_elem(r, &ait, &amore)) == VELRI_OK && amore) {
+            while ((st = velri_json_next_elem(r, &ait, &amore)) == VELRI_RC_OK && amore) {
                 velri_rc rc =
                     parse_tok_pipe_tree(r, child_array_key, nullptr, visit, user, depth + 1U);
                 if (rc != VELRI_RC_OK) return rc;
             }
-            if (st != VELRI_OK) return VELRI_RC_ERR_INVALID;
-        } else if (velri_json_skip(r) != VELRI_OK) {
+            if (st != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
+        } else if (velri_json_skip(r) != VELRI_RC_OK) {
             return VELRI_RC_ERR_INVALID;
         }
     }
-    if (st != VELRI_OK) return VELRI_RC_ERR_INVALID;
+    if (st != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
     visit(&f, user);
     return VELRI_RC_OK;
 }
@@ -903,7 +903,7 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
     velri_json_reader r;
     velri_json_init(&r, json, json_len);
     velri_json_iter it;
-    if (velri_json_begin_object(&r, &it) != VELRI_OK) {
+    if (velri_json_begin_object(&r, &it) != VELRI_RC_OK) {
         velri_set_errf(err_msg, err_cap, "tokenizer: %s", r.err_msg);
         velri_tokenizer_destroy(t);
         return VELRI_RC_ERR_INVALID;
@@ -923,9 +923,9 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
     size_t concat_cap = 0U;
     bool more = false;
     velri_json_str k;
-    velri_status st;
+    velri_rc st;
     velri_rc rc = VELRI_RC_OK;
-    while ((st = velri_json_next_member(&r, &it, &k, &more)) == VELRI_OK && more) {
+    while ((st = velri_json_next_member(&r, &it, &k, &more)) == VELRI_RC_OK && more) {
         if (velri_json_str_eq(k, "model")) {
             if (seen_model) {
                 velri_set_errf(err_msg, err_cap, "tokenizer: duplicate 'model' object");
@@ -937,7 +937,7 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
         } else if (velri_json_str_eq(k, "added_tokens")) {
             if (velri_json_peek(&r) == VELRI_JSON_ARRAY) {
                 rc = parse_added_tokens(&r, t);
-            } else if (velri_json_skip(&r) != VELRI_OK) {
+            } else if (velri_json_skip(&r) != VELRI_RC_OK) {
                 rc = VELRI_RC_ERR_INVALID;
             }
         } else if (velri_json_str_eq(k, "normalizer")) {
@@ -947,12 +947,12 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
                                      &pretok_info, 0U);
         } else if (velri_json_str_eq(k, "decoder")) {
             rc = parse_tok_pipe_tree(&r, "decoders", nullptr, visit_decoder_node, &dec_info, 0U);
-        } else if (velri_json_skip(&r) != VELRI_OK) {
+        } else if (velri_json_skip(&r) != VELRI_RC_OK) {
             rc = VELRI_RC_ERR_INVALID;
         }
         if (rc != VELRI_RC_OK) goto fail;
     }
-    if (st != VELRI_OK || velri_json_finish(&r) != VELRI_OK || !seen_model || t->vocab_count == 0U) {
+    if (st != VELRI_RC_OK || velri_json_finish(&r) != VELRI_RC_OK || !seen_model || t->vocab_count == 0U) {
         velri_set_errf(err_msg, err_cap, "tokenizer: invalid or missing BPE model/vocab");
         rc = VELRI_RC_ERR_INVALID;
         goto fail;
@@ -1019,17 +1019,17 @@ fail:
 static bool read_hf_token_string(velri_json_reader *r, char *out, size_t out_cap, size_t *out_len) {
     velri_json_type vt = velri_json_peek(r);
     if (vt == VELRI_JSON_STRING) {
-        return velri_json_read_string_buf(r, out, out_cap, out_len) == VELRI_OK;
+        return velri_json_read_string_buf(r, out, out_cap, out_len) == VELRI_RC_OK;
     }
     if (vt == VELRI_JSON_OBJECT) {
         velri_json_iter oit;
-        if (velri_json_begin_object(r, &oit) != VELRI_OK) return false;
+        if (velri_json_begin_object(r, &oit) != VELRI_RC_OK) return false;
         bool got = false;
         bool more = false;
         velri_json_str k;
-        while (velri_json_next_member(r, &oit, &k, &more) == VELRI_OK && more) {
+        while (velri_json_next_member(r, &oit, &k, &more) == VELRI_RC_OK && more) {
             if (velri_json_str_eq(k, "content") && velri_json_peek(r) == VELRI_JSON_STRING) {
-                if (velri_json_read_string_buf(r, out, out_cap, out_len) == VELRI_OK) got = true;
+                if (velri_json_read_string_buf(r, out, out_cap, out_len) == VELRI_RC_OK) got = true;
             } else {
                 (void)velri_json_skip(r);
             }
@@ -1046,22 +1046,22 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
         return;
     }
     velri_json_iter it;
-    if (velri_json_begin_object(r, &it) != VELRI_OK) return;
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) return;
     bool more = false;
     velri_json_str k;
-    while (velri_json_next_member(r, &it, &k, &more) == VELRI_OK && more) {
+    while (velri_json_next_member(r, &it, &k, &more) == VELRI_RC_OK && more) {
         if (velri_json_str_eq(k, "text_config") && velri_json_peek(r) == VELRI_JSON_OBJECT) {
             apply_bos_eos_obj(t, r, depth + 1U);
         } else if (velri_json_str_eq(k, "bos_token_id")) {
             velri_json_type bt = velri_json_peek(r);
             if (bt == VELRI_JSON_NUMBER) {
                 int64_t v = -1;
-                if (velri_json_read_i64(r, &v) == VELRI_OK && v >= 0 && v <= INT32_MAX) {
+                if (velri_json_read_i64(r, &v) == VELRI_RC_OK && v >= 0 && v <= INT32_MAX) {
                     t->bos_id = (int32_t)v;
                     t->bos_explicit_null = false;
                 }
             } else if (bt == VELRI_JSON_NULL) {
-                if (velri_json_read_null(r) == VELRI_OK) {
+                if (velri_json_read_null(r) == VELRI_RC_OK) {
                     t->bos_id = -1;
                     t->bos_explicit_null = true;
                 }
@@ -1070,7 +1070,7 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
             }
         } else if (velri_json_str_eq(k, "add_bos_token") && velri_json_peek(r) == VELRI_JSON_BOOL) {
             bool ab = true;
-            if (velri_json_read_bool(r, &ab) == VELRI_OK) {
+            if (velri_json_read_bool(r, &ab) == VELRI_RC_OK) {
                 t->has_add_bos_token = true;
                 t->add_bos_token = ab;
                 if (!ab) {
@@ -1094,16 +1094,16 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
             velri_json_type et = velri_json_peek(r);
             if (et == VELRI_JSON_NUMBER) {
                 int64_t v = -1;
-                if (velri_json_read_i64(r, &v) == VELRI_OK && v >= 0 && v <= INT32_MAX) {
+                if (velri_json_read_i64(r, &v) == VELRI_RC_OK && v >= 0 && v <= INT32_MAX) {
                     add_explicit_eos_id(t, (int32_t)v);
                 }
             } else if (et == VELRI_JSON_ARRAY) {
                 velri_json_iter ait;
-                if (velri_json_begin_array(r, &ait) == VELRI_OK) {
+                if (velri_json_begin_array(r, &ait) == VELRI_RC_OK) {
                     bool amore = false;
-                    while (velri_json_next_elem(r, &ait, &amore) == VELRI_OK && amore) {
+                    while (velri_json_next_elem(r, &ait, &amore) == VELRI_RC_OK && amore) {
                         int64_t v = -1;
-                        if (velri_json_read_i64(r, &v) == VELRI_OK && v >= 0 && v <= INT32_MAX) {
+                        if (velri_json_read_i64(r, &v) == VELRI_RC_OK && v >= 0 && v <= INT32_MAX) {
                             add_explicit_eos_id(t, (int32_t)v);
                         }
                     }
@@ -1121,7 +1121,7 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
         } else if (velri_json_str_eq(k, "chat_template") && !t->chat_template &&
                    velri_json_peek(r) == VELRI_JSON_STRING) {
             velri_json_str cts;
-            if (velri_json_read_string(r, &cts) == VELRI_OK) {
+            if (velri_json_read_string(r, &cts) == VELRI_RC_OK) {
                 size_t dummy = 0U;
                 (void)decode_json_alloc(cts, &t->chat_template, &dummy);
             }

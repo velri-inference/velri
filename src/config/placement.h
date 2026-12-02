@@ -6,8 +6,8 @@
 /*
  * Velri Engine Configuration & Cascading Device Placement.
  *
- * Parses JSON configs (via `src/json/json.{h,c}` with 0 external dependencies), validates
- * schema keys, placement locations (`store`: `vram:<index>` | `ram:0` | `disk`;
+ * Parses JSON configs (via `<velri/json.h>` with 0 external dependencies), validates
+ * schema keys, placement locations (`store`: `vram:<index>` | `ram:0`;
  * `compute`/`prefill-compute`: `<backend>:<index>`, with explicit diagnostics for legacy
  * `cuda:N` and ambiguous `device:N`), non-overlapping layer selectors (`"N"`, `"N-M"`),
  * and generic `backends.<name>.*` options validated by each owning backend brick.
@@ -27,8 +27,7 @@ typedef enum {
     VELRI_LOC_UNSET = 0,
     VELRI_LOC_BACKEND = 1, /* "<backend>:<index>" (compute / prefill-compute only) */
     VELRI_LOC_RAM = 2,     /* "ram:0"             (store-only; maps to host-memory device) */
-    VELRI_LOC_VRAM = 3,    /* "vram:<index>"      (store-only; maps to N-th non-host device) */
-    VELRI_LOC_DISK = 4     /* "disk"              (store-only; streaming storage) */
+    VELRI_LOC_VRAM = 3     /* "vram:<index>"      (store-only; maps to N-th non-host device) */
 } velri_loc_kind;
 
 typedef struct {
@@ -39,8 +38,7 @@ typedef struct {
 
 typedef enum {
     VELRI_ATTN_MECH_AUTO = 0,
-    VELRI_ATTN_MECH_FLASH = 1,
-    VELRI_ATTN_MECH_LATENT_KV = 2
+    VELRI_ATTN_MECH_LATENT_KV = 1
 } velri_attn_mechanism;
 
 typedef struct {
@@ -86,7 +84,8 @@ typedef struct {
     uint32_t kv_k_bits;          /* 0 => unset / full precision */
     uint32_t kv_v_bits;          /* 0 => unset / full precision */
     velri_attn_mechanism attn_mechanism;
-    bool has_chat_template;
+    char chat_template_name[64];
+    bool chat_template_enable_thinking;
 
     velri_cfg_backend_option *backend_options;
     uint32_t num_backend_options;
@@ -116,7 +115,6 @@ typedef struct {
     velri_device_id store_dev;
     velri_device_id compute_dev;
     velri_device_id prefill_dev;
-    bool store_is_disk;
 
     char store_source[VELRI_CFG_RULE_LABEL_MAX];
     char compute_source[VELRI_CFG_RULE_LABEL_MAX];
@@ -131,7 +129,6 @@ typedef struct {
     velri_device_id default_compute_dev;
     velri_device_id host_ram_dev;
     bool has_host_ram_dev;
-    bool has_disk_rules;
 } velri_placement_plan;
 
 /* Reports whether compute placements actually requested during graph construction differ. */
@@ -167,7 +164,7 @@ velri_status velri_engine_config_parse_backends(const char *json_data, size_t js
                                                 size_t err_cap);
 
 /* Parse a placement location string:
- * - `is_store == true`  (`store`):                     `vram:<index>`, `ram:0`, or `disk`.
+ * - `is_store == true`  (`store`):                     `vram:<index>` or `ram:0`.
  * - `is_store == false` (`compute`/`prefill-compute`): `<backend>:<index>`. */
 velri_status velri_device_spec_parse(const char *text, bool is_store,
                                      velri_device_spec *out_spec, char *err_msg, size_t err_cap);

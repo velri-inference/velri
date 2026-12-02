@@ -298,20 +298,6 @@ static const char *model_weight_label(const velri_model_desc *md) {
     return dtype_name(md ? md->weight_type : VELRI_TYPE_F32);
 }
 
-static size_t calc_multi_session_total_bytes(const velri_program_mem_report *mr, uint32_t slots) {
-    if (!mr || slots <= 1U) {
-        return mr ? mr->total_physical_bytes : 0U;
-    }
-    size_t per_slot_extra = mr->ram_staging_bytes;
-    for (uint32_t i = 0U; i < mr->num_devices; ++i) {
-        const velri_program_device_mem *dm = &mr->devices[i];
-        size_t slot_dev = dm->state_bytes + dm->input_output_bytes + dm->scratch_packed_bytes +
-                          dm->allocator_overhead_bytes;
-        per_slot_extra += slot_dev;
-    }
-    return mr->total_physical_bytes + (size_t)(slots - 1U) * per_slot_extra;
-}
-
 void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
                               const velri_program *prog, const velri_oai_server *srv,
                               const char *model_path, bool use_color) {
@@ -327,7 +313,10 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
 
     velri_program_mem_report mr;
     memset(&mr, 0, sizeof(mr));
-    (void)velri_program_memory_report(prog, &mr);
+    bool uses_batch = false;
+    if (velri_oai_server_memory_report(srv, &mr, &uses_batch) != VELRI_RC_OK) {
+        (void)velri_program_memory_report(prog, &mr);
+    }
 
     velri_sampling_params sp;
     memset(&sp, 0, sizeof(sp));
@@ -369,10 +358,11 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
     }
 
     char tot_s[32];
-    size_t eff_total = calc_multi_session_total_bytes(&mr, conc);
-    fmt_bytes((uint64_t)eff_total, tot_s, sizeof(tot_s));
-    if (conc > 1U) {
-        fprintf(stderr, "  Memory Plan    : total(%u slots)=%s", conc, tot_s);
+    fmt_bytes((uint64_t)mr.total_physical_bytes, tot_s, sizeof(tot_s));
+    if (uses_batch) {
+        fprintf(stderr, "  Memory Plan    : total(paged-batch, conc=%u)=%s", conc, tot_s);
+    } else if (conc > 1U) {
+        fprintf(stderr, "  Memory Plan    : total(per-session, conc=%u)=%s", conc, tot_s);
     } else {
         fprintf(stderr, "  Memory Plan    : total=%s", tot_s);
     }
@@ -391,8 +381,8 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
         }
         char ws[32], ss[32], scs[32];
         fmt_bytes((uint64_t)dm->weight_bytes, ws, sizeof(ws));
-        fmt_bytes((uint64_t)dm->state_bytes * (uint64_t)conc, ss, sizeof(ss));
-        fmt_bytes((uint64_t)dm->scratch_packed_bytes * (uint64_t)conc, scs, sizeof(scs));
+        fmt_bytes((uint64_t)dm->state_bytes, ss, sizeof(ss));
+        fmt_bytes((uint64_t)dm->scratch_packed_bytes, scs, sizeof(scs));
         fprintf(stderr, " | %s:%u(w=%s, kv=%s, scratch=%s)", bname, lidx, ws, ss, scs);
     }
     fputc('\n', stderr);
@@ -454,7 +444,8 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
     fprintf(stderr, "\n%sOpenAI-Compatible Server Ready%s\n", grn, rst);
     fprintf(stderr, "  Listen URL     : http://%s:%u\n", host, (unsigned)port);
     fprintf(stderr, "  Model ID       : %s\n", velri_oai_server_model_id(srv));
-    fprintf(stderr, "  Concurrency    : %u session slot(s)\n", velri_oai_server_concurrency(srv));
+    fprintf(stderr, "  Concurrency    : %u max concurrent request(s)%s\n", conc,
+            uses_batch ? " (shared paged-KV batch engine)" : "");
     fprintf(stderr, "  Endpoints      : POST /v1/chat/completions\n");
     fprintf(stderr, "                   POST /v1/completions\n");
     fprintf(stderr, "                   GET  /v1/models\n");
@@ -573,7 +564,7 @@ void cli_ui_print_inspect_devices(const velri_ctx *ctx, bool as_json) {
 }
 
 void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model,
-                                  const velri_program *prog, const velri_server_config *srv_cfg,
+                                  velri_program *prog, const velri_server_config *srv_cfg,
                                   const char *model_path, const cli_load_timings *timings,
                                   bool as_json) {
     velri_model_desc md;
@@ -583,6 +574,27 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
     velri_program_mem_report mr;
     memset(&mr, 0, sizeof(mr));
     (void)velri_program_memory_report(prog, &mr);
+
+    velri_server_config eff_srv;
+    if (srv_cfg) {
+        eff_srv = *srv_cfg;
+    } else {
+        (void)velri_config_get_server(nullptr, &eff_srv);
+    }
+    uint32_t srv_conc = eff_srv.max_concurrent_requests ? eff_srv.max_concurrent_requests : 1U;
+    velri_program_mem_report srv_mr = mr;
+    bool srv_uses_batch = false;
+    if (srv_conc > 1U) {
+        velri_batch_options bopts = {
+            .max_batch_seqs = srv_conc,
+            .max_batch_tokens = 0U,
+            .kv_block_size = (mr.max_ctx <= 256U) ? 4U : 16U,
+            .num_kv_blocks = 0U,
+        };
+        if (velri_program_batch_memory_report(prog, &bopts, &srv_mr) == VELRI_RC_OK) {
+            srv_uses_batch = true;
+        }
+    }
 
     velri_sampling_params sp;
     memset(&sp, 0, sizeof(sp));
@@ -608,22 +620,19 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
                 md.vocab_size, md.max_position_embeddings, md.tie_word_embeddings ? "true" : "false",
                 mr.max_ctx, mr.prefill_chunk_size, mr.has_distinct_prefill_plan ? "true" : "false",
                 (double)sp.temperature, (double)sp.top_p, sp.top_k, (double)sp.min_p);
-        fput_json_str(stdout, srv_cfg ? srv_cfg->host : "127.0.0.1");
-        fprintf(stdout, ",\"port\":%u,\"max_concurrent_requests\":%u},\"devices\":[",
-                srv_cfg ? (unsigned)srv_cfg->port : 8080U,
-                srv_cfg ? srv_cfg->max_concurrent_requests : 1U);
+        fput_json_str(stdout, eff_srv.host);
+        fprintf(stdout, ",\"port\":%u,\"max_concurrent_requests\":%u,\"mode\":\"%s\"},\"devices\":[",
+                (unsigned)eff_srv.port, srv_conc,
+                srv_uses_batch ? "paged-batch" : "single-session");
 
         fput_devices_json(stdout, ctx, false);
 
-        uint32_t srv_slots =
-            (srv_cfg && srv_cfg->max_concurrent_requests > 0U) ? srv_cfg->max_concurrent_requests : 1U;
-        size_t srv_total = calc_multi_session_total_bytes(&mr, srv_slots);
         fprintf(stdout,
                 "],\"memory\":{\"total_physical_bytes\":%zu,\"server_total_physical_bytes\":%zu,"
                 "\"ram_staging_bytes\":%zu,\"ram_transfers_decode\":%u,\"ram_transfers_prefill\":%u,"
                 "\"num_replicated_weights\":%u,\"replicated_weight_bytes\":%zu,"
                 "\"replicated_weights\":[",
-                mr.total_physical_bytes, srv_total, mr.ram_staging_bytes,
+                mr.total_physical_bytes, srv_mr.total_physical_bytes, mr.ram_staging_bytes,
                 mr.num_ram_transfers_decode, mr.num_ram_transfers_prefill, mr.num_replicated_weights,
                 mr.replicated_weight_bytes);
         uint32_t r_shown = (mr.num_replicated_weights < VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS)
@@ -706,17 +715,19 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
     printf("  Sampling     : temp=%.2f, top_p=%.2f, top_k=%u, min_p=%.2f\n",
            (double)sp.temperature, (double)sp.top_p, sp.top_k, (double)sp.min_p);
     if (srv_cfg) {
-        uint32_t srv_slots =
-            (srv_cfg->max_concurrent_requests > 0U) ? srv_cfg->max_concurrent_requests : 1U;
         printf("Server Config:\n");
-        printf("  Listen       : http://%s:%u (max_concurrent_requests=%u)\n", srv_cfg->host,
-               (unsigned)srv_cfg->port, srv_slots);
-        if (srv_slots > 1U) {
+        printf("  Listen       : http://%s:%u (max_concurrent_requests=%u)\n", eff_srv.host,
+               (unsigned)eff_srv.port, srv_conc);
+        if (srv_conc > 1U) {
             char stot_s[32];
-            fmt_bytes((uint64_t)calc_multi_session_total_bytes(&mr, srv_slots), stot_s,
-                      sizeof(stot_s));
-            printf("  Server Mem   : %s total across %u pre-allocated session slots\n", stot_s,
-                   srv_slots);
+            fmt_bytes((uint64_t)srv_mr.total_physical_bytes, stot_s, sizeof(stot_s));
+            if (srv_uses_batch) {
+                printf("  Server Mem   : %s total (shared paged-KV batch engine, up to %u concurrent requests)\n",
+                       stot_s, srv_conc);
+            } else {
+                printf("  Server Mem   : %s per session (up to %u concurrent requests)\n", stot_s,
+                       srv_conc);
+            }
         }
     }
     fflush(stdout);

@@ -300,14 +300,13 @@ velri_rc velri_session_step(velri_session *sess, const int32_t *token_ids, uint3
     }
 
     int32_t sampled = -1;
-    bool skipped_logits = false;
+    bool skipped_logits = (sampling != nullptr && sampling->skip_logits);
     if (sampling) {
         if (want_gpu_argmax && gpu_argmax >= 0) {
             if (sampling->reseed) {
                 sess->sampler.rng_state = sampling->seed;
             }
             sampled = gpu_argmax;
-            skipped_logits = true;
         } else {
             rc = velri_sampler_sample(&sess->sampler, sess->logits_buf, sampling, &sampled);
             if (rc != VELRI_RC_OK) {

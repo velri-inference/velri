@@ -3,7 +3,7 @@
 
 #include "formats/format.h"
 #include "formats/vtq/vtq_trellis_constants.h"
-#include "json/json.h"
+#include <velri/json.h>
 #include "platform/os.h"
 #include "util/bytes.h"
 #include "util/float16.h"

@@ -410,16 +410,24 @@ void velri_config_destroy(velri_config *cfg) {
 }
 
 velri_rc velri_config_get_server(const velri_config *cfg, velri_server_config *out_cfg) {
-    if (!cfg || !out_cfg) {
+    if (!out_cfg) {
         return VELRI_RC_ERR_INVALID;
     }
+    velri_engine_config def;
+    const velri_engine_config *src = nullptr;
+    if (cfg) {
+        src = &cfg->cfg;
+    } else {
+        velri_engine_config_init(&def);
+        src = &def;
+    }
     memset(out_cfg, 0, sizeof(*out_cfg));
-    snprintf(out_cfg->host, sizeof(out_cfg->host), "%s",
-             cfg->cfg.server_host[0] ? cfg->cfg.server_host : "127.0.0.1");
-    out_cfg->port = cfg->cfg.server_port ? cfg->cfg.server_port : 8080U;
-    out_cfg->max_concurrent_requests =
-        cfg->cfg.server_max_concurrent_requests ? cfg->cfg.server_max_concurrent_requests : 1U;
-    snprintf(out_cfg->model_path, sizeof(out_cfg->model_path), "%s", cfg->cfg.model_path);
+    snprintf(out_cfg->host, sizeof(out_cfg->host), "%s", src->server_host);
+    out_cfg->port = src->server_port;
+    out_cfg->max_concurrent_requests = src->server_max_concurrent_requests;
+    snprintf(out_cfg->model_path, sizeof(out_cfg->model_path), "%s", src->model_path);
+    snprintf(out_cfg->chat_template, sizeof(out_cfg->chat_template), "%s", src->chat_template_name);
+    out_cfg->enable_thinking = src->chat_template_enable_thinking;
     return VELRI_RC_OK;
 }
 
