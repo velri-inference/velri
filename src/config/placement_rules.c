@@ -111,12 +111,6 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
                            (uint32_t)idx);
         return VELRI_ERR_INVALID;
     }
-    if (!velri_builtin_backend_exists(bname) && strcmp(bname, "cuda") == 0) {
-        velri_cfg_set_errf(err_msg, err_cap,
-                           "legacy device name '%s' is not supported; migrate to '<backend>:%u'",
-                           text, (uint32_t)idx);
-        return VELRI_ERR_INVALID;
-    }
     if (strcmp(bname, "device") == 0) {
         velri_cfg_set_errf(err_msg, err_cap,
                            "ambiguous device name '%s' is disallowed; specify explicit '<backend>:%u'",

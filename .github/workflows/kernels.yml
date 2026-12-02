@@ -10,39 +10,107 @@ jobs:
   linux-x64:
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - compiler: clang-18
+          - name: clang-release-none
+            compiler: clang-18
+            build_type: Release
             sanitize: "OFF"
+            backends: ""
             multiversion: "ON"
-          - compiler: gcc-14
-            sanitize: "OFF"
-            multiversion: "ON"
-          - compiler: gcc-14
+          - name: gcc-debug-asan-none
+            compiler: gcc-14
+            build_type: Debug
             sanitize: "ON"
+            backends: ""
             multiversion: "ON"
-          - compiler: clang-18
+          - name: clang-release-cpu
+            compiler: clang-18
+            build_type: Release
             sanitize: "OFF"
+            backends: "cpu"
+            multiversion: "ON"
+          - name: gcc-debug-asan-cpu
+            compiler: gcc-14
+            build_type: Debug
+            sanitize: "ON"
+            backends: "cpu"
+            multiversion: "ON"
+          - name: clang-release-cpu-nomv
+            compiler: clang-18
+            build_type: Release
+            sanitize: "OFF"
+            backends: "cpu"
             multiversion: "OFF"
+          - name: clang-release-vulkan
+            compiler: clang-18
+            build_type: Release
+            sanitize: "OFF"
+            backends: "vulkan"
+            multiversion: "ON"
+          - name: gcc-debug-asan-vulkan
+            compiler: gcc-14
+            build_type: Debug
+            sanitize: "ON"
+            backends: "vulkan"
+            multiversion: "ON"
+          - name: clang-release-cpu-vulkan
+            compiler: clang-18
+            build_type: Release
+            sanitize: "OFF"
+            backends: "cpu;vulkan"
+            multiversion: "ON"
+          - name: gcc-debug-asan-cpu-vulkan
+            compiler: gcc-14
+            build_type: Debug
+            sanitize: "ON"
+            backends: "cpu;vulkan"
+            multiversion: "ON"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install C23 compiler
-        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.compiler }}
+      - name: Install toolchain and headers
+        run: |
+          PKGS="${{ matrix.compiler }}"
+          if [[ "${{ matrix.backends }}" == *vulkan* ]]; then
+            PKGS="$PKGS libvulkan-dev spirv-tools"
+          fi
+          sudo apt-get update && sudo apt-get install -y $PKGS
       - name: Install Khronos Slang (slangc AOT)
+        if: matrix.backends != ''
         run: |
           mkdir -p "$RUNNER_TEMP/slang"
           curl -fL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-linux-x86_64.tar.gz" \
             | tar -xz -C "$RUNNER_TEMP/slang"
           echo "$RUNNER_TEMP/slang/bin" >> "$GITHUB_PATH"
-      - name: Configure
+      - name: Configure root project
         run: >-
-          cmake -S velri-lib -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           -DCMAKE_C_COMPILER=${{ matrix.compiler }}
-          -DCMAKE_C_FLAGS=-Werror
+          -DVELRI_WERROR=ON
           -DVELRI_SANITIZE=${{ matrix.sanitize }}
+          -DVELRI_BACKENDS="${{ matrix.backends }}"
           -DVELRI_CPU_MULTIVERSION=${{ matrix.multiversion }}
       - run: cmake --build build --parallel 2
-      - run: ctest --test-dir build --output-on-failure
+      - name: Run test suite
+        run: |
+          if [[ "${{ matrix.backends }}" == *cpu* ]]; then
+            ctest --test-dir build --output-on-failure
+          else
+            ctest --test-dir build -R "^(arch_boundaries|check_architecture_unit|platform_os|core_contract|velri_kernels)$" --output-on-failure
+          fi
+      - name: Standalone velri-lib zero-backend contract
+        if: matrix.backends == ''
+        run: |
+          cmake -S velri-lib -B build-lib -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler }} \
+            -DVELRI_WERROR=ON \
+            -DVELRI_SANITIZE=${{ matrix.sanitize }} \
+            -DVELRI_BACKENDS=""
+          cmake --build build-lib --parallel 2
+          ctest --test-dir build-lib --output-on-failure
 
   linux-x64-dispatch:
     runs-on: ubuntu-24.04

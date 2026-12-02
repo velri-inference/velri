@@ -14,6 +14,7 @@
  * keeping `velri-lib` 100% format-agnostic and `Velri/src/` 100% backend-name-free.
  */
 
+#if VELRI_VTQ_HAS_SPIRV
 typedef struct {
     uint64_t x;
     uint64_t w_data;
@@ -77,16 +78,17 @@ static_assert(offsetof(vtq_spv_gather_args, d_row_is_f16) == 72U, "gather.d_row_
 static_assert(sizeof(vtq_spv_linear_args) <= VELRI_EXT_SPIRV_MAX_PC_BYTES, "pc limit");
 static_assert(sizeof(vtq_spv_gather_args) <= VELRI_EXT_SPIRV_MAX_PC_BYTES, "gather pc limit");
 
-static inline uint32_t vtq_div_ceil_u32(uint32_t a, uint32_t b) {
-    return (a == 0U) ? 0U : 1U + (a - 1U) / b;
-}
-
 static inline bool vtq_mul_overflow_size(size_t a, size_t b, size_t *out) {
     if (a != 0U && b > SIZE_MAX / a) {
         return true;
     }
     *out = a * b;
     return false;
+}
+#endif /* VELRI_VTQ_HAS_SPIRV */
+
+static inline uint32_t vtq_div_ceil_u32(uint32_t a, uint32_t b) {
+    return (a == 0U) ? 0U : 1U + (a - 1U) / b;
 }
 
 static bool vtq_read_custom_params(const velri_resolved_op *op, void *out, size_t sz) {
