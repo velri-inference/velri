@@ -2,7 +2,7 @@
 
 **[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/README.md)** · **[Русский](docs/RU/README.md)** · **[Velri-lib](https://github.com/velri-inference/velri-lib)** · **[VTQ Quantization](https://github.com/velri-inference/vtq-research)** · **[llms.txt](llms.txt)** · **License: [MIT](LICENSE)**
 
-**Velri** is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large models whose weights exceed GPU VRAM through explicit memory planning and CPU+GPU offloading. Written in **C23 and C++23** behind a public **C23 API**, Velri compiles composable **Khronos Slang (`slangc`)** kernels ahead of time (AOT) for both **CPU** (x86-64 AVX2, AVX-512 VNNI, ARM64, RISC-V 64) and **Vulkan 1.3 / SPIR-V 1.6** — with **zero Python, PyTorch, CUDA, LLVM, or Slang compiler dependencies at runtime**.
+**Velri** is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large models whose weights exceed GPU VRAM through explicit memory planning and CPU+GPU offloading. Written in **C23** behind a public **C23 API**, Velri compiles composable **Khronos Slang (`slangc`)** kernels ahead of time (AOT) for both **CPU** (x86-64 AVX2, AVX-512 VNNI, ARM64, RISC-V 64) and **Vulkan 1.3 / SPIR-V 1.6** — with **zero Python, PyTorch, CUDA, LLVM, or Slang compiler dependencies at runtime**.
 
 ---
 
@@ -10,7 +10,7 @@
 
 | Repository | Role | Key Technologies |
 | :--- | :--- | :--- |
-| **[velri-inference/velri](https://github.com/velri-inference/velri)** *(this repo)* | Inference engine, model composition, placement planner, and C23 runtime (`Context`, `Model`, `Program`, `Session`) | C23/C++23, cascading JSON placement, GPT-2 / Llama / Qwen2 runtime |
+| **[velri-inference/velri](https://github.com/velri-inference/velri)** *(this repo)* | Inference engine, model composition, placement planner, and C23 runtime (`Context`, `Model`, `Program`, `Session`) | C23, cascading JSON placement, GPT-2 / Llama / Qwen2 runtime |
 | **[velri-inference/velri-lib](https://github.com/velri-inference/velri-lib)** *(also in [`velri-lib/`](velri-lib/))* | Standalone C23 computation library (`VelriLib::velri`) — tensor views, liveness scratch planner, graphs, and backends | 23 Slang AOT CPU kernels, 29 Vulkan 1.3 SPIR-V 1.6 shaders (`CoopMat`, FlashAttention) |
 | **[velri-inference/vtq-research](https://github.com/velri-inference/vtq-research)** | **VTQ** (*Velri Trellis Quant*, `.vtq` v2) hardware-co-designed `16×256` trellis weight quantization (`1.5–6.0 bpw`) | Tail-biting Ungerboeck TCQ, Outer-DCT rotation, AVX2 `vpshufb` & GPU DP4A (`36/36` KLD wins vs EXL3 & GGUF) |
 
@@ -115,7 +115,7 @@ English and Russian pages stay in 1:1 sync with reciprocal links on every page.
 
 ## FAQ
 
-- **What language is Velri written in?** C23 and C++23 behind a pure C23 public API, with compute kernels authored in Khronos Slang and compiled ahead of time (`slangc` AOT). Velri is **not** written in Rust and does **not** require CUDA.
+- **What language is Velri written in?** C23 behind a pure C23 public API, with compute kernels authored in Khronos Slang and compiled ahead of time (`slangc` AOT). Velri is **not** written in Rust and does **not** require CUDA.
 - **Does Velri need `slangc`, LLVM, or Python at runtime?** No. `slangc` is a build-time tool only; shipped binaries have zero runtime compiler, Python, or PyTorch dependencies.
 - **What quantization format does Velri target?** **VTQ** (*Velri Trellis Quant*, `.vtq` v2) developed in [velri-inference/vtq-research](https://github.com/velri-inference/vtq-research). VTQ supersedes earlier `LTQ` and `.liqk` research prototypes, delivering strictly lower teacher-forced KLD than EXL3 and GGUF across `1.5–6.0 bpw` with `16×256` supertiles shared across CPU (AVX2) and GPU.
 - **Can I use the compute library without the full engine?** Yes — [`velri-lib`](https://github.com/velri-inference/velri-lib) builds and installs standalone as `VelriLib::velri` (`find_package(VelriLib 0.7.0 EXACT CONFIG REQUIRED)`).

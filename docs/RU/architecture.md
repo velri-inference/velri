@@ -74,7 +74,6 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 
 ### Языки и стандарты
 - **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — публичные заголовки (`include/velri/`, `include/velri_lib/`), внутренний контракт бэкендов и базовый код рантайма.
-- **C++23** (`CXX_STANDARD=23`, `CXX_STANDARD_REQUIRED=ON`, `CXX_EXTENSIONS=OFF`) — допустим внутри реализаций (например, для обвязки VMA или инструментов сборки) за `extern "C"` границей. Типы и исключения C++ наружу не выходят.
 - **Khronos Slang** — единый язык оптимизированных вычислительных кернелов для GPU и CPU ([velri-lib/docs/RU/kernels.md](../../velri-lib/docs/RU/kernels.md)).
 - **Сборка:** CMake 3.21+, Ninja, **Clang 18+** или **GCC 14+** и **Khronos Slang (`slangc`)** (обязателен на этапе сборки). С совместимым Clang используется универсальный конвейер **`slangc -target llvm-ir` → `Clang`** без хардкода ОС и CPU-архитектуры (работает для **Linux** x86-64 / AArch64 / RISC-V 64 / RVV, **Windows** x86-64 / ARM64, **Android** `arm64-v8a` / `x86_64` и **macOS**); для GCC и старых версий Clang автоматически включается fallback на `slangc -target host-object-code` (x86-64, AArch64). Подробнее — в [velri-lib/docs/RU/kernels.md](../../velri-lib/docs/RU/kernels.md).
 

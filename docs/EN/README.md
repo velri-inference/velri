@@ -2,7 +2,7 @@
 
 [Русский](../RU/README.md)
 
-**Velri** is a native neural-network inference engine for Windows, Linux, and Android, designed to run models whose weights may exceed GPU memory. Implementation languages are **C23** and **C++23** (behind a public C23 API, with no Python or PyTorch at runtime). The first target backends are **CPU and Vulkan**; the unified language for optimized GPU and CPU kernels is **Khronos Slang** (`slangc`, build-time AOT compilation).
+**Velri** is a native neural-network inference engine for Windows, Linux, and Android, designed to run models whose weights may exceed GPU memory. The implementation language is **C23** (behind a public C23 API, with no Python or PyTorch at runtime). The first target backends are **CPU and Vulkan**; the unified language for optimized GPU and CPU kernels is **Khronos Slang** (`slangc`, build-time AOT compilation).
 
 Computation, kernel launch graphs, and device backends live in **`velri-lib/`** inside this repository. Documentation is split without duplication: library internals live in `velri-lib/docs/EN/`, while engine, model, and benchmark docs live here.
 
@@ -21,7 +21,7 @@ Computation, kernel launch graphs, and device backends live in **`velri-lib/`** 
 ### Velri Engine (`docs/EN/`)
 | Document | Contents |
 | :--- | :--- |
-| [Architecture & Stack](architecture.md) | Engine pipeline, `velri-lib` boundary, build instructions, and dependencies (C23/C++23, Slang AOT, Vulkan, VMA, zero-dep JSON) |
+| [Architecture & Stack](architecture.md) | Engine pipeline, `velri-lib` boundary, build instructions, and dependencies (C23, Slang AOT, Vulkan, VMA, zero-dep JSON) |
 | [Blocks & Configuration](blocks-and-config.md) | Model composition from reusable blocks, K/V roles, and target JSON placement schema |
 | [Public C API & Server](api.md) | `Context`, `Model`, `Program`, `Session`, errors/cancellation, UNIX CLI (`serve`/`inspect`), and OpenAI-compatible HTTP/SSE server (`velri_oai`) |
 | [Performance Methodology](performance.md) | How we measure speed (TFLOPS/TOPS, GB/s), ceiling references, and comparison tables |
