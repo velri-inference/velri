@@ -155,6 +155,17 @@ static inline size_t velri_rt_sat_add_size(size_t a, size_t b) {
     return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
 }
 
+static inline uint64_t velri_rt_default_seed(const velri_program *prog, bool has_seed,
+                                             uint64_t seed) {
+    if (has_seed) {
+        return seed;
+    }
+    if (prog && prog->has_default_seed) {
+        return prog->default_seed;
+    }
+    return UINT64_C(0x56454C52495F3031); /* Deterministic default ("VELRI_01") */
+}
+
 /* Cross-TU runtime helpers (defined in context.c, weights.c, and program.c). */
 velri_rc velri_rt_rc_from_vl(velri_status st);
 velri_rc velri_rt_program_build_batch_plan(velri_program *prog, uint32_t max_batch_tokens,

@@ -396,6 +396,7 @@ static void test_cpu_pool_configuration(void) {
         .hidden_size = 16U, .num_hidden_layers = 1U, .num_attention_heads = 2U,
         .intermediate_size = 32U, .hidden_act = VELRI_ACTIVATION_GELU_TANH,
         .tie_word_embeddings = true,
+        .qkv_bias = true, .o_bias = true, .mlp_bias = true, .fused_qkv = true,
     };
     velri_model *model = nullptr;
     velri_program *prog = nullptr;
@@ -577,9 +578,29 @@ static void test_lifecycle_and_diagnostics(void) {
         .hidden_act = VELRI_ACTIVATION_GELU_TANH,
         .tie_word_embeddings = true,
         .weight_type = VELRI_TYPE_F32,
+        .qkv_bias = true,
+        .o_bias = true,
+        .mlp_bias = true,
+        .fused_qkv = true,
     };
     velri_model *model = nullptr;
     CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "model create");
+    /* Verify generic softcap and GPT-2 unsupported descriptor fields are rejected cleanly. */
+    {
+        velri_model *bad = nullptr;
+        velri_model_desc bad_sc = md;
+        bad_sc.attn_logit_softcap = 30.0f;
+        CHECK(velri_model_create_synthetic(ctx, &bad_sc, &bad) == VELRI_RC_ERR_UNSUPPORTED && !bad,
+              "gpt2 rejects attn_logit_softcap");
+        velri_model_desc bad_qk = md;
+        bad_qk.qk_norm = true;
+        CHECK(velri_model_create_synthetic(ctx, &bad_qk, &bad) == VELRI_RC_ERR_UNSUPPORTED && !bad,
+              "gpt2 rejects qk_norm");
+        velri_model_desc bad_pn = md;
+        bad_pn.post_layer_norms = true;
+        CHECK(velri_model_create_synthetic(ctx, &bad_pn, &bad) == VELRI_RC_ERR_UNSUPPORTED && !bad,
+              "gpt2 rejects post_layer_norms");
+    }
 
     /* Missing weights must fail with NOT_FOUND + descriptive diagnostic naming the weight. */
     velri_program *prog = nullptr;
@@ -713,6 +734,10 @@ static void test_gpt2_runtime_e2e(void) {
         .hidden_act = VELRI_ACTIVATION_GELU_TANH,
         .tie_word_embeddings = true,
         .weight_type = VELRI_TYPE_F32,
+        .qkv_bias = true,
+        .o_bias = true,
+        .mlp_bias = true,
+        .fused_qkv = true,
     };
     velri_model *model = nullptr;
     CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "gpt2 model");
@@ -2151,10 +2176,13 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
             .hidden_act = use_gpt2 ? VELRI_ACTIVATION_GELU_TANH : VELRI_ACTIVATION_SILU,
             .tie_word_embeddings = true,
             .weight_type = VELRI_TYPE_F32,
-            .rope_theta = 10000.0f,
-            .rotary_dim = HD,
+            .rope_theta = use_gpt2 ? 0.0f : 10000.0f,
+            .rotary_dim = use_gpt2 ? 0U : HD,
             .rope_mode = VELRI_ROTARY_HALF,
             .qkv_bias = use_gpt2,
+            .o_bias = use_gpt2,
+            .mlp_bias = use_gpt2,
+            .fused_qkv = use_gpt2,
         };
         velri_model *model = nullptr;
         CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "w7b model");
@@ -2286,7 +2314,8 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
         uint32_t sids[3] = {0};
         uint32_t cached[3] = {0};
         for (int s = 0; s < 3; ++s) {
-            CHECK_RC(velri_batch_seq_alloc(eng, prompts[s], plens[s], 42ULL, &sids[s], &cached[s]),
+            CHECK_RC(velri_batch_seq_alloc(eng, prompts[s], plens[s], true, 42ULL, &sids[s],
+                                           &cached[s]),
                      "alloc batch seq");
             CHECK(cached[s] == 0U, "cold cache has 0 cached tokens");
         }
@@ -2373,7 +2402,7 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
 
         const int32_t pD[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 23};
         uint32_t sidD = 0U, cachedD = 0U;
-        CHECK_RC(velri_batch_seq_alloc(eng, pD, 10U, 42ULL, &sidD, &cachedD), "alloc seq D");
+        CHECK_RC(velri_batch_seq_alloc(eng, pD, 10U, true, 42ULL, &sidD, &cachedD), "alloc seq D");
         CHECK(cachedD == 8U, "LRU prefix cache hit 2 full blocks (8 cached tokens)");
 
         velri_batch_seq_step_in inD = {
@@ -2412,12 +2441,12 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
             velri_batch_engine *teng = nullptr;
             CHECK_RC(velri_batch_engine_create(prog, &tight, &teng), "tight batch eng");
             uint32_t t0 = 0U, t1 = 0U, c0 = 0U;
-            CHECK_RC(velri_batch_seq_alloc(teng, pA, 9U, 1ULL, &t0, &c0), "t0 alloc");
+            CHECK_RC(velri_batch_seq_alloc(teng, pA, 9U, true, 1ULL, &t0, &c0), "t0 alloc");
             velri_batch_seq_step_in ti0 = {.seq_id = t0, .token_ids = pA, .num_tokens = 9U, .want_logits = true};
             velri_batch_seq_step_out to0;
             CHECK_RC(velri_batch_step(teng, &ti0, 1U, nullptr, &to0, nullptr), "t0 uses 3/4 blks");
             /* Active seq t1 requesting 8 tokens (2 blks) needs 5 > 4 -> clean NOMEM without corrupting t0! */
-            CHECK_RC(velri_batch_seq_alloc(teng, pC, 8U, 1ULL, &t1, &c0), "t1 alloc");
+            CHECK_RC(velri_batch_seq_alloc(teng, pC, 8U, true, 1ULL, &t1, &c0), "t1 alloc");
             velri_batch_seq_step_in ti1 = {.seq_id = t1, .token_ids = pC, .num_tokens = 8U, .want_logits = true};
             CHECK(velri_batch_step(teng, &ti1, 1U, nullptr, &to0, nullptr) == VELRI_RC_ERR_NOMEM,
                   "exhausted tight pool returns clean VELRI_RC_ERR_NOMEM");
@@ -2426,6 +2455,29 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
             CHECK_RC(velri_batch_step(teng, &ti1, 1U, nullptr, &to0, nullptr),
                      "t1 evicts LRU cached blocks and succeeds");
             CHECK_RC(velri_batch_seq_free(teng, t1), "free t1");
+
+            /* Verify explicit seed 0 and unset seed (inheriting program default) match session RNG. */
+            {
+                const velri_sampling_params stoch = {.temperature = 1.0f, .top_p = 1.0f};
+                velri_session *s_zero = nullptr;
+                velri_session_options sopts0 = {.has_prng_seed = true, .prng_seed = 0ULL};
+                CHECK_RC(velri_session_create(prog, &sopts0, &s_zero), "session seed 0");
+                velri_step_result sr0;
+                CHECK_RC(velri_session_step(s_zero, pA, 4U, &stoch, nullptr, &sr0), "sess0 step");
+
+                uint32_t b0 = 0U, bc0 = 0U;
+                CHECK_RC(velri_batch_seq_alloc(teng, pA, 4U, true, 0ULL, &b0, &bc0),
+                         "batch seq explicit seed 0");
+                velri_batch_seq_step_in bi0 = {
+                    .seq_id = b0, .token_ids = pA, .num_tokens = 4U, .sampling = &stoch, .want_logits = true};
+                velri_batch_seq_step_out bo0;
+                CHECK_RC(velri_batch_step(teng, &bi0, 1U, nullptr, &bo0, nullptr), "batch0 step");
+                CHECK(bo0.sampled_token == sr0.sampled_token,
+                      "batch seq explicit seed 0 matches session seed 0");
+                CHECK_RC(velri_batch_seq_free(teng, b0), "free b0");
+                CHECK_RC(velri_session_destroy(s_zero), "destroy s_zero");
+            }
+
             CHECK_RC(velri_batch_engine_destroy(teng), "destroy tight eng");
         }
 

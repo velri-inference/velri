@@ -500,6 +500,9 @@ static void test_gpt2_sharded_and_config_placement(const char *dir) {
         .tie_word_embeddings = true,
         .weight_type = VELRI_TYPE_F32,
         .qkv_bias = true,
+        .o_bias = true,
+        .mlp_bias = true,
+        .fused_qkv = true,
     };
 
     velri_ctx *ctx = nullptr;

@@ -1538,7 +1538,7 @@ static void reactor_thread_main(void *raw) {
                 oai_socket cs = OAI_INVALID_SOCKET;
                 int arc = oai_net_accept_nb(srv->listen_sock, &cs);
                 if (arc <= 0) break;
-                oai_net_configure_client(cs, OAI_RECV_TIMEOUT_MS);
+                oai_net_configure_client(cs);
                 (void)oai_net_set_nonblock(cs, true);
                 if (!conn_acquire(srv, cs, 0U, nullptr)) {
                     (void)send_oai_error(cs, 429, "rate_limit_error",
@@ -1786,6 +1786,8 @@ static void batch_scheduler_thread_main(void *raw) {
             oai_mutex_unlock(srv->gen_mtx);
             break;
         }
+        uint32_t newly_admitted[OAI_MAX_CONCURRENCY];
+        uint32_t n_admitted = 0U;
         while (n_active < srv->concurrency && srv->gen_count > 0U) {
             uint32_t free_s = srv->concurrency;
             for (uint32_t s = 0U; s < srv->concurrency; ++s) {
@@ -1801,8 +1803,8 @@ static void batch_scheduler_thread_main(void *raw) {
             uint32_t seq_id = 0U;
             uint32_t cached = 0U;
             velri_rc arc = velri_batch_seq_alloc(srv->batch_eng, job->prompt_ids,
-                                                 (uint32_t)job->prompt_tok_count, seed, &seq_id,
-                                                 &cached);
+                                                 (uint32_t)job->prompt_tok_count, true, seed,
+                                                 &seq_id, &cached);
             if (arc != VELRI_RC_OK) {
                 break; /* Retry after an active sequence releases KV blocks/slot. */
             }
@@ -1842,17 +1844,23 @@ static void batch_scheduler_thread_main(void *raw) {
             oai_mutex_unlock(srv->slot_mtx);
             oai_wakeup_signal(srv->wakeup);
             n_active++;
-
-            if (job->greq.stream &&
-                !oai_start_sse_stream(srv, slot, job, a->cmpl_id, a->created, &a->stream_started)) {
-                snprintf(a->finish_reason, sizeof(a->finish_reason), "cancelled");
-                oai_mutex_unlock(srv->gen_mtx);
-                batch_finalize_slot(srv, free_s, a, true, false, nullptr);
-                n_active--;
-                oai_mutex_lock(srv->gen_mtx);
-            }
+            newly_admitted[n_admitted++] = free_s;
         }
         oai_mutex_unlock(srv->gen_mtx);
+
+        /* Start SSE headers/opening chunk off `gen_mtx` so a slow client cannot stall dispatch. */
+        for (uint32_t i = 0U; i < n_admitted; ++i) {
+            uint32_t s = newly_admitted[i];
+            oai_active_batch_seq *a = &active[s];
+            oai_session_slot *slot = &srv->slots[s];
+            if (a->job->greq.stream &&
+                !oai_start_sse_stream(srv, slot, a->job, a->cmpl_id, a->created,
+                                      &a->stream_started)) {
+                snprintf(a->finish_reason, sizeof(a->finish_reason), "cancelled");
+                batch_finalize_slot(srv, s, a, true, false, nullptr);
+                n_active--;
+            }
+        }
 
         if (n_active == 0U) continue;
 

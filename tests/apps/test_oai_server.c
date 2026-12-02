@@ -418,6 +418,49 @@ static void test_chat_templates(void) {
         CHECK(!oai_jinja_render(deep_tpl.data, deep_tpl.len, jmsgs, 1U, true, "", "", &out),
               "jinja depth-limit DoS rejected cleanly");
         oai_buf_free(&deep_tpl);
+
+        /* 6. Auto mode must NOT silently fall back to a guessed family when Jinja fails. */
+        const char *vtq_footer =
+            "{\"tokenizer\":{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"a\":0,\"<|im_start|>\":1,\"<|im_end|>\":2},\"merges\":[]}},"
+            "\"chat_template\":\"<|im_start|>{% for i in range(1000) %}"
+            "{% for j in range(1000) %}x{% endfor %}{% endfor %}\",\"tensors\":{}}";
+        const char *tmp_vtq = "/tmp/velri_test_oai_broken_tpl.vtq";
+        FILE *vf = fopen(tmp_vtq, "wb");
+        CHECK(vf != nullptr, "create temp vtq for broken jinja template test");
+        uint8_t hdr[64] = {0};
+        const uint64_t flen = (uint64_t)strlen(vtq_footer);
+        memcpy(hdr, "VTQ\0", 4U);
+        hdr[4] = 2U; /* version 2 LE */
+        uint64_t hdr_off = 64ULL;
+        uint64_t data_off = 64ULL;
+        memcpy(hdr + 8U, &hdr_off, 8U);
+        memcpy(hdr + 16U, &flen, 8U);
+        memcpy(hdr + 24U, &data_off, 8U);
+        CHECK(fwrite(hdr, 1U, 64U, vf) == 64U && fwrite(vtq_footer, 1U, (size_t)flen, vf) == flen,
+              "write temp vtq");
+        fclose(vf);
+        velri_tokenizer *broken_tok = nullptr;
+        char terr[128] = {0};
+        CHECK(velri_tokenizer_load_from_vtq(tmp_vtq, &broken_tok, terr, sizeof(terr)) ==
+                  VELRI_RC_OK,
+              "load tokenizer with failing jinja template");
+        remove(tmp_vtq);
+        CHECK(velri_tokenizer_chat_template(broken_tok) != nullptr,
+              "broken tokenizer carries embedded chat_template");
+        char bstop_buf[OAI_MAX_STOPS][OAI_MAX_STOP_LEN] = {0};
+        uint32_t bstops = 0U;
+        bool badd_bos = false;
+        CHECK(!oai_format_chat_prompt(broken_tok, "auto", jmsgs, 1U, &out, bstop_buf, &bstops,
+                                      &badd_bos),
+              "auto mode returns error when model Jinja template fails (no silent family fallback)");
+        CHECK(out.len == 0U, "failed auto render leaves output buffer empty");
+        /* Explicit family override still works even if model template is broken. */
+        CHECK(oai_format_chat_prompt(broken_tok, "chatml", jmsgs, 1U, &out, bstop_buf, &bstops,
+                                     &badd_bos) &&
+                  out.len > 0U,
+              "explicit family override still formats prompt");
+        velri_tokenizer_destroy(broken_tok);
     }
 
     oai_buf_free(&out);
@@ -760,6 +803,9 @@ int main(void) {
         .tie_word_embeddings = true,
         .weight_type = VELRI_TYPE_F32,
         .qkv_bias = true,
+        .o_bias = true,
+        .mlp_bias = true,
+        .fused_qkv = true,
     };
     velri_model *model = nullptr;
     CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "create model");

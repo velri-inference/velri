@@ -24,6 +24,7 @@ if("vulkan" IN_LIST VELRI_BACKENDS)
         "${VELRI_LIB_SOURCE_DIR}/src/backend/vulkan"
         "${VELRI_LIB_SOURCE_DIR}/src/core"
         "${VELRI_LIB_SOURCE_DIR}/src/ops"
+        "${VELRI_LIB_SOURCE_DIR}/src/math/slang"
         "${VELRI_VULKAN_INCLUDE_DIR}"
     )
     target_link_options(profile_session PRIVATE

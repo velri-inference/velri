@@ -474,9 +474,11 @@ velri_rc velri_batch_engine_stats(const velri_batch_engine *eng,
                                   velri_batch_pool_stats *out_stats);
 
 /* Allocate a logical sequence handle, immediately matching any full prefix blocks in the
- * shared LRU prefix cache (always leaving at least the last prompt token for forward eval). */
+ * shared LRU prefix cache (always leaving at least the last prompt token for forward eval).
+ * When `has_prng_seed` is true, `prng_seed` (including 0) seeds the sequence; otherwise the
+ * program's default seed (from config JSON or the engine default) is used. */
 velri_rc velri_batch_seq_alloc(velri_batch_engine *eng, const int32_t *prompt_ids,
-                               uint32_t num_prompt_tokens, uint64_t prng_seed,
+                               uint32_t num_prompt_tokens, bool has_prng_seed, uint64_t prng_seed,
                                uint32_t *out_seq_id, uint32_t *out_cached_tokens);
 
 /* Release a logical sequence handle, returning full blocks to the LRU prefix cache and

@@ -98,7 +98,7 @@ jobs:
           if [[ "${{ matrix.backends }}" == *cpu* ]]; then
             ctest --test-dir build --output-on-failure
           else
-            ctest --test-dir build -R "^(arch_boundaries|check_architecture_unit|platform_os|core_contract|velri_kernels)$" --output-on-failure
+            ctest --test-dir build -R "^(arch_boundaries|check_architecture_unit|platform_os|core_contract|velri_kernels|vulkan_splitkv)$" --output-on-failure
           fi
       - name: Standalone velri-lib zero-backend contract
         if: matrix.backends == ''

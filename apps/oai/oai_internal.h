@@ -15,7 +15,7 @@ enum {
     OAI_MAX_HEADER_BYTES = 64U * 1024U,
     OAI_MAX_BODY_BYTES = 16U * 1024U * 1024U,
     OAI_DEFAULT_MAX_TOKENS = 256U,
-    OAI_RECV_TIMEOUT_MS = 30000,
+    OAI_SEND_STALL_TIMEOUT_MS = 30000,
     OAI_KEEPALIVE_TIMEOUT_MS = 15000,
     OAI_KEEPALIVE_MAX_REQS = 128U
 };
@@ -66,7 +66,7 @@ bool oai_net_listen(const char *host, uint16_t port, oai_socket *out_sock,
                     uint16_t *out_bound_port, char *err_msg, size_t err_cap);
 /* Accept one pending client without blocking. Returns 1 if accepted, 0 if would-block, -1 on error. */
 int oai_net_accept_nb(oai_socket listen_sock, oai_socket *out_client);
-void oai_net_configure_client(oai_socket sock, int recv_timeout_ms);
+void oai_net_configure_client(oai_socket sock);
 bool oai_net_set_nonblock(oai_socket sock, bool nonblock);
 /* Non-blocking recv: returns >0 bytes, 0 on orderly EOF, -1 on EAGAIN/would-block, -2 on error. */
 ptrdiff_t oai_net_recv_nb(oai_socket sock, void *dst, size_t cap);

@@ -419,9 +419,8 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
         eng->seqs[s].blocks = eng->seq_blocks_arena + (size_t)s * (size_t)blks_per_ctx;
     }
 
-    fail_rc = velri_sampler_init(&eng->sampler, prog->vocab_size,
-                                 prog->has_default_seed ? prog->default_seed
-                                                        : UINT64_C(0x56454C52495F3031));
+    /* `eng->sampler` holds shared candidate scratch; per-sequence `rng_state` is loaded per sample. */
+    fail_rc = velri_sampler_init(&eng->sampler, prog->vocab_size, 0ULL);
     if (fail_rc != VELRI_RC_OK) {
         goto fail;
     }
@@ -486,7 +485,7 @@ velri_rc velri_batch_engine_stats(const velri_batch_engine *eng,
 }
 
 velri_rc velri_batch_seq_alloc(velri_batch_engine *eng, const int32_t *prompt_ids,
-                               uint32_t num_prompt_tokens, uint64_t prng_seed,
+                               uint32_t num_prompt_tokens, bool has_prng_seed, uint64_t prng_seed,
                                uint32_t *out_seq_id, uint32_t *out_cached_tokens) {
     if (!eng || !out_seq_id || (num_prompt_tokens > 0U && !prompt_ids)) {
         return VELRI_RC_ERR_INVALID;
@@ -512,7 +511,7 @@ velri_rc velri_batch_seq_alloc(velri_batch_engine *eng, const int32_t *prompt_id
     s->num_blocks = 0U;
     s->last_full_hash = 0ULL;
     s->tail_len = 0U;
-    s->rng_state = prng_seed ? prng_seed : UINT64_C(0x56454C52495F3031);
+    s->rng_state = velri_rt_default_seed(eng->prog, has_prng_seed, prng_seed);
 
     /* Match longest full-block prefix in the shared LRU cache (leave >= 1 prompt token uncached
      * so forward evaluation produces fresh logits for the final prompt token). */
