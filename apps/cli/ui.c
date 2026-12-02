@@ -79,11 +79,8 @@ static void fmt_bytes(uint64_t bytes, char *buf, size_t cap) {
 }
 
 static const char *arch_name(velri_arch a) {
-    switch (a) {
-    case VELRI_ARCH_GPT2:  return "GPT-2";
-    case VELRI_ARCH_LLAMA: return "Llama/Qwen";
-    default:               return "Custom";
-    }
+    const char *n = velri_arch_name(a);
+    return (n && n[0]) ? n : "custom";
 }
 
 static const char *dtype_name(velri_type t) {

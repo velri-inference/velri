@@ -1,6 +1,7 @@
 add_library(velri_oai STATIC
     oai_net.c
     oai_json.c
+    oai_jinja.c
     oai_chat.c
     oai_server.c
 )

@@ -82,6 +82,9 @@ struct velri_program {
     float *auto_rope_cos;
     float *auto_rope_sin;
     size_t auto_rope_bytes;
+    float *auto_rope_local_cos;
+    float *auto_rope_local_sin;
+    size_t auto_rope_local_bytes;
 
     void **owned_host_weights;
     uint32_t num_owned_host_weights;

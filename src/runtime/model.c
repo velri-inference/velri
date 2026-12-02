@@ -38,6 +38,12 @@ static bool map_act_to_vl(velri_activation a, velri_act_kind *out) {
     case VELRI_ACTIVATION_RELU2:
         *out = VELRI_ACT_RELU2;
         return true;
+    case VELRI_ACTIVATION_GELU_EXACT:
+        *out = VELRI_ACT_GELU_EXACT;
+        return true;
+    case VELRI_ACTIVATION_RELU:
+        *out = VELRI_ACT_RELU;
+        return true;
     default:
         return false;
     }

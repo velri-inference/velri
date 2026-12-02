@@ -2438,6 +2438,515 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
            has_vk ? "Vulkan" : "CPU-only");
 }
 
+static void test_wave1_universal_architectures(void) {
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "universal arch ctx");
+    bool has_vk = false;
+    for (uint32_t d = 0U; d < velri_ctx_device_count(ctx); ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(ctx, d, &di) == VELRI_RC_OK &&
+            strcmp(di.backend_name, "vulkan") == 0) {
+            has_vk = true;
+            break;
+        }
+    }
+    const char *cpu_json = "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
+    const char *vk_json = "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}";
+    const int32_t prompt[5] = {1, 4, 7, 11, 2};
+    const int32_t next_tok = 9;
+    const velri_sampling_params greedy = {.temperature = 0.0f};
+
+    velri_arch gemma_arch = VELRI_ARCH_GPT2;
+    CHECK_RC(velri_arch_from_name("gemma", &gemma_arch), "lookup gemma arch");
+
+    /* 1. Synthetic Qwen3: QK-Norm (rank-3 RMSNorm) + YaRN RoPE scaling. */
+    {
+        enum { V = 32, D = 32, H = 4, KVH = 2, HD = 8, FF = 64, L = 2 };
+        velri_model_desc md = {
+            .arch = VELRI_ARCH_LLAMA,
+            .vocab_size = V,
+            .max_position_embeddings = 64U,
+            .hidden_size = D,
+            .num_hidden_layers = L,
+            .num_attention_heads = H,
+            .num_key_value_heads = KVH,
+            .head_dim = HD,
+            .intermediate_size = FF,
+            .norm_eps = 1e-6f,
+            .hidden_act = VELRI_ACTIVATION_SILU,
+            .tie_word_embeddings = true,
+            .weight_type = VELRI_TYPE_F32,
+            .rope_theta = 1000000.0f,
+            .rotary_dim = HD,
+            .rope_mode = VELRI_ROTARY_HALF,
+            .rope_scaling_type = VELRI_ROPE_SCALING_YARN,
+            .rope_scaling_factor = 4.0f,
+            .rope_original_max_pos = 16U,
+            .rope_yarn_beta_fast = 32.0f,
+            .rope_yarn_beta_slow = 1.0f,
+            .qk_norm = true,
+        };
+        float emb[V * D], norm_d[D], norm_hd[HD], q_w[D * D], kv_w[(KVH * HD) * D];
+        float o_w[D * D], gu_w[FF * D], dn_w[D * FF];
+        for (size_t i = 0; i < V * D; ++i) emb[i] = 0.05f * sinf((float)i * 0.17f + 0.3f);
+        for (size_t i = 0; i < D; ++i) norm_d[i] = 0.9f + 0.2f * cosf((float)i * 0.29f);
+        for (size_t i = 0; i < HD; ++i) norm_hd[i] = 1.05f + 0.15f * sinf((float)i * 0.41f);
+        for (size_t i = 0; i < D * D; ++i) {
+            q_w[i] = 0.04f * cosf((float)i * 0.13f);
+            o_w[i] = 0.04f * sinf((float)i * 0.19f);
+        }
+        for (size_t i = 0; i < (KVH * HD) * D; ++i) kv_w[i] = 0.04f * sinf((float)i * 0.23f);
+        for (size_t i = 0; i < FF * D; ++i) {
+            gu_w[i] = 0.03f * sinf((float)i * 0.11f);
+            dn_w[i] = 0.03f * cosf((float)i * 0.09f);
+        }
+
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, &md, &m), "qwen3 synth");
+        CHECK_RC(velri_model_bind_weight(m, "model.embed_tokens.weight", emb, sizeof(emb)), "q3 emb");
+        CHECK_RC(velri_model_bind_weight(m, "model.norm.weight", norm_d, sizeof(norm_d)), "q3 norm");
+        for (int l = 0; l < L; ++l) {
+            char nm[96];
+            snprintf(nm, sizeof(nm), "model.layers.%d.input_layernorm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_d, sizeof(norm_d)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.post_attention_layernorm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_d, sizeof(norm_d)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_norm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_hd, sizeof(norm_hd)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.k_norm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_hd, sizeof(norm_hd)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, q_w, sizeof(q_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.k_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, kv_w, sizeof(kv_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.v_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, kv_w, sizeof(kv_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.o_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, o_w, sizeof(o_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.gate_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, gu_w, sizeof(gu_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.up_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, gu_w, sizeof(gu_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.down_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, dn_w, sizeof(dn_w)), nm);
+        }
+
+        float ref_logits[V] = {0};
+        for (int pass = 0; pass < (has_vk ? 2 : 1); ++pass) {
+            const char *pj = (pass == 0) ? cpu_json : vk_json;
+            velri_program_options po = {
+                .placement_json = pj, .placement_json_len = strlen(pj),
+                .max_ctx = 32U, .prefill_chunk_size = 8U,
+            };
+            velri_program *prog = nullptr;
+            CHECK_RC(velri_program_prepare(ctx, m, &po, &prog), "qwen3 prep");
+            velri_session *sess = nullptr;
+            CHECK_RC(velri_session_create(prog, nullptr, &sess), "qwen3 sess");
+            velri_step_result res;
+            CHECK_RC(velri_session_step(sess, prompt, 5U, &greedy, nullptr, &res), "qwen3 prefill");
+            CHECK_RC(velri_session_step(sess, &next_tok, 1U, &greedy, nullptr, &res), "qwen3 decode");
+            CHECK(res.last_step_allocs == 0ULL, "qwen3 decode 0 hot-path allocs");
+            for (int v = 0; v < V; ++v) {
+                CHECK(isfinite(res.logits[v]), "qwen3 logit finite");
+                if (pass == 0) {
+                    ref_logits[v] = res.logits[v];
+                } else {
+                    CHECK(fabsf(res.logits[v] - ref_logits[v]) < 1e-3f,
+                          "qwen3 CPU vs Vulkan parity");
+                }
+            }
+            CHECK_RC(velri_session_destroy(sess), "qwen3 sess destroy");
+            CHECK_RC(velri_program_destroy(prog), "qwen3 prog destroy");
+        }
+        CHECK_RC(velri_model_destroy(m), "qwen3 model destroy");
+    }
+
+    /* 2. Synthetic Gemma-3: 4 norms/layer, rms_unit_offset, embed_scale, QK-Norm, GeGLU + clamp,
+     *    dual local/global RoPE, hybrid sliding_window_pattern=2, custom query_pre_attn_scalar. */
+    {
+        enum { V = 32, D = 32, H = 2, KVH = 1, HD = 16, FF = 64, L = 2 };
+        velri_model_desc md = {
+            .arch = gemma_arch,
+            .vocab_size = V,
+            .max_position_embeddings = 64U,
+            .hidden_size = D,
+            .num_hidden_layers = L,
+            .num_attention_heads = H,
+            .num_key_value_heads = KVH,
+            .head_dim = HD,
+            .intermediate_size = FF,
+            .sliding_window = 3U,
+            .sliding_window_pattern = 2U,
+            .norm_eps = 1e-6f,
+            .hidden_act = VELRI_ACTIVATION_GELU_TANH,
+            .tie_word_embeddings = true,
+            .weight_type = VELRI_TYPE_F32,
+            .rope_theta = 1000000.0f,
+            .rope_local_theta = 10000.0f,
+            .rotary_dim = HD,
+            .rope_mode = VELRI_ROTARY_HALF,
+            .qk_norm = true,
+            .rms_unit_offset = true,
+            .post_layer_norms = true,
+            .embed_scale = sqrtf((float)D),
+            .mlp_clamp = 4.0f,
+            .query_pre_attn_scalar = 32.0f,
+        };
+        float emb[V * D], norm_d[D], norm_hd[HD], q_w[D * D], kv_w[(KVH * HD) * D];
+        float o_w[D * D], gu_w[FF * D], dn_w[D * FF];
+        for (size_t i = 0; i < V * D; ++i) emb[i] = 0.04f * cosf((float)i * 0.21f);
+        for (size_t i = 0; i < D; ++i) norm_d[i] = 0.05f * sinf((float)i * 0.31f);
+        for (size_t i = 0; i < HD; ++i) norm_hd[i] = 0.05f * cosf((float)i * 0.37f);
+        for (size_t i = 0; i < D * D; ++i) {
+            q_w[i] = 0.04f * sinf((float)i * 0.15f);
+            o_w[i] = 0.04f * cosf((float)i * 0.17f);
+        }
+        for (size_t i = 0; i < (KVH * HD) * D; ++i) kv_w[i] = 0.04f * cosf((float)i * 0.27f);
+        for (size_t i = 0; i < FF * D; ++i) {
+            gu_w[i] = 0.03f * cosf((float)i * 0.13f);
+            dn_w[i] = 0.03f * sinf((float)i * 0.11f);
+        }
+
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, &md, &m), "gemma3 synth");
+        CHECK_RC(velri_model_bind_weight(m, "model.embed_tokens.weight", emb, sizeof(emb)), "g3 emb");
+        CHECK_RC(velri_model_bind_weight(m, "model.norm.weight", norm_d, sizeof(norm_d)), "g3 norm");
+        for (int l = 0; l < L; ++l) {
+            char nm[96];
+            snprintf(nm, sizeof(nm), "model.layers.%d.input_layernorm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_d, sizeof(norm_d)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.post_attention_layernorm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_d, sizeof(norm_d)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.pre_feedforward_layernorm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_d, sizeof(norm_d)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.post_feedforward_layernorm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_d, sizeof(norm_d)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_norm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_hd, sizeof(norm_hd)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.k_norm.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, norm_hd, sizeof(norm_hd)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, q_w, sizeof(q_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.k_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, kv_w, sizeof(kv_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.v_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, kv_w, sizeof(kv_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.o_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, o_w, sizeof(o_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.gate_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, gu_w, sizeof(gu_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.up_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, gu_w, sizeof(gu_w)), nm);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.down_proj.weight", l);
+            CHECK_RC(velri_model_bind_weight(m, nm, dn_w, sizeof(dn_w)), nm);
+        }
+
+        float ref_logits[V] = {0};
+        for (int pass = 0; pass < (has_vk ? 2 : 1); ++pass) {
+            const char *pj = (pass == 0) ? cpu_json : vk_json;
+            velri_program_options po = {
+                .placement_json = pj, .placement_json_len = strlen(pj),
+                .max_ctx = 32U, .prefill_chunk_size = 8U,
+            };
+            velri_program *prog = nullptr;
+            CHECK_RC(velri_program_prepare(ctx, m, &po, &prog), "gemma3 prep");
+            velri_session *sess = nullptr;
+            CHECK_RC(velri_session_create(prog, nullptr, &sess), "gemma3 sess");
+            velri_step_result res;
+            CHECK_RC(velri_session_step(sess, prompt, 5U, &greedy, nullptr, &res), "gemma3 prefill");
+            CHECK_RC(velri_session_step(sess, &next_tok, 1U, &greedy, nullptr, &res), "gemma3 decode");
+            CHECK(res.last_step_allocs == 0ULL, "gemma3 decode 0 hot-path allocs");
+            for (int v = 0; v < V; ++v) {
+                CHECK(isfinite(res.logits[v]), "gemma3 logit finite");
+                if (pass == 0) {
+                    ref_logits[v] = res.logits[v];
+                } else {
+                    CHECK(fabsf(res.logits[v] - ref_logits[v]) < 1e-3f,
+                          "gemma3 CPU vs Vulkan parity");
+                }
+            }
+            CHECK_RC(velri_session_destroy(sess), "gemma3 sess destroy");
+            CHECK_RC(velri_program_destroy(prog), "gemma3 prog destroy");
+        }
+        CHECK_RC(velri_model_destroy(m), "gemma3 model destroy");
+    }
+
+    /* 3. Synthetic Phi-3: fused QKV + exact GELU / ReLU + Dynamic NTK RoPE. */
+    const velri_activation acts[2] = {VELRI_ACTIVATION_GELU_EXACT, VELRI_ACTIVATION_RELU};
+    for (int ai = 0; ai < 2; ++ai) {
+        enum { V = 32, D = 32, H = 4, KVH = 2, HD = 8, FF = 64, QKV_OUT = D + 2 * KVH * HD };
+        velri_model_desc md = {
+            .arch = VELRI_ARCH_LLAMA,
+            .vocab_size = V,
+            .max_position_embeddings = 64U,
+            .hidden_size = D,
+            .num_hidden_layers = 1U,
+            .num_attention_heads = H,
+            .num_key_value_heads = KVH,
+            .head_dim = HD,
+            .intermediate_size = FF,
+            .norm_eps = 1e-5f,
+            .hidden_act = acts[ai],
+            .tie_word_embeddings = true,
+            .weight_type = VELRI_TYPE_F32,
+            .rope_theta = 10000.0f,
+            .rotary_dim = HD,
+            .rope_mode = VELRI_ROTARY_HALF,
+            .rope_scaling_type = VELRI_ROPE_SCALING_DYNAMIC,
+            .rope_scaling_factor = 2.0f,
+            .rope_original_max_pos = 16U,
+            .fused_qkv = true,
+        };
+        float emb[V * D], norm_d[D], qkv_w[QKV_OUT * D], o_w[D * D], gu_w[FF * D], dn_w[D * FF];
+        for (size_t i = 0; i < V * D; ++i) emb[i] = 0.05f * sinf((float)i * 0.19f);
+        for (size_t i = 0; i < D; ++i) norm_d[i] = 1.0f;
+        for (size_t i = 0; i < QKV_OUT * D; ++i) qkv_w[i] = 0.03f * cosf((float)i * 0.11f);
+        for (size_t i = 0; i < D * D; ++i) o_w[i] = 0.03f * sinf((float)i * 0.17f);
+        for (size_t i = 0; i < FF * D; ++i) {
+            gu_w[i] = 0.03f * sinf((float)i * 0.13f);
+            dn_w[i] = 0.03f * cosf((float)i * 0.07f);
+        }
+
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, &md, &m), "phi3 synth");
+        CHECK_RC(velri_model_bind_weight(m, "model.embed_tokens.weight", emb, sizeof(emb)), "p3 emb");
+        CHECK_RC(velri_model_bind_weight(m, "model.norm.weight", norm_d, sizeof(norm_d)), "p3 norm");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.input_layernorm.weight", norm_d,
+                                         sizeof(norm_d)), "p3 ln1");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.post_attention_layernorm.weight",
+                                         norm_d, sizeof(norm_d)), "p3 ln2");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.self_attn.qkv_proj.weight", qkv_w,
+                                         sizeof(qkv_w)), "p3 qkv");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.self_attn.o_proj.weight", o_w,
+                                         sizeof(o_w)), "p3 o");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.mlp.gate_proj.weight", gu_w,
+                                         sizeof(gu_w)), "p3 gate");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.mlp.up_proj.weight", gu_w,
+                                         sizeof(gu_w)), "p3 up");
+        CHECK_RC(velri_model_bind_weight(m, "model.layers.0.mlp.down_proj.weight", dn_w,
+                                         sizeof(dn_w)), "p3 down");
+
+        float ref_logits[V] = {0};
+        for (int pass = 0; pass < (has_vk ? 2 : 1); ++pass) {
+            const char *pj = (pass == 0) ? cpu_json : vk_json;
+            velri_program_options po = {
+                .placement_json = pj, .placement_json_len = strlen(pj),
+                .max_ctx = 32U, .prefill_chunk_size = 8U,
+            };
+            velri_program *prog = nullptr;
+            CHECK_RC(velri_program_prepare(ctx, m, &po, &prog), "phi3 prep");
+            velri_session *sess = nullptr;
+            CHECK_RC(velri_session_create(prog, nullptr, &sess), "phi3 sess");
+            velri_step_result res;
+            CHECK_RC(velri_session_step(sess, prompt, 5U, &greedy, nullptr, &res), "phi3 prefill");
+            CHECK_RC(velri_session_step(sess, &next_tok, 1U, &greedy, nullptr, &res), "phi3 decode");
+            CHECK(res.last_step_allocs == 0ULL, "phi3 decode 0 hot-path allocs");
+            for (int v = 0; v < V; ++v) {
+                CHECK(isfinite(res.logits[v]), "phi3 logit finite");
+                if (pass == 0) {
+                    ref_logits[v] = res.logits[v];
+                } else {
+                    CHECK(fabsf(res.logits[v] - ref_logits[v]) < 1e-3f,
+                          "phi3 CPU vs Vulkan parity");
+                }
+            }
+            CHECK_RC(velri_session_destroy(sess), "phi3 sess destroy");
+            CHECK_RC(velri_program_destroy(prog), "phi3 prog destroy");
+        }
+        CHECK_RC(velri_model_destroy(m), "phi3 model destroy");
+    }
+
+    CHECK_RC(velri_ctx_destroy(ctx), "universal arch ctx destroy");
+    printf("  [PASS] Wave 1: universal architectures (Qwen3 QK-Norm+YaRN, Gemma-3 4-norm+dual-RoPE+hybrid-SW, Phi-3 fused-QKV+GELU_EXACT/RELU, CPU & %s).\n",
+           has_vk ? "Vulkan" : "CPU-only");
+}
+
+/* ---- Test 9: Wave 3 W8A8 Fast-Decode Elided-Slice, Wide-K (>2048) & D=256 Parity ---- */
+static void test_wave3_w8a8_fast_decode_parity(void) {
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "w8 fast ctx");
+
+    bool has_vk = false;
+    for (uint32_t d = 0U; d < velri_ctx_device_count(ctx); ++d) {
+        velri_device_info di;
+        if (velri_ctx_device_info(ctx, d, &di) == VELRI_RC_OK &&
+            strcmp(di.backend_name, "vulkan") == 0) {
+            has_vk = true;
+            break;
+        }
+    }
+
+    const struct {
+        const char *label;
+        velri_model_desc desc;
+    } cases[] = {
+        {
+            "wide-K hd128 SiLU",
+            {
+                .arch = VELRI_ARCH_LLAMA,
+                .vocab_size = 64U,
+                .max_position_embeddings = 64U,
+                .hidden_size = 2560U,
+                .num_hidden_layers = 1U,
+                .num_attention_heads = 20U,
+                .num_key_value_heads = 4U,
+                .head_dim = 128U,
+                .intermediate_size = 2560U,
+                .norm_eps = 1e-5f,
+                .hidden_act = VELRI_ACTIVATION_SILU,
+                .weight_type = VELRI_TYPE_W8A8,
+                .rope_theta = 500000.0f,
+                .rotary_dim = 128U,
+                .rope_mode = VELRI_ROTARY_HALF,
+            },
+        },
+        {
+            "Gemma hd256 GeGLU clamp+escale",
+            {
+                .arch = VELRI_ARCH_LLAMA,
+                .vocab_size = 64U,
+                .max_position_embeddings = 64U,
+                .hidden_size = 512U,
+                .num_hidden_layers = 1U,
+                .num_attention_heads = 2U,
+                .num_key_value_heads = 2U,
+                .head_dim = 256U,
+                .intermediate_size = 1024U,
+                .norm_eps = 1e-6f,
+                .hidden_act = VELRI_ACTIVATION_GELU_TANH,
+                .weight_type = VELRI_TYPE_W8A8,
+                .rope_theta = 10000.0f,
+                .rotary_dim = 256U,
+                .rope_mode = VELRI_ROTARY_HALF,
+                .embed_scale = 22.627417f,
+                .mlp_clamp = 3.0f,
+                .rms_unit_offset = true,
+            },
+        },
+    };
+
+    const char *cpu_json =
+        "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"},"
+        "\"kv-quantization\":{\"k-bits\":16,\"v-bits\":16}}";
+    const char *vk_json =
+        "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"},"
+        "\"kv-quantization\":{\"k-bits\":16,\"v-bits\":16}}";
+    const int32_t prompt[4] = {3, 17, 29, 41};
+    const int32_t dec_tok = 11;
+    const velri_sampling_params greedy = {.temperature = 0.0f};
+
+    for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const velri_model_desc *md = &cases[ci].desc;
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, md, &m), "w8 fast model");
+
+        weight_pool f32_pool = {0};
+        void *i8_ptrs[16] = {nullptr};
+        uint32_t n_i8 = 0U;
+        uint32_t seed = (uint32_t)(1200U + ci * 100U);
+        const uint32_t V = md->vocab_size, D = md->hidden_size, I = md->intermediate_size;
+        const uint32_t q_dim = md->num_attention_heads * md->head_dim;
+        const uint32_t kv_dim = md->num_key_value_heads * md->head_dim;
+
+        bind_w(m, &f32_pool, "model.embed_tokens.weight", (size_t)V * D, seed++, 0.08f, 0.0f);
+        bind_w(m, &f32_pool, "model.layers.0.input_layernorm.weight", D, seed++, 0.05f, 1.0f);
+        bind_w(m, &f32_pool, "model.layers.0.post_attention_layernorm.weight", D, seed++, 0.05f, 1.0f);
+        bind_w(m, &f32_pool, "model.norm.weight", D, seed++, 0.05f, 1.0f);
+
+        const struct {
+            const char *name;
+            uint32_t out_dim;
+            uint32_t in_dim;
+        } projs[] = {
+            {"model.layers.0.self_attn.q_proj", q_dim, D},
+            {"model.layers.0.self_attn.k_proj", kv_dim, D},
+            {"model.layers.0.self_attn.v_proj", kv_dim, D},
+            {"model.layers.0.self_attn.o_proj", D, q_dim},
+            {"model.layers.0.mlp.gate_proj", I, D},
+            {"model.layers.0.mlp.up_proj", I, D},
+            {"model.layers.0.mlp.down_proj", D, I},
+            {"lm_head", V, D},
+        };
+        for (size_t pi = 0U; pi < sizeof(projs) / sizeof(projs[0]); ++pi) {
+            char wn[128], sn[128];
+            snprintf(wn, sizeof(wn), "%s.weight", projs[pi].name);
+            snprintf(sn, sizeof(sn), "%s.weight_scale", projs[pi].name);
+            int8_t *w = alloc_i8_weights(i8_ptrs, &n_i8,
+                                         (size_t)projs[pi].out_dim * projs[pi].in_dim, seed++);
+            CHECK_RC(velri_model_bind_weight(m, wn, w, (size_t)projs[pi].out_dim * projs[pi].in_dim),
+                     "w8 fast bind w");
+            bind_w(m, &f32_pool, sn, projs[pi].out_dim, seed++, 0.0002f, 0.0008f);
+        }
+
+        /* Prefill chunk > 1 forces `last_row_only` SLICE_READ before final MLP, directly testing
+         * `try_capture_fast_w8a8_decode`'s private `x_work` isolation against scratch aliasing. */
+        velri_program_options cpu_po = {.placement_json = cpu_json,
+                                        .placement_json_len = strlen(cpu_json),
+                                        .max_ctx = 64U,
+                                        .prefill_chunk_size = 8U};
+        velri_program *p_cpu = nullptr;
+        velri_session *s_cpu = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, m, &cpu_po, &p_cpu), "w8 fast cpu prog");
+        CHECK_RC(velri_session_create(p_cpu, nullptr, &s_cpu), "w8 fast cpu sess");
+
+        velri_step_result r_cpu = {0};
+        CHECK_RC(velri_session_step(s_cpu, prompt, 4U, &greedy, nullptr, &r_cpu), "w8 cpu prefill");
+        CHECK_RC(velri_session_step(s_cpu, &dec_tok, 1U, &greedy, nullptr, &r_cpu), "w8 cpu dec");
+        float cpu_dec[64];
+        memcpy(cpu_dec, r_cpu.logits, V * sizeof(float));
+        int32_t cpu_tok = r_cpu.sampled_token;
+
+        if (has_vk) {
+            velri_program_options vk_po = {.placement_json = vk_json,
+                                           .placement_json_len = strlen(vk_json),
+                                           .max_ctx = 64U,
+                                           .prefill_chunk_size = 8U};
+            velri_program *p_vk = nullptr;
+            velri_session *s_vk = nullptr;
+            CHECK_RC(velri_program_prepare(ctx, m, &vk_po, &p_vk), "w8 fast vk prog");
+            CHECK_RC(velri_session_create(p_vk, nullptr, &s_vk), "w8 fast vk sess");
+
+            velri_step_result r_vk1 = {0}, r_vk2 = {0};
+            CHECK_RC(velri_session_step(s_vk, prompt, 4U, &greedy, nullptr, &r_vk1), "w8 vk pre1");
+            CHECK_RC(velri_session_step(s_vk, &dec_tok, 1U, &greedy, nullptr, &r_vk1), "w8 vk dec1");
+            CHECK(r_vk1.last_step_allocs == 0ULL, "w8 fast vk decode 0 allocs");
+            CHECK(r_vk1.last_step_graph_replays >= 1ULL, "w8 fast vk decode captured");
+            float vk_dec1[64];
+            memcpy(vk_dec1, r_vk1.logits, V * sizeof(float));
+            int32_t vk_tok = r_vk1.sampled_token;
+
+            /* Repeat after reset: bit-exact determinism proves zero SMEM/scratch aliasing race. */
+            CHECK_RC(velri_session_reset(s_vk), "w8 vk reset");
+            CHECK_RC(velri_session_step(s_vk, prompt, 4U, &greedy, nullptr, &r_vk2), "w8 vk pre2");
+            CHECK_RC(velri_session_step(s_vk, &dec_tok, 1U, &greedy, nullptr, &r_vk2), "w8 vk dec2");
+
+            float max_rep = max_abs_diff(vk_dec1, r_vk2.logits, V);
+            float max_cpu = max_abs_diff(vk_dec1, cpu_dec, V);
+            float max_mag = 0.0f;
+            for (uint32_t v = 0U; v < V; ++v) {
+                CHECK(isfinite(vk_dec1[v]), "w8 fast vk logit finite");
+                if (fabsf(cpu_dec[v]) > max_mag) max_mag = fabsf(cpu_dec[v]);
+            }
+            CHECK(max_rep == 0.0f, "w8 fast vk decode deterministic across reset");
+            CHECK(max_cpu <= 0.10f * (max_mag + 1.0f), "w8 fast vk vs cpu parity");
+            CHECK(vk_tok == cpu_tok, "w8 fast vk vs cpu greedy token parity");
+
+            CHECK_RC(velri_session_destroy(s_vk), "w8 vk sess destroy");
+            CHECK_RC(velri_program_destroy(p_vk), "w8 vk prog destroy");
+        }
+
+        CHECK_RC(velri_session_destroy(s_cpu), "w8 cpu sess destroy");
+        CHECK_RC(velri_program_destroy(p_cpu), "w8 cpu prog destroy");
+        CHECK_RC(velri_model_destroy(m), "w8 fast model destroy");
+        for (uint32_t j = 0U; j < n_i8; ++j) free(i8_ptrs[j]);
+        pool_destroy(&f32_pool);
+    }
+
+    CHECK_RC(velri_ctx_destroy(ctx), "w8 fast ctx destroy");
+    printf("  [PASS] Wave 3: W8A8 fast-decode elided-slice, wide-K (>2048), hd=128/256 & Gemma clamp parity (%s).\n",
+           has_vk ? "CPU+Vulkan" : "CPU-only");
+}
+
 int main(void) {
     printf("=== Velri Engine Public C23 Runtime Suite ===\n");
     test_sampler_unit();
@@ -2452,6 +2961,8 @@ int main(void) {
     test_synthetic_f16_bf16_and_prefill_chunk_override();
     test_wave1_prefill_dryrun_and_config_strictness();
     test_wave7_prefix_rewind_and_paged_batching();
+    test_wave1_universal_architectures();
+    test_wave3_w8a8_fast_decode_parity();
     printf("=== All Engine Runtime Tests PASSED ===\n");
     return 0;
 }

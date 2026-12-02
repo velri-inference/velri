@@ -297,9 +297,20 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
         .tie_word_embeddings = d->tie_word_embeddings,
         .dtype = m->vl_dtype,
         .rope_theta = d->rope_theta,
+        .rope_local_theta = d->rope_local_theta,
         .rotary_dim = d->rotary_dim,
         .rope_mode = m->vl_rope,
         .qkv_bias = d->qkv_bias,
+        .o_bias = d->o_bias,
+        .mlp_bias = d->mlp_bias,
+        .fused_qkv = d->fused_qkv,
+        .qk_norm = d->qk_norm,
+        .rms_unit_offset = d->rms_unit_offset,
+        .post_layer_norms = d->post_layer_norms,
+        .embed_scale = d->embed_scale,
+        .mlp_clamp = d->mlp_clamp,
+        .query_pre_attn_scalar = d->query_pre_attn_scalar,
+        .sliding_window_pattern = d->sliding_window_pattern,
         .max_seq_len = max_seq_len,
         .max_ctx = prog->max_ctx,
         .kv_cache_capacity = kv_cache_capacity,
@@ -446,8 +457,11 @@ velri_rc velri_rt_program_build_batch_plan(velri_program *prog, uint32_t max_bat
 
 /* ---- Weight Binding & Auto-RoPE Synthesis ---- */
 
-static velri_rc ensure_auto_rope(velri_program *prog) {
-    if (prog->auto_rope_cos && prog->auto_rope_sin) {
+static velri_rc ensure_auto_rope_pair(velri_program *prog, bool is_local) {
+    float **pcos = is_local ? &prog->auto_rope_local_cos : &prog->auto_rope_cos;
+    float **psin = is_local ? &prog->auto_rope_local_sin : &prog->auto_rope_sin;
+    size_t *pbytes = is_local ? &prog->auto_rope_local_bytes : &prog->auto_rope_bytes;
+    if (*pcos && *psin) {
         return VELRI_RC_OK;
     }
     uint32_t half = prog->model->desc.rotary_dim / 2U;
@@ -471,24 +485,29 @@ static velri_rc ensure_auto_rope(velri_program *prog) {
         return VELRI_RC_ERR_NOMEM;
     }
     const velri_model_desc *md = &prog->model->desc;
+    const float use_theta = (is_local && md->rope_local_theta > 0.0f) ? md->rope_local_theta
+                                                                       : md->rope_theta;
     const velri_rope_scaling_cfg rsc = {
-        .type = (uint32_t)md->rope_scaling_type,
+        .type = is_local ? 0U : (uint32_t)md->rope_scaling_type,
         .factor = md->rope_scaling_factor,
         .low_freq_factor = md->rope_low_freq_factor,
         .high_freq_factor = md->rope_high_freq_factor,
         .original_max_pos = md->rope_original_max_pos,
+        .yarn_beta_fast = md->rope_yarn_beta_fast,
+        .yarn_beta_slow = md->rope_yarn_beta_slow,
+        .yarn_mscale = md->rope_yarn_mscale,
     };
-    velri_status st = velri_fill_rope_tables_ex(c, s, prog->max_ctx, md->rotary_dim,
-                                                md->rope_theta, &rsc);
+    velri_status st = velri_fill_rope_tables_ex(c, s, prog->max_ctx, md->rotary_dim, use_theta,
+                                                is_local ? nullptr : &rsc);
     if (st != VELRI_OK) {
         velri_rt_aligned_free(c);
         velri_rt_aligned_free(s);
         velri_rt_ctx_set_error(prog->ctx, "program_prepare: failed generating RoPE tables");
         return velri_rt_rc_from_vl(st);
     }
-    prog->auto_rope_cos = c;
-    prog->auto_rope_sin = s;
-    prog->auto_rope_bytes = bytes;
+    *pcos = c;
+    *psin = s;
+    *pbytes = bytes;
     return VELRI_RC_OK;
 }
 
@@ -1072,19 +1091,26 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
         } else if (has_auto_rope) {
             bool is_cos = (strcmp(lookup, VELRI_WEIGHT_ROPE_COS) == 0);
             bool is_sin = (!is_cos && strcmp(lookup, VELRI_WEIGHT_ROPE_SIN) == 0);
-            if (!is_cos && !is_sin) {
+            bool is_lcos = (!is_cos && !is_sin && strcmp(lookup, VELRI_WEIGHT_ROPE_LOCAL_COS) == 0);
+            bool is_lsin =
+                (!is_cos && !is_sin && !is_lcos && strcmp(lookup, VELRI_WEIGHT_ROPE_LOCAL_SIN) == 0);
+            if (!is_cos && !is_sin && !is_lcos && !is_lsin) {
                 velri_rt_ctx_set_error(prog->ctx, "program_prepare: missing required weight '%s'",
                                        lookup);
                 rc = VELRI_RC_ERR_NOT_FOUND;
                 goto out;
             }
-            velri_rc rrc = ensure_auto_rope(prog);
+            bool is_local = (is_lcos || is_lsin);
+            velri_rc rrc = ensure_auto_rope_pair(prog, is_local);
             if (rrc != VELRI_RC_OK) {
                 rc = rrc;
                 goto out;
             }
-            ptr = is_cos ? (const void *)prog->auto_rope_cos : (const void *)prog->auto_rope_sin;
-            bytes = prog->auto_rope_bytes;
+            ptr = is_local ? (is_lcos ? (const void *)prog->auto_rope_local_cos
+                                      : (const void *)prog->auto_rope_local_sin)
+                           : (is_cos ? (const void *)prog->auto_rope_cos
+                                     : (const void *)prog->auto_rope_sin);
+            bytes = is_local ? prog->auto_rope_local_bytes : prog->auto_rope_bytes;
             is_auto_rope = true;
         } else {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: missing required weight '%s'",
@@ -1094,6 +1120,22 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
         }
 
         if (!streamed_via_mmap) {
+            /* File-backed read-only container mmaps are rejected by VK_EXT_external_memory_host;
+             * promote host-offloaded DMA-UVA weights to page-aligned anonymous RW RAM before
+             * binding and evict the file mmap below (1x RAM peak, full zero-copy PCIe DMA BW). */
+            if (is_host && mw && mw->from_container && !did_copy_or_convert && bytes > 0U &&
+                !velri_plan_weight_is_packed(prog->decode_plan, e->storage_id) &&
+                velri_plan_weight_wants_dma_uva(prog->decode_plan, e->storage_id)) {
+                size_t alloc_bytes = (bytes + 4095U) & ~(size_t)4095U;
+                void *hbuf = velri_rt_aligned_alloc(4096U, alloc_bytes);
+                if (hbuf && push_owned_host_weight(prog, hbuf)) {
+                    memcpy(hbuf, ptr, bytes);
+                    ptr = hbuf;
+                    did_copy_or_convert = true;
+                } else {
+                    velri_rt_aligned_free(hbuf);
+                }
+            }
             velri_status st =
                 velri_plan_bind_weight_host(prog->decode_plan, e->storage_id, ptr, bytes);
             if (st != VELRI_OK) {
@@ -1131,8 +1173,12 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                     ocaps.is_host_memory) {
                     weight_conv_kind oconv = WCONV_NONE;
                     size_t obytes = 0U;
+                    bool other_already_promoted =
+                        (j < i && velri_plan_weight_is_uva_imported(prog->decode_plan,
+                                                                    other->storage_id));
                     if (weight_classify_conv(other, mw, &oconv, &obytes) && oconv == WCONV_NONE &&
-                        !velri_plan_weight_is_packed(prog->decode_plan, other->storage_id)) {
+                        !velri_plan_weight_is_packed(prog->decode_plan, other->storage_id) &&
+                        !other_already_promoted) {
                         also_direct_on_host = true;
                         break;
                     }
@@ -1189,12 +1235,18 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
         }
     }
 
-    if (!auto_rope_on_host && (prog->auto_rope_cos || prog->auto_rope_sin)) {
+    if (!auto_rope_on_host && (prog->auto_rope_cos || prog->auto_rope_sin ||
+                               prog->auto_rope_local_cos || prog->auto_rope_local_sin)) {
         velri_rt_aligned_free(prog->auto_rope_cos);
         velri_rt_aligned_free(prog->auto_rope_sin);
+        velri_rt_aligned_free(prog->auto_rope_local_cos);
+        velri_rt_aligned_free(prog->auto_rope_local_sin);
         prog->auto_rope_cos = nullptr;
         prog->auto_rope_sin = nullptr;
         prog->auto_rope_bytes = 0U;
+        prog->auto_rope_local_cos = nullptr;
+        prog->auto_rope_local_sin = nullptr;
+        prog->auto_rope_local_bytes = 0U;
     }
 
 out:
@@ -1391,6 +1443,8 @@ static void program_cleanup_partial(velri_program *prog) {
     velri_manifest_destroy(&prog->decode_manifest);
     velri_rt_aligned_free(prog->auto_rope_cos);
     velri_rt_aligned_free(prog->auto_rope_sin);
+    velri_rt_aligned_free(prog->auto_rope_local_cos);
+    velri_rt_aligned_free(prog->auto_rope_local_sin);
     for (uint32_t i = 0U; i < prog->num_owned_host_weights; ++i) {
         velri_rt_aligned_free(prog->owned_host_weights[i]);
     }

@@ -1,4 +1,5 @@
 #include "oai_internal.h"
+#include "oai_jinja.h"
 
 #include <string.h>
 
@@ -91,14 +92,59 @@ static oai_chat_family resolve_chat_family(const velri_tokenizer *tok, const cha
     return CHAT_FAM_RAW;
 }
 
+static void append_family_stops_from_tpl(const char *tpl, const char *eos_str,
+                                         char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
+                                         uint32_t *io_num_stops) {
+    if (eos_str && eos_str[0]) append_extra_stop(extra_stops, io_num_stops, eos_str);
+    if (!tpl) return;
+    if (strstr(tpl, "<|im_end|>") != nullptr) append_extra_stop(extra_stops, io_num_stops, "<|im_end|>");
+    if (strstr(tpl, "<|eot_id|>") != nullptr) append_extra_stop(extra_stops, io_num_stops, "<|eot_id|>");
+    if (strstr(tpl, "<end_of_turn>") != nullptr) {
+        append_extra_stop(extra_stops, io_num_stops, "<end_of_turn>");
+    }
+    if (strstr(tpl, "<|end|>") != nullptr) append_extra_stop(extra_stops, io_num_stops, "<|end|>");
+    if (strstr(tpl, "</s>") != nullptr) append_extra_stop(extra_stops, io_num_stops, "</s>");
+}
+
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
                             const oai_chat_message *msgs, size_t num_msgs, oai_buf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
                             uint32_t *io_num_stops, bool *out_add_bos) {
     oai_buf_clear(out_prompt);
+    int32_t bos = tok ? velri_tokenizer_bos_id(tok) : -1;
+    int32_t eos = tok ? velri_tokenizer_eos_id(tok) : -1;
     if (out_add_bos) {
-        int32_t bos = tok ? velri_tokenizer_bos_id(tok) : -1;
         *out_add_bos = (bos >= 0 && !velri_tokenizer_is_eos(tok, bos));
+    }
+
+    const bool is_auto =
+        (!template_override || !template_override[0] || strcmp(template_override, "auto") == 0);
+    const char *tpl = tok ? velri_tokenizer_chat_template(tok) : nullptr;
+    if (is_auto && tpl && tpl[0]) {
+        char bos_str[128] = {0};
+        char eos_str[128] = {0};
+        size_t blen = 0U, elen = 0U;
+        if (bos >= 0 && velri_tokenizer_decode_piece(tok, bos, false, false, bos_str,
+                                                     sizeof(bos_str), &blen) != VELRI_RC_OK) {
+            bos_str[0] = '\0';
+            blen = 0U;
+        }
+        if (eos >= 0 && velri_tokenizer_decode_piece(tok, eos, false, false, eos_str,
+                                                     sizeof(eos_str), &elen) != VELRI_RC_OK) {
+            eos_str[0] = '\0';
+            elen = 0U;
+        }
+        if (oai_jinja_render(tpl, strlen(tpl), msgs, num_msgs, true, bos_str, eos_str,
+                             out_prompt) &&
+            out_prompt->len > 0U) {
+            if (out_add_bos && *out_add_bos && blen > 0U && out_prompt->len >= blen &&
+                memcmp(out_prompt->data, bos_str, blen) == 0) {
+                *out_add_bos = false;
+            }
+            append_family_stops_from_tpl(tpl, eos_str, extra_stops, io_num_stops);
+            return true;
+        }
+        oai_buf_clear(out_prompt);
     }
 
     oai_chat_family fam = resolve_chat_family(tok, template_override);

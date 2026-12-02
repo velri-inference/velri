@@ -3,6 +3,7 @@
 #endif
 
 #include "oai_internal.h"
+#include "oai_jinja.h"
 #include "velri_oai.h"
 #include <velri/velri.h>
 
@@ -295,8 +296,132 @@ static void test_chat_templates(void) {
         }
         CHECK(saw_stop, cases[i].tpl);
     }
+    /* Wave 2: Mini-Jinja2 engine on real HF templates (Qwen3, Llama-3.1, Gemma-2/3, Mistral v3, DeepSeek-R1) + DoS bounds. */
+    {
+        const oai_chat_message jmsgs[] = {
+            {.role = "system", .content = "Be concise.", .content_len = 11U},
+            {.role = "user", .content = "  Hi!  ", .content_len = 7U},
+            {.role = "assistant", .content = "<think>ok</think>Hello", .content_len = 22U},
+            {.role = "user", .content = "2+2?", .content_len = 4U},
+        };
+
+        /* 1. Qwen3 / ChatML with namespace, slicing & enable_thinking. */
+        const char *qwen3_tpl =
+            "{%- set ns = namespace(last_q=0) -%}"
+            "{%- for m in messages -%}"
+            "{%- if m['role'] == 'user' -%}{%- set ns.last_q = loop.index0 -%}{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- for message in messages -%}"
+            "{{- '<|im_start|>' + message.role + '\n' -}}"
+            "{%- if message.role == 'assistant' and loop.index0 < ns.last_q and '</think>' in message.content -%}"
+            "{{- message.content.split('</think>')[-1].lstrip('\n') -}}"
+            "{%- else -%}"
+            "{{- message.content -}}"
+            "{%- endif -%}"
+            "{{- '<|im_end|>\n' -}}"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}<|im_start|>assistant\n{% if enable_thinking %}<think>\n{% endif %}{%- endif -%}";
+        CHECK(oai_jinja_render(qwen3_tpl, strlen(qwen3_tpl), jmsgs, 4U, true, "", "<|im_end|>", &out),
+              "jinja qwen3 render");
+        CHECK(out.data && strstr(out.data, "<|im_start|>assistant\nHello<|im_end|>\n") != nullptr &&
+                  strstr(out.data, "<|im_start|>assistant\n<think>\n") != nullptr,
+              "jinja qwen3 strips prior think and emits generation prompt");
+
+        /* 2. Llama-3.1 with bos_token & trim. */
+        const char *l3_tpl =
+            "{{- bos_token }}"
+            "{%- for message in messages %}"
+            "{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + (message['content'] | trim) + '<|eot_id|>' }}"
+            "{%- endfor %}"
+            "{%- if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}";
+        CHECK(oai_jinja_render(l3_tpl, strlen(l3_tpl), jmsgs, 2U, true, "<|begin_of_text|>",
+                               "<|eot_id|>", &out),
+              "jinja llama3.1 render");
+        CHECK(out.data &&
+                  strcmp(out.data,
+                         "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe concise.<|eot_id|>"
+                         "<|start_header_id|>user<|end_header_id|>\n\nHi!<|eot_id|>"
+                         "<|start_header_id|>assistant<|end_header_id|>\n\n") == 0,
+              "jinja llama3.1 exact match");
+
+        /* 3. Gemma-2/3 with messages[1:], ternary role mapping & trim. */
+        const char *gemma_tpl =
+            "{{ bos_token }}"
+            "{%- if messages[0]['role'] == 'system' %}"
+            "{%- set first_user_prefix = messages[0]['content'] + '\n\n' %}"
+            "{%- set loop_messages = messages[1:] %}"
+            "{%- else %}"
+            "{%- set first_user_prefix = '' %}"
+            "{%- set loop_messages = messages %}"
+            "{%- endif %}"
+            "{%- for message in loop_messages %}"
+            "{%- set role = 'model' if message['role'] == 'assistant' else message['role'] %}"
+            "{{- '<start_of_turn>' + role + '\n' }}"
+            "{%- if loop.first %}{{ first_user_prefix }}{% endif %}"
+            "{{- message['content'] | trim + '<end_of_turn>\n' }}"
+            "{%- endfor %}"
+            "{%- if add_generation_prompt %}<start_of_turn>model\n{% endif %}";
+        CHECK(oai_jinja_render(gemma_tpl, strlen(gemma_tpl), jmsgs, 2U, true, "<bos>", "<eos>", &out),
+              "jinja gemma3 render");
+        CHECK(out.data &&
+                  strcmp(out.data,
+                         "<bos><start_of_turn>user\nBe concise.\n\nHi!<end_of_turn>\n"
+                         "<start_of_turn>model\n") == 0,
+              "jinja gemma3 exact match");
+
+        /* 4. Mistral v3 with bos_token/eos_token & system prefix. */
+        const char *mistral_tpl =
+            "{{- bos_token }}"
+            "{%- set ns = namespace(sys='') %}"
+            "{%- for m in messages %}"
+            "{%- if m.role == 'system' %}{% set ns.sys = m.content + '\n\n' %}"
+            "{%- elif m.role == 'user' %}[INST] {{ ns.sys }}{{ m.content | trim }} [/INST]{% set ns.sys = '' %}"
+            "{%- elif m.role == 'assistant' %} {{ m.content }}{{ eos_token }}"
+            "{%- endif %}{%- endfor %}";
+        CHECK(oai_jinja_render(mistral_tpl, strlen(mistral_tpl), jmsgs, 4U, true, "<s>", "</s>", &out),
+              "jinja mistral v3 render");
+        CHECK(out.data &&
+                  strstr(out.data, "<s>[INST] Be concise.\n\nHi! [/INST] <think>ok</think>Hello</s>[INST] 2+2? [/INST]") != nullptr,
+              "jinja mistral v3 exact match");
+
+        /* 4b. DeepSeek-R1 template with namespace & think stripping. */
+        const char *ds_tpl =
+            "{% set ns = namespace(is_first=false, system_prompt='') %}"
+            "{%- for message in messages %}"
+            "{%- if message['role'] == 'system' %}{% set ns.system_prompt = message['content'] %}{% endif %}"
+            "{%- endfor %}"
+            "{{ bos_token }}{{ ns.system_prompt }}"
+            "{%- for message in messages %}"
+            "{%- if message['role'] == 'user' %}<|User|>{{ message['content'] }}"
+            "{%- elif message['role'] == 'assistant' %}<|Assistant|>{{ message['content'].split('</think>')[-1] }}{{ eos_token }}"
+            "{%- endif %}{%- endfor %}"
+            "{%- if add_generation_prompt %}<|Assistant|><think>\n{% endif %}";
+        CHECK(oai_jinja_render(ds_tpl, strlen(ds_tpl), jmsgs, 4U, true, "<|bos|>", "<|eos|>", &out),
+              "jinja deepseek-r1 render");
+        CHECK(out.data &&
+                  strcmp(out.data,
+                         "<|bos|>Be concise.<|User|>  Hi!  <|Assistant|>Hello<|eos|>"
+                         "<|User|>2+2?<|Assistant|><think>\n") == 0,
+              "jinja deepseek-r1 exact match");
+
+        /* 5. DoS safety limits: step overflow and deep nesting must fail cleanly without leaking. */
+        const char *dos_steps =
+            "{% for i in range(1000) %}{% for j in range(1000) %}x{% endfor %}{% endfor %}";
+        CHECK(!oai_jinja_render(dos_steps, strlen(dos_steps), jmsgs, 1U, true, "", "", &out),
+              "jinja step-limit DoS rejected cleanly");
+
+        oai_buf deep_tpl;
+        oai_buf_init(&deep_tpl);
+        for (int k = 0; k < 40; ++k) oai_buf_append_cstr(&deep_tpl, "{% if true %}");
+        oai_buf_append_cstr(&deep_tpl, "ok");
+        for (int k = 0; k < 40; ++k) oai_buf_append_cstr(&deep_tpl, "{% endif %}");
+        CHECK(!oai_jinja_render(deep_tpl.data, deep_tpl.len, jmsgs, 1U, true, "", "", &out),
+              "jinja depth-limit DoS rejected cleanly");
+        oai_buf_free(&deep_tpl);
+    }
+
     oai_buf_free(&out);
-    printf("  [PASS] all 8 chat template families + raw + validation\n");
+    printf("  [PASS] all 8 chat template families + mini-Jinja2 (Qwen3/Llama3/Gemma3/Mistral/DoS) + validation\n");
 }
 
 static void extract_json_text_field(const char *resp, char *out, size_t out_cap) {

@@ -880,6 +880,96 @@ static void test_tokenizer_edge_cases(void) {
         CHECK(mlen == 1U && mids[0] == 5, "Metaspace add_prefix_space=false encodes hi (id 5)");
         velri_tokenizer_destroy(mtok);
 
+        /* Wave 2: SentencePiece (pre_tokenizer: null + normalizer Replace/Prepend + decoder Replace). */
+        const char *sp_j =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"\\u2581\":0,\"h\":1,\"i\":2,\"\\u2581h\":3,\"\\u2581hi\":4,\"\\u2581yo\":5,\"y\":6,\"o\":7,\"\\u2581y\":8},"
+            "\"merges\":[\"\\u2581 h\",\"\\u2581h i\",\"\\u2581 y\",\"\\u2581y o\"]},"
+            "\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":["
+            "{\"type\":\"Prepend\",\"prepend\":\"\\u2581\"},"
+            "{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"\\u2581\"}"
+            "]},"
+            "\"pre_tokenizer\":null,"
+            "\"decoder\":{\"type\":\"Sequence\",\"decoders\":["
+            "{\"type\":\"Replace\",\"pattern\":{\"String\":\"\\u2581\"},\"content\":\" \"},"
+            "{\"type\":\"ByteFallback\"},"
+            "{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0}"
+            "]}"
+            "}";
+        velri_tokenizer *sptok = nullptr;
+        CHECK_RC(velri_tokenizer_load_from_json(sp_j, strlen(sp_j), &sptok, err, sizeof(err)),
+                 "load SentencePiece null-pretok tokenizer");
+        int32_t spids[8];
+        size_t splen = 0U;
+        CHECK_RC(velri_tokenizer_encode(sptok, "hi yo", 5U, false, spids, 8U, &splen),
+                 "encode SentencePiece");
+        CHECK(splen == 2U && spids[0] == 4 && spids[1] == 5,
+              "SentencePiece pre_tokenizer=null + normalizer encodes 'hi yo' -> [▁hi, ▁yo]");
+        char sp_out[32];
+        size_t sp_dlen = 0U;
+        CHECK_RC(velri_tokenizer_decode(sptok, spids, splen, true, sp_out, sizeof(sp_out), &sp_dlen),
+                 "decode SentencePiece");
+        CHECK(sp_dlen == 5U && strcmp(sp_out, "hi yo") == 0,
+              "SentencePiece decoder Replace+Strip restores 'hi yo'");
+        velri_tokenizer_destroy(sptok);
+
+        /* Wave 2: Qwen2/3 single-digit (\p{N}) vs Llama-3 3-digit (\p{N}{1,3}) vs DeepSeek Digits. */
+        const char *qwen_j =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"2\":0,\"0\":1,\"6\":2,\"20\":3,\"202\":4},"
+            "\"merges\":[\"2 0\",\"20 2\"]},"
+            "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+            "{\"type\":\"Split\",\"pattern\":{\"Regex\":\"(?i:'s|'t)|\\\\p{L}+|\\\\p{N}\"}},"
+            "{\"type\":\"ByteLevel\",\"add_prefix_space\":false}"
+            "]},"
+            "\"decoder\":{\"type\":\"ByteLevel\"}"
+            "}";
+        const char *l3_j =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"2\":0,\"0\":1,\"6\":2,\"20\":3,\"202\":4},"
+            "\"merges\":[\"2 0\",\"20 2\"]},"
+            "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+            "{\"type\":\"Split\",\"pattern\":{\"Regex\":\"(?i:'s|'t)|\\\\p{L}+|\\\\p{N}{1,3}\"}},"
+            "{\"type\":\"ByteLevel\",\"add_prefix_space\":false}"
+            "]},"
+            "\"decoder\":{\"type\":\"ByteLevel\"}"
+            "}";
+        const char *ds_j =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"2\":0,\"0\":1,\"6\":2,\"20\":3,\"202\":4},"
+            "\"merges\":[\"2 0\",\"20 2\"]},"
+            "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+            "{\"type\":\"Digits\",\"individual_digits\":true},"
+            "{\"type\":\"ByteLevel\",\"add_prefix_space\":false}"
+            "]},"
+            "\"decoder\":{\"type\":\"ByteLevel\"}"
+            "}";
+        velri_tokenizer *qw_tok = nullptr, *l3tok = nullptr, *dstok = nullptr;
+        CHECK_RC(velri_tokenizer_load_from_json(qwen_j, strlen(qwen_j), &qw_tok, err, sizeof(err)),
+                 "load qwen pretok");
+        CHECK_RC(velri_tokenizer_load_from_json(l3_j, strlen(l3_j), &l3tok, err, sizeof(err)),
+                 "load llama3 pretok");
+        CHECK_RC(velri_tokenizer_load_from_json(ds_j, strlen(ds_j), &dstok, err, sizeof(err)),
+                 "load deepseek digits pretok");
+        int32_t nids[8];
+        size_t nlen = 0U;
+        CHECK_RC(velri_tokenizer_encode(qw_tok, "2026", 4U, false, nids, 8U, &nlen), "qwen digits");
+        CHECK(nlen == 4U && nids[0] == 0 && nids[1] == 1 && nids[2] == 0 && nids[3] == 2,
+              "Qwen2/3 single-digit regex keeps '2026' as 4 single digits");
+        CHECK_RC(velri_tokenizer_encode(l3tok, "2026", 4U, false, nids, 8U, &nlen), "llama3 digits");
+        CHECK(nlen == 2U && nids[0] == 4 && nids[1] == 2,
+              "Llama-3 3-digit regex merges '2026' as ['202', '6']");
+        CHECK_RC(velri_tokenizer_encode(dstok, "2026", 4U, false, nids, 8U, &nlen), "deepseek digits");
+        CHECK(nlen == 4U && nids[0] == 0 && nids[1] == 1 && nids[2] == 0 && nids[3] == 2,
+              "DeepSeek Digits(individual_digits=true) splits '2026' into 4 single digits");
+        velri_tokenizer_destroy(qw_tok);
+        velri_tokenizer_destroy(l3tok);
+        velri_tokenizer_destroy(dstok);
+
         /* Error-path leak checks (merges before invalid type / duplicate model object). */
         const char *bad_tok_1 =
             "{\"model\":{\"merges\":[\"a b\",\"c d\"],\"type\":\"WordPiece\",\"vocab\":{}}}";
@@ -1139,18 +1229,153 @@ static void test_wave2_vtq_metadata_and_mixed_dtypes(const char *dir) {
     CHECK_RC(velri_model_destroy(mm), "destroy mm");
     remove(mpath);
 
-    /* 2. Unsupported rope_scaling type ("yarn") must fail loudly with VELRI_RC_ERR_UNSUPPORTED. */
+    /* 2. YaRN & Dynamic NTK rope_scaling parse cleanly; unknown types fail loudly. */
     snprintf(footer, sizeof(footer),
              "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
              "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
              "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
-             "\"intermediate_size\":%d,\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0}}",
+             "\"intermediate_size\":%d,\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0,"
+             "\"original_max_position_embeddings\":4096,\"beta_fast\":32.0,\"beta_slow\":1.0}}",
              VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
-    snprintf(mpath, sizeof(mpath), "%s/yarn_bad.vtq", dir);
+    snprintf(mpath, sizeof(mpath), "%s/yarn_ok.vtq", dir);
     write_vtq_v2(mpath, footer, &list);
     velri_model *ym = nullptr;
-    CHECK(velri_model_load_file(ctx, mpath, &ym) == VELRI_RC_ERR_UNSUPPORTED && ym == nullptr,
-          "unsupported rope_scaling yarn rejected with VELRI_RC_ERR_UNSUPPORTED");
+    CHECK_RC(velri_model_load_file(ctx, mpath, &ym), "load yarn rope_scaling vtq");
+    velri_model_desc yd;
+    CHECK_RC(velri_model_get_desc(ym, &yd), "yarn desc");
+    CHECK(yd.rope_scaling_type == VELRI_ROPE_SCALING_YARN &&
+              fabsf(yd.rope_scaling_factor - 4.0f) < 1e-5f && yd.rope_original_max_pos == 4096U &&
+              fabsf(yd.rope_yarn_beta_fast - 32.0f) < 1e-5f,
+          "yarn rope_scaling parsed cleanly");
+    CHECK_RC(velri_model_destroy(ym), "destroy yarn model");
+    remove(mpath);
+
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"rope_scaling\":{\"rope_type\":\"dynamic\",\"factor\":2.0,"
+             "\"original_max_position_embeddings\":4096}}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+    snprintf(mpath, sizeof(mpath), "%s/dyn_ok.vtq", dir);
+    write_vtq_v2(mpath, footer, &list);
+    velri_model *dm = nullptr;
+    CHECK_RC(velri_model_load_file(ctx, mpath, &dm), "load dynamic rope_scaling vtq");
+    velri_model_desc dd;
+    CHECK_RC(velri_model_get_desc(dm, &dd), "dynamic desc");
+    CHECK(dd.rope_scaling_type == VELRI_ROPE_SCALING_DYNAMIC &&
+              fabsf(dd.rope_scaling_factor - 2.0f) < 1e-5f,
+          "dynamic rope_scaling parsed cleanly");
+    CHECK_RC(velri_model_destroy(dm), "destroy dyn model");
+    remove(mpath);
+
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"rope_scaling\":{\"rope_type\":\"bogus_scale\",\"factor\":4.0}}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+    snprintf(mpath, sizeof(mpath), "%s/bogus_scale.vtq", dir);
+    write_vtq_v2(mpath, footer, &list);
+    velri_model *bm = nullptr;
+    CHECK(velri_model_load_file(ctx, mpath, &bm) == VELRI_RC_ERR_UNSUPPORTED && bm == nullptr,
+          "unsupported rope_scaling bogus_scale rejected with VELRI_RC_ERR_UNSUPPORTED");
+    remove(mpath);
+
+    /* 3. Nested text_config (Gemma-3), Qwen3, Phi-3 & velri_arch_name() lookup. */
+    velri_arch gemma_arch = VELRI_ARCH_GPT2;
+    CHECK_RC(velri_arch_from_name("gemma", &gemma_arch), "gemma arch registered");
+    CHECK(strcmp(velri_arch_name(VELRI_ARCH_GPT2), "gpt2") == 0 &&
+              strcmp(velri_arch_name(VELRI_ARCH_LLAMA), "llama") == 0 &&
+              strcmp(velri_arch_name(gemma_arch), "gemma") == 0,
+          "velri_arch_name returns registered canonical names");
+
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"gemma3\",\"text_config\":{"
+             "\"model_type\":\"gemma3_text\",\"vocab_size\":%d,\"max_position_embeddings\":%d,"
+             "\"hidden_size\":%d,\"num_hidden_layers\":%d,\"num_attention_heads\":%d,"
+             "\"num_key_value_heads\":%d,\"head_dim\":%d,\"intermediate_size\":%d,"
+             "\"hidden_activation\":\"gelu_pytorch_tanh\",\"rms_norm_eps\":1e-6,"
+             "\"rope_theta\":1000000.0,\"rope_local_base_freq\":10000.0,"
+             "\"sliding_window\":512,\"sliding_window_pattern\":6,"
+             "\"query_pre_attn_scalar\":256.0}}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+    snprintf(mpath, sizeof(mpath), "%s/gemma3_nested.vtq", dir);
+    write_vtq_v2(mpath, footer, &list);
+    velri_model *gm = nullptr;
+    CHECK_RC(velri_model_load_file(ctx, mpath, &gm), "load nested gemma3 vtq");
+    velri_model_desc gd;
+    CHECK_RC(velri_model_get_desc(gm, &gd), "gemma3 desc");
+    CHECK(gd.arch == gemma_arch && gd.rms_unit_offset && gd.post_layer_norms && gd.qk_norm &&
+              gd.sliding_window == 512U && gd.sliding_window_pattern == 6U &&
+              fabsf(gd.rope_local_theta - 10000.0f) < 1e-3f &&
+              fabsf(gd.query_pre_attn_scalar - 256.0f) < 1e-3f &&
+              fabsf(gd.embed_scale - sqrtf((float)HIDDEN)) < 1e-4f &&
+              gd.hidden_act == VELRI_ACTIVATION_GELU_TANH,
+          "nested gemma3 text_config parsed cleanly into arch descriptor");
+    CHECK_RC(velri_model_destroy(gm), "destroy gemma3 model");
+    remove(mpath);
+
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"qwen3\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"hidden_act\":\"silu\"}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+    snprintf(mpath, sizeof(mpath), "%s/qwen3.vtq", dir);
+    write_vtq_v2(mpath, footer, &list);
+    velri_model *qm = nullptr;
+    CHECK_RC(velri_model_load_file(ctx, mpath, &qm), "load qwen3 vtq");
+    velri_model_desc qd;
+    CHECK_RC(velri_model_get_desc(qm, &qd), "qwen3 desc");
+    CHECK(qd.arch == VELRI_ARCH_LLAMA && qd.qk_norm && !qd.qkv_bias &&
+              qd.hidden_act == VELRI_ACTIVATION_SILU,
+          "qwen3 config parsed with qk_norm=true");
+    CHECK_RC(velri_model_destroy(qm), "destroy qwen3 model");
+    remove(mpath);
+
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"phi3\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"hidden_act\":\"gelu\"}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+    snprintf(mpath, sizeof(mpath), "%s/phi3.vtq", dir);
+    write_vtq_v2(mpath, footer, &list);
+    velri_model *pm = nullptr;
+    CHECK_RC(velri_model_load_file(ctx, mpath, &pm), "load phi3 vtq");
+    velri_model_desc pd;
+    CHECK_RC(velri_model_get_desc(pm, &pd), "phi3 desc");
+    CHECK(pd.arch == VELRI_ARCH_LLAMA && pd.fused_qkv && pd.hidden_act == VELRI_ACTIVATION_GELU_EXACT,
+          "phi3 config parsed with fused_qkv=true and exact GELU");
+    CHECK_RC(velri_model_destroy(pm), "destroy phi3 model");
+    remove(mpath);
+
+    /* 4. Wave 2: explicit text_config eos_token_id overrides added_tokens heuristics + add_bos_token=false. */
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"gemma3\",\"text_config\":{\"model_type\":\"gemma3_text\","
+             "\"vocab_size\":%d,\"max_position_embeddings\":%d,\"hidden_size\":%d,"
+             "\"num_hidden_layers\":%d,\"num_attention_heads\":%d,\"num_key_value_heads\":%d,"
+             "\"head_dim\":%d,\"intermediate_size\":%d,\"bos_token_id\":4,\"eos_token_id\":3}},"
+             "\"tokenizer\":{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[]},"
+             "\"added_tokens\":["
+             "{\"id\":2,\"content\":\"<|endoftext|>\",\"special\":true},"
+             "{\"id\":3,\"content\":\"<|im_end|>\",\"special\":true},"
+             "{\"id\":4,\"content\":\"<bos>\",\"special\":true}]},"
+             "\"tokenizer_config\":{\"add_bos_token\":false}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+    snprintf(mpath, sizeof(mpath), "%s/explicit_eos.vtq", dir);
+    write_vtq_v2(mpath, footer, &list);
+    velri_tokenizer *etok = nullptr;
+    char terr[256] = {0};
+    CHECK_RC(velri_tokenizer_load_from_vtq(mpath, &etok, terr, sizeof(terr)),
+             "load explicit eos + text_config + add_bos_token=false vtq");
+    CHECK(velri_tokenizer_bos_id(etok) == -1,
+          "add_bos_token=false disables auto BOS even when text_config has bos_token_id");
+    CHECK(velri_tokenizer_eos_id(etok) == 3 && velri_tokenizer_is_eos(etok, 3) &&
+              !velri_tokenizer_is_eos(etok, 2),
+          "explicit text_config eos_token_id=3 overrides heuristic <|endoftext|>=2");
+    velri_tokenizer_destroy(etok);
     remove(mpath);
 
     CHECK_RC(velri_ctx_destroy(ctx), "destroy wave2 vtq ctx");
