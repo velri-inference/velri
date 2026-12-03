@@ -1998,7 +1998,6 @@ static void test_wave1_prefill_dryrun_and_config_strictness(void) {
 
         /* 5) Unsupported features & unimplemented scopes hard-fail with VELRI_RC_ERR_UNSUPPORTED. */
         const char *unsupported_cfgs[] = {
-            "{\"model\":{},\"attention-mechanism\":\"flash-attention\"}",
             "{\"model\":{\"store\":\"disk\",\"compute\":\"cpu:0\"}}",
             "{\"model\":{\"ple\":{\"table\":{\"store\":\"ram:0\"}}}}",
             "{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"store\":\"ram:0\"}}}}}}",
@@ -2016,6 +2015,17 @@ static void test_wave1_prefill_dryrun_and_config_strictness(void) {
             CHECK(velri_program_prepare(ctx, model, &uopts, &up) == VELRI_RC_ERR_UNSUPPORTED &&
                       up == nullptr,
                   "unimplemented config feature/scope rejected with VELRI_RC_ERR_UNSUPPORTED");
+        }
+        {
+            const char *bad_attn = "{\"model\":{},\"attention-mechanism\":\"flash-attention\"}";
+            velri_program_options bopts = {
+                .placement_json = bad_attn,
+                .placement_json_len = strlen(bad_attn),
+            };
+            velri_program *bp = nullptr;
+            CHECK(velri_program_prepare(ctx, model, &bopts, &bp) == VELRI_RC_ERR_INVALID &&
+                      bp == nullptr,
+                  "removed attention-mechanism value 'flash-attention' rejected as invalid");
         }
 
         /* 6) chat-template config is accepted by prepare and exposed via velri_config_get_server. */
