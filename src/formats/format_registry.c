@@ -67,3 +67,29 @@ velri_rc velri_format_probe_file(const char *path, const velri_format_vtable **o
     *out_vt = vt;
     return VELRI_RC_OK;
 }
+
+velri_rc velri_format_canonical_name(const velri_format_vtable *vt,
+                                     const velri_format_reader *reader, const char *native_name,
+                                     char *out_canonical, size_t out_cap) {
+    if (!vt || !native_name || native_name[0] == '\0' || !out_canonical || out_cap == 0U) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    out_canonical[0] = '\0';
+    if (vt->canonical_name) {
+        return vt->canonical_name(reader, native_name, out_canonical, out_cap);
+    }
+    size_t n = strlen(native_name);
+    if (n >= out_cap) {
+        return VELRI_RC_ERR_OVERFLOW;
+    }
+    memcpy(out_canonical, native_name, n + 1U);
+    return VELRI_RC_OK;
+}
+
+bool velri_format_has_tensor_cb(const void *ctx, const char *canonical_name) {
+    const velri_format_tensor_probe *probe = (const velri_format_tensor_probe *)ctx;
+    if (!probe || !probe->vt || !probe->vt->find_tensor || !probe->reader || !canonical_name) {
+        return false;
+    }
+    return probe->vt->find_tensor(probe->reader, canonical_name, nullptr, nullptr) == VELRI_RC_OK;
+}

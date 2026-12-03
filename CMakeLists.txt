@@ -265,7 +265,7 @@ if(BUILD_TESTING)
         if("vtq" IN_LIST VELRI_DISCOVERED_FORMATS)
             add_executable(test_vtq_tokenizer tests/formats/test_vtq_tokenizer.c)
             target_include_directories(test_vtq_tokenizer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-            target_link_libraries(test_vtq_tokenizer PRIVATE velri_engine)
+            target_link_libraries(test_vtq_tokenizer PRIVATE velri_engine VelriLib::velri)
             velri_strict_target(test_vtq_tokenizer)
             add_test(NAME vtq_tokenizer COMMAND test_vtq_tokenizer)
 

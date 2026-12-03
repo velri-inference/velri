@@ -12,9 +12,26 @@
  * Pluggable Model Weight Container Registry (`src/formats/`).
  *
  * Keeps file format parsers (`.vtq`, `.gguf`, `.safetensors`, etc.) completely
- * decoupled from `src/runtime/` and `src/models/`. Each format registers a
- * `velri_format_vtable` capable of magic-byte probing, descriptor extraction,
- * and zero-copy tensor lookup.
+ * decoupled from `src/runtime/` and `src/models/`. Each format is one directory
+ * (`src/formats/<name>/`, or `tests/formats/<name>/` in test builds) auto-discovered
+ * by CMake and exporting `velri_format_<name>_vtable()`.
+ *
+ * Canonical Tensor Name Contract:
+ *   - Model architectures (`src/models/arch/<family>.c`) and runtime (`src/runtime/`) address
+ *     all model weights exclusively by canonical HuggingFace tensor names (e.g.
+ *     `model.embed_tokens.weight`, `model.layers.N.self_attn.q_proj.weight`,
+ *     `model.layers.N.mlp.gate_proj.weight`, `model.norm.weight`, `lm_head.weight`;
+ *     GPT-2: `transformer.wte.weight`, `transformer.h.N.attn.c_attn.weight`, etc.).
+ *   - Each format MUST map its native container tensor names to canonical HuggingFace
+ *     names internally so that:
+ *       1. `tensor_at()` returns the canonical name in `out_desc->name`.
+ *       2. `find_tensor()` and `stream_tensor()` accept canonical names.
+ *       3. `read_desc()` passes canonical-name lookup (e.g. `velri_format_has_tensor_cb`)
+ *          into `arch->policy->detect_from_tensors()`.
+ *       4. Optional `canonical_name()` exposes native -> canonical translation directly
+ *          (`nullptr` denotes identity when native names are already canonical HF names).
+ *   - Format-private auxiliary tensors (e.g. quantized payloads consumed by `attach_builder`)
+ *     are scoped to the owning format and use `<canonical_base>.<format_suffix>`.
  */
 
 enum {
@@ -80,6 +97,12 @@ typedef struct velri_format_vtable {
     velri_rc (*find_tensor)(const velri_format_reader *reader, const char *name,
                             velri_format_tensor_desc *out_desc, const void **out_data);
     void (*close)(velri_format_reader *reader);
+    /* Optional native-to-canonical HuggingFace tensor name mapper (may be nullptr when native
+     * names are already canonical HF names, e.g. `.vtq`). Writes a NUL-terminated canonical name
+     * into `out_canonical[0..out_cap-1]` and returns `VELRI_RC_OK`, `VELRI_RC_ERR_NOT_FOUND` if
+     * `native_name` has no canonical mapping, or `VELRI_RC_ERR_OVERFLOW` if `out_cap` is too small. */
+    velri_rc (*canonical_name)(const velri_format_reader *reader, const char *native_name,
+                               char *out_canonical, size_t out_cap);
     /* Optional metadata and indexed enumeration extensions (may be nullptr). */
     uint32_t (*tensor_count)(const velri_format_reader *reader);
     velri_rc (*tensor_at)(const velri_format_reader *reader, uint32_t index,
@@ -108,5 +131,19 @@ const velri_format_vtable *velri_format_find(const char *name);
 const velri_format_vtable *velri_format_probe(const uint8_t *magic, size_t magic_len);
 velri_rc velri_format_probe_file(const char *path, const velri_format_vtable **out_vt,
                                  char *err_msg, size_t err_cap);
+
+/* Resolve a format's native tensor name to its canonical HuggingFace name (identity copy when
+ * `vt->canonical_name == nullptr`). */
+velri_rc velri_format_canonical_name(const velri_format_vtable *vt,
+                                     const velri_format_reader *reader, const char *native_name,
+                                     char *out_canonical, size_t out_cap);
+
+/* Canonical-name tensor probe adapter for `arch->policy->detect_from_tensors`. */
+typedef struct {
+    const velri_format_vtable *vt;
+    const velri_format_reader *reader;
+} velri_format_tensor_probe;
+
+bool velri_format_has_tensor_cb(const void *ctx, const char *canonical_name);
 
 #endif /* VELRI_FORMATS_FORMAT_H */

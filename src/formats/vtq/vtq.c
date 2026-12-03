@@ -976,11 +976,6 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
     return VELRI_RC_OK;
 }
 
-static bool vtq_has_tensor_cb(const void *ctx, const char *name) {
-    const velri_format_reader *reader = (const velri_format_reader *)ctx;
-    return velri_vtq_find_tensor(reader, name, nullptr, nullptr) == VELRI_RC_OK;
-}
-
 static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_desc *out_desc,
                             char *err_msg, size_t err_cap) {
     if (!reader || !out_desc) {
@@ -1024,7 +1019,11 @@ static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_des
     }
 
     if (arch->policy->detect_from_tensors) {
-        arch->policy->detect_from_tensors(&cfg, vtq_has_tensor_cb, reader, &d);
+        const velri_format_tensor_probe probe = {
+            .vt = velri_format_vtq_vtable(),
+            .reader = reader,
+        };
+        arch->policy->detect_from_tensors(&cfg, velri_format_has_tensor_cb, &probe, &d);
     }
 
     /* Deterministic weight_type detection independent of footer JSON key / shard ordering:
