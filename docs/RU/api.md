@@ -4,7 +4,7 @@
 
 Этот документ описывает целевой публичный **C23 API движка Velri** (`include/velri/`) и планируемые приложения поверх него. Внутренние вычисления, бэкенды и графы принадлежат `velri-lib` ([velri-lib/docs/RU/architecture.md](../../velri-lib/docs/RU/architecture.md)); `Velri` предоставляет уровень моделей, сеансов и генерации.
 
-**Статус:** публичный C23 API движка ([`include/velri/velri.h`](../../include/velri/velri.h), [`include/velri/json.h`](../../include/velri/json.h)), рантайм (`src/runtime/{context,model,program,session,batch,sampler}.c`), загрузчик `.vtq` v2 (`velri_model_load_file`), BPE-токенизатор (`velri_tokenizer_load_from_file`), настройки чат-шаблонов (`velri_config_get_server`), UNIX-CLI (`velri inspect` / `velri serve`) и OpenAI-совместимый HTTP/SSE-сервер (`apps/oai/`) реализованы и покрыты тестами.
+**Статус:** публичный C23 API движка ([`include/velri/velri.h`](../../include/velri/velri.h), [`include/velri/json.h`](../../include/velri/json.h)), рантайм (`src/runtime/{context,model,program,session,batch,sampler}.c`), плагинный реестр форматов весов (`velri_model_load_file`, со встроенным `.vtq` v2), BPE-токенизатор на типизированном источнике (`velri_tokenizer_load_from_file`, `velri_tokenizer_load_from_model`), настройки чат-шаблонов (`velri_config_get_server`), UNIX-CLI (`velri inspect` / `velri serve`) и OpenAI-совместимый HTTP/SSE-сервер (`apps/oai/`) реализованы и покрыты тестами.
 
 ---
 
@@ -56,6 +56,7 @@
 ## 4. Токенизатор и чат-шаблоны
 
 Токенизатор и форматирование диалога реализуются как отдельные адаптеры поверх вычислительного ядра и проверяются независимо друг от друга:
+- контейнерные форматы передают данные токенизатора через независимый от формата типизированный `velri_tokenizer_source` (записи словаря с флагами added/special/strip, явные слияния BPE, ID спецтокенов, режим претокенизатора/декодера, чат-шаблон; BPE требует явных слияний и не использует score/ранги токенов); `tokenizer.json` HuggingFace разбирается в тот же типизированный источник, поэтому JSON- и бинарные форматы используют единый построитель токенизатора;
 - токенизатор сверяется по точным `token IDs`, специальным токенам, нормализации Unicode, byte fallback и потоковому декодированию;
 - чат-шаблон проверяется отдельно; неподдержанный шаблон никогда не подменяется приближённым молча (только по явному флагу пользователя);
 - на выходе метаданные модели разделяют события текста, рассуждений (`reasoning`) и вызовов инструментов (`tool calls`).

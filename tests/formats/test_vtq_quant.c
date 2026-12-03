@@ -3,6 +3,7 @@
 #endif
 
 #include "formats/vtq/vtq_internal.h"
+#include "runtime/runtime_internal.h"
 #include "velri/velri.h"
 #include <velri_lib/velri_lib.h>
 
@@ -927,6 +928,792 @@ static void test_trellis_negative_validation(velri_context *ctx, velri_ext_op_id
     printf("  [OK] Bind-time negative & GPU snapshot-lifetime validation on %u device(s)\n", ndev);
 }
 
+/* ---- Test 4: End-to-End VTQ Trellis CUSTOM-op Pure-MatOp Fallback Parity ---- */
+
+typedef struct {
+    char name[128];
+    const char *dtype_str;
+    uint32_t rank;
+    size_t dims[4];
+    void *data;
+    size_t byte_size;
+} qtest_tensor;
+
+typedef struct {
+    qtest_tensor *items;
+    size_t count;
+    size_t cap;
+} qtest_tensor_list;
+
+static void qtest_push_tensor(qtest_tensor_list *l, const char *name, const char *dtype_str,
+                              uint32_t rank, const size_t *dims, void *data, size_t byte_size) {
+    if (l->count == l->cap) {
+        l->cap = l->cap ? l->cap * 2U : 32U;
+        l->items = (qtest_tensor *)realloc(l->items, l->cap * sizeof(*l->items));
+        CHECK(l->items != nullptr, "realloc qtest_tensor_list");
+    }
+    qtest_tensor *t = &l->items[l->count++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->dtype_str = dtype_str;
+    t->rank = rank;
+    for (uint32_t i = 0U; i < rank; ++i) t->dims[i] = dims[i];
+    t->data = data;
+    t->byte_size = byte_size;
+}
+
+static void qtest_add_trellis_weight(qtest_tensor_list *l, const char *base, uint32_t orig_m,
+                                     uint32_t orig_k, uint32_t padded_k, int32_t rot_block,
+                                     bool add_suh, bool drow_f16, uint32_t codec_idx,
+                                     uint32_t st_bytes, uint64_t *seed) {
+    uint32_t padded_m = (orig_m + 15U) & ~15U;
+    uint32_t nbg = padded_m / 16U;
+    uint32_t nsb = padded_k / 256U;
+    size_t w_bytes = (size_t)nbg * (size_t)nsb * (size_t)st_bytes;
+    uint8_t *w = (uint8_t *)malloc(w_bytes);
+    CHECK(w != nullptr, "malloc trellis w");
+    for (size_t i = 0U; i < w_bytes; ++i) w[i] = (uint8_t)(rng_u32(seed) & 0xFFU);
+
+    int32_t *sl = (int32_t *)malloc(7U * sizeof(int32_t));
+    CHECK(sl != nullptr, "malloc trellis sl");
+    sl[0] = 0;
+    sl[1] = (int32_t)padded_m;
+    sl[2] = (int32_t)codec_idx;
+    sl[3] = 0;
+    sl[4] = rot_block;
+    sl[5] = (int32_t)orig_m;
+    sl[6] = (int32_t)orig_k;
+
+    void *dr = nullptr;
+    size_t dr_bytes = 0U;
+    if (drow_f16) {
+        uint16_t *dr16 = (uint16_t *)malloc((size_t)padded_m * sizeof(uint16_t));
+        CHECK(dr16 != nullptr, "malloc d_row f16");
+        for (uint32_t r = 0U; r < padded_m; ++r) dr16[r] = f32_to_f16(rng_f32(seed, 0.005f, 0.02f));
+        dr = dr16;
+        dr_bytes = (size_t)padded_m * sizeof(uint16_t);
+    } else {
+        float *dr32 = (float *)malloc((size_t)padded_m * sizeof(float));
+        CHECK(dr32 != nullptr, "malloc d_row f32");
+        for (uint32_t r = 0U; r < padded_m; ++r) dr32[r] = rng_f32(seed, 0.005f, 0.02f);
+        dr = dr32;
+        dr_bytes = (size_t)padded_m * sizeof(float);
+    }
+
+    char tname[128];
+    size_t d1[1] = {w_bytes};
+    snprintf(tname, sizeof(tname), "%s.vtq.data", base);
+    qtest_push_tensor(l, tname, "u8", 1U, d1, w, w_bytes);
+
+    size_t dsl[2] = {1U, 7U};
+    snprintf(tname, sizeof(tname), "%s.vtq.slices", base);
+    qtest_push_tensor(l, tname, "i32", 2U, dsl, sl, 7U * sizeof(int32_t));
+
+    size_t ddr[1] = {padded_m};
+    snprintf(tname, sizeof(tname), "%s.vtq.d_row", base);
+    qtest_push_tensor(l, tname, drow_f16 ? "f16" : "f32", 1U, ddr, dr, dr_bytes);
+
+    if (add_suh) {
+        uint16_t *suh = (uint16_t *)malloc((size_t)padded_k * sizeof(uint16_t));
+        CHECK(suh != nullptr, "malloc suh");
+        for (uint32_t c = 0U; c < padded_k; ++c) {
+            suh[c] = f32_to_f16((rng_u32(seed) & 1U) ? 1.0f : -1.0f);
+        }
+        size_t dsuh[1] = {padded_k};
+        snprintf(tname, sizeof(tname), "%s.vtq.suh", base);
+        qtest_push_tensor(l, tname, "f16", 1U, dsuh, suh, (size_t)padded_k * sizeof(uint16_t));
+    }
+}
+
+static void qtest_write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8U) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16U) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24U) & 0xFFU);
+}
+
+static void qtest_write_u64_le(uint8_t *p, uint64_t v) {
+    for (unsigned i = 0U; i < 8U; ++i) p[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+}
+
+static void qtest_write_vtq(const char *path, const char *extra_footer, const qtest_tensor_list *l) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != nullptr, "open synth trellis vtq");
+    uint8_t prefix[64] = {0};
+    CHECK(fwrite(prefix, 1U, 64U, f) == 64U, "write prefix");
+    uint64_t *offs = (uint64_t *)calloc(l->count ? l->count : 1U, sizeof(uint64_t));
+    CHECK(offs != nullptr, "alloc offs");
+    uint64_t rel = 0U;
+    uint8_t zeros[64] = {0};
+    for (size_t i = 0U; i < l->count; ++i) {
+        uint64_t aligned = (rel + 63ULL) & ~63ULL;
+        if (aligned > rel) {
+            CHECK(fwrite(zeros, 1U, (size_t)(aligned - rel), f) == (size_t)(aligned - rel), "pad");
+            rel = aligned;
+        }
+        offs[i] = rel;
+        CHECK(fwrite(l->items[i].data, 1U, l->items[i].byte_size, f) == l->items[i].byte_size,
+              "write tensor");
+        rel += l->items[i].byte_size;
+    }
+    uint64_t aligned_end = (rel + 63ULL) & ~63ULL;
+    if (aligned_end > rel) {
+        CHECK(fwrite(zeros, 1U, (size_t)(aligned_end - rel), f) == (size_t)(aligned_end - rel),
+              "pad end");
+        rel = aligned_end;
+    }
+    uint64_t hdr_off = 64ULL + rel;
+
+    size_t cap = 65536U;
+    char *json = (char *)malloc(cap);
+    CHECK(json != nullptr, "malloc footer");
+    size_t pos = 0U;
+    pos += (size_t)snprintf(json + pos, cap - pos, "{%s,\"tensors\":{", extra_footer);
+    for (size_t i = 0U; i < l->count; ++i) {
+        pos += (size_t)snprintf(json + pos, cap - pos, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                                i ? "," : "", l->items[i].name, l->items[i].dtype_str);
+        for (uint32_t d = 0U; d < l->items[i].rank; ++d) {
+            pos += (size_t)snprintf(json + pos, cap - pos, "%s%zu", d ? "," : "",
+                                    l->items[i].dims[d]);
+        }
+        pos += (size_t)snprintf(json + pos, cap - pos, "],\"offset\":%llu}",
+                                (unsigned long long)offs[i]);
+    }
+    pos += (size_t)snprintf(json + pos, cap - pos, "}}");
+    CHECK(pos < cap, "footer buffer sufficient");
+    CHECK(fwrite(json, 1U, pos, f) == pos, "write footer");
+
+    memcpy(prefix, "VTQ\0", 4U);
+    qtest_write_u32_le(prefix + 4U, 2U);
+    qtest_write_u64_le(prefix + 8U, hdr_off);
+    qtest_write_u64_le(prefix + 16U, (uint64_t)pos);
+    qtest_write_u64_le(prefix + 24U, 64ULL);
+    CHECK(fseek(f, 0, SEEK_SET) == 0, "seek 0");
+    CHECK(fwrite(prefix, 1U, 64U, f) == 64U, "write final prefix");
+    CHECK(fclose(f) == 0, "close synth trellis vtq");
+    free(json);
+    free(offs);
+}
+
+static velri_status qtest_validate_ok(const velri_resolved_op *op, void *ud) {
+    (void)op;
+    (void)ud;
+    return VELRI_OK;
+}
+
+static velri_status qtest_validate_invalid(const velri_resolved_op *op, void *ud) {
+    (void)op;
+    (void)ud;
+    return VELRI_ERR_INVALID;
+}
+
+typedef struct {
+    uint32_t calls;
+    uint32_t fail_on_call;
+    velri_status fail_status;
+    bool force_unsupported;
+} qtest_probe_inject_ctx;
+
+static velri_status qtest_probe_inject_cb(velri_context *vl_ctx, const velri_graph *probe_graph,
+                                          void *user) {
+    qtest_probe_inject_ctx *ic = (qtest_probe_inject_ctx *)user;
+    ic->calls++;
+    if (ic->fail_on_call != 0U && ic->calls == ic->fail_on_call) {
+        return ic->fail_status;
+    }
+    if (ic->force_unsupported) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    return velri_format_device_supports_graph(vl_ctx, probe_graph);
+}
+
+static velri_graph *qtest_make_custom_probe_graph(velri_ext_op_id op_id, velri_device_id dev) {
+    velri_graph *g = nullptr;
+    CHECK_OK(velri_graph_create(&g), "create probe graph");
+    const size_t d1[1] = {4U};
+    velri_storage_desc sd_in = {
+        .kind = VELRI_STORAGE_INPUT, .dtype = VELRI_DTYPE_F32, .byte_size = 16U, .align = 64U,
+        .device_id = dev,
+    };
+    velri_storage_desc sd_out = {
+        .kind = VELRI_STORAGE_OUTPUT, .dtype = VELRI_DTYPE_F32, .byte_size = 16U, .align = 64U,
+        .device_id = dev,
+    };
+    velri_storage_id sid_in = VELRI_INVALID_ID, sid_out = VELRI_INVALID_ID;
+    CHECK_OK(velri_graph_add_storage(g, &sd_in, &sid_in), "add probe input storage");
+    CHECK_OK(velri_graph_add_storage(g, &sd_out, &sid_out), "add probe output storage");
+    velri_tensor_view tv_in, tv_out;
+    CHECK_OK(velri_tensor_view_contiguous(sid_in, VELRI_DTYPE_F32, 1U, d1, 0U, &tv_in), "view in");
+    CHECK_OK(velri_tensor_view_contiguous(sid_out, VELRI_DTYPE_F32, 1U, d1, 0U, &tv_out), "view out");
+    velri_view_id vid_in = VELRI_INVALID_ID, vid_out = VELRI_INVALID_ID;
+    CHECK_OK(velri_graph_add_view(g, &tv_in, &vid_in), "add view in");
+    CHECK_OK(velri_graph_add_view(g, &tv_out, &vid_out), "add view out");
+    velri_op_desc op;
+    memset(&op, 0, sizeof(op));
+    op.kind = VELRI_OP_CUSTOM;
+    op.num_inputs = 1U;
+    op.num_outputs = 1U;
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+    op.inputs[0] = vid_in;
+    op.outputs[0] = vid_out;
+    op.attr.custom.ext_op_id = op_id;
+    CHECK_OK(velri_graph_add_op(g, &op, dev, nullptr), "add probe custom op");
+    return g;
+}
+
+static void test_vtq_trellis_custom_op_fallback_parity(void) {
+    /* Full synthetic 2-layer GQA Llama model in `.vtq` v2 with Trellis-quantized tied embeddings,
+     * Inner-DCT / Block-FWHT / unrotated projections, non-multiple orig_m (VOCAB=30 < padded_m=32)
+     * and non-multiple orig_k (FF=240 < padded_k=256). Verifies provider-disabled pure-MatOp
+     * fallback matches native provider logits within VTQ tolerance (< 1e-4f) on every device. */
+    enum {
+        VOCAB = 30, MAX_POS = 32, HIDDEN = 256, LAYERS = 2, HEADS = 4, KV_HEADS = 2, HD = 64,
+        FF = 240
+    };
+    uint64_t seed = 0x51A7F411BACE1234ULL;
+    qtest_tensor_list list = {0};
+
+    /* Tied Trellis embed_tokens + lm_head (Inner-DCT, orig_m=30 < padded_m=32). */
+    qtest_add_trellis_weight(&list, "model.embed_tokens", VOCAB, HIDDEN, 256U, -1, true, true, 0U,
+                             1072U, &seed);
+
+    for (uint32_t l = 0U; l < LAYERS; ++l) {
+        char nm[128];
+        size_t dnorm[1] = {HIDDEN};
+        float *n1 = (float *)malloc(HIDDEN * sizeof(float));
+        float *n2 = (float *)malloc(HIDDEN * sizeof(float));
+        CHECK(n1 && n2, "malloc norms");
+        for (int i = 0; i < HIDDEN; ++i) {
+            n1[i] = 1.0f + rng_f32(&seed, -0.05f, 0.05f);
+            n2[i] = 1.0f + rng_f32(&seed, -0.05f, 0.05f);
+        }
+        snprintf(nm, sizeof(nm), "model.layers.%u.input_layernorm.weight", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dnorm, n1, HIDDEN * sizeof(float));
+        snprintf(nm, sizeof(nm), "model.layers.%u.post_attention_layernorm.weight", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dnorm, n2, HIDDEN * sizeof(float));
+
+        /* Layer 0: Block-FWHT (rot_block=256, codec 1, F32 d_row);
+         * Layer 1: unrotated (rot_block=0, no suh, codec 0, F16 d_row -> tests K-pad fallback!). */
+        int32_t rot = (l == 0U) ? 256 : 0;
+        bool suh = (l == 0U);
+        bool dr16 = (l == 1U);
+        uint32_t ci = (l == 0U) ? 1U : 0U;
+        uint32_t stb = (l == 0U) ? 1328U : 1072U;
+
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.q_proj", l);
+        qtest_add_trellis_weight(&list, nm, HEADS * HD, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.k_proj", l);
+        qtest_add_trellis_weight(&list, nm, KV_HEADS * HD, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.v_proj", l);
+        qtest_add_trellis_weight(&list, nm, KV_HEADS * HD, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+
+        float *qb = (float *)malloc((size_t)(HEADS * HD) * sizeof(float));
+        float *kb = (float *)malloc((size_t)(KV_HEADS * HD) * sizeof(float));
+        float *vb = (float *)malloc((size_t)(KV_HEADS * HD) * sizeof(float));
+        CHECK(qb && kb && vb, "malloc qkv bias");
+        for (int i = 0; i < HEADS * HD; ++i) qb[i] = rng_f32(&seed, -0.05f, 0.05f);
+        for (int i = 0; i < KV_HEADS * HD; ++i) {
+            kb[i] = rng_f32(&seed, -0.05f, 0.05f);
+            vb[i] = rng_f32(&seed, -0.05f, 0.05f);
+        }
+        size_t dqb[1] = {HEADS * HD};
+        size_t dkvb[1] = {KV_HEADS * HD};
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.q_proj.bias", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dqb, qb, (size_t)(HEADS * HD) * sizeof(float));
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.k_proj.bias", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dkvb, kb, (size_t)(KV_HEADS * HD) * sizeof(float));
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.v_proj.bias", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dkvb, vb, (size_t)(KV_HEADS * HD) * sizeof(float));
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.o_proj", l);
+        qtest_add_trellis_weight(&list, nm, HIDDEN, HEADS * HD, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.mlp.gate_proj", l);
+        qtest_add_trellis_weight(&list, nm, FF, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.mlp.up_proj", l);
+        qtest_add_trellis_weight(&list, nm, FF, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.mlp.down_proj", l);
+        qtest_add_trellis_weight(&list, nm, HIDDEN, FF, 256U, rot, suh, dr16, ci, stb, &seed);
+    }
+
+    size_t dnorm[1] = {HIDDEN};
+    float *fn = (float *)malloc(HIDDEN * sizeof(float));
+    CHECK(fn != nullptr, "malloc final norm");
+    for (int i = 0; i < HIDDEN; ++i) fn[i] = 1.0f;
+    qtest_push_tensor(&list, "model.norm.weight", "f32", 1U, dnorm, fn, HIDDEN * sizeof(float));
+
+    char footer[4096];
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+             "\"rope_theta\":10000.0,\"tie_word_embeddings\":true,\"attention_bias\":true},"
+             "\"quantization\":{\"quant_method\":\"vtq\",\"formats\":["
+             "{\"fmt_code\":20,\"gain_u8\":[48,80],\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,"
+             "\"tab_div\":64,\"tab_u8\":[4,12,20,28,36,44,52,60,68,76,84,92,100,108,116,124]}},"
+             "{\"fmt_code\":25,\"gain_u8\":[40,76],\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,"
+             "\"tab_div\":64,\"tab_u8\":[3,7,11,15,19,23,27,31,35,39,43,47,51,55,59,63,"
+             "67,71,75,79,83,87,91,95,99,103,107,111,115,119,123,127]}}]}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+
+    char vpath[256];
+    snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_fallback_%ld.vtq",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+    qtest_write_vtq(vpath, footer, &list);
+
+    velri_ctx *ectx = nullptr;
+    velri_ctx *fb_ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ectx), "create engine ctx for provider path");
+    CHECK_RC(velri_ctx_create(nullptr, &fb_ctx), "create isolated engine ctx for fallback path");
+    /* Disable custom providers on `fb_ctx` ONLY before preparing `ectx` programs, proving
+     * per-context isolation (no process-global state leak between contexts). */
+    fb_ctx->custom_provider_disable_mask = ~UINT64_C(0);
+    velri_model *model = nullptr;
+    velri_model *fb_model = nullptr;
+    CHECK_RC(velri_model_load_file(ectx, vpath, &model), "load synth trellis vtq (provider ctx)");
+    CHECK_RC(velri_model_load_file(fb_ctx, vpath, &fb_model),
+             "load synth trellis vtq (fallback ctx)");
+
+    const char *placements[3] = {
+        "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}",
+        "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}",
+        ("{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+         "\"hidden-layers\":{\"0\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}}}"),
+    };
+    const char *pnames[3] = {"CPU", "Vulkan", "Hybrid(CPU+Vulkan)"};
+    uint32_t dev_cnt = velri_ctx_device_count(ectx);
+    int num_p = (dev_cnt >= 2U) ? 3 : 1;
+    const int32_t toks[4] = {2, 13, 7, 29};
+    const velri_sampling_params greedy = {.temperature = 0.0f};
+
+    for (int p = 0; p < num_p; ++p) {
+        velri_program_options popts = {
+            .placement_json = placements[p],
+            .placement_json_len = strlen(placements[p]),
+            .max_ctx = 16U,
+            .prefill_chunk_size = 8U,
+        };
+
+        /* 1. Native provider path on `ectx` (unaffected by `fb_ctx->custom_provider_disable_mask`) */
+        velri_program *prov_prog = nullptr;
+        CHECK_RC(velri_program_prepare(ectx, model, &popts, &prov_prog), "prepare provider");
+        CHECK(velri_manifest_find_weight(&prov_prog->decode_manifest,
+                                         "model.layers.0.self_attn.q_proj.vtq.data") != nullptr,
+              "provider ctx keeps native quantized weights despite fb_ctx disable mask");
+        velri_session *prov_sess = nullptr;
+        CHECK_RC(velri_session_create(prov_prog, nullptr, &prov_sess), "session provider");
+        velri_step_result prov_pre = {0}, prov_dec = {0};
+        CHECK_RC(velri_session_step(prov_sess, toks, 4U, &greedy, nullptr, &prov_pre),
+                 "provider prefill");
+        float prov_pre_logits[VOCAB];
+        memcpy(prov_pre_logits, prov_pre.logits, sizeof(prov_pre_logits));
+        int32_t prov_pre_tok = prov_pre.sampled_token;
+
+        CHECK_RC(velri_session_reset(prov_sess), "provider reset");
+        for (int t = 0; t < 4; ++t) {
+            CHECK_RC(velri_session_step(prov_sess, &toks[t], 1U, &greedy, nullptr, &prov_dec),
+                     "provider decode");
+        }
+        float prov_dec_logits[VOCAB];
+        memcpy(prov_dec_logits, prov_dec.logits, sizeof(prov_dec_logits));
+        int32_t prov_dec_tok = prov_dec.sampled_token;
+        CHECK_RC(velri_session_destroy(prov_sess), "destroy prov_sess");
+        CHECK_RC(velri_program_destroy(prov_prog), "destroy prov_prog");
+
+        /* 2. Provider lookup disabled on `fb_ctx` -> pure-MatOp fallback path (dry-run + live) */
+        velri_program_options dry_opts = popts;
+        dry_opts.dry_run = true;
+        velri_program *dry_prog = nullptr;
+        CHECK_RC(velri_program_prepare(fb_ctx, fb_model, &dry_opts, &dry_prog),
+                 "dry-run fallback");
+        CHECK_RC(velri_program_destroy(dry_prog), "destroy dry_prog");
+
+        velri_program *fb_prog = nullptr;
+        CHECK_RC(velri_program_prepare(fb_ctx, fb_model, &popts, &fb_prog), "prepare fallback");
+        CHECK(velri_manifest_find_weight(&fb_prog->decode_manifest,
+                                         "model.layers.0.self_attn.q_proj.vtq.deq") != nullptr,
+              "fallback ctx selects pure-MatOp .vtq.deq weights");
+        velri_session *fb_sess = nullptr;
+        CHECK_RC(velri_session_create(fb_prog, nullptr, &fb_sess), "session fallback");
+        velri_step_result fb_pre = {0}, fb_dec = {0};
+        CHECK_RC(velri_session_step(fb_sess, toks, 4U, &greedy, nullptr, &fb_pre),
+                 "fallback prefill");
+        CHECK(fb_pre.last_step_allocs == 0U, "zero hot-path allocs on fallback prefill");
+        CHECK(fb_pre.sampled_token == prov_pre_tok, "fallback prefill greedy token matches provider");
+        float max_pre_err = 0.0f;
+        for (int v = 0; v < VOCAB; ++v) {
+            CHECK(isfinite(fb_pre.logits[v]), "fallback prefill logits finite");
+            float e = fabsf(fb_pre.logits[v] - prov_pre_logits[v]);
+            if (e > max_pre_err) max_pre_err = e;
+        }
+        CHECK(max_pre_err < 1e-4f, "fallback prefill logits match provider within VTQ tolerance");
+
+        CHECK_RC(velri_session_reset(fb_sess), "fallback reset");
+        for (int t = 0; t < 4; ++t) {
+            CHECK_RC(velri_session_step(fb_sess, &toks[t], 1U, &greedy, nullptr, &fb_dec),
+                     "fallback decode");
+            CHECK(fb_dec.last_step_allocs == 0U, "zero hot-path allocs on fallback decode");
+        }
+        CHECK(fb_dec.sampled_token == prov_dec_tok, "fallback decode greedy token matches provider");
+        float max_dec_err = 0.0f;
+        for (int v = 0; v < VOCAB; ++v) {
+            float e = fabsf(fb_dec.logits[v] - prov_dec_logits[v]);
+            if (e > max_dec_err) max_dec_err = e;
+        }
+        CHECK(max_dec_err < 1e-4f, "fallback decode logits match provider within VTQ tolerance");
+
+        printf("  [OK] VTQ CUSTOM-op pure-MatOp fallback parity [%s]: prefill_err=%.3e decode_err=%.3e\n",
+               pnames[p], max_pre_err, max_dec_err);
+
+        CHECK_RC(velri_session_destroy(fb_sess), "destroy fb_sess");
+        CHECK_RC(velri_program_destroy(fb_prog), "destroy fb_prog");
+    }
+
+    /* 2b. Dual-plan & tied-weight provider-asymmetry parity (Y1):
+     * Before Y1, prefill (provider disabled) + decode (provider enabled) declared mismatched
+     * WEIGHT sets on the shared store device and failed velri_program_prepare with INVALID. */
+    {
+        uint32_t cpu_dev = UINT32_MAX, vk_dev = UINT32_MAX;
+        for (uint32_t d = 0U; d < dev_cnt; ++d) {
+            velri_device_info di;
+            CHECK_RC(velri_ctx_device_info(ectx, d, &di), "query device info");
+            if (cpu_dev == UINT32_MAX && di.is_host_memory) cpu_dev = d;
+            if (vk_dev == UINT32_MAX && !di.is_host_memory) vk_dev = d;
+        }
+        if (cpu_dev != UINT32_MAX && vk_dev != UINT32_MAX) {
+            /* Capture CPU provider baseline logits for comparison. */
+            const char *base_pl = "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
+            velri_program_options base_opts = {
+                .placement_json = base_pl,
+                .placement_json_len = strlen(base_pl),
+                .max_ctx = 16U,
+                .prefill_chunk_size = 8U,
+            };
+            velri_program *base_prog = nullptr;
+            CHECK_RC(velri_program_prepare(ectx, model, &base_opts, &base_prog), "base prog");
+            velri_session *base_sess = nullptr;
+            CHECK_RC(velri_session_create(base_prog, nullptr, &base_sess), "base sess");
+            velri_step_result base_pre = {0}, base_dec = {0};
+            CHECK_RC(velri_session_step(base_sess, toks, 4U, &greedy, nullptr, &base_pre),
+                     "base prefill");
+            float base_pre_logits[VOCAB];
+            memcpy(base_pre_logits, base_pre.logits, sizeof(base_pre_logits));
+            int32_t base_pre_tok = base_pre.sampled_token;
+            CHECK_RC(velri_session_reset(base_sess), "base reset");
+            for (int t = 0; t < 4; ++t) {
+                CHECK_RC(velri_session_step(base_sess, &toks[t], 1U, &greedy, nullptr, &base_dec),
+                         "base decode");
+            }
+            float base_dec_logits[VOCAB];
+            memcpy(base_dec_logits, base_dec.logits, sizeof(base_dec_logits));
+            int32_t base_dec_tok = base_dec.sampled_token;
+            CHECK_RC(velri_session_destroy(base_sess), "destroy base sess");
+            CHECK_RC(velri_program_destroy(base_prog), "destroy base prog");
+
+            /* Asymmetric context: Vulkan lacks VTQ providers while CPU has native providers. */
+            velri_ctx *asym_ctx = nullptr;
+            CHECK_RC(velri_ctx_create(nullptr, &asym_ctx), "create asym_ctx");
+            asym_ctx->custom_provider_disable_mask = (UINT64_C(1) << vk_dev);
+            velri_model *asym_model = nullptr;
+            CHECK_RC(velri_model_load_file(asym_ctx, vpath, &asym_model), "load asym_model");
+
+            /* Case A: Dual-plan whole model (prefill=vulkan:0 [no provider], decode=cpu:0 [provider]),
+             * tested on both `store: ram:0` (Finding 1 scenario) and `store: vram:0`. */
+            const char *dual_pls[2] = {
+                "{\"model\":{\"store\":\"vram:0\",\"compute\":\"cpu:0\","
+                "\"prefill-compute\":\"vulkan:0\"}}",
+                "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+                "\"prefill-compute\":\"vulkan:0\"}}",
+            };
+            const char *dual_labels[2] = {"vram:0", "ram:0"};
+            for (int di_idx = 0; di_idx < 2; ++di_idx) {
+                velri_program_options dual_opts = {
+                    .placement_json = dual_pls[di_idx],
+                    .placement_json_len = strlen(dual_pls[di_idx]),
+                    .max_ctx = 16U,
+                    .prefill_chunk_size = 8U,
+                };
+                velri_program *dp = nullptr;
+                CHECK_RC(velri_program_prepare(asym_ctx, asym_model, &dual_opts, &dp),
+                         "dual-plan asymmetric prefill(no-prov)/decode(prov) prepare");
+                CHECK(dp->has_distinct_prefill, "dual-plan has distinct prefill plan");
+                CHECK(velri_manifest_find_weight(&dp->decode_manifest,
+                                                 "model.layers.0.self_attn.q_proj.vtq.deq") !=
+                              nullptr &&
+                          velri_manifest_find_weight(&dp->prefill_manifest,
+                                                     "model.layers.0.self_attn.q_proj.vtq.deq") !=
+                              nullptr,
+                      "both decode and prefill plans choose .vtq.deq uniformly");
+                velri_batch_engine *beng = nullptr;
+                CHECK_RC(velri_batch_engine_create(dp, nullptr, &beng),
+                         "batch engine shares weights with asymmetric dual-plan");
+                CHECK_RC(velri_batch_engine_destroy(beng), "destroy batch engine");
+
+                velri_session *ds = nullptr;
+                CHECK_RC(velri_session_create(dp, nullptr, &ds), "create dual-plan session");
+                velri_step_result dpre = {0}, ddec = {0};
+                CHECK_RC(velri_session_step(ds, toks, 4U, &greedy, nullptr, &dpre),
+                         "dual-plan prefill");
+                CHECK(dpre.last_step_allocs == 0U, "dual-plan prefill 0 allocs");
+                CHECK(dpre.sampled_token == base_pre_tok, "dual-plan prefill greedy token matches");
+                float max_pre_e = 0.0f;
+                for (int v = 0; v < VOCAB; ++v) {
+                    CHECK(isfinite(dpre.logits[v]), "dual-plan prefill logits finite");
+                    float e = fabsf(dpre.logits[v] - base_pre_logits[v]);
+                    if (e > max_pre_e) max_pre_e = e;
+                }
+                CHECK(max_pre_e < 1e-4f, "dual-plan prefill logits match baseline");
+
+                CHECK_RC(velri_session_reset(ds), "dual-plan reset");
+                for (int t = 0; t < 4; ++t) {
+                    CHECK_RC(velri_session_step(ds, &toks[t], 1U, &greedy, nullptr, &ddec),
+                             "dual-plan decode");
+                    CHECK(ddec.last_step_allocs == 0U, "dual-plan decode 0 allocs");
+                }
+                CHECK(ddec.sampled_token == base_dec_tok, "dual-plan decode greedy token matches");
+                float max_dec_e = 0.0f;
+                for (int v = 0; v < VOCAB; ++v) {
+                    float e = fabsf(ddec.logits[v] - base_dec_logits[v]);
+                    if (e > max_dec_e) max_dec_e = e;
+                }
+                CHECK(max_dec_e < 1e-4f, "dual-plan decode logits match baseline");
+                printf("  [OK] VTQ dual-plan asymmetric parity [store=%s prefill=vulkan(no-prov)/decode=cpu(prov)]: prefill_err=%.3e decode_err=%.3e\n",
+                       dual_labels[di_idx], max_pre_e, max_dec_e);
+                CHECK_RC(velri_session_destroy(ds), "destroy dual-plan session");
+                CHECK_RC(velri_program_destroy(dp), "destroy dual-plan program");
+            }
+
+            /* Case B: Partial dual-plan (layer 0 prefill=vulkan [no prov], layer 1 all cpu [prov])
+             * Layer 0 falls back uniformly across both plans; layer 1 stays quantized on both! */
+            const char *hybrid_dual_pl =
+                "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+                "\"hidden-layers\":{\"0\":{\"prefill-compute\":\"vulkan:0\"}}}}";
+            velri_program_options hdual_opts = {
+                .placement_json = hybrid_dual_pl,
+                .placement_json_len = strlen(hybrid_dual_pl),
+                .max_ctx = 16U,
+                .prefill_chunk_size = 8U,
+            };
+            velri_program *hdp = nullptr;
+            CHECK_RC(velri_program_prepare(asym_ctx, asym_model, &hdual_opts, &hdp),
+                     "hybrid dual-plan asymmetric prepare");
+            CHECK(velri_manifest_find_weight(&hdp->decode_manifest,
+                                             "model.layers.0.self_attn.q_proj.vtq.deq") != nullptr &&
+                      velri_manifest_find_weight(&hdp->decode_manifest,
+                                                 "model.layers.1.self_attn.q_proj.vtq.data") != nullptr,
+                  "hybrid dual-plan: layer 0 uses fallback while CPU-only layer 1 stays quantized");
+            CHECK_RC(velri_program_destroy(hdp), "destroy hybrid dual-plan program");
+
+            /* Case C: Tied embed_tokens (cpu:0, prov) + lm_head (vulkan:0, no prov):
+             * strictly ONE representation (.vtq.deq) shared across both scopes. */
+            const char *tied_asym_pl =
+                "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+                "\"lm-head\":{\"store\":\"ram:0\",\"compute\":\"vulkan:0\"}}}";
+            velri_program_options tied_opts = {
+                .placement_json = tied_asym_pl,
+                .placement_json_len = strlen(tied_asym_pl),
+                .max_ctx = 16U,
+                .prefill_chunk_size = 8U,
+            };
+            velri_program *tp = nullptr;
+            CHECK_RC(velri_program_prepare(asym_ctx, asym_model, &tied_opts, &tp),
+                     "tied embed/lm_head asymmetric prepare");
+            CHECK(velri_manifest_find_weight(&tp->decode_manifest,
+                                             "model.embed_tokens.vtq.deq") != nullptr &&
+                      velri_manifest_find_weight(&tp->decode_manifest,
+                                                 "model.embed_tokens.vtq.data") == nullptr,
+                  "tied weight uses single .vtq.deq representation when lm_head lacks provider");
+            CHECK_RC(velri_program_destroy(tp), "destroy tied asymmetric program");
+
+            CHECK_RC(velri_model_destroy(asym_model), "destroy asym_model");
+            CHECK_RC(velri_ctx_destroy(asym_ctx), "destroy asym_ctx");
+        } else {
+            printf("  [SKIP] VTQ dual-plan & tied-weight asymmetric parity (needs host + non-host device; found %u device(s))\n",
+                   dev_cnt);
+        }
+    }
+
+    /* 2c. Mandatory consumer query contract (W1):
+     * attach_builder MUST reject nullptr opts or nullptr opts->query_consumers with INVALID. */
+    {
+        velri_graph *cg = nullptr;
+        velri_builder *cb = nullptr;
+        CHECK_OK(velri_graph_create(&cg), "create graph for W1 attach_builder check");
+        CHECK_OK(velri_b_create(cg, nullptr, 0U, 0U, nullptr, nullptr, &cb),
+                 "create builder for W1 attach_builder check");
+        velri_format_builder_ctx bctx;
+        memset(&bctx, 0, sizeof(bctx));
+        CHECK(velri_vtq_attach_builder(model->format_reader, ectx->vl_ctx, cb, nullptr, &bctx) ==
+                  VELRI_RC_ERR_INVALID,
+              "attach_builder rejects nullptr opts with INVALID");
+        const velri_format_attach_opts null_q_opts = {0};
+        CHECK(velri_vtq_attach_builder(model->format_reader, ectx->vl_ctx, cb, &null_q_opts,
+                                       &bctx) == VELRI_RC_ERR_INVALID,
+              "attach_builder rejects nullptr opts->query_consumers with INVALID");
+        velri_b_destroy(cb);
+        velri_graph_destroy(cg);
+    }
+
+    CHECK_RC(velri_model_destroy(fb_model), "destroy synth trellis fb_model");
+    CHECK_RC(velri_model_destroy(model), "destroy synth trellis model");
+    CHECK_RC(velri_ctx_destroy(fb_ctx), "destroy fallback ctx");
+    CHECK_RC(velri_ctx_destroy(ectx), "destroy engine ctx");
+
+    /* 3. Device probe status & attach_builder error propagation (Y5):
+     * Only VELRI_ERR_UNSUPPORTED means "no provider" (-> fallback). Real errors (INVALID,
+     * NOT_FOUND, BUSY, NOMEM) MUST propagate out of velri_format_device_supports_graph() and
+     * attach_builder rather than silently triggering F32 fallback. */
+    {
+        /* 3a. Direct velri_format_device_supports_graph status checks */
+        velri_context *vl_ctx = nullptr;
+        CHECK_OK(velri_context_create(nullptr, &vl_ctx), "create vl_ctx for probe status checks");
+        CHECK(velri_format_device_supports_graph(nullptr, nullptr) == VELRI_ERR_INVALID,
+              "probe null args -> VELRI_ERR_INVALID");
+
+        /* Graph targeting an out-of-range device returns VELRI_ERR_NOT_FOUND, not UNSUPPORTED. */
+        velri_graph *oob_g = nullptr;
+        CHECK_OK(velri_graph_create(&oob_g), "create oob probe graph");
+        velri_storage_desc oob_sd = {
+            .kind = VELRI_STORAGE_INPUT,
+            .dtype = VELRI_DTYPE_F32,
+            .byte_size = 16U,
+            .align = 64U,
+            .device_id = 9999U,
+        };
+        velri_storage_id oob_sid = VELRI_INVALID_ID;
+        CHECK_OK(velri_graph_add_storage(oob_g, &oob_sd, &oob_sid), "add oob storage");
+        CHECK(velri_format_device_supports_graph(vl_ctx, oob_g) == VELRI_ERR_NOT_FOUND,
+              "probe OOB device -> VELRI_ERR_NOT_FOUND (not UNSUPPORTED)");
+        velri_graph_destroy(oob_g);
+
+        /* Valid custom op with 0 providers -> VELRI_ERR_UNSUPPORTED. */
+        velri_ext_op_id noprov_id = VELRI_EXT_OP_INVALID_ID;
+        velri_ext_op_desc noprov_desc = {
+            .name = "test.probe_noprov",
+            .validate_op = qtest_validate_ok,
+        };
+        CHECK_OK(velri_context_register_ext_op(vl_ctx, &noprov_desc, &noprov_id),
+                 "register probe_noprov ext op");
+        velri_graph *noprov_g = qtest_make_custom_probe_graph(noprov_id, 0U);
+        CHECK(velri_format_device_supports_graph(vl_ctx, noprov_g) == VELRI_ERR_UNSUPPORTED,
+              "probe providerless custom op -> VELRI_ERR_UNSUPPORTED");
+        velri_graph_destroy(noprov_g);
+
+        /* Custom op whose validator fails -> VELRI_ERR_INVALID (not UNSUPPORTED). */
+        velri_ext_op_id badop_id = VELRI_EXT_OP_INVALID_ID;
+        velri_ext_op_desc badop_desc = {
+            .name = "test.probe_badop",
+            .validate_op = qtest_validate_invalid,
+        };
+        CHECK_OK(velri_context_register_ext_op(vl_ctx, &badop_desc, &badop_id),
+                 "register probe_badop ext op");
+        velri_graph *badop_g = qtest_make_custom_probe_graph(badop_id, 0U);
+        CHECK(velri_format_device_supports_graph(vl_ctx, badop_g) == VELRI_ERR_INVALID,
+              "probe invalid custom op -> VELRI_ERR_INVALID (not UNSUPPORTED)");
+        velri_graph_destroy(badop_g);
+        velri_context_destroy(vl_ctx);
+
+        /* 3b. attach_builder propagates BUSY (conflicting ext-op descriptor) via program_prepare */
+        velri_ctx *busy_ctx = nullptr;
+        CHECK_RC(velri_ctx_create(nullptr, &busy_ctx), "create busy_ctx");
+        velri_ext_op_desc conflict_desc = {
+            .name = VELRI_VTQ_TRELLIS_EXT_OP_NAME,
+            .validate_op = qtest_validate_invalid,
+        };
+        velri_ext_op_id cid = VELRI_EXT_OP_INVALID_ID;
+        CHECK_OK(velri_context_register_ext_op(busy_ctx->vl_ctx, &conflict_desc, &cid),
+                 "pre-register conflicting vtq ext op");
+        velri_model *busy_model = nullptr;
+        CHECK_RC(velri_model_load_file(busy_ctx, vpath, &busy_model), "load model on busy_ctx");
+        velri_program *busy_prog = nullptr;
+        velri_rc busy_rc = velri_program_prepare(busy_ctx, busy_model, nullptr, &busy_prog);
+        CHECK(busy_rc == VELRI_RC_ERR_BUSY && busy_prog == nullptr,
+              "attach_builder propagates BUSY instead of silently falling back or returning UNSUPPORTED");
+        CHECK_RC(velri_model_destroy(busy_model), "destroy busy_model");
+        CHECK_RC(velri_ctx_destroy(busy_ctx), "destroy busy_ctx");
+
+        /* 3c. attach_builder propagates NOMEM (ext-op registry exhausted) via program_prepare */
+        velri_ctx *full_ctx = nullptr;
+        CHECK_RC(velri_ctx_create(nullptr, &full_ctx), "create full_ctx");
+        for (uint32_t i = 0U; i < VELRI_EXT_OP_MAX_REGISTERED; ++i) {
+            char dname[32];
+            snprintf(dname, sizeof(dname), "test.filler_%u", i);
+            velri_ext_op_desc fd = {.name = dname, .validate_op = qtest_validate_ok};
+            velri_ext_op_id fid = VELRI_EXT_OP_INVALID_ID;
+            CHECK_OK(velri_context_register_ext_op(full_ctx->vl_ctx, &fd, &fid), "fill ext_ops");
+        }
+        velri_model *full_model = nullptr;
+        CHECK_RC(velri_model_load_file(full_ctx, vpath, &full_model), "load model on full_ctx");
+        velri_program *full_prog = nullptr;
+        velri_rc full_rc = velri_program_prepare(full_ctx, full_model, nullptr, &full_prog);
+        CHECK(full_rc == VELRI_RC_ERR_NOMEM && full_prog == nullptr,
+              "attach_builder propagates NOMEM instead of silently falling back or returning UNSUPPORTED");
+        CHECK_RC(velri_model_destroy(full_model), "destroy full_model");
+        CHECK_RC(velri_ctx_destroy(full_ctx), "destroy full_ctx");
+
+        /* 3d. attach_builder probe-loop error propagation via velri_program_prepare (W2):
+         * Drives the per-device `pst != VELRI_ERR_UNSUPPORTED` branches inside
+         * `velri_vtq_attach_builder` for BOTH linear and gather probes. If either branch is
+         * reverted, program_prepare silently falls back to F32 and returns VELRI_RC_OK. */
+        velri_ctx *probe_ctx = nullptr;
+        CHECK_RC(velri_ctx_create(nullptr, &probe_ctx), "create probe_ctx");
+        velri_model *probe_model = nullptr;
+        CHECK_RC(velri_model_load_file(probe_ctx, vpath, &probe_model), "load model on probe_ctx");
+
+        /* 3d-1. Linear probe returns non-UNSUPPORTED error (EXEC) -> propagates out of prepare */
+        qtest_probe_inject_ctx inj = {
+            .calls = 0U,
+            .fail_on_call = 1U,
+            .fail_status = VELRI_ERR_EXEC,
+            .force_unsupported = false,
+        };
+        probe_ctx->custom_provider_probe_fn = qtest_probe_inject_cb;
+        probe_ctx->custom_provider_probe_user = &inj;
+        velri_program *probe_prog = nullptr;
+        velri_rc prc = velri_program_prepare(probe_ctx, probe_model, nullptr, &probe_prog);
+        CHECK(prc == VELRI_RC_ERR_EXEC && probe_prog == nullptr && inj.calls == 1U,
+              "attach_builder propagates non-UNSUPPORTED linear probe error out of program_prepare");
+
+        /* 3d-2. Gather probe returns non-UNSUPPORTED error (NOT_FOUND) -> propagates out of prepare */
+        inj = (qtest_probe_inject_ctx){
+            .calls = 0U,
+            .fail_on_call = 2U,
+            .fail_status = VELRI_ERR_NOT_FOUND,
+            .force_unsupported = false,
+        };
+        prc = velri_program_prepare(probe_ctx, probe_model, nullptr, &probe_prog);
+        CHECK(prc == VELRI_RC_ERR_NOT_FOUND && probe_prog == nullptr && inj.calls == 2U,
+              "attach_builder propagates non-UNSUPPORTED gather probe error out of program_prepare");
+
+        /* 3d-3. Control: UNSUPPORTED from both probes succeeds via pure-MatOp .vtq.deq fallback */
+        inj = (qtest_probe_inject_ctx){
+            .calls = 0U,
+            .fail_on_call = 0U,
+            .fail_status = VELRI_OK,
+            .force_unsupported = true,
+        };
+        prc = velri_program_prepare(probe_ctx, probe_model, nullptr, &probe_prog);
+        CHECK(prc == VELRI_RC_OK && probe_prog != nullptr && inj.calls >= 2U,
+              "UNSUPPORTED from probes selects pure-MatOp fallback cleanly");
+        CHECK(velri_manifest_find_weight(&probe_prog->decode_manifest,
+                                         "model.layers.0.self_attn.q_proj.vtq.deq") != nullptr,
+              "probe-UNSUPPORTED control binds .vtq.deq fallback weights");
+        CHECK_RC(velri_program_destroy(probe_prog), "destroy probe_prog");
+        CHECK_RC(velri_model_destroy(probe_model), "destroy probe_model");
+        CHECK_RC(velri_ctx_destroy(probe_ctx), "destroy probe_ctx");
+
+        printf("  [OK] Device probe status & attach_builder error propagation (INVALID / NOT_FOUND / UNSUPPORTED / BUSY / NOMEM / EXEC)\n");
+    }
+
+    remove(vpath);
+    for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--verify-vtq") == 0) {
         verify_vtq_file_against_ref(argv[2], argv[3]);
@@ -961,6 +1748,7 @@ int main(int argc, char **argv) {
     test_trellis_gather_cpu_vs_gpu(ctx, gather_id);
     test_trellis_negative_validation(ctx, trellis_id, gather_id);
     velri_context_destroy(ctx);
-    printf("ALL Stage 1+2+3 VTQ plugin & quantization tests PASSED!\n");
+    test_vtq_trellis_custom_op_fallback_parity();
+    printf("ALL Stage 1+2+3+F4 VTQ plugin, quantization & fallback tests PASSED!\n");
     return 0;
 }

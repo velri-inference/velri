@@ -973,7 +973,7 @@ static void test_shipped_example_files(void) {
 }
 
 static void test_format_registry(void) {
-    const velri_format_vtable *vtq = velri_format_vtq_vtable();
+    const velri_format_vtable *vtq = velri_format_find("vtq");
     CHECK(vtq != nullptr && vtq->name != nullptr && strcmp(vtq->name, "vtq") == 0,
           "built-in vtq format vtable");
     const uint8_t magic_ok[4] = {'V', 'T', 'Q', '\0'};

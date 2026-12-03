@@ -210,6 +210,60 @@ static velri_rc program_resolve_limits(velri_program *prog, const velri_program_
 
 /* ---- Graph Building & Plan Compilation ---- */
 
+typedef struct {
+    const velri_placement_builder_adapter *ad;
+    bool can_prefill;
+    bool tie_word_embeddings;
+    uint64_t tied_gather_consumers;
+    uint64_t tied_linear_consumers;
+    bool tied_force_fallback;
+} program_format_consumers;
+
+static void add_consumer_dev(velri_device_id dev, uint64_t *mask, bool *force_fallback) {
+    if (dev < 64U) {
+        *mask |= (UINT64_C(1) << dev);
+    } else {
+        *force_fallback = true;
+    }
+}
+
+static velri_status program_query_weight_consumers(velri_builder *b, bool is_gather, bool is_tied,
+                                                   void *user,
+                                                   velri_format_weight_consumers *out) {
+    const program_format_consumers *fc = (const program_format_consumers *)user;
+    if (!b || !fc || !fc->ad || !out) {
+        return VELRI_ERR_INVALID;
+    }
+    memset(out, 0, sizeof(*out));
+    velri_status st = velri_b_resolve_devices(b, nullptr, nullptr);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    uint64_t scope_mask = 0U;
+    bool force_fb = false;
+    add_consumer_dev(fc->ad->last_decode_dev, &scope_mask, &force_fb);
+    if (fc->can_prefill) {
+        add_consumer_dev(fc->ad->last_prefill_dev, &scope_mask, &force_fb);
+    }
+    if (is_gather) {
+        out->gather_consumers = scope_mask;
+        if (fc->tie_word_embeddings) {
+            out->gather_consumers |= fc->tied_gather_consumers;
+            out->linear_consumers = fc->tied_linear_consumers;
+            force_fb |= fc->tied_force_fallback;
+        }
+    } else {
+        out->linear_consumers = scope_mask;
+        if (is_tied && fc->tie_word_embeddings) {
+            out->linear_consumers |= fc->tied_linear_consumers;
+            out->gather_consumers = fc->tied_gather_consumers;
+            force_fb |= fc->tied_force_fallback;
+        }
+    }
+    out->force_fallback = force_fb;
+    return VELRI_OK;
+}
+
 static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uint32_t max_seq_len,
                                        uint32_t kv_cache_capacity, bool full_seq_logits,
                                        bool latent_kv, velri_manifest *out_manifest,
@@ -235,10 +289,43 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
         velri_graph_destroy(g);
         return velri_rt_rc_from_vl(st);
     }
+    program_format_consumers fmt_consumers = {
+        .ad = &ad,
+        .can_prefill = prog->max_ctx > 1U,
+        .tie_word_embeddings = prog->model->desc.tie_word_embeddings,
+    };
+    if (fmt_consumers.tie_word_embeddings) {
+        velri_resolved_placement res;
+        if (velri_placement_resolve(&prog->placement, VELRI_SCOPE_INPUT_LAYER, -1, &res, nullptr,
+                                    0U) == VELRI_OK) {
+            add_consumer_dev(res.compute_dev, &fmt_consumers.tied_gather_consumers,
+                             &fmt_consumers.tied_force_fallback);
+            if (fmt_consumers.can_prefill) {
+                add_consumer_dev(res.prefill_dev, &fmt_consumers.tied_gather_consumers,
+                                 &fmt_consumers.tied_force_fallback);
+            }
+        }
+        if (velri_placement_resolve(&prog->placement, VELRI_SCOPE_LM_HEAD, -1, &res, nullptr,
+                                    0U) == VELRI_OK) {
+            add_consumer_dev(res.compute_dev, &fmt_consumers.tied_linear_consumers,
+                             &fmt_consumers.tied_force_fallback);
+            if (fmt_consumers.can_prefill) {
+                add_consumer_dev(res.prefill_dev, &fmt_consumers.tied_linear_consumers,
+                                 &fmt_consumers.tied_force_fallback);
+            }
+        }
+    }
     if (prog->model->format_vt && prog->model->format_reader &&
         prog->model->format_vt->attach_builder) {
+        const velri_format_attach_opts attach_opts = {
+            .disabled_provider_mask = prog->ctx->custom_provider_disable_mask,
+            .query_consumers = program_query_weight_consumers,
+            .query_consumers_user = &fmt_consumers,
+            .probe_graph = prog->ctx->custom_provider_probe_fn,
+            .probe_graph_user = prog->ctx->custom_provider_probe_user,
+        };
         velri_rc arc = prog->model->format_vt->attach_builder(
-            prog->model->format_reader, prog->ctx->vl_ctx, b, &fmt_bctx);
+            prog->model->format_reader, prog->ctx->vl_ctx, b, &attach_opts, &fmt_bctx);
         if (arc != VELRI_RC_OK) {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: format plugin attach failed (%s)",
                                    velri_rc_str(arc));
@@ -755,6 +842,36 @@ static bool placement_has_offhost_store(const velri_program *prog) {
     return false;
 }
 
+static bool manifest_entry_byte_size(const velri_manifest_entry *e, size_t *out_bytes) {
+    if (!e || !out_bytes || e->rank == 0U) {
+        return false;
+    }
+    size_t elem_sz = velri_dtype_bytes(e->dtype);
+    if (elem_sz == 0U) {
+        return false;
+    }
+    size_t elems = 1U;
+    for (uint32_t d = 0U; d < e->rank; ++d) {
+        if (e->dims[d] == 0U || elems > SIZE_MAX / e->dims[d]) {
+            return false;
+        }
+        elems *= e->dims[d];
+    }
+    if (elems > SIZE_MAX / elem_sz) {
+        return false;
+    }
+    *out_bytes = elems * elem_sz;
+    return true;
+}
+
+static bool is_auto_rope_weight_name(const char *name) {
+    return name != nullptr &&
+           (strcmp(name, VELRI_WEIGHT_ROPE_COS) == 0 ||
+            strcmp(name, VELRI_WEIGHT_ROPE_SIN) == 0 ||
+            strcmp(name, VELRI_WEIGHT_ROPE_LOCAL_COS) == 0 ||
+            strcmp(name, VELRI_WEIGHT_ROPE_LOCAL_SIN) == 0);
+}
+
 static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                                      velri_prepare_progress_fn progress_cb, void *progress_ctx,
                                      uint64_t *out_total_bytes) {
@@ -839,6 +956,14 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                     }
                 } else {
                     total_weight_bytes += (uint64_t)mw->byte_size;
+                }
+            } else if (has_auto_rope && is_auto_rope_weight_name(lookup)) {
+                total_weight_bytes += auto_rope_est;
+            } else if (prog->model->format_vt && prog->model->format_reader &&
+                       prog->model->format_vt->materialize_weight) {
+                size_t mbytes = 0U;
+                if (manifest_entry_byte_size(e, &mbytes)) {
+                    total_weight_bytes += (uint64_t)mbytes;
                 }
             } else if (has_auto_rope) {
                 total_weight_bytes += auto_rope_est;
@@ -1013,19 +1138,11 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                     bytes = target_bytes;
                 }
             }
-        } else if (has_auto_rope) {
+        } else if (has_auto_rope && is_auto_rope_weight_name(lookup)) {
             bool is_cos = (strcmp(lookup, VELRI_WEIGHT_ROPE_COS) == 0);
             bool is_sin = (!is_cos && strcmp(lookup, VELRI_WEIGHT_ROPE_SIN) == 0);
             bool is_lcos = (!is_cos && !is_sin && strcmp(lookup, VELRI_WEIGHT_ROPE_LOCAL_COS) == 0);
-            bool is_lsin =
-                (!is_cos && !is_sin && !is_lcos && strcmp(lookup, VELRI_WEIGHT_ROPE_LOCAL_SIN) == 0);
-            if (!is_cos && !is_sin && !is_lcos && !is_lsin) {
-                velri_rt_ctx_set_error(prog->ctx, "program_prepare: missing required weight '%s'",
-                                       lookup);
-                rc = VELRI_RC_ERR_NOT_FOUND;
-                goto out;
-            }
-            bool is_local = (is_lcos || is_lsin);
+            bool is_local = (is_lcos || (!is_cos && !is_sin));
             velri_rc rrc = ensure_auto_rope_pair(prog, is_local);
             if (rrc != VELRI_RC_OK) {
                 rc = rrc;
@@ -1037,6 +1154,65 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                                      : (const void *)prog->auto_rope_sin);
             bytes = is_local ? prog->auto_rope_local_bytes : prog->auto_rope_bytes;
             is_auto_rope = true;
+        } else if (prog->model->format_vt && prog->model->format_reader &&
+                   prog->model->format_vt->materialize_weight) {
+            size_t target_bytes = 0U;
+            if (!manifest_entry_byte_size(e, &target_bytes)) {
+                velri_rt_ctx_set_error(prog->ctx, "program_prepare: fallback weight '%s' size overflow",
+                                       lookup);
+                rc = VELRI_RC_ERR_OVERFLOW;
+                goto out;
+            }
+            void *dst_buf = nullptr;
+            if (!is_host) {
+                if (!ensure_tmp_conv(&tmp_conv, &tmp_conv_cap, target_bytes)) {
+                    velri_rt_ctx_set_error(prog->ctx,
+                                           "program_prepare: out of memory materializing '%s'",
+                                           lookup);
+                    rc = VELRI_RC_ERR_NOMEM;
+                    goto out;
+                }
+                dst_buf = tmp_conv;
+            } else {
+                dst_buf = velri_os_aligned_alloc(64U, target_bytes);
+                if (!dst_buf) {
+                    velri_rt_ctx_set_error(prog->ctx,
+                                           "program_prepare: out of memory materializing '%s'",
+                                           lookup);
+                    rc = VELRI_RC_ERR_NOMEM;
+                    goto out;
+                }
+            }
+            velri_rc mrc = prog->model->format_vt->materialize_weight(
+                prog->model->format_reader, lookup, e->dtype, e->rank, e->dims, dst_buf,
+                target_bytes);
+            if (mrc != VELRI_RC_OK) {
+                if (is_host) {
+                    velri_os_aligned_free(dst_buf);
+                }
+                if (mrc == VELRI_RC_ERR_NOT_FOUND) {
+                    velri_rt_ctx_set_error(prog->ctx,
+                                           "program_prepare: missing required weight '%s'", lookup);
+                } else {
+                    velri_rt_ctx_set_error(
+                        prog->ctx,
+                        "program_prepare: failed materializing fallback weight '%s' (%s)", lookup,
+                        velri_rc_str(mrc));
+                }
+                rc = mrc;
+                goto out;
+            }
+            if (is_host && !push_owned_host_weight(prog, dst_buf)) {
+                velri_os_aligned_free(dst_buf);
+                velri_rt_ctx_set_error(prog->ctx,
+                                       "program_prepare: out of memory tracking fallback weight '%s'",
+                                       lookup);
+                rc = VELRI_RC_ERR_NOMEM;
+                goto out;
+            }
+            ptr = dst_buf;
+            bytes = target_bytes;
+            did_copy_or_convert = true;
         } else {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: missing required weight '%s'",
                                    lookup);
