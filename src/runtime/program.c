@@ -321,8 +321,6 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
             .disabled_provider_mask = prog->ctx->custom_provider_disable_mask,
             .query_consumers = program_query_weight_consumers,
             .query_consumers_user = &fmt_consumers,
-            .probe_graph = prog->ctx->custom_provider_probe_fn,
-            .probe_graph_user = prog->ctx->custom_provider_probe_user,
         };
         velri_rc arc = prog->model->format_vt->attach_builder(
             prog->model->format_reader, prog->ctx->vl_ctx, b, &attach_opts, &fmt_bctx);

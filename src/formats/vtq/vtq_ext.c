@@ -733,9 +733,7 @@ static velri_status vtq_add_probe_view(velri_graph *g, velri_device_id dev,
 }
 
 static velri_status vtq_probe_trellis_linear(velri_context *vl_ctx, velri_ext_op_id trellis_id,
-                                             velri_device_id dev,
-                                             velri_format_probe_graph_fn probe_fn,
-                                             void *probe_user) {
+                                             velri_device_id dev) {
     velri_graph *g = nullptr;
     velri_status st = velri_graph_create(&g);
     if (st != VELRI_OK) {
@@ -777,8 +775,7 @@ static velri_status vtq_probe_trellis_linear(velri_context *vl_ctx, velri_ext_op
         memcpy(op.attr.custom.params, &tp, sizeof(tp));
         st = velri_graph_add_op(g, &op, dev, nullptr);
         if (st == VELRI_OK) {
-            st = probe_fn ? probe_fn(vl_ctx, g, probe_user)
-                          : velri_format_device_supports_graph(vl_ctx, g);
+            st = velri_format_device_supports_graph(vl_ctx, g);
         }
     }
     velri_graph_destroy(g);
@@ -786,9 +783,7 @@ static velri_status vtq_probe_trellis_linear(velri_context *vl_ctx, velri_ext_op
 }
 
 static velri_status vtq_probe_trellis_gather(velri_context *vl_ctx, velri_ext_op_id gather_id,
-                                             velri_device_id dev,
-                                             velri_format_probe_graph_fn probe_fn,
-                                             void *probe_user) {
+                                             velri_device_id dev) {
     velri_graph *g = nullptr;
     velri_status st = velri_graph_create(&g);
     if (st != VELRI_OK) {
@@ -831,8 +826,7 @@ static velri_status vtq_probe_trellis_gather(velri_context *vl_ctx, velri_ext_op
         memcpy(op.attr.custom.params, &gp, sizeof(gp));
         st = velri_graph_add_op(g, &op, dev, nullptr);
         if (st == VELRI_OK) {
-            st = probe_fn ? probe_fn(vl_ctx, g, probe_user)
-                          : velri_format_device_supports_graph(vl_ctx, g);
+            st = velri_format_device_supports_graph(vl_ctx, g);
         }
     }
     velri_graph_destroy(g);
@@ -1141,15 +1135,13 @@ velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_conte
         if ((disabled_mask & (UINT64_C(1) << d)) != 0U) {
             continue;
         }
-        velri_status pst = vtq_probe_trellis_linear(vl_ctx, trellis_id, d, opts->probe_graph,
-                                                    opts->probe_graph_user);
+        velri_status pst = vtq_probe_trellis_linear(vl_ctx, trellis_id, d);
         if (pst == VELRI_OK) {
             linear_mask |= (UINT64_C(1) << d);
         } else if (pst != VELRI_ERR_UNSUPPORTED) {
             return velri_format_rc_from_status(pst);
         }
-        pst = vtq_probe_trellis_gather(vl_ctx, gather_id, d, opts->probe_graph,
-                                       opts->probe_graph_user);
+        pst = vtq_probe_trellis_gather(vl_ctx, gather_id, d);
         if (pst == VELRI_OK) {
             gather_mask |= (UINT64_C(1) << d);
         } else if (pst != VELRI_ERR_UNSUPPORTED) {

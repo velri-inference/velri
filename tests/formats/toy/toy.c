@@ -679,9 +679,7 @@ static velri_status toy_add_probe_view(velri_graph *g, velri_device_id dev,
 }
 
 static velri_status toy_probe_linear_provider(velri_context *vl_ctx, velri_ext_op_id op_id,
-                                              velri_device_id dev,
-                                              velri_format_probe_graph_fn probe_fn,
-                                              void *probe_user) {
+                                              velri_device_id dev) {
     velri_graph *g = nullptr;
     velri_status st = velri_graph_create(&g);
     if (st != VELRI_OK) return st;
@@ -709,8 +707,7 @@ static velri_status toy_probe_linear_provider(velri_context *vl_ctx, velri_ext_o
         memcpy(op.attr.custom.params, &p, sizeof(p));
         st = velri_graph_add_op(g, &op, dev, nullptr);
         if (st == VELRI_OK) {
-            st = probe_fn ? probe_fn(vl_ctx, g, probe_user)
-                          : velri_format_device_supports_graph(vl_ctx, g);
+            st = velri_format_device_supports_graph(vl_ctx, g);
         }
     }
     velri_graph_destroy(g);
@@ -718,9 +715,7 @@ static velri_status toy_probe_linear_provider(velri_context *vl_ctx, velri_ext_o
 }
 
 static velri_status toy_probe_gather_provider(velri_context *vl_ctx, velri_ext_op_id op_id,
-                                              velri_device_id dev,
-                                              velri_format_probe_graph_fn probe_fn,
-                                              void *probe_user) {
+                                              velri_device_id dev) {
     velri_graph *g = nullptr;
     velri_status st = velri_graph_create(&g);
     if (st != VELRI_OK) return st;
@@ -748,8 +743,7 @@ static velri_status toy_probe_gather_provider(velri_context *vl_ctx, velri_ext_o
         memcpy(op.attr.custom.params, &p, sizeof(p));
         st = velri_graph_add_op(g, &op, dev, nullptr);
         if (st == VELRI_OK) {
-            st = probe_fn ? probe_fn(vl_ctx, g, probe_user)
-                          : velri_format_device_supports_graph(vl_ctx, g);
+            st = velri_format_device_supports_graph(vl_ctx, g);
         }
     }
     velri_graph_destroy(g);
@@ -853,13 +847,11 @@ static velri_rc toy_attach_builder(const velri_format_reader *reader, velri_cont
     if (ndev > 64U) ndev = 64U;
     for (uint32_t d = 0U; d < ndev; ++d) {
         if ((disabled_mask & (UINT64_C(1) << d)) != 0U) continue;
-        velri_status pst = toy_probe_linear_provider(vl_ctx, lin_id, d, opts->probe_graph,
-                                                     opts->probe_graph_user);
+        velri_status pst = toy_probe_linear_provider(vl_ctx, lin_id, d);
         if (pst != VELRI_ERR_UNSUPPORTED && pst != VELRI_OK) {
             return velri_format_rc_from_status(pst);
         }
-        pst = toy_probe_gather_provider(vl_ctx, gat_id, d, opts->probe_graph,
-                                        opts->probe_graph_user);
+        pst = toy_probe_gather_provider(vl_ctx, gat_id, d);
         if (pst != VELRI_ERR_UNSUPPORTED && pst != VELRI_OK) {
             return velri_format_rc_from_status(pst);
         }
