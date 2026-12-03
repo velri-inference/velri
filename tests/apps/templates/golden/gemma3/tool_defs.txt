@@ -1,0 +1,5 @@
+<bos><start_of_turn>user
+Use tools when needed.
+
+What is the weather in Paris?<end_of_turn>
+<start_of_turn>model

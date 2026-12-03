@@ -2501,6 +2501,13 @@ static jv parse_add(j_expr *e) {
                     jv_list_push(&e->vm->arena, nl, rhs.u.list->items[i]);
                 }
                 lhs = (jv){.kind = JV_LIST, .untrusted = lhs.untrusted || rhs.untrusted, .u.list = nl};
+            } else if (lhs.kind == JV_STR && rhs.kind == JV_STR) {
+                lhs = concat_strings(&e->vm->arena, lhs, rhs);
+            } else if (!e->skip && (lhs.kind == JV_DICT || rhs.kind == JV_DICT ||
+                                    lhs.kind == JV_NONE || rhs.kind == JV_NONE ||
+                                    lhs.kind == JV_LIST || rhs.kind == JV_LIST)) {
+                vm_set_err(e->vm, "unsupported operand types for +");
+                return jv_fail(e->vm);
             } else {
                 lhs = concat_strings(&e->vm->arena, lhs, rhs);
             }
@@ -3472,6 +3479,13 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, 
     vm_set_var(&vm, "eos_token", 9U,
                jv_str_view_t(inputs->eos_token ? inputs->eos_token : "",
                              inputs->eos_token ? strlen(inputs->eos_token) : 0U, true));
+    /* Expose built-in callables as defined symbols (e.g. `{% if strftime_now is defined %}`). */
+    jv builtin_fn = (jv){.kind = JV_MACRO, .u.macro = nullptr};
+    vm_set_var(&vm, "strftime_now", 12U, builtin_fn);
+    vm_set_var(&vm, "raise_exception", 15U, builtin_fn);
+    vm_set_var(&vm, "namespace", 9U, builtin_fn);
+    vm_set_var(&vm, "range", 5U, builtin_fn);
+    vm_set_var(&vm, "len", 3U, builtin_fn);
 
     /* Per-request `chat_template_kwargs` overrides defaults (e.g. `enable_thinking`),
      * with all values coming from the request marked untrusted. */

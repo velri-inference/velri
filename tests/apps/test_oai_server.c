@@ -1010,6 +1010,531 @@ static void test_jinja_completeness(void) {
     printf("  [PASS] Jinja completeness (macro/call, block set, break/continue, loop filter, floats/**//, all filters & tests, HF trim/lstrip)\n");
 }
 
+static char *read_file_all(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return nullptr; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return nullptr; }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)sz + 1U);
+    if (!buf) { fclose(f); return nullptr; }
+    size_t got = (sz > 0) ? fread(buf, 1U, (size_t)sz, f) : 0U;
+    fclose(f);
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+static void make_templates_dir(char *dst, size_t cap) {
+    const char *src = __FILE__;
+    const char *slash = strrchr(src, '/');
+#if defined(_WIN32)
+    const char *bslash = strrchr(src, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+    if (slash) {
+        size_t dir_len = (size_t)(slash - src);
+        snprintf(dst, cap, "%.*s/templates", (int)dir_len, src);
+    } else {
+        snprintf(dst, cap, "tests/apps/templates");
+    }
+}
+
+typedef struct {
+    char name[64];
+    char bos[128];
+    char eos[128];
+    char *specials[128];
+    bool is_special[128];
+    size_t num_specials;
+} test_fixture_meta;
+
+static size_t load_fixtures_meta(const char *tpl_dir, test_fixture_meta *out, size_t cap) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/fixtures_meta.json", tpl_dir);
+    size_t jlen = 0U;
+    char *jtxt = read_file_all(path, &jlen);
+    CHECK(jtxt != nullptr, "read fixtures_meta.json");
+
+    velri_json_reader r;
+    velri_json_init(&r, jtxt, jlen);
+    velri_json_iter root_it;
+    CHECK_RC(velri_json_begin_object(&r, &root_it), "meta root obj");
+    velri_json_str fk;
+    bool more = false;
+    size_t count = 0U;
+    while (velri_json_next_member(&r, &root_it, &fk, &more) == VELRI_RC_OK && more) {
+        CHECK(count < cap, "fixtures cap");
+        test_fixture_meta *fm = &out[count];
+        memset(fm, 0, sizeof(*fm));
+        size_t nl = 0U;
+        CHECK_RC(velri_json_str_decode(fk, fm->name, sizeof(fm->name), &nl), "decode fixture name");
+        velri_json_iter oit;
+        CHECK_RC(velri_json_begin_object(&r, &oit), "fixture obj");
+        velri_json_str k;
+        bool om = false;
+        while (velri_json_next_member(&r, &oit, &k, &om) == VELRI_RC_OK && om) {
+            if (velri_json_str_eq(k, "bos_token")) {
+                size_t l = 0U;
+                CHECK_RC(velri_json_read_string_buf(&r, fm->bos, sizeof(fm->bos), &l), "bos");
+            } else if (velri_json_str_eq(k, "eos_token")) {
+                size_t l = 0U;
+                CHECK_RC(velri_json_read_string_buf(&r, fm->eos, sizeof(fm->eos), &l), "eos");
+            } else if (velri_json_str_eq(k, "special_tokens")) {
+                velri_json_iter ait;
+                CHECK_RC(velri_json_begin_array(&r, &ait), "special_tokens arr");
+                bool am = false;
+                while (velri_json_next_elem(&r, &ait, &am) == VELRI_RC_OK && am) {
+                    velri_json_iter tit;
+                    CHECK_RC(velri_json_begin_object(&r, &tit), "tok obj");
+                    char content[256] = {0};
+                    size_t clen = 0U;
+                    bool sp = false;
+                    velri_json_str tk;
+                    bool tm = false;
+                    while (velri_json_next_member(&r, &tit, &tk, &tm) == VELRI_RC_OK && tm) {
+                        if (velri_json_str_eq(tk, "content")) {
+                            CHECK_RC(velri_json_read_string_buf(&r, content, sizeof(content), &clen),
+                                     "tok content");
+                        } else if (velri_json_str_eq(tk, "special")) {
+                            CHECK_RC(velri_json_read_bool(&r, &sp), "tok special");
+                        } else {
+                            CHECK_RC(velri_json_skip(&r), "skip tok field");
+                        }
+                    }
+                    if (clen > 0U && fm->num_specials < 128U) {
+                        fm->specials[fm->num_specials] = (char *)malloc(clen + 1U);
+                        CHECK(fm->specials[fm->num_specials] != nullptr, "alloc special str");
+                        memcpy(fm->specials[fm->num_specials], content, clen + 1U);
+                        fm->is_special[fm->num_specials] = sp;
+                        fm->num_specials++;
+                    }
+                }
+            } else {
+                CHECK_RC(velri_json_skip(&r), "skip meta field");
+            }
+        }
+        count++;
+    }
+    free(jtxt);
+    return count;
+}
+
+static void free_fixtures_meta(test_fixture_meta *arr, size_t n) {
+    for (size_t i = 0U; i < n; ++i) {
+        for (size_t j = 0U; j < arr[i].num_specials; ++j) free(arr[i].specials[j]);
+    }
+}
+
+typedef struct {
+    char name[64];
+    bool add_generation_prompt;
+    bool enable_thinking;
+    char *tools_json;
+    size_t tools_json_len;
+    oai_chat_message msgs[16];
+    size_t num_msgs;
+} test_conv_case;
+
+static void free_conv_cases(test_conv_case *cases, size_t n) {
+    for (size_t i = 0U; i < n; ++i) {
+        free(cases[i].tools_json);
+        for (size_t m = 0U; m < cases[i].num_msgs; ++m) {
+            free(cases[i].msgs[m].content);
+            free(cases[i].msgs[m].name);
+            free(cases[i].msgs[m].tool_call_id);
+            free(cases[i].msgs[m].reasoning_content);
+            free(cases[i].msgs[m].tool_calls_json);
+        }
+    }
+}
+
+static char *test_dup_json_str(velri_json_reader *r, size_t *out_len) {
+    velri_json_str s;
+    CHECK_RC(velri_json_read_string(r, &s), "read json str");
+    char *buf = (char *)malloc(s.len + 1U);
+    CHECK(buf != nullptr, "alloc json str");
+    size_t dl = 0U;
+    CHECK_RC(velri_json_str_decode(s, buf, s.len + 1U, &dl), "decode json str");
+    buf[dl] = '\0';
+    if (out_len) *out_len = dl;
+    return buf;
+}
+
+static size_t load_conversations(const char *tpl_dir, int64_t *out_ts, test_conv_case *out,
+                                 size_t cap) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/conversations.json", tpl_dir);
+    size_t jlen = 0U;
+    char *jtxt = read_file_all(path, &jlen);
+    CHECK(jtxt != nullptr, "read conversations.json");
+
+    velri_json_reader r;
+    velri_json_init(&r, jtxt, jlen);
+    velri_json_iter root_it;
+    CHECK_RC(velri_json_begin_object(&r, &root_it), "conv root");
+    velri_json_str rk;
+    bool rmore = false;
+    size_t count = 0U;
+    while (velri_json_next_member(&r, &root_it, &rk, &rmore) == VELRI_RC_OK && rmore) {
+        if (velri_json_str_eq(rk, "now_unix_sec")) {
+            CHECK_RC(velri_json_read_i64(&r, out_ts), "now_unix_sec");
+        } else if (velri_json_str_eq(rk, "conversations")) {
+            velri_json_iter cit;
+            CHECK_RC(velri_json_begin_array(&r, &cit), "conversations arr");
+            bool cm = false;
+            while (velri_json_next_elem(&r, &cit, &cm) == VELRI_RC_OK && cm) {
+                CHECK(count < cap, "conv cap");
+                test_conv_case *cc = &out[count];
+                memset(cc, 0, sizeof(*cc));
+                cc->add_generation_prompt = true;
+                cc->enable_thinking = true;
+                velri_json_iter oit;
+                CHECK_RC(velri_json_begin_object(&r, &oit), "conv obj");
+                velri_json_str k;
+                bool om = false;
+                while (velri_json_next_member(&r, &oit, &k, &om) == VELRI_RC_OK && om) {
+                    if (velri_json_str_eq(k, "name")) {
+                        size_t nl = 0U;
+                        CHECK_RC(velri_json_read_string_buf(&r, cc->name, sizeof(cc->name), &nl),
+                                 "conv name");
+                    } else if (velri_json_str_eq(k, "add_generation_prompt")) {
+                        CHECK_RC(velri_json_read_bool(&r, &cc->add_generation_prompt), "add_gen");
+                    } else if (velri_json_str_eq(k, "enable_thinking")) {
+                        CHECK_RC(velri_json_read_bool(&r, &cc->enable_thinking), "en_think");
+                    } else if (velri_json_str_eq(k, "tools")) {
+                        (void)velri_json_peek(&r);
+                        size_t p0 = r.pos;
+                        CHECK_RC(velri_json_skip(&r), "skip tools");
+                        size_t p1 = r.pos;
+                        cc->tools_json = (char *)malloc(p1 - p0 + 1U);
+                        CHECK(cc->tools_json != nullptr, "alloc tools");
+                        memcpy(cc->tools_json, r.data + p0, p1 - p0);
+                        cc->tools_json[p1 - p0] = '\0';
+                        cc->tools_json_len = p1 - p0;
+                    } else if (velri_json_str_eq(k, "messages")) {
+                        velri_json_iter mit;
+                        CHECK_RC(velri_json_begin_array(&r, &mit), "msgs arr");
+                        bool mm = false;
+                        while (velri_json_next_elem(&r, &mit, &mm) == VELRI_RC_OK && mm) {
+                            CHECK(cc->num_msgs < 16U, "msg cap");
+                            oai_chat_message *m = &cc->msgs[cc->num_msgs++];
+                            memset(m, 0, sizeof(*m));
+                            velri_json_iter moit;
+                            CHECK_RC(velri_json_begin_object(&r, &moit), "msg obj");
+                            velri_json_str mk;
+                            bool mom = false;
+                            while (velri_json_next_member(&r, &moit, &mk, &mom) == VELRI_RC_OK &&
+                                   mom) {
+                                if (velri_json_str_eq(mk, "role")) {
+                                    size_t rl = 0U;
+                                    CHECK_RC(velri_json_read_string_buf(&r, m->role,
+                                                                        sizeof(m->role), &rl),
+                                             "msg role");
+                                } else if (velri_json_str_eq(mk, "content")) {
+                                    if (velri_json_peek(&r) == VELRI_JSON_NULL) {
+                                        CHECK_RC(velri_json_read_null(&r), "null content");
+                                        m->content_is_null = true;
+                                    } else {
+                                        m->content = test_dup_json_str(&r, &m->content_len);
+                                        m->has_content = true;
+                                    }
+                                } else if (velri_json_str_eq(mk, "name")) {
+                                    m->name = test_dup_json_str(&r, &m->name_len);
+                                } else if (velri_json_str_eq(mk, "tool_call_id")) {
+                                    m->tool_call_id = test_dup_json_str(&r, &m->tool_call_id_len);
+                                } else if (velri_json_str_eq(mk, "reasoning_content")) {
+                                    m->reasoning_content =
+                                        test_dup_json_str(&r, &m->reasoning_content_len);
+                                } else if (velri_json_str_eq(mk, "tool_calls")) {
+                                    (void)velri_json_peek(&r);
+                                    size_t p0 = r.pos;
+                                    CHECK_RC(velri_json_skip(&r), "skip tool_calls");
+                                    size_t p1 = r.pos;
+                                    m->tool_calls_json = (char *)malloc(p1 - p0 + 1U);
+                                    CHECK(m->tool_calls_json != nullptr, "alloc tool_calls");
+                                    memcpy(m->tool_calls_json, r.data + p0, p1 - p0);
+                                    m->tool_calls_json[p1 - p0] = '\0';
+                                    m->tool_calls_json_len = p1 - p0;
+                                } else {
+                                    CHECK_RC(velri_json_skip(&r), "skip msg field");
+                                }
+                            }
+                        }
+                    } else {
+                        CHECK_RC(velri_json_skip(&r), "skip conv field");
+                    }
+                }
+                count++;
+            }
+        } else {
+            CHECK_RC(velri_json_skip(&r), "skip conv root field");
+        }
+    }
+    free(jtxt);
+    return count;
+}
+
+static void test_hf_template_goldens_and_injection(void) {
+    char tpl_dir[1024];
+    make_templates_dir(tpl_dir, sizeof(tpl_dir));
+
+    test_fixture_meta fixtures[16];
+    size_t n_fix = load_fixtures_meta(tpl_dir, fixtures, 16U);
+    CHECK(n_fix == 8U, "loaded all 8 real HF template fixtures");
+
+    int64_t now_ts = 0;
+    test_conv_case convs[16];
+    size_t n_conv = load_conversations(tpl_dir, &now_ts, convs, 16U);
+    CHECK(n_conv >= 8U, "loaded conversation suite");
+
+    oai_tbuf out;
+    oai_tbuf_init(&out);
+    size_t passed_renders = 0U;
+    size_t passed_errors = 0U;
+
+    for (size_t fi = 0U; fi < n_fix; ++fi) {
+        const test_fixture_meta *fm = &fixtures[fi];
+        char tpl_path[1200];
+        snprintf(tpl_path, sizeof(tpl_path), "%s/%s.jinja", tpl_dir, fm->name);
+        size_t tpl_len = 0U;
+        char *tpl_src = read_file_all(tpl_path, &tpl_len);
+        CHECK(tpl_src != nullptr && tpl_len > 0U, tpl_path);
+
+        oai_jinja_prog *prog = oai_jinja_compile(tpl_src, tpl_len);
+        CHECK(prog != nullptr, fm->name);
+
+        /* A. Byte-for-byte golden comparison across every conversation. */
+        for (size_t ci = 0U; ci < n_conv; ++ci) {
+            const test_conv_case *cc = &convs[ci];
+            oai_jinja_inputs jin = {
+                .messages = cc->msgs,
+                .num_messages = cc->num_msgs,
+                .tools_json = cc->tools_json,
+                .tools_json_len = cc->tools_json_len,
+                .add_generation_prompt = cc->add_generation_prompt,
+                .enable_thinking = cc->enable_thinking,
+                .bos_token = fm->bos,
+                .eos_token = fm->eos,
+                .now_unix_sec = now_ts,
+            };
+            char jerr[512] = {0};
+            bool ok = oai_jinja_eval(prog, &jin, &out, jerr, sizeof(jerr));
+
+            char gtxt_path[1200], gerr_path[1200];
+            snprintf(gtxt_path, sizeof(gtxt_path), "%s/golden/%s/%s.txt", tpl_dir, fm->name,
+                     cc->name);
+            snprintf(gerr_path, sizeof(gerr_path), "%s/golden/%s/%s.err", tpl_dir, fm->name,
+                     cc->name);
+            size_t glen = 0U;
+            char *gtxt = read_file_all(gtxt_path, &glen);
+            if (gtxt) {
+                if (!ok) {
+                    fprintf(stderr, "GOLDEN FAIL %s/%s: C eval failed (%s) but golden succeeded\n",
+                            fm->name, cc->name, jerr);
+                    exit(1);
+                }
+                if (out.text.len != glen || memcmp(out.text.data, gtxt, glen) != 0) {
+                    size_t diff = 0U;
+                    size_t minl = out.text.len < glen ? out.text.len : glen;
+                    while (diff < minl && out.text.data[diff] == gtxt[diff]) diff++;
+                    fprintf(stderr,
+                            "GOLDEN MISMATCH %s/%s: got len=%zu, expected len=%zu, first diff at byte %zu\n"
+                            "  GOT: [%.80s]\n  EXP: [%.80s]\n",
+                            fm->name, cc->name, out.text.len, glen, diff,
+                            diff < out.text.len ? out.text.data + diff : "<EOF>",
+                            diff < glen ? gtxt + diff : "<EOF>");
+                    exit(1);
+                }
+                free(gtxt);
+                passed_renders++;
+            } else {
+                char *gerr = read_file_all(gerr_path, &glen);
+                CHECK(gerr != nullptr, "either .txt or .err golden file must exist");
+                if (ok) {
+                    fprintf(stderr, "GOLDEN FAIL %s/%s: C eval succeeded but golden expected %s\n",
+                            fm->name, cc->name, gerr);
+                    exit(1);
+                }
+                if (strncmp(gerr, "TEMPLATE_ERROR:", 15U) == 0) {
+                    const char *exp_msg = gerr + 15U;
+                    if (strcmp(jerr, exp_msg) != 0) {
+                        fprintf(stderr, "GOLDEN ERR MSG MISMATCH %s/%s: got '%s', expected '%s'\n",
+                                fm->name, cc->name, jerr, exp_msg);
+                        exit(1);
+                    }
+                }
+                free(gerr);
+                passed_errors++;
+            }
+        }
+
+        /* B. Special-token injection test for this fixture tokenizer:
+         *    Build a tokenizer containing EVERY special/added token of this fixture + full
+         *    256-byte ByteLevel single-byte vocab, inject ALL special/added tokens into
+         *    system/user/tool content AND names, render the real template, and verify:
+         *    (1) untrusted spans emit ZERO special/added token IDs,
+         *    (2) full span-encoded prompt emits the EXACT same special/added token IDs as
+         *        the trusted template framing spans alone (and > 0). */
+        oai_buf tj;
+        oai_buf_init(&tj);
+        oai_buf_append_cstr(&tj, "{\"model\":{\"type\":\"BPE\",\"vocab\":{");
+        /* Insert single-byte ByteLevel tokens for all 256 byte values so ANY UTF-8 special token
+         * encodes cleanly as literal bytes without needing unk_id! */
+        uint32_t next_id = 0U;
+        for (uint32_t b = 0U; b < 256U; ++b) {
+            if (b > 0U) oai_buf_append_cstr(&tj, ",");
+            /* Standard GPT-2 ByteLevel mapping for byte b -> Unicode codepoint. */
+            uint32_t cp = b;
+            if (!((b >= 33U && b <= 126U) || (b >= 161U && b <= 172U) || (b >= 174U && b <= 255U))) {
+                uint32_t idx = 0U;
+                for (uint32_t k = 0U; k < b; ++k) {
+                    if (!((k >= 33U && k <= 126U) || (k >= 161U && k <= 172U) ||
+                          (k >= 174U && k <= 255U))) {
+                        idx++;
+                    }
+                }
+                cp = 256U + idx;
+            }
+            char u8[4];
+            size_t u8l = 0U;
+            if (cp < 0x80U) { u8[0] = (char)cp; u8l = 1U; }
+            else { u8[0] = (char)(0xC0U | (cp >> 6U)); u8[1] = (char)(0x80U | (cp & 0x3FU)); u8l = 2U; }
+            oai_buf_append_json_str(&tj, u8, u8l);
+            oai_buf_appendf(&tj, ":%u", next_id++);
+        }
+        uint32_t first_special_id = next_id;
+        for (size_t si = 0U; si < fm->num_specials; ++si) {
+            oai_buf_append_cstr(&tj, ",");
+            oai_buf_append_json_str(&tj, fm->specials[si], strlen(fm->specials[si]));
+            oai_buf_appendf(&tj, ":%u", next_id++);
+        }
+        oai_buf_append_cstr(&tj, "},\"merges\":[]},\"added_tokens\":[");
+        for (size_t si = 0U; si < fm->num_specials; ++si) {
+            if (si > 0U) oai_buf_append_cstr(&tj, ",");
+            oai_buf_appendf(&tj, "{\"id\":%u,\"content\":", first_special_id + (uint32_t)si);
+            oai_buf_append_json_str(&tj, fm->specials[si], strlen(fm->specials[si]));
+            oai_buf_appendf(&tj, ",\"special\":%s}", fm->is_special[si] ? "true" : "false");
+        }
+        oai_buf_append_cstr(
+            &tj, "],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},"
+                 "\"decoder\":{\"type\":\"ByteLevel\"}}");
+
+        velri_tokenizer *ftok = nullptr;
+        char terr[256] = {0};
+        CHECK_RC(velri_tokenizer_load_from_json(tj.data, tj.len, &ftok, terr, sizeof(terr)),
+                 fm->name);
+        oai_buf_free(&tj);
+
+        /* Build payload containing EVERY special/added token of this fixture tokenizer. */
+        oai_buf payload;
+        oai_buf_init(&payload);
+        for (size_t si = 0U; si < fm->num_specials; ++si) {
+            if (si > 0U) oai_buf_append_cstr(&payload, " ");
+            oai_buf_append_cstr(&payload, fm->specials[si]);
+        }
+
+        /* Include system + user (+ tool where the template accepts tool messages) with all specials
+         * in BOTH content AND name! */
+        oai_chat_message imsgs[3];
+        memset(imsgs, 0, sizeof(imsgs));
+        snprintf(imsgs[0].role, sizeof(imsgs[0].role), "system");
+        imsgs[0].content = payload.data;
+        imsgs[0].content_len = payload.len;
+        imsgs[0].has_content = true;
+        imsgs[0].name = payload.data;
+        imsgs[0].name_len = payload.len;
+        snprintf(imsgs[1].role, sizeof(imsgs[1].role), "user");
+        imsgs[1].content = payload.data;
+        imsgs[1].content_len = payload.len;
+        imsgs[1].has_content = true;
+        imsgs[1].name = payload.data;
+        imsgs[1].name_len = payload.len;
+        size_t n_imsgs = 2U;
+        if (strcmp(fm->name, "qwen2_5") == 0 || strcmp(fm->name, "qwen3") == 0 ||
+            strcmp(fm->name, "llama3_1") == 0 || strcmp(fm->name, "llama3_2") == 0 ||
+            strcmp(fm->name, "deepseek_r1") == 0) {
+            snprintf(imsgs[2].role, sizeof(imsgs[2].role), "tool");
+            imsgs[2].content = payload.data;
+            imsgs[2].content_len = payload.len;
+            imsgs[2].has_content = true;
+            imsgs[2].name = payload.data;
+            imsgs[2].name_len = payload.len;
+            imsgs[2].tool_call_id = (char *)"call12345";
+            imsgs[2].tool_call_id_len = 9U;
+            n_imsgs = 3U;
+        }
+
+        oai_jinja_inputs ijin = {
+            .messages = imsgs,
+            .num_messages = n_imsgs,
+            .add_generation_prompt = true,
+            .enable_thinking = true,
+            .bos_token = fm->bos,
+            .eos_token = fm->eos,
+            .now_unix_sec = now_ts,
+        };
+        char ierr[256] = {0};
+        CHECK(oai_jinja_eval(prog, &ijin, &out, ierr, sizeof(ierr)), fm->name);
+
+        size_t full_n = 0U;
+        CHECK_RC(oai_encode_trusted_prompt(ftok, &out, false, nullptr, 0U, &full_n),
+                 "size span-encoded fixture prompt");
+        int32_t *full_ids = (int32_t *)malloc(full_n * sizeof(int32_t));
+        CHECK(full_ids != nullptr, "alloc full_ids");
+        CHECK_RC(oai_encode_trusted_prompt(ftok, &out, false, full_ids, full_n, &full_n),
+                 "encode fixture prompt");
+
+        size_t full_special_count = 0U;
+        for (size_t k = 0U; k < full_n; ++k) {
+            if ((uint32_t)full_ids[k] >= first_special_id) full_special_count++;
+        }
+
+        /* Verify every untrusted span emits 0 special/added IDs, and trusted spans account for
+         * 100% of special/added IDs in `full_ids` (and > 0)! */
+        size_t trusted_special_count = 0U;
+        size_t off = 0U;
+        for (size_t si = 0U; si < out.num_spans; ++si) {
+            size_t slen = out.spans[si].len;
+            uint32_t fl = out.spans[si].trusted ? VELRI_TOKENIZE_PARSE_SPECIAL : VELRI_TOKENIZE_NONE;
+            size_t sn = 0U;
+            CHECK_RC(velri_tokenize(ftok, out.text.data + off, slen, fl, nullptr, 0U, &sn),
+                     "size span");
+            int32_t *sids = (int32_t *)malloc((sn ? sn : 1U) * sizeof(int32_t));
+            CHECK(sids != nullptr, "alloc sids");
+            CHECK_RC(velri_tokenize(ftok, out.text.data + off, slen, fl, sids, sn, &sn),
+                     "encode span");
+            for (size_t k = 0U; k < sn; ++k) {
+                if ((uint32_t)sids[k] >= first_special_id) {
+                    if (!out.spans[si].trusted) {
+                        fprintf(stderr, "INJECTION LEAK in %s: untrusted span emitted special id %d\n",
+                                fm->name, sids[k]);
+                        exit(1);
+                    }
+                    trusted_special_count++;
+                }
+            }
+            free(sids);
+            off += slen;
+        }
+        CHECK(trusted_special_count > 0U && full_special_count == trusted_special_count,
+              "template specials stayed special; all injected specials stayed literal");
+
+        free(full_ids);
+        oai_buf_free(&payload);
+        velri_tokenizer_destroy(ftok);
+        oai_jinja_free(prog);
+        free(tpl_src);
+    }
+
+    oai_tbuf_free(&out);
+    free_conv_cases(convs, n_conv);
+    free_fixtures_meta(fixtures, n_fix);
+    printf("  [PASS] 8 real HF templates x %zu conversations (%zu byte-identical goldens + %zu exact error matches) + full special-token injection suite\n",
+           n_conv, passed_renders, passed_errors);
+}
+
 static void extract_json_text_field(const char *resp, char *out, size_t out_cap) {
     const char *p = strstr(resp, "\"text\":\"");
     CHECK(p != nullptr, "response has text field");
@@ -1344,6 +1869,7 @@ int main(void) {
     test_special_token_safety();
     test_full_messages_and_template_vars();
     test_jinja_completeness();
+    test_hf_template_goldens_and_injection();
 
     /* Build a tiny deterministic GPT-2 + BPE tokenizer for end-to-end HTTP/SSE testing. */
     enum { VOCAB = 16, MAX_POS = 64, HIDDEN = 32, LAYERS = 1, HEADS = 2, FF = 64 };

@@ -1,0 +1,1 @@
+<｜begin▁of▁sentence｜>Think step by step.<｜User｜>What is 12 * 12?<｜Assistant｜>144<｜end▁of▁sentence｜><｜User｜>And plus 6?<｜Assistant｜><think>

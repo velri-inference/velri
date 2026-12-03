@@ -1,0 +1,11 @@
+<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+
+Cutting Knowledge Date: December 2023
+Today Date: 01 Jan 2026
+
+Be concise.<|eot_id|><|start_header_id|>developer<|end_header_id|>
+
+Use metric units.<|eot_id|><|start_header_id|>user<|end_header_id|>
+
+Boiling point of water?<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+

@@ -1,0 +1,3 @@
+<s>[INST] What is 2+2?[/INST] 4</s>[INST] You are helpful.
+
+Multiply by 3.[/INST]
