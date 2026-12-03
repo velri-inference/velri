@@ -363,3 +363,58 @@ void vtq_trellis_gather_host_f32(const int32_t *ids, const uint8_t *w_data, cons
         if (!found) memset(yt, 0, (size_t)padded_k * sizeof(float));
     }
 }
+
+void vtq_trellis_dequant_host_f32(const uint8_t *w_data, const void *d_row, bool d_row_f16,
+                                  const int32_t *slices, uint32_t num_slices, uint32_t slice_cols,
+                                  const vtq_trellis_codec_entry *codecs, float *out,
+                                  uint32_t orig_m, uint32_t padded_k) {
+    if (!w_data || !d_row || !slices || !codecs || !out || orig_m == 0U || padded_k == 0U) {
+        return;
+    }
+    const vtq_trellis_luts *luts = vtq_trellis_get_luts();
+    const uint32_t nsb = padded_k / VTQ_TRELLIS_TILE_COLS;
+    alignas(64) float w_tile[VTQ_TRELLIS_SUPER_ROWS][VTQ_TRELLIS_TILE_COLS];
+
+    for (uint32_t s = 0U; s < num_slices; ++s) {
+        const int32_t *srow = slices + (size_t)s * (size_t)slice_cols;
+        uint32_t r0 = (uint32_t)srow[0];
+        uint32_t r1 = (uint32_t)srow[1];
+        if (r0 >= orig_m) {
+            break;
+        }
+        uint32_t fi = (uint32_t)srow[2];
+        uint32_t slice_off = (uint32_t)srow[3];
+        const vtq_trellis_codec_entry *codec = &codecs[fi];
+        uint32_t nbg = (r1 - r0 + VTQ_TRELLIS_SUPER_ROWS - 1U) / VTQ_TRELLIS_SUPER_ROWS;
+
+        for (uint32_t bg = 0U; bg < nbg; ++bg) {
+            uint32_t row_base = r0 + bg * VTQ_TRELLIS_SUPER_ROWS;
+            if (row_base >= orig_m) {
+                break;
+            }
+            uint32_t row_lim = (r1 < orig_m) ? r1 : orig_m;
+            uint32_t n_rows = row_lim - row_base;
+            if (n_rows > VTQ_TRELLIS_SUPER_ROWS) {
+                n_rows = VTQ_TRELLIS_SUPER_ROWS;
+            }
+
+            float dr_band[VTQ_TRELLIS_SUPER_ROWS];
+            vtq_trellis_load_drow_band(d_row, d_row_f16, row_base, n_rows, dr_band);
+
+            const uint8_t *bg_base =
+                w_data + (size_t)slice_off + (size_t)bg * (size_t)nsb * (size_t)codec->st_bytes;
+            for (uint32_t sb = 0U; sb < nsb; ++sb) {
+                decode_supertile_rows(bg_base + (size_t)sb * (size_t)codec->st_bytes, codec, luts,
+                                      n_rows, w_tile);
+                uint32_t col_base = sb * VTQ_TRELLIS_TILE_COLS;
+                for (uint32_t r = 0U; r < n_rows; ++r) {
+                    float dr = dr_band[r];
+                    float *dst = out + (size_t)(row_base + r) * (size_t)padded_k + col_base;
+                    for (uint32_t c = 0U; c < VTQ_TRELLIS_TILE_COLS; ++c) {
+                        dst[c] = w_tile[r][c] * dr;
+                    }
+                }
+            }
+        }
+    }
+}
