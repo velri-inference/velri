@@ -281,18 +281,6 @@ if(BUILD_TESTING)
         velri_strict_target(test_vtq_quant)
         add_test(NAME vtq_quant COMMAND test_vtq_quant)
 
-        if(VELRI_TEST_SANITIZER_ENV)
-            set_tests_properties(
-                velri_lib_integration
-                gpt2_blocks
-                config_placement
-                engine_runtime
-                vtq_tokenizer
-                vtq_quant
-                PROPERTIES ENVIRONMENT "${VELRI_TEST_SANITIZER_ENV}"
-            )
-        endif()
-
         if(VELRI_BUILD_APPS)
             add_executable(test_oai_server tests/apps/test_oai_server.c)
             target_link_libraries(test_oai_server PRIVATE velri_oai velri_engine)
@@ -302,5 +290,12 @@ if(BUILD_TESTING)
             velri_strict_target(test_oai_server)
             add_test(NAME oai_server COMMAND test_oai_server)
         endif()
+    endif()
+
+    if(VELRI_TEST_SANITIZER_ENV)
+        get_directory_property(_root_tests TESTS)
+        foreach(_t IN LISTS _root_tests)
+            set_property(TEST "${_t}" APPEND PROPERTY ENVIRONMENT "${VELRI_TEST_SANITIZER_ENV}")
+        endforeach()
     endif()
 endif()
