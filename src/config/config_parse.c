@@ -86,13 +86,6 @@ static velri_status read_attn_mech(velri_json_reader *r, velri_attn_mechanism *o
     if (st != VELRI_OK) {
         return st;
     }
-    if (strcmp(buf, "flash-attention") == 0) {
-        velri_set_errf(
-            err_msg, err_cap,
-            "attention-mechanism: 'flash-attention' is not yet implemented as a distinct option; "
-            "omit or use 'auto' or 'latent-kv'");
-        return VELRI_ERR_UNSUPPORTED;
-    }
     int v = VELRI_ATTN_MECH_AUTO;
     if (!lookup_enum_str(k_attn_mech_table, VELRI_CFG_ARRAY_COUNT(k_attn_mech_table), buf, &v)) {
         velri_set_errf(err_msg, err_cap, "attention-mechanism: unsupported value '%s'", buf);
