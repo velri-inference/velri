@@ -13,7 +13,7 @@ description: >-
 2. **Velri Engine (`src/{json,config,formats,models,runtime}/`):** depends ONLY on `velri-lib/include/velri_lib/`. Never hardcodes `"cpu"` / `"vulkan"` or backend-specific config structs.
 3. **Velri-lib Blocks (`velri-lib/src/{blocks,layers}/`):** 100% backend-agnostic atomic blocks built solely from `ops/` MatOps (+ optional semantic region tags).
 4. **Velri-lib Core (`velri-lib/src/{platform,core,ops,graph,plan,runtime}/`):** device-agnostic Graph IR, MatOp validator, Backend Registry, Planner (runs optional backend region lowering *before* liveness scratch allocation), and Executor.
-5. **Velri-lib Backends (`velri-lib/src/backend/<name>/`):** self-contained Lego bricks implementing `velri_backend_vtable` (Contract v3).
+5. **Velri-lib Backends (`velri-lib/src/backend/<name>/`):** self-contained Lego bricks implementing `velri_backend_vtable` (Contract v4).
 6. **Velri-lib Shared Math (`velri-lib/src/math/slang/`):** hardware-agnostic Slang math building blocks.
 
 ## 2. How to Add a New Backend Brick (e.g. `metal`, `cuda`, `webgpu`)
