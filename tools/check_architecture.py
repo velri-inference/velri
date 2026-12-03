@@ -2,13 +2,17 @@
 """Automated architectural boundary verifier for Velri and Velri-lib.
 
 Enforces the invariants documented in AGENTS.md:
-  1. Strict layer include / import DAG (no upward or cross-backend includes).
+  1. Strict layer include / import DAG (no upward or cross-backend includes; engine blocks in
+     `src/blocks/` may use only own headers, C stdlib, or public `velri_lib/*` headers).
   2. Zero concrete backend leaks (vulkan / cpu / vk_ / device_hooks / allow_f16_matmul)
-     in public headers, velri-lib core/ops/graph/blocks/layers/plan/runtime, or Velri engine.
-  3. Pure MatOps + sanctioned `VELRI_OP_CUSTOM` only in `velri_op_kind` (16-op allowlist).
-  4. Shared math (`velri-lib/src/math/slang/`) stays hardware-agnostic.
-  5. Canonical symmetric file layout for every backend brick in `velri-lib/src/backend/<name>/`.
-  6. Zero orphaned `.c` / `.slang` files under `velri-lib/src/` and `src/`.
+     in public headers, velri-lib core/ops/graph/plan/runtime, or Velri engine (including `src/blocks/`).
+  3. Zero model concepts in `velri-lib`: no `velri-lib/src/{blocks,layers}`, no `velri_lib/blocks.h`,
+     no name-taking tensor constructors, and no manifest/scope/block/layer/format-hook symbols in
+     `velri-lib/include/velri_lib/`.
+  4. Pure MatOps + sanctioned `VELRI_OP_CUSTOM` only in `velri_op_kind` (16-op allowlist).
+  5. Shared math (`velri-lib/src/math/slang/`) stays hardware-agnostic.
+  6. Canonical symmetric file layout for every backend brick in `velri-lib/src/backend/<name>/`.
+  7. Zero orphaned `.c` / `.slang` files under `velri-lib/src/` and `src/`.
 """
 
 from __future__ import annotations
@@ -78,6 +82,34 @@ SHARED_MATH_FORBIDDEN = [
     (re.compile(r"\b_cpu\b"), "CPU identifier in shared math"),
 ]
 
+VELRI_LIB_MODEL_LEAK_PATTERNS = [
+    (
+        re.compile(
+            r"\bvelri_b_(?:weight|state|input|output|scratch)\w*\s*\([^;)]*\b(?:const\s+char|char\s+const)\s*\*"
+        ),
+        "name-taking tensor constructor in velri-lib public API",
+    ),
+    (
+        re.compile(
+            r"\bvelri_graph_add_(?:storage|tensor)\w*\s*\([^;)]*\b(?:const\s+char|char\s+const)\s*\*"
+        ),
+        "name-taking graph storage/tensor constructor in velri-lib public API",
+    ),
+    (re.compile(r"\bvelri_manifest\w*\b"), "model manifest symbol in velri-lib public API"),
+    (re.compile(r"\bvelri_block_\w+\b"), "model block symbol in velri-lib public API"),
+    (re.compile(r"\bvelri_layer_\w+\b"), "model layer symbol in velri-lib public API"),
+    (re.compile(r"\bvelri_b_(?:push|pop)_(?:scope|layer)\b"), "builder scope/layer symbol in velri-lib public API"),
+    (
+        re.compile(r"\bvelri_b_(?:has_manifest|weight_shared|weight_tied|resolve_devices)\b"),
+        "manifest/scope builder helper in velri-lib public API",
+    ),
+    (re.compile(r"\bvelri_placement_resolve_fn\b"), "placement resolver callback in velri-lib public API"),
+    (
+        re.compile(r"\bvelri_custom_(?:linear|gather)_fn\b|\bvelri_b_set_custom_\w+\b"),
+        "format hook symbol in velri-lib public API",
+    ),
+]
+
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 SLANG_IMPORT_RE = re.compile(r'^\s*import\s+([A-Za-z0-9_./]+)\s*;', re.MULTILINE)
 BACKEND_EXT_HEADER_RE = re.compile(r"(?:^|/)backend_(\w+)_ext\.h$")
@@ -87,7 +119,7 @@ HAS_INCLUDE_ATOM_RE = re.compile(r'^__has_include\s*\(\s*([<"])([^>"]+)([>"])\s*
 _DELIM_CLOSE = {"<": ">", '"': '"'}
 
 CORE_PRIVATE_HEADERS = frozenset({
-    "blocks_internal.h",
+    "builder_internal.h",
     "core_internal.h",
     "ops_internal.h",
     "plan_internal.h",
@@ -105,7 +137,7 @@ def include_basename(inc: str) -> str:
 def collect_core_private_headers(root: Path) -> set[str]:
     vl = root / "velri-lib"
     headers = set(CORE_PRIVATE_HEADERS)
-    for sub in ("platform", "core", "ops", "graph", "blocks", "layers", "plan", "runtime"):
+    for sub in ("platform", "core", "ops", "graph", "plan", "runtime"):
         for h in iter_files(vl / "src" / sub, (".h",)):
             if h.name.endswith("_internal.h"):
                 headers.add(h.name)
@@ -265,15 +297,29 @@ def iter_files(base: Path, exts: tuple[str, ...]) -> list[Path]:
 def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
     vl = root / "velri-lib"
 
-    # 1. Public headers and core/ops/graph/blocks/layers/plan/runtime must have zero backend leaks.
+    # 0. velri-lib is graph + backends only: forbid model blocks/layers dirs and legacy blocks.h.
+    for forbidden_dir in (vl / "src" / "blocks", vl / "src" / "layers"):
+        if forbidden_dir.exists():
+            errors.append(
+                f"[forbidden-lib-layer] {rel(forbidden_dir, root)}: velri-lib must not contain "
+                f"model blocks/layers (belongs in engine src/blocks/)"
+            )
+    legacy_blocks_h = vl / "include" / "velri_lib" / "blocks.h"
+    if legacy_blocks_h.exists():
+        errors.append(
+            f"[forbidden-lib-layer] {rel(legacy_blocks_h, root)}: legacy velri_lib/blocks.h "
+            f"must not exist (use velri_lib/builder.h; blocks belong in engine src/blocks/blocks.h)"
+        )
+
+    # 1. Public headers and core/ops/graph/plan/runtime must have zero backend leaks;
+    #    public headers must also have zero model vocabulary or name-taking tensor constructors.
+    pub_dir = vl / "include" / "velri_lib"
     generic_dirs = [
-        vl / "include" / "velri_lib",
+        pub_dir,
         vl / "src" / "platform",
         vl / "src" / "core",
         vl / "src" / "ops",
         vl / "src" / "graph",
-        vl / "src" / "blocks",
-        vl / "src" / "layers",
         vl / "src" / "plan",
         vl / "src" / "runtime",
     ]
@@ -283,6 +329,10 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
             for pat, desc in BACKEND_LEAK_PATTERNS:
                 if pat.search(code):
                     errors.append(f"[backend-leak] {rel(f, root)}: {desc}")
+            if d == pub_dir:
+                for pat, desc in VELRI_LIB_MODEL_LEAK_PATTERNS:
+                    if pat.search(code):
+                        errors.append(f"[lib-model-leak] {rel(f, root)}: {desc}")
             for inc in INCLUDE_RE.findall(code):
                 inc_base = include_basename(inc)
                 if (
@@ -409,6 +459,7 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
             rpath = rel(f, root)
             in_platform = rpath.startswith("src/platform/")
             in_formats = rpath.startswith("src/formats/")
+            in_blocks = rpath.startswith("src/blocks/")
             raw_text = f.read_text(encoding="utf-8")
             code = strip_c_comments(raw_text)
             for pat, desc in BACKEND_LEAK_PATTERNS:
@@ -429,13 +480,33 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                         errors.append(f"[engine-private-inc] {rpath}: includes brick extension header '{inc}'")
                 if not in_platform and inc in OS_LEAK_HEADERS:
                     errors.append(f"[os-leak] {rpath}: OS header '<{inc}>' must live in src/platform/")
+                if in_blocks:
+                    norm_parts = inc.replace("\\", "/").split("/")
+                    has_parent_ref = ".." in norm_parts
+                    is_own_hdr = not has_parent_ref and (
+                        inc.startswith("blocks/") or inc in ("blocks.h", "internal.h")
+                    )
+                    is_public_lib_hdr = not has_parent_ref and inc.startswith("velri_lib/")
+                    is_stdlib_hdr = (
+                        delim == "<"
+                        and "/" not in inc
+                        and inc not in OS_LEAK_HEADERS
+                        and inc != "backend.h"
+                        and inc_base not in core_private_headers
+                        and inc_base not in BACKEND_PRIVATE_BASENAMES
+                    )
+                    if not (is_own_hdr or is_public_lib_hdr or is_stdlib_hdr):
+                        errors.append(
+                            f"[blocks-boundary] {rpath}: engine blocks may only include own headers, "
+                            f"C stdlib, or public velri_lib/* headers (got '{inc}')"
+                        )
             if not in_platform:
                 for pat, desc in OS_LEAK_PATTERNS:
                     if pat.search(code):
                         errors.append(f"[os-leak] {rpath}: {desc}")
 
-    # 2. Expected clean engine module layout: src/platform/, src/util/, src/json/, src/config/, src/formats/, src/models/, src/runtime/.
-    for req_dir in ("platform", "util", "json", "config", "formats", "models", "runtime"):
+    # 2. Expected clean engine module layout: src/{platform,util,json,blocks,config,formats,models,runtime}/.
+    for req_dir in ("platform", "util", "json", "blocks", "config", "formats", "models", "runtime"):
         p = root / "src" / req_dir
         if not p.is_dir():
             errors.append(f"[engine-layout] {rel(p, root)}: missing canonical engine module directory")
@@ -451,7 +522,9 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for inc in INCLUDE_RE.findall(code):
                 if (
-                    inc.startswith(("velri_lib/", "platform/", "util/", "runtime/", "config/", "models/", "formats/", "json/"))
+                    inc.startswith(
+                        ("velri_lib/", "platform/", "util/", "blocks/", "runtime/", "config/", "models/", "formats/", "json/")
+                    )
                     or BACKEND_EXT_HEADER_RE.search(inc) is not None
                 ):
                     errors.append(f"[app-boundary] {rel(f, root)}: app includes internal/lib header '{inc}'")

@@ -30,7 +30,7 @@
 ---
 
 ### Этап 3 *(выполнен)* — Сквозной синтетический декодер и каркас движка (CPU + Vulkan + гибрид)
-Собраны переиспользуемые блоки (`velri-lib/include/velri_lib/blocks.h`), потоковый C23 JSON и каскадное размещение (`src/format/json.{h,c}`, `src/config/placement.{h,c}`), декларативные архитектуры GPT-2 и Llama/Qwen2 (`src/model/arch/{gpt2,llama}.c`), DAG-анализ барьеров + захват командных буферов decode в Vulkan + FlashDecoding Split-KV, а также публичный C23 рантайм (`include/velri/velri.h`: `Context`, `Model`, единый и двухплановый `Program` без дублирования памяти, `Session`, семплер без аллокаций).
+Собраны переиспользуемые блоки (`src/blocks/blocks.h`) поверх построителя графа и генераторов регионов `velri-lib` (`velri-lib/include/velri_lib/builder.h`), потоковый C23 JSON и каскадное размещение (`src/json/json.c`, `src/config/placement.{h,c}`), декларативные архитектуры GPT-2 и Llama/Qwen2 (`src/models/arch/{gpt2,llama}.c`), DAG-анализ барьеров + захват командных буферов decode в Vulkan + FlashDecoding Split-KV, а также публичный C23 рантайм (`include/velri/velri.h`: `Context`, `Model`, единый и двухплановый `Program` без дублирования памяти, `Session`, семплер без аллокаций).
 
 **Подтверждено:** `prefill` и `decode` на синтетических весах совпадают с независимыми эталонами при чанковом и пошаговом разбиении на CPU, Vulkan и гибридном `prefill-compute != compute` без дублирования весов и KV-кэша, с `0 B` аллокаций на горячем пути, изоляцией сеансов и безопасной отменой/сбросом (`gpt2_blocks`, `config_placement`, `engine_runtime`, `core_contract`).
 

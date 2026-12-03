@@ -30,7 +30,7 @@ Implemented the `VelriLib::velri` library core ([velri-lib/docs/EN/architecture.
 ---
 
 ### Stage 3 *(Completed)* — End-to-End Synthetic Decoder & Engine Skeleton (CPU + Vulkan + Hybrid)
-Assembled reusable blocks (`velri-lib/include/velri_lib/blocks.h`), streaming C23 JSON & cascading placement (`src/format/json.{h,c}`, `src/config/placement.{h,c}`), declarative GPT-2 and Llama/Qwen2 architectures (`src/model/arch/{gpt2,llama}.c`), DAG barrier elision + persistent Vulkan decode graph capture + FlashDecoding Split-KV, and the public C23 runtime (`include/velri/velri.h`: `Context`, `Model`, single/dual-plan zero-duplication `Program`, `Session`, zero-alloc sampler).
+Assembled reusable blocks (`src/blocks/blocks.h`) over `velri-lib`'s graph builder and region emitters (`velri-lib/include/velri_lib/builder.h`), streaming C23 JSON & cascading placement (`src/json/json.c`, `src/config/placement.{h,c}`), declarative GPT-2 and Llama/Qwen2 architectures (`src/models/arch/{gpt2,llama}.c`), DAG barrier elision + persistent Vulkan decode graph capture + FlashDecoding Split-KV, and the public C23 runtime (`include/velri/velri.h`: `Context`, `Model`, single/dual-plan zero-duplication `Program`, `Session`, zero-alloc sampler).
 
 **Verified:** synthetic `prefill` and `decode` match independent fixtures across chunked/single-token splits, CPU, Vulkan, and hybrid `prefill-compute != compute` dual-plan placements with 0 weight/KV duplication, `0 B` hot-path allocations, multi-session isolation, and safe cancellation/reset (`gpt2_blocks`, `config_placement`, `engine_runtime`, `core_contract`).
 
