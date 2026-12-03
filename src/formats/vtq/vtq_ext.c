@@ -1049,7 +1049,7 @@ static bool vtq_custom_gather_cb(velri_model_builder *mb, const char *logical_we
         if (velri_mb_status(mb) != VELRI_OK) {
             return true;
         }
-        out_rot = velri_b_embedding(velri_mb_compute(mb), w_deq, ids, 0U, max_seq_len);
+        out_rot = velri_b_gather(velri_mb_compute(mb), w_deq, ids, 0U, max_seq_len);
     } else {
         velri_tensor w_data, w_d_row, w_slices, w_codecs;
         if (!vtq_bind_trellis_weights(mb, &qi, true, &w_data, &w_d_row, &w_slices, &w_codecs,

@@ -42,7 +42,7 @@ velri_tensor velri_block_mlp(velri_model_builder *mb, velri_tensor x, const char
                                               d_inter, spec->has_bias);
         velri_tensor u = velri_blocks_project(mb, &input, prefix, spec->up_name, spec->dtype,
                                               d_inter, spec->has_bias);
-        h = velri_b_gated_mlp_act_inplace(velri_mb_compute(mb), g, u, spec->act, spec->clamp_limit);
+        h = velri_b_gated_act_inplace(velri_mb_compute(mb), g, u, spec->act, spec->clamp_limit);
     }
 
     out = velri_block_linear(mb, h, prefix, spec->down_name, spec->dtype, d_model, spec->has_bias);

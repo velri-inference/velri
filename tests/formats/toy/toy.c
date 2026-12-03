@@ -821,7 +821,7 @@ static bool toy_custom_gather_cb(velri_model_builder *mb, const char *logical_we
     const size_t dims[2] = {vocab_size, dim};
     velri_tensor w_deq = toy_weight_or_shared(mb, deq_name, VELRI_DTYPE_F32, 2U, dims, true);
     if (velri_mb_status(mb) != VELRI_OK) return true;
-    *out_result = velri_b_embedding(velri_mb_compute(mb), w_deq, ids, 0U, max_seq_len);
+    *out_result = velri_b_gather(velri_mb_compute(mb), w_deq, ids, 0U, max_seq_len);
     return true;
 }
 
