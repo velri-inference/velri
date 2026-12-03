@@ -743,6 +743,21 @@ static void test_tied_replicas(velri_context *ctx, velri_device_id cpu) {
     velri_graph_destroy(g);
 }
 
+static bool test_custom_linear_intercept(velri_builder *b, const char *w_name, const char *b_name,
+                                         velri_tensor x_f32, velri_tensor out_or_none,
+                                         size_t out_dim, bool is_tied, void *user,
+                                         velri_tensor *out_result) {
+    (void)w_name;
+    (void)b_name;
+    (void)is_tied;
+    uint32_t *calls = (uint32_t *)user;
+    (*calls)++;
+    const size_t dims[2] = {x_f32.dims[0], out_dim};
+    velri_tensor y = out_or_none.valid ? out_or_none : velri_b_scratch(b, VELRI_DTYPE_F32, 2U, dims);
+    *out_result = y;
+    return true;
+}
+
 static void test_builder_and_layer_contracts(velri_device_id cpu_dev,
                                              const velri_model_params *meta) {
     /* 1. RoPE + latent_kv combination must fail cleanly with VELRI_ERR_UNSUPPORTED. */
@@ -958,7 +973,94 @@ static void test_builder_and_layer_contracts(velri_device_id cpu_dev,
         velri_graph_destroy(g);
     }
 
-    printf("  [PASS] builder & layer contracts (RoPE+latent guard, shared weight, dup manifest, tie_to, scopes, unwind)\n");
+    /* 5. Anonymous cross-device tied weights (weight_name == nullptr, tie_to != nullptr). */
+    {
+        velri_graph *g = nullptr;
+        velri_manifest m;
+        velri_manifest_init(&m);
+        CHECK_OK(velri_graph_create(&g), "anon tie g");
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, &m, cpu_dev, cpu_dev, nullptr, nullptr, &b), "anon tie b1");
+        velri_embedding_spec emb = {
+            .token_weight = "tok.weight",
+            .vocab_size = 8U,
+            .dim = 4U,
+            .max_seq_len = 2U,
+            .dtype = VELRI_DTYPE_F32,
+        };
+        velri_tensor h = velri_block_embedding(b, &emb);
+        CHECK_OK(velri_b_status(b), "anon tie emb");
+        velri_b_destroy(b);
+
+        velri_device_id other_dev = cpu_dev + 1U;
+        CHECK_OK(velri_b_create(g, &m, other_dev, cpu_dev, nullptr, nullptr, &b), "anon tie b2");
+        const size_t wdims[2] = {8U, 4U};
+        velri_tensor r1 = velri_b_weight_tied(b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
+        velri_tensor r2 = velri_b_weight_tied(b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
+        CHECK_OK(velri_b_status(b), "anon cross-device tie");
+        CHECK(r1.valid && r2.valid && r1.storage_id == r2.storage_id &&
+                  r1.device_id == other_dev && m.num_weights == 2U,
+              "anon cross-device replica created once and reused");
+        CHECK(strcmp(velri_manifest_weight_source(&m.weights[1]), "tok.weight") == 0,
+              "anon cross-device replica preserves canonical source_name");
+
+        velri_lm_head_spec lm = {
+            .weight_name = nullptr,
+            .tie_to = "tok.weight",
+            .vocab_size = 8U,
+            .dim = 4U,
+            .dtype = VELRI_DTYPE_F32,
+        };
+        velri_tensor logits = velri_block_lm_head(b, h, &lm);
+        CHECK_OK(velri_b_status(b), "lm_head anon cross-device tie");
+        CHECK(logits.valid && m.num_weights == 2U, "lm_head reuses anon replica");
+
+        velri_b_destroy(b);
+        velri_manifest_destroy(&m);
+        velri_graph_destroy(g);
+    }
+
+    /* 6. push_scope / push_layer error balance preserves parent scope depth. */
+    {
+        velri_graph *gb = nullptr;
+        CHECK_OK(velri_graph_create(&gb), "scope err balance g");
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(gb, nullptr, cpu_dev, cpu_dev, nullptr, nullptr, &b), "scope b");
+        velri_b_push_scope(b, "parent");
+        velri_b_push_layer(b, 0);
+        velri_b_push_scope(b, ""); /* sets error AND increments skipped_scope_pushes */
+        velri_b_push_layer(b, -1); /* already errored -> skipped_layer_pushes */
+        CHECK(velri_b_status(b) == VELRI_ERR_INVALID, "errored push sets sticky error");
+        velri_b_pop_layer(b);
+        velri_b_pop_scope(b);
+        velri_b_pop_layer(b);
+        velri_b_pop_scope(b);
+        velri_b_destroy(b);
+        velri_graph_destroy(gb);
+    }
+
+    /* 7. Lazy QUANTIZE_ROW: W8A8 block_linear intercepted by custom_linear_fn emits 0 ops. */
+    {
+        velri_graph *gq = nullptr;
+        CHECK_OK(velri_graph_create(&gq), "lazy q g");
+        velri_manifest mq;
+        velri_manifest_init(&mq);
+        velri_builder *bq = nullptr;
+        CHECK_OK(velri_b_create(gq, &mq, cpu_dev, cpu_dev, nullptr, nullptr, &bq), "lazy q b");
+        uint32_t custom_calls = 0U;
+        velri_b_set_custom_linear(bq, test_custom_linear_intercept, &custom_calls);
+        const size_t xdims[2] = {2U, 8U};
+        velri_tensor x = velri_b_input(bq, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor y = velri_block_linear(bq, x, "blk", "proj", VELRI_DTYPE_I8, 8U, false);
+        CHECK_OK(velri_b_status(bq), "lazy quant build");
+        CHECK(y.valid && custom_calls == 1U && velri_graph_node_count(gq) == 0U,
+              "custom_linear_fn on I8 leaves 0 dead QUANTIZE_ROW ops");
+        velri_b_destroy(bq);
+        velri_manifest_destroy(&mq);
+        velri_graph_destroy(gq);
+    }
+
+    printf("  [PASS] builder & layer contracts (RoPE+latent guard, shared weight, dup manifest, tie_to, scopes, unwind, anon tie, lazy quant)\n");
 }
 
 /* ============================================================================
