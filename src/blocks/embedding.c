@@ -57,7 +57,7 @@ velri_tensor velri_block_embedding(velri_model_builder *mb, const velri_embeddin
     }
     if (!custom_handled) {
         velri_tensor token_w = velri_mb_weight(mb, spec->token_weight, spec->dtype, 2U, dim_tok);
-        x = velri_b_embedding(velri_mb_compute(mb), token_w, token_ids, 0U, spec->max_seq_len);
+        x = velri_b_gather(velri_mb_compute(mb), token_w, token_ids, 0U, spec->max_seq_len);
     }
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
@@ -67,7 +67,7 @@ velri_tensor velri_block_embedding(velri_model_builder *mb, const velri_embeddin
         const size_t dim_pos[2] = {spec->max_pos, spec->dim};
         velri_tensor pos_w = velri_mb_weight(mb, spec->pos_weight, spec->dtype, 2U, dim_pos);
         velri_tensor pos =
-            velri_b_embedding(velri_mb_compute(mb), pos_w, VELRI_TENSOR_NONE, 0U, spec->max_seq_len);
+            velri_b_gather(velri_mb_compute(mb), pos_w, VELRI_TENSOR_NONE, 0U, spec->max_seq_len);
         x = velri_b_add_inplace(velri_mb_compute(mb), x, pos);
     }
     if (velri_mb_status(mb) == VELRI_OK && spec->embed_scale != 0.0f && spec->embed_scale != 1.0f) {
