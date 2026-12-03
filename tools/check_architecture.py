@@ -81,6 +81,10 @@ SHARED_MATH_FORBIDDEN = [
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 SLANG_IMPORT_RE = re.compile(r'^\s*import\s+([A-Za-z0-9_./]+)\s*;', re.MULTILINE)
 BACKEND_EXT_HEADER_RE = re.compile(r"(?:^|/)backend_(\w+)_ext\.h$")
+PP_DIRECTIVE_RE = re.compile(r"^\s*#\s*([A-Za-z_]\w*)(.*)$")
+INCLUDE_REST_RE = re.compile(r'^\s*([<"])([^>"]+)([>"])')
+HAS_INCLUDE_ATOM_RE = re.compile(r'^__has_include\s*\(\s*([<"])([^>"]+)([>"])\s*\)$')
+_DELIM_CLOSE = {"<": ">", '"': '"'}
 
 CORE_PRIVATE_HEADERS = frozenset({
     "blocks_internal.h",
@@ -117,9 +121,130 @@ C_TOKEN_RE = re.compile(
 def strip_c_comments(text: str) -> str:
     def _replace(m: re.Match[str]) -> str:
         tok = m.group(0)
-        return tok if tok[0] in ('"', "'") else ""
+        if tok[0] in ('"', "'"):
+            return tok
+        return "\n" * tok.count("\n") if "\n" in tok else " "
 
     return C_TOKEN_RE.sub(_replace, text)
+
+
+def _strip_outer_parens(expr: str) -> str:
+    expr = expr.strip()
+    while len(expr) >= 2 and expr[0] == "(" and expr[-1] == ")":
+        depth = 0
+        in_quote: str | None = None
+        wraps_all = True
+        i = 0
+        n = len(expr)
+        while i < n:
+            ch = expr[i]
+            if in_quote is not None:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = None
+            elif ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < n - 1:
+                    wraps_all = False
+                    break
+            i += 1
+        if not wraps_all or depth != 0:
+            break
+        expr = expr[1:-1].strip()
+    return expr
+
+
+def extract_has_include_guards(expr: str) -> set[tuple[str, str]]:
+    """Return `(delim, header)` pairs guaranteed true by a C `#if`/`#elif` expression."""
+    expr = _strip_outer_parens(expr)
+    if not expr:
+        return set()
+    depth = 0
+    in_quote: str | None = None
+    and_splits: list[int] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0:
+            # Any operator with lower precedence than `&&` (`||`, `?:`, `,`) means a
+            # conjunct is not guaranteed to have evaluated true.
+            if expr[i : i + 2] == "||" or ch in ("?", ","):
+                return set()
+            if expr[i : i + 2] == "&&":
+                and_splits.append(i)
+                i += 2
+                continue
+        i += 1
+    if and_splits:
+        guards: set[tuple[str, str]] = set()
+        start = 0
+        for pos in and_splits:
+            guards.update(extract_has_include_guards(expr[start:pos]))
+            start = pos + 2
+        guards.update(extract_has_include_guards(expr[start:]))
+        return guards
+    m = HAS_INCLUDE_ATOM_RE.fullmatch(expr)
+    if m and _DELIM_CLOSE[m.group(1)] == m.group(3):
+        return {(m.group(1), m.group(2))}
+    return set()
+
+
+def iter_includes_with_guards(raw_text: str) -> list[tuple[str, str, frozenset[tuple[str, str]]]]:
+    """Yield `(delim, header, active_has_include_guards)` for every `#include` directive."""
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    spliced = re.sub(r"\\\n", "", normalized)
+    code = strip_c_comments(spliced)
+    stack: list[set[tuple[str, str]]] = []
+    results: list[tuple[str, str, frozenset[tuple[str, str]]]] = []
+    for line in code.split("\n"):
+        m = PP_DIRECTIVE_RE.match(line)
+        if not m:
+            continue
+        directive, rest = m.group(1), m.group(2)
+        if directive == "if":
+            stack.append(extract_has_include_guards(rest))
+        elif directive in ("ifdef", "ifndef"):
+            stack.append(set())
+        elif directive == "elif":
+            if stack:
+                stack[-1] = extract_has_include_guards(rest)
+            else:
+                stack.append(set())
+        elif directive in ("elifdef", "elifndef", "else"):
+            if stack:
+                stack[-1] = set()
+        elif directive == "endif":
+            if stack:
+                stack.pop()
+        elif directive == "include":
+            im = INCLUDE_REST_RE.match(rest)
+            if im and _DELIM_CLOSE[im.group(1)] == im.group(3):
+                active = frozenset().union(*stack) if stack else frozenset()
+                results.append((im.group(1), im.group(2), active))
+    return results
 
 
 def has_filename_ref(text: str, filename: str) -> bool:
@@ -284,11 +409,12 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
             rpath = rel(f, root)
             in_platform = rpath.startswith("src/platform/")
             in_formats = rpath.startswith("src/formats/")
-            code = strip_c_comments(f.read_text(encoding="utf-8"))
+            raw_text = f.read_text(encoding="utf-8")
+            code = strip_c_comments(raw_text)
             for pat, desc in BACKEND_LEAK_PATTERNS:
                 if pat.search(code):
                     errors.append(f"[engine-leak] {rpath}: {desc}")
-            for inc in INCLUDE_RE.findall(code):
+            for delim, inc, active_guards in iter_includes_with_guards(raw_text):
                 inc_base = include_basename(inc)
                 is_engine_runtime_hdr = inc == "runtime/runtime_internal.h"
                 if (
@@ -299,9 +425,7 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                 ):
                     errors.append(f"[engine-private-inc] {rpath}: includes private velri-lib header '{inc}'")
                 if BACKEND_EXT_HEADER_RE.search(inc) is not None:
-                    if not in_formats or (
-                        f"__has_include(<{inc}>)" not in code and f'__has_include("{inc}")' not in code
-                    ):
+                    if not in_formats or (delim, inc) not in active_guards:
                         errors.append(f"[engine-private-inc] {rpath}: includes brick extension header '{inc}'")
                 if not in_platform and inc in OS_LEAK_HEADERS:
                     errors.append(f"[os-leak] {rpath}: OS header '<{inc}>' must live in src/platform/")

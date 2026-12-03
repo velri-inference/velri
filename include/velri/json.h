@@ -89,9 +89,6 @@ velri_rc velri_json_finish(velri_json_reader *r);
 velri_rc velri_json_str_decode(velri_json_str s, char *dst, size_t dst_cap, size_t *out_len);
 bool velri_json_str_eq(velri_json_str s, const char *lit);
 
-/* Validate RFC 3629 UTF-8 sequence starting at `p[0]` (1..4 bytes), or 0 if invalid/truncated. */
-size_t velri_json_valid_utf8_len(const unsigned char *p, size_t avail);
-
 /* Sink callback invoked sequentially by `velri_json_write_str` to emit JSON string chunks. */
 typedef bool (*velri_json_write_fn)(void *ctx, const char *data, size_t len);
 

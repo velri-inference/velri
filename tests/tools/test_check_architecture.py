@@ -240,27 +240,132 @@ class TestCheckArchitecture(unittest.TestCase):
             arch.check_velri_engine_boundaries(errors, root)
             self.assertEqual(errors, [])
 
-        # Format-owned custom-op plugin may include backend_*_ext.h ONLY behind __has_include.
+        # Format-owned custom-op plugin may include backend_*_ext.h ONLY inside a live
+        # `#if ... __has_include(<same header>)` guard block.
+        valid_format_cases = (
+            (
+                "direct_guard",
+                "#if __has_include(<velri_lib/backend_cpu_ext.h>)\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#endif\n",
+            ),
+            (
+                "conjunct_and_nested_ifdef",
+                "#if VELRI_HAS_SPIRV && __has_include(<velri_lib/backend_vulkan_ext.h>)\n"
+                "#ifdef EXTRA_FLAG\n"
+                "#else\n"
+                "#include <velri_lib/backend_vulkan_ext.h>\n"
+                "#endif\n"
+                "#endif\n",
+            ),
+            (
+                "elif_guard_and_line_continuation",
+                "#if 0\n"
+                "#elif FOO && \\\n"
+                "    __has_include(\"velri_lib/backend_cpu_ext.h\")\n"
+                "#include \"velri_lib/backend_cpu_ext.h\"\n"
+                "#endif\n",
+            ),
+        )
+        for label, src in valid_format_cases:
+            with self.subTest(valid_format=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(
+                    root / "CMakeLists.txt",
+                    "add_library(velri_engine src/runtime/eng.c src/formats/fmt_ext.c)\n",
+                )
+                _write(root / "src" / "formats" / "fmt_ext.c", src)
+                errors = []
+                arch.check_velri_engine_boundaries(errors, root)
+                self.assertEqual(errors, [])
+
+        invalid_format_cases = (
+            (
+                "unconditional",
+                "#include <velri_lib/backend_cpu_ext.h>\n",
+            ),
+            (
+                "unconditional_elsewhere_after_guarded_block",
+                "#if __has_include(<velri_lib/backend_cpu_ext.h>)\n"
+                "#define HAS_CPU_EXT 1\n"
+                "#endif\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n",
+            ),
+            (
+                "unconditional_before_guarded_block",
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#if __has_include(<velri_lib/backend_cpu_ext.h>)\n"
+                "#endif\n",
+            ),
+            (
+                "in_else_branch",
+                "#if __has_include(<velri_lib/backend_cpu_ext.h>)\n"
+                "#define HAS_CPU_EXT 1\n"
+                "#else\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#endif\n",
+            ),
+            (
+                "in_elif_without_guard",
+                "#if __has_include(<velri_lib/backend_cpu_ext.h>)\n"
+                "#elif OTHER\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#endif\n",
+            ),
+            (
+                "different_header_guard",
+                "#if __has_include(<velri_lib/backend_vulkan_ext.h>)\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#endif\n",
+            ),
+            (
+                "negated_guard",
+                "#if !__has_include(<velri_lib/backend_cpu_ext.h>)\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#endif\n",
+            ),
+            (
+                "or_bypassed_guard",
+                "#if 1 || __has_include(<velri_lib/backend_cpu_ext.h>)\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#endif\n",
+            ),
+            (
+                "or_and_precedence_bypass",
+                "#if 1 || 1 && __has_include(<velri_lib/backend_cpu_ext.h>)\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#endif\n",
+            ),
+            (
+                "mismatched_delimiters",
+                "#if __has_include(\"velri_lib/backend_cpu_ext.h\")\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#endif\n",
+            ),
+        )
+        for label, src in invalid_format_cases:
+            with self.subTest(invalid_format=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(
+                    root / "CMakeLists.txt",
+                    "add_library(velri_engine src/runtime/eng.c src/formats/fmt_ext.c)\n",
+                )
+                _write(root / "src" / "formats" / "fmt_ext.c", src)
+                errors = []
+                arch.check_velri_engine_boundaries(errors, root)
+                self.assertTrue(any("[engine-private-inc]" in e for e in errors), (label, errors))
+
+        # Outside src/formats/, even a properly guarded __has_include must be rejected.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_clean_repo(root)
             _write(
-                root / "CMakeLists.txt",
-                "add_library(velri_engine src/runtime/eng.c src/formats/fmt_ext.c)\n",
-            )
-            _write(
-                root / "src" / "formats" / "fmt_ext.c",
+                root / "src" / "runtime" / "eng.c",
                 "#if __has_include(<velri_lib/backend_cpu_ext.h>)\n"
                 "#include <velri_lib/backend_cpu_ext.h>\n"
                 "#endif\n",
-            )
-            errors = []
-            arch.check_velri_engine_boundaries(errors, root)
-            self.assertEqual(errors, [])
-
-            _write(
-                root / "src" / "formats" / "fmt_ext.c",
-                "#include <velri_lib/backend_cpu_ext.h>\n",
             )
             errors = []
             arch.check_velri_engine_boundaries(errors, root)
