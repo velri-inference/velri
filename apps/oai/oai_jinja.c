@@ -85,11 +85,13 @@ typedef enum {
     JV_FLOAT = 4,
     JV_STR = 5,
     JV_LIST = 6,
-    JV_DICT = 7
+    JV_DICT = 7,
+    JV_MACRO = 8
 } jv_kind;
 
 typedef struct jv jv;
 typedef struct jv_kv jv_kv;
+typedef struct jv_macro jv_macro;
 
 typedef struct {
     jv *items;
@@ -121,6 +123,7 @@ struct jv {
         jv_str s;
         jv_list *list;
         jv_dict *dict;
+        jv_macro *macro;
     } u;
 };
 
@@ -313,6 +316,7 @@ static bool jv_truthy(jv v) {
     case JV_STR:   return v.u.s.len > 0U;
     case JV_LIST:  return v.u.list && v.u.list->len > 0U;
     case JV_DICT:  return v.u.dict && v.u.dict->len > 0U;
+    case JV_MACRO: return true;
     }
     return false;
 }
@@ -367,9 +371,38 @@ static bool jv_equal(jv a, jv b) {
         }
         return true;
     }
+    case JV_MACRO: return a.u.macro == b.u.macro;
     case JV_UNDEF: return true;
     }
     return false;
+}
+
+static int jv_cmp_vals(jv a, jv b, bool case_sensitive, bool *out_ok) {
+    *out_ok = true;
+    if (jv_is_num(a) && jv_is_num(b)) {
+        if (a.kind == JV_FLOAT || b.kind == JV_FLOAT) {
+            double da = jv_as_double(a), db = jv_as_double(b);
+            return (da < db) ? -1 : (da > db ? 1 : 0);
+        }
+        int64_t ai = (a.kind == JV_BOOL) ? (int64_t)a.u.b : a.u.i;
+        int64_t bi = (b.kind == JV_BOOL) ? (int64_t)b.u.b : b.u.i;
+        return (ai < bi) ? -1 : (ai > bi ? 1 : 0);
+    }
+    if (a.kind == JV_STR && b.kind == JV_STR) {
+        size_t n = (a.u.s.len < b.u.s.len) ? a.u.s.len : b.u.s.len;
+        for (size_t i = 0U; i < n; ++i) {
+            unsigned char ca = (unsigned char)a.u.s.ptr[i];
+            unsigned char cb = (unsigned char)b.u.s.ptr[i];
+            if (!case_sensitive) {
+                ca = (unsigned char)tolower(ca);
+                cb = (unsigned char)tolower(cb);
+            }
+            if (ca != cb) return (ca < cb) ? -1 : 1;
+        }
+        return (a.u.s.len < b.u.s.len) ? -1 : (a.u.s.len > b.u.s.len ? 1 : 0);
+    }
+    *out_ok = false;
+    return 0;
 }
 
 static size_t format_py_float(double f, char *buf, size_t cap) {
@@ -402,7 +435,8 @@ static jv jv_to_str(j_arena *a, jv v) {
     }
     case JV_STR: return v;
     case JV_LIST:
-    case JV_DICT: return jv_str_view_t("", 0U, tr);
+    case JV_DICT:
+    case JV_MACRO: return jv_str_view_t("", 0U, tr);
     }
     return jv_str_view_t("", 0U, tr);
 }
@@ -435,13 +469,27 @@ static bool jv_str_append_json(jv_str s, oai_tbuf *out) {
     return oai_tbuf_append(out, "\"", 1U, false);
 }
 
-static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth) {
+static bool append_json_indent(oai_tbuf *out, int indent, uint32_t depth, bool tr) {
+    if (indent < 0) return true;
+    if (!oai_tbuf_append(out, "\n", 1U, tr)) return false;
+    size_t spaces = (size_t)indent * (size_t)depth;
+    static const char k_sp[] = "                                ";
+    while (spaces > 0U) {
+        size_t take = (spaces < 32U) ? spaces : 32U;
+        if (!oai_tbuf_append(out, k_sp, take, tr)) return false;
+        spaces -= take;
+    }
+    return true;
+}
+
+static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, int indent) {
     if (depth > 16U) return false;
     bool tr = !v.untrusted;
     char nbuf[64];
     switch (v.kind) {
     case JV_NONE:
-    case JV_UNDEF: return oai_tbuf_append_cstr(out, "null", tr);
+    case JV_UNDEF:
+    case JV_MACRO: return oai_tbuf_append_cstr(out, "null", tr);
     case JV_BOOL:  return oai_tbuf_append_cstr(out, v.u.b ? "true" : "false", tr);
     case JV_INT: {
         int n = snprintf(nbuf, sizeof(nbuf), "%lld", (long long)v.u.i);
@@ -453,24 +501,34 @@ static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth) {
     }
     case JV_STR: return jv_str_append_json(v.u.s, out);
     case JV_LIST:
+        if (!v.u.list || v.u.list->len == 0U) return oai_tbuf_append_cstr(out, "[]", tr);
         if (!oai_tbuf_append_cstr(out, "[", tr)) return false;
-        for (size_t i = 0U; v.u.list && i < v.u.list->len; ++i) {
-            if (i > 0U && !oai_tbuf_append_cstr(out, ", ", tr)) return false;
-            if (!jv_to_json(v.u.list->items[i], out, depth + 1U)) return false;
+        for (size_t i = 0U; i < v.u.list->len; ++i) {
+            if (i > 0U) {
+                if (!oai_tbuf_append_cstr(out, (indent >= 0) ? "," : ", ", tr)) return false;
+            }
+            if (indent >= 0 && !append_json_indent(out, indent, depth + 1U, tr)) return false;
+            if (!jv_to_json(v.u.list->items[i], out, depth + 1U, indent)) return false;
         }
+        if (indent >= 0 && !append_json_indent(out, indent, depth, tr)) return false;
         return oai_tbuf_append_cstr(out, "]", tr);
     case JV_DICT:
+        if (!v.u.dict || v.u.dict->len == 0U) return oai_tbuf_append_cstr(out, "{}", tr);
         if (!oai_tbuf_append_cstr(out, "{", tr)) return false;
-        for (size_t i = 0U; v.u.dict && i < v.u.dict->len; ++i) {
-            if (i > 0U && !oai_tbuf_append_cstr(out, ", ", tr)) return false;
+        for (size_t i = 0U; i < v.u.dict->len; ++i) {
+            if (i > 0U) {
+                if (!oai_tbuf_append_cstr(out, (indent >= 0) ? "," : ", ", tr)) return false;
+            }
+            if (indent >= 0 && !append_json_indent(out, indent, depth + 1U, tr)) return false;
             if (!oai_tbuf_append_json_str(out, v.u.dict->entries[i].key,
                                           v.u.dict->entries[i].key_len,
                                           v.u.dict->entries[i].key_trusted) ||
                 !oai_tbuf_append_cstr(out, ": ", tr) ||
-                !jv_to_json(v.u.dict->entries[i].val, out, depth + 1U)) {
+                !jv_to_json(v.u.dict->entries[i].val, out, depth + 1U, indent)) {
                 return false;
             }
         }
+        if (indent >= 0 && !append_json_indent(out, indent, depth, tr)) return false;
         return oai_tbuf_append_cstr(out, "}", tr);
     }
     return false;
@@ -496,12 +554,20 @@ static bool is_jspace(char c) {
 
 static bool tokenize_template(j_arena *a, const char *tpl, size_t len, j_tpl_tok **out_toks,
                               size_t *out_n) {
+    /* HF ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True):
+     * keep_trailing_newline defaults to False in Jinja2 (strips one trailing \r\n or \n). */
+    if (len > 0U && tpl[len - 1U] == '\n') {
+        len--;
+        if (len > 0U && tpl[len - 1U] == '\r') len--;
+    }
+
     size_t cap = 64U, n = 0U;
     j_tpl_tok *toks = (j_tpl_tok *)j_alloc(a, cap * sizeof(*toks));
     if (!toks) return false;
 
     size_t pos = 0U;
-    bool trim_next_text = false;
+    bool trim_next_all = false;
+    bool trim_next_nl = false;
     while (pos < len) {
         size_t tag = pos;
         char kind_ch = '\0';
@@ -515,15 +581,37 @@ static bool tokenize_template(j_arena *a, const char *tpl, size_t len, j_tpl_tok
         }
         if (kind_ch == '\0') tag = len;
 
-        /* Emit preceding text slice. */
+        /* Emit preceding text slice with HF trim_blocks=True + lstrip_blocks=True semantics. */
         size_t t_start = pos, t_end = tag;
-        if (trim_next_text) {
+        if (trim_next_all) {
             while (t_start < t_end && is_jspace(tpl[t_start])) t_start++;
-            trim_next_text = false;
+            trim_next_all = false;
+            trim_next_nl = false;
+        } else if (trim_next_nl) {
+            if (t_start < t_end && tpl[t_start] == '\r' && t_start + 1U < t_end &&
+                tpl[t_start + 1U] == '\n') {
+                t_start += 2U;
+            } else if (t_start < t_end && tpl[t_start] == '\n') {
+                t_start += 1U;
+            }
+            trim_next_nl = false;
         }
+
         bool ltrim = (kind_ch != '\0' && tag + 2U < len && tpl[tag + 2U] == '-');
+        bool lkeep = (kind_ch != '\0' && tag + 2U < len && tpl[tag + 2U] == '+');
         if (ltrim) {
             while (t_end > t_start && is_jspace(tpl[t_end - 1U])) t_end--;
+        } else if (!lkeep && (kind_ch == '%' || kind_ch == '#')) {
+            /* lstrip_blocks=True: strip leading spaces/tabs on the same line before {% / {#. */
+            size_t scan = t_end;
+            while (scan > t_start && (tpl[scan - 1U] == ' ' || tpl[scan - 1U] == '\t')) {
+                scan--;
+            }
+            if (scan == t_start && (scan == 0U || tpl[scan - 1U] == '\n')) {
+                t_end = scan;
+            } else if (scan > t_start && tpl[scan - 1U] == '\n') {
+                t_end = scan;
+            }
         }
         if (t_end > t_start) {
             void *tp = (void *)toks;
@@ -535,7 +623,7 @@ static bool tokenize_template(j_arena *a, const char *tpl, size_t len, j_tpl_tok
 
         /* Find matching closing delimiter while skipping quoted strings inside {{ }} / {% %}. */
         char close_ch = (kind_ch == '{') ? '}' : kind_ch;
-        size_t body_start = tag + 2U + (ltrim ? 1U : 0U);
+        size_t body_start = tag + 2U + ((ltrim || lkeep) ? 1U : 0U);
         size_t p = body_start;
         char in_q = '\0';
         bool found = false;
@@ -565,14 +653,72 @@ static bool tokenize_template(j_arena *a, const char *tpl, size_t len, j_tpl_tok
 
         size_t body_end = p;
         bool rtrim = (body_end > body_start && tpl[body_end - 1U] == '-');
-        if (rtrim) body_end--;
-        trim_next_text = rtrim;
+        bool rkeep = (body_end > body_start && tpl[body_end - 1U] == '+');
+        if (rtrim || rkeep) body_end--;
+        trim_next_all = rtrim;
+        trim_next_nl = (!rtrim && !rkeep && (kind_ch == '%' || kind_ch == '#'));
         pos = p + 2U;
 
         if (kind_ch == '#') continue;
 
         while (body_start < body_end && is_jspace(tpl[body_start])) body_start++;
         while (body_end > body_start && is_jspace(tpl[body_end - 1U])) body_end--;
+
+        /* Handle {% raw %}...{% endraw %} directly in the template tokenizer. */
+        if (kind_ch == '%' && body_end - body_start == 3U &&
+            memcmp(tpl + body_start, "raw", 3U) == 0) {
+            size_t rstart = pos;
+            if (trim_next_all) {
+                while (rstart < len && is_jspace(tpl[rstart])) rstart++;
+                trim_next_all = false;
+                trim_next_nl = false;
+            } else if (trim_next_nl) {
+                if (rstart + 1U < len && tpl[rstart] == '\r' && tpl[rstart + 1U] == '\n') rstart += 2U;
+                else if (rstart < len && tpl[rstart] == '\n') rstart += 1U;
+                trim_next_nl = false;
+            }
+            size_t scan = rstart;
+            bool end_found = false;
+            size_t rend = rstart;
+            while (scan + 1U < len) {
+                if (tpl[scan] == '{' && tpl[scan + 1U] == '%') {
+                    size_t bs = scan + 2U;
+                    bool eltrim = (bs < len && tpl[bs] == '-');
+                    bool elkeep = (bs < len && tpl[bs] == '+');
+                    if (eltrim || elkeep) bs++;
+                    size_t q = bs;
+                    while (q + 1U < len && !(tpl[q] == '%' && tpl[q + 1U] == '}')) q++;
+                    if (q + 1U < len) {
+                        size_t be = q;
+                        bool ertrim = (be > bs && tpl[be - 1U] == '-');
+                        bool erkeep = (be > bs && tpl[be - 1U] == '+');
+                        if (ertrim || erkeep) be--;
+                        while (bs < be && is_jspace(tpl[bs])) bs++;
+                        while (be > bs && is_jspace(tpl[be - 1U])) be--;
+                        if (be - bs == 6U && memcmp(tpl + bs, "endraw", 6U) == 0) {
+                            rend = scan;
+                            if (eltrim) {
+                                while (rend > rstart && is_jspace(tpl[rend - 1U])) rend--;
+                            }
+                            trim_next_all = ertrim;
+                            trim_next_nl = (!ertrim && !erkeep);
+                            pos = q + 2U;
+                            end_found = true;
+                            break;
+                        }
+                    }
+                }
+                scan++;
+            }
+            if (!end_found) return false;
+            if (rend > rstart) {
+                void *tp = (void *)toks;
+                if (!j_grow_array(a, &tp, n, &cap, sizeof(*toks))) return false;
+                toks = (j_tpl_tok *)tp;
+                toks[n++] = (j_tpl_tok){.kind = JTOK_TEXT, .ptr = tpl + rstart, .len = rend - rstart};
+            }
+            continue;
+        }
 
         void *tp = (void *)toks;
         if (!j_grow_array(a, &tp, n, &cap, sizeof(*toks))) return false;
@@ -591,6 +737,24 @@ static bool tokenize_template(j_arena *a, const char *tpl, size_t len, j_tpl_tok
 
 /* ---- VM State & Scoped Environment ---- */
 
+struct jv_macro {
+    const j_tpl_tok *toks;
+    size_t body_start;
+    size_t body_end;
+    const char *param_names[16];
+    size_t param_lens[16];
+    const char *param_defaults[16];
+    size_t param_def_lens[16];
+    bool has_default[16];
+    size_t n_params;
+};
+
+typedef enum {
+    JFLOW_NONE = 0,
+    JFLOW_BREAK = 1,
+    JFLOW_CONTINUE = 2
+} j_flow_kind;
+
 typedef struct {
     j_arena arena;
     jv_dict *scopes[OAI_JINJA_MAX_DEPTH + 4U];
@@ -598,6 +762,8 @@ typedef struct {
     uint32_t steps;
     uint32_t depth;
     bool failed;
+    j_flow_kind flow;
+    jv_macro *pending_caller;
     char err_msg[512];
     int64_t now_unix_sec;
     oai_tbuf *out;
@@ -737,6 +903,43 @@ static bool eq_s(const char *p, size_t l, const char *lit) {
 }
 
 static jv parse_expr(j_expr *e);
+static jv eval_expr_str(j_vm *vm, const char *s, size_t len);
+static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end);
+static bool eval_in(jv needle, jv hay);
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool append_utf8_cp(oai_buf *b, uint32_t cp) {
+    char u[4];
+    size_t n = 0U;
+    if (cp <= 0x7FU) {
+        u[0] = (char)cp;
+        n = 1U;
+    } else if (cp <= 0x7FFU) {
+        u[0] = (char)(0xC0U | (cp >> 6U));
+        u[1] = (char)(0x80U | (cp & 0x3FU));
+        n = 2U;
+    } else if (cp <= 0xFFFFU) {
+        u[0] = (char)(0xE0U | (cp >> 12U));
+        u[1] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+        u[2] = (char)(0x80U | (cp & 0x3FU));
+        n = 3U;
+    } else if (cp <= 0x10FFFFU) {
+        u[0] = (char)(0xF0U | (cp >> 18U));
+        u[1] = (char)(0x80U | ((cp >> 12U) & 0x3FU));
+        u[2] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+        u[3] = (char)(0x80U | (cp & 0x3FU));
+        n = 4U;
+    } else {
+        return false;
+    }
+    return oai_buf_append(b, u, n);
+}
 
 static jv jv_fail(j_vm *vm) {
     vm->failed = true;
@@ -768,6 +971,25 @@ static jv parse_string_lit(j_expr *e) {
         char c = e->src[e->pos++];
         if (c == '\\' && e->pos < e->len) {
             char esc = e->src[e->pos++];
+            if (esc == 'x' && e->pos + 2U <= e->len) {
+                int h0 = hex_val(e->src[e->pos]), h1 = hex_val(e->src[e->pos + 1U]);
+                if (h0 >= 0 && h1 >= 0) {
+                    c = (char)((h0 << 4) | h1);
+                    e->pos += 2U;
+                    if (!oai_buf_append(&tmp, &c, 1U)) { oai_buf_free(&tmp); return jv_fail(e->vm); }
+                    continue;
+                }
+            }
+            if (esc == 'u' && e->pos + 4U <= e->len) {
+                int h0 = hex_val(e->src[e->pos]), h1 = hex_val(e->src[e->pos + 1U]);
+                int h2 = hex_val(e->src[e->pos + 2U]), h3 = hex_val(e->src[e->pos + 3U]);
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    e->pos += 4U;
+                    if (!append_utf8_cp(&tmp, cp)) { oai_buf_free(&tmp); return jv_fail(e->vm); }
+                    continue;
+                }
+            }
             switch (esc) {
             case 'n':  c = '\n'; break;
             case 'r':  c = '\r'; break;
@@ -842,6 +1064,180 @@ static bool parse_call_args(j_expr *e, j_call_args *args) {
     return st == 0;
 }
 
+static bool call_args_get_kw(const j_call_args *args, const char *name, jv *out) {
+    size_t nl = strlen(name);
+    for (size_t i = 0U; i < args->n_kw; ++i) {
+        if (args->kw_lens[i] == nl && memcmp(args->kw_names[i], name, nl) == 0) {
+            *out = args->kw_vals[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static jv jv_get_attr_path(jv obj, const char *path, size_t plen) {
+    jv cur = obj;
+    size_t pos = 0U;
+    while (pos < plen) {
+        size_t dot = pos;
+        while (dot < plen && path[dot] != '.') dot++;
+        size_t slen = dot - pos;
+        if (cur.kind == JV_DICT && cur.u.dict) {
+            jv next;
+            if (!jv_dict_get(cur.u.dict, path + pos, slen, &next)) return jv_undef();
+            cur = next;
+        } else if (cur.kind == JV_LIST && cur.u.list && slen > 0U && path[pos] >= '0' &&
+                   path[pos] <= '9') {
+            char tmp[32];
+            size_t cl = slen < 31U ? slen : 31U;
+            memcpy(tmp, path + pos, cl);
+            tmp[cl] = '\0';
+            long long idx = strtoll(tmp, nullptr, 10);
+            if (idx < 0 || (size_t)idx >= cur.u.list->len) return jv_undef();
+            cur = cur.u.list->items[idx];
+        } else {
+            return jv_undef();
+        }
+        pos = (dot < plen) ? (dot + 1U) : plen;
+    }
+    return cur;
+}
+
+static jv eval_macro_call(j_vm *vm, const jv_macro *m, const j_call_args *args,
+                          jv_macro *caller_or_null) {
+    if (!m || vm->depth >= OAI_JINJA_MAX_DEPTH) {
+        vm_set_err(vm, "macro recursion depth exceeded");
+        return jv_fail(vm);
+    }
+    if (!vm_push_scope(vm)) return jv_none();
+
+    bool bound[16] = {false};
+    for (size_t i = 0U; i < args->n_pos && i < m->n_params; ++i) {
+        vm_set_var(vm, m->param_names[i], m->param_lens[i], args->pos_args[i]);
+        bound[i] = true;
+    }
+    for (size_t k = 0U; k < args->n_kw; ++k) {
+        for (size_t i = 0U; i < m->n_params; ++i) {
+            if (m->param_lens[i] == args->kw_lens[k] &&
+                memcmp(m->param_names[i], args->kw_names[k], m->param_lens[i]) == 0) {
+                vm_set_var(vm, m->param_names[i], m->param_lens[i], args->kw_vals[k]);
+                bound[i] = true;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0U; i < m->n_params; ++i) {
+        if (!bound[i]) {
+            jv dv = m->has_default[i]
+                        ? eval_expr_str(vm, m->param_defaults[i], m->param_def_lens[i])
+                        : jv_undef();
+            if (vm->failed) {
+                vm_pop_scope(vm);
+                return jv_none();
+            }
+            vm_set_var(vm, m->param_names[i], m->param_lens[i], dv);
+        }
+    }
+    if (caller_or_null) {
+        vm_set_var(vm, "caller", 6U, (jv){.kind = JV_MACRO, .u.macro = caller_or_null});
+    }
+
+    oai_tbuf cap;
+    oai_tbuf_init(&cap);
+    oai_tbuf *saved_out = vm->out;
+    j_flow_kind saved_flow = vm->flow;
+    vm->out = &cap;
+    vm->flow = JFLOW_NONE;
+    bool ok = exec_range(vm, m->toks, m->body_start, m->body_end);
+    vm->out = saved_out;
+    vm->flow = saved_flow;
+    vm_pop_scope(vm);
+    if (!ok || vm->failed) {
+        oai_tbuf_free(&cap);
+        return jv_none();
+    }
+    return jv_str_from_tbuf_consume(&vm->arena, &cap);
+}
+
+static bool eval_test(j_vm *vm, jv lhs, const char *test, size_t tl, const j_call_args *args) {
+    (void)vm;
+    if (eq_s(test, tl, "defined")) return lhs.kind != JV_UNDEF;
+    if (eq_s(test, tl, "undefined")) return lhs.kind == JV_UNDEF;
+    if (eq_s(test, tl, "none") || eq_s(test, tl, "None")) return lhs.kind == JV_NONE;
+    if (eq_s(test, tl, "string")) return lhs.kind == JV_STR;
+    if (eq_s(test, tl, "mapping")) return lhs.kind == JV_DICT;
+    if (eq_s(test, tl, "iterable")) {
+        return lhs.kind == JV_LIST || lhs.kind == JV_STR || lhs.kind == JV_DICT;
+    }
+    if (eq_s(test, tl, "sequence")) return lhs.kind == JV_LIST || lhs.kind == JV_STR;
+    if (eq_s(test, tl, "number")) {
+        return lhs.kind == JV_INT || lhs.kind == JV_FLOAT || lhs.kind == JV_BOOL;
+    }
+    if (eq_s(test, tl, "integer")) return lhs.kind == JV_INT;
+    if (eq_s(test, tl, "float")) return lhs.kind == JV_FLOAT;
+    if (eq_s(test, tl, "boolean")) return lhs.kind == JV_BOOL;
+    if (eq_s(test, tl, "true") || eq_s(test, tl, "True")) return lhs.kind == JV_BOOL && lhs.u.b;
+    if (eq_s(test, tl, "false") || eq_s(test, tl, "False")) return lhs.kind == JV_BOOL && !lhs.u.b;
+    if (eq_s(test, tl, "odd")) return lhs.kind == JV_INT && (lhs.u.i & 1) != 0;
+    if (eq_s(test, tl, "even")) return lhs.kind == JV_INT && (lhs.u.i & 1) == 0;
+    if (eq_s(test, tl, "callable")) return lhs.kind == JV_MACRO;
+    if (eq_s(test, tl, "lower")) {
+        if (lhs.kind != JV_STR || lhs.u.s.len == 0U) return false;
+        bool has_c = false;
+        for (size_t i = 0U; i < lhs.u.s.len; ++i) {
+            unsigned char ch = (unsigned char)lhs.u.s.ptr[i];
+            if (isupper(ch)) return false;
+            if (islower(ch)) has_c = true;
+        }
+        return has_c;
+    }
+    if (eq_s(test, tl, "upper")) {
+        if (lhs.kind != JV_STR || lhs.u.s.len == 0U) return false;
+        bool has_c = false;
+        for (size_t i = 0U; i < lhs.u.s.len; ++i) {
+            unsigned char ch = (unsigned char)lhs.u.s.ptr[i];
+            if (islower(ch)) return false;
+            if (isupper(ch)) has_c = true;
+        }
+        return has_c;
+    }
+    if ((eq_s(test, tl, "equalto") || eq_s(test, tl, "eq") || eq_s(test, tl, "sameas")) &&
+        args && args->n_pos >= 1U) {
+        return jv_equal(lhs, args->pos_args[0]);
+    }
+    if (eq_s(test, tl, "ne") && args && args->n_pos >= 1U) {
+        return !jv_equal(lhs, args->pos_args[0]);
+    }
+    if ((eq_s(test, tl, "lt") || eq_s(test, tl, "lessthan")) && args && args->n_pos >= 1U) {
+        bool ok = false;
+        int c = jv_cmp_vals(lhs, args->pos_args[0], true, &ok);
+        return ok && c < 0;
+    }
+    if (eq_s(test, tl, "le") && args && args->n_pos >= 1U) {
+        bool ok = false;
+        int c = jv_cmp_vals(lhs, args->pos_args[0], true, &ok);
+        return ok && c <= 0;
+    }
+    if ((eq_s(test, tl, "gt") || eq_s(test, tl, "greaterthan")) && args && args->n_pos >= 1U) {
+        bool ok = false;
+        int c = jv_cmp_vals(lhs, args->pos_args[0], true, &ok);
+        return ok && c > 0;
+    }
+    if (eq_s(test, tl, "ge") && args && args->n_pos >= 1U) {
+        bool ok = false;
+        int c = jv_cmp_vals(lhs, args->pos_args[0], true, &ok);
+        return ok && c >= 0;
+    }
+    if (eq_s(test, tl, "in") && args && args->n_pos >= 1U) {
+        return eval_in(lhs, args->pos_args[0]);
+    }
+    if (eq_s(test, tl, "divisibleby") && args && args->n_pos >= 1U && lhs.kind == JV_INT &&
+        args->pos_args[0].kind == JV_INT && args->pos_args[0].u.i != 0) {
+        return (lhs.u.i % args->pos_args[0].u.i) == 0;
+    }
+    return false;
+}
+
 static jv str_strip_impl(j_arena *a, jv s, const char *chars, size_t clen, bool do_l, bool do_r) {
     if (s.kind != JV_STR) s = jv_to_str(a, s);
     size_t st = 0U, en = s.u.s.len;
@@ -861,7 +1257,7 @@ static jv str_strip_impl(j_arena *a, jv s, const char *chars, size_t clen, bool 
 }
 
 static jv str_case_impl(j_arena *a, jv s, int mode) {
-    /* mode: 0=lower, 1=upper, 2=title */
+    /* mode: 0=lower, 1=upper, 2=title, 3=capitalize */
     if (s.kind != JV_STR) s = jv_to_str(a, s);
     char *dst = j_strdup_n(a, s.u.s.ptr, s.u.s.len);
     if (!dst) return jv_none();
@@ -872,6 +1268,8 @@ static jv str_case_impl(j_arena *a, jv s, int mode) {
             dst[i] = (char)tolower(c);
         } else if (mode == 1) {
             dst[i] = (char)toupper(c);
+        } else if (mode == 3) {
+            dst[i] = (char)(i == 0U ? toupper(c) : tolower(c));
         } else {
             if (isalpha(c)) {
                 dst[i] = (char)(word_start ? toupper(c) : tolower(c));
@@ -886,17 +1284,18 @@ static jv str_case_impl(j_arena *a, jv s, int mode) {
     return res;
 }
 
-static jv str_replace_impl(j_arena *a, jv s, jv old_s, jv new_s) {
+static jv str_replace_impl(j_arena *a, jv s, jv old_s, jv new_s, int64_t max_count) {
     if (s.kind != JV_STR) s = jv_to_str(a, s);
     if (old_s.kind != JV_STR) old_s = jv_to_str(a, old_s);
     if (new_s.kind != JV_STR) new_s = jv_to_str(a, new_s);
-    if (old_s.u.s.len == 0U) return s;
+    if (old_s.u.s.len == 0U || max_count == 0) return s;
     oai_tbuf tmp;
     oai_tbuf_init(&tmp);
     size_t pos = 0U;
     size_t run_start = 0U;
+    int64_t replaced = 0;
     while (pos < s.u.s.len) {
-        if (pos + old_s.u.s.len <= s.u.s.len &&
+        if ((max_count < 0 || replaced < max_count) && pos + old_s.u.s.len <= s.u.s.len &&
             memcmp(s.u.s.ptr + pos, old_s.u.s.ptr, old_s.u.s.len) == 0) {
             if (pos > run_start) {
                 jv seg = jv_str_slice_t(a, s.u.s, run_start, pos - run_start);
@@ -911,6 +1310,7 @@ static jv str_replace_impl(j_arena *a, jv s, jv old_s, jv new_s) {
             }
             pos += old_s.u.s.len;
             run_start = pos;
+            replaced++;
         } else {
             pos++;
         }
@@ -937,11 +1337,21 @@ static bool eval_str_common_op(j_arena *a, jv val, const char *op, size_t ol,
     if (eq_s(op, ol, "lower"))  { *out = str_case_impl(a, val, 0); return true; }
     if (eq_s(op, ol, "upper"))  { *out = str_case_impl(a, val, 1); return true; }
     if (eq_s(op, ol, "title"))  { *out = str_case_impl(a, val, 2); return true; }
+    if (eq_s(op, ol, "capitalize")) { *out = str_case_impl(a, val, 3); return true; }
     if (eq_s(op, ol, "replace") && args->n_pos >= 2U) {
-        *out = str_replace_impl(a, val, args->pos_args[0], args->pos_args[1]);
+        int64_t cnt = -1;
+        if (args->n_pos >= 3U && args->pos_args[2].kind == JV_INT) cnt = args->pos_args[2].u.i;
+        *out = str_replace_impl(a, val, args->pos_args[0], args->pos_args[1], cnt);
         return true;
     }
     return false;
+}
+
+static bool str_match_affix_one(jv_str obj, jv pat, bool is_end, j_arena *a) {
+    jv p = jv_to_str(a, pat);
+    if (obj.len < p.u.s.len) return false;
+    size_t off = is_end ? (obj.len - p.u.s.len) : 0U;
+    return memcmp(obj.ptr + off, p.u.s.ptr, p.u.s.len) == 0;
 }
 
 static jv eval_method(j_vm *vm, jv obj, const char *m, size_t ml, const j_call_args *args) {
@@ -949,44 +1359,141 @@ static jv eval_method(j_vm *vm, jv obj, const char *m, size_t ml, const j_call_a
         jv common;
         if (eval_str_common_op(&vm->arena, obj, m, ml, args, false, &common)) return common;
         if ((eq_s(m, ml, "startswith") || eq_s(m, ml, "endswith")) && args->n_pos >= 1U) {
-            jv p = jv_to_str(&vm->arena, args->pos_args[0]);
-            size_t off = (m[0] == 'e' && obj.u.s.len >= p.u.s.len) ? (obj.u.s.len - p.u.s.len) : 0U;
-            return jv_bool(obj.u.s.len >= p.u.s.len &&
-                           memcmp(obj.u.s.ptr + off, p.u.s.ptr, p.u.s.len) == 0);
+            bool is_end = (m[0] == 'e');
+            jv arg0 = args->pos_args[0];
+            if (arg0.kind == JV_LIST && arg0.u.list) {
+                for (size_t i = 0U; i < arg0.u.list->len; ++i) {
+                    if (str_match_affix_one(obj.u.s, arg0.u.list->items[i], is_end, &vm->arena)) {
+                        return jv_bool(true);
+                    }
+                }
+                return jv_bool(false);
+            }
+            return jv_bool(str_match_affix_one(obj.u.s, arg0, is_end, &vm->arena));
         }
-        if (eq_s(m, ml, "split")) {
+        if (eq_s(m, ml, "split") || eq_s(m, ml, "rsplit")) {
+            bool is_r = (m[0] == 'r');
+            int64_t maxsplit = -1;
+            if (args->n_pos >= 2U && args->pos_args[1].kind == JV_INT) maxsplit = args->pos_args[1].u.i;
             jv_list *res = jv_list_new(&vm->arena, 4U);
             if (!res) return jv_fail(vm);
             if (args->n_pos == 0U || args->pos_args[0].kind == JV_NONE) {
+                int64_t splits = 0;
                 for (size_t p = 0U; p < obj.u.s.len;) {
                     while (p < obj.u.s.len && is_jspace(obj.u.s.ptr[p])) p++;
+                    if (p >= obj.u.s.len) break;
+                    if (maxsplit >= 0 && splits >= maxsplit) {
+                        size_t en = obj.u.s.len;
+                        while (en > p && is_jspace(obj.u.s.ptr[en - 1U])) en--;
+                        jv_list_push(&vm->arena, res, jv_str_slice_t(&vm->arena, obj.u.s, p, en - p));
+                        break;
+                    }
                     size_t st = p;
                     while (p < obj.u.s.len && !is_jspace(obj.u.s.ptr[p])) p++;
-                    if (p > st) {
-                        jv_list_push(&vm->arena, res, jv_str_slice_t(&vm->arena, obj.u.s, st, p - st));
-                    }
+                    jv_list_push(&vm->arena, res, jv_str_slice_t(&vm->arena, obj.u.s, st, p - st));
+                    splits++;
                 }
             } else {
                 jv sep = jv_to_str(&vm->arena, args->pos_args[0]);
                 if (sep.u.s.len == 0U) {
                     jv_list_push(&vm->arena, res, obj);
-                } else {
+                } else if (!is_r) {
                     size_t p = 0U, st = 0U;
-                    while (p + sep.u.s.len <= obj.u.s.len) {
+                    int64_t splits = 0;
+                    while (p + sep.u.s.len <= obj.u.s.len && (maxsplit < 0 || splits < maxsplit)) {
                         if (memcmp(obj.u.s.ptr + p, sep.u.s.ptr, sep.u.s.len) == 0) {
                             jv_list_push(&vm->arena, res,
                                          jv_str_slice_t(&vm->arena, obj.u.s, st, p - st));
                             p += sep.u.s.len;
                             st = p;
+                            splits++;
                         } else {
                             p++;
                         }
                     }
                     jv_list_push(&vm->arena, res,
                                  jv_str_slice_t(&vm->arena, obj.u.s, st, obj.u.s.len - st));
+                } else {
+                    /* rsplit: find up to maxsplit separators from right, then emit left-to-right. */
+                    jv_list *rev = jv_list_new(&vm->arena, 4U);
+                    size_t en = obj.u.s.len;
+                    int64_t splits = 0;
+                    while (en >= sep.u.s.len && (maxsplit < 0 || splits < maxsplit)) {
+                        size_t pos_search = en - sep.u.s.len;
+                        bool found = false;
+                        for (;;) {
+                            if (memcmp(obj.u.s.ptr + pos_search, sep.u.s.ptr, sep.u.s.len) == 0) {
+                                found = true;
+                                break;
+                            }
+                            if (pos_search == 0U) break;
+                            pos_search--;
+                        }
+                        if (!found) break;
+                        size_t piece_st = pos_search + sep.u.s.len;
+                        jv_list_push(&vm->arena, rev,
+                                     jv_str_slice_t(&vm->arena, obj.u.s, piece_st, en - piece_st));
+                        en = pos_search;
+                        splits++;
+                    }
+                    jv_list_push(&vm->arena, rev, jv_str_slice_t(&vm->arena, obj.u.s, 0U, en));
+                    for (size_t i = rev->len; i > 0U; --i) {
+                        jv_list_push(&vm->arena, res, rev->items[i - 1U]);
+                    }
                 }
             }
-            return (jv){.kind = JV_LIST, .u.list = res};
+            return (jv){.kind = JV_LIST, .untrusted = obj.untrusted, .u.list = res};
+        }
+        if (eq_s(m, ml, "splitlines")) {
+            jv_list *res = jv_list_new(&vm->arena, 4U);
+            if (!res) return jv_fail(vm);
+            bool keepends = (args->n_pos >= 1U && jv_truthy(args->pos_args[0]));
+            size_t p = 0U;
+            while (p < obj.u.s.len) {
+                size_t st = p;
+                while (p < obj.u.s.len && obj.u.s.ptr[p] != '\n' && obj.u.s.ptr[p] != '\r') p++;
+                size_t line_end = p;
+                if (p < obj.u.s.len) {
+                    if (obj.u.s.ptr[p] == '\r' && p + 1U < obj.u.s.len && obj.u.s.ptr[p + 1U] == '\n') {
+                        p += 2U;
+                    } else {
+                        p += 1U;
+                    }
+                }
+                size_t en = keepends ? p : line_end;
+                jv_list_push(&vm->arena, res, jv_str_slice_t(&vm->arena, obj.u.s, st, en - st));
+            }
+            return (jv){.kind = JV_LIST, .untrusted = obj.untrusted, .u.list = res};
+        }
+        return jv_fail(vm);
+    }
+    if (obj.kind == JV_LIST && obj.u.list) {
+        if (eq_s(m, ml, "append") && args->n_pos >= 1U) {
+            if (!jv_list_push(&vm->arena, obj.u.list, args->pos_args[0])) return jv_fail(vm);
+            return jv_none();
+        }
+        if (eq_s(m, ml, "extend") && args->n_pos >= 1U && args->pos_args[0].kind == JV_LIST &&
+            args->pos_args[0].u.list) {
+            for (size_t i = 0U; i < args->pos_args[0].u.list->len; ++i) {
+                if (!jv_list_push(&vm->arena, obj.u.list, args->pos_args[0].u.list->items[i])) {
+                    return jv_fail(vm);
+                }
+            }
+            return jv_none();
+        }
+        if (eq_s(m, ml, "pop")) {
+            if (obj.u.list->len == 0U) return jv_fail(vm);
+            int64_t idx = (args->n_pos >= 1U && args->pos_args[0].kind == JV_INT)
+                              ? args->pos_args[0].u.i
+                              : ((int64_t)obj.u.list->len - 1);
+            if (idx < 0) idx += (int64_t)obj.u.list->len;
+            if (idx < 0 || (size_t)idx >= obj.u.list->len) return jv_fail(vm);
+            jv popped = obj.u.list->items[idx];
+            for (size_t i = (size_t)idx; i + 1U < obj.u.list->len; ++i) {
+                obj.u.list->items[i] = obj.u.list->items[i + 1U];
+            }
+            obj.u.list->len--;
+            return popped;
         }
         return jv_fail(vm);
     }
@@ -995,6 +1502,40 @@ static jv eval_method(j_vm *vm, jv obj, const char *m, size_t ml, const j_call_a
             jv key = jv_to_str(&vm->arena, args->pos_args[0]);
             jv val;
             if (jv_dict_get(obj.u.dict, key.u.s.ptr, key.u.s.len, &val)) return val;
+            return (args->n_pos >= 2U) ? args->pos_args[1] : jv_none();
+        }
+        if (eq_s(m, ml, "cycle") && args->n_pos >= 1U) {
+            jv idx_v;
+            if (jv_dict_get(obj.u.dict, "index0", 6U, &idx_v) && idx_v.kind == JV_INT) {
+                size_t ci = (size_t)(idx_v.u.i >= 0 ? idx_v.u.i : 0) % args->n_pos;
+                return args->pos_args[ci];
+            }
+            return args->pos_args[0];
+        }
+        if (eq_s(m, ml, "update") && args->n_pos >= 1U && args->pos_args[0].kind == JV_DICT &&
+            args->pos_args[0].u.dict) {
+            for (size_t i = 0U; i < args->pos_args[0].u.dict->len; ++i) {
+                const jv_kv *e = &args->pos_args[0].u.dict->entries[i];
+                if (!jv_dict_set_t(&vm->arena, obj.u.dict, e->key, e->key_len, e->key_trusted,
+                                   e->val)) {
+                    return jv_fail(vm);
+                }
+            }
+            return jv_none();
+        }
+        if (eq_s(m, ml, "pop") && args->n_pos >= 1U && obj.u.dict) {
+            jv key = jv_to_str(&vm->arena, args->pos_args[0]);
+            for (size_t i = 0U; i < obj.u.dict->len; ++i) {
+                if (obj.u.dict->entries[i].key_len == key.u.s.len &&
+                    memcmp(obj.u.dict->entries[i].key, key.u.s.ptr, key.u.s.len) == 0) {
+                    jv popped = obj.u.dict->entries[i].val;
+                    for (size_t j = i; j + 1U < obj.u.dict->len; ++j) {
+                        obj.u.dict->entries[j] = obj.u.dict->entries[j + 1U];
+                    }
+                    obj.u.dict->len--;
+                    return popped;
+                }
+            }
             return (args->n_pos >= 2U) ? args->pos_args[1] : jv_none();
         }
         int dmode = eq_s(m, ml, "keys") ? 0 : (eq_s(m, ml, "values") ? 1 : (eq_s(m, ml, "items") ? 2 : -1));
@@ -1010,29 +1551,74 @@ static jv eval_method(j_vm *vm, jv obj, const char *m, size_t ml, const j_call_a
                     jv_list *pair = jv_list_new(&vm->arena, 2U);
                     jv_list_push(&vm->arena, pair, kv_k);
                     jv_list_push(&vm->arena, pair, kv_v);
-                    jv_list_push(&vm->arena, res, (jv){.kind = JV_LIST, .u.list = pair});
+                    jv_list_push(&vm->arena, res, (jv){.kind = JV_LIST, .untrusted = obj.untrusted, .u.list = pair});
                 }
             }
-            return (jv){.kind = JV_LIST, .u.list = res};
+            return (jv){.kind = JV_LIST, .untrusted = obj.untrusted, .u.list = res};
         }
     }
     return jv_fail(vm);
 }
 
+static jv_list *jv_to_iter_list(j_vm *vm, jv val) {
+    if (val.kind == JV_LIST && val.u.list) return val.u.list;
+    if (val.kind == JV_STR) {
+        jv_list *l = jv_list_new(&vm->arena, val.u.s.len);
+        for (size_t i = 0U; l && i < val.u.s.len; ++i) {
+            jv_list_push(&vm->arena, l, jv_str_slice_t(&vm->arena, val.u.s, i, 1U));
+        }
+        return l;
+    }
+    if (val.kind == JV_DICT && val.u.dict) {
+        jv_list *l = jv_list_new(&vm->arena, val.u.dict->len);
+        for (size_t i = 0U; l && i < val.u.dict->len; ++i) {
+            jv_list_push(&vm->arena, l,
+                         jv_str_view_t(val.u.dict->entries[i].key, val.u.dict->entries[i].key_len,
+                                       val.u.dict->entries[i].key_trusted));
+        }
+        return l;
+    }
+    return jv_list_new(&vm->arena, 1U);
+}
+
 static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_args *args) {
     jv common;
     if (eval_str_common_op(&vm->arena, val, f, fl, args, true, &common)) return common;
+    if (eq_s(f, fl, "safe")) return val;
     if (eq_s(f, fl, "string")) return jv_to_str(&vm->arena, val);
     if (eq_s(f, fl, "bool")) return jv_bool(jv_truthy(val));
     if (eq_s(f, fl, "int")) {
+        int64_t def = (args->n_pos >= 1U && args->pos_args[0].kind == JV_INT) ? args->pos_args[0].u.i : 0;
+        int base = (args->n_pos >= 2U && args->pos_args[1].kind == JV_INT) ? (int)args->pos_args[1].u.i : 10;
+        jv kw_b;
+        if (call_args_get_kw(args, "base", &kw_b) && kw_b.kind == JV_INT) base = (int)kw_b.u.i;
         if (val.kind == JV_INT) return val;
+        if (val.kind == JV_FLOAT) return jv_int((int64_t)val.u.f);
         if (val.kind == JV_BOOL) return jv_int(val.u.b ? 1 : 0);
-        if (val.kind == JV_STR) return jv_int((int64_t)strtoll(val.u.s.ptr, nullptr, 10));
-        return jv_int(0);
+        if (val.kind == JV_STR) {
+            char *endp = nullptr;
+            long long r = strtoll(val.u.s.ptr, &endp, base);
+            if (endp && endp != val.u.s.ptr) return jv_int((int64_t)r);
+        }
+        return jv_int(def);
     }
-    if (eq_s(f, fl, "length")) return jv_int((int64_t)jv_len(val));
+    if (eq_s(f, fl, "float")) {
+        double def = (args->n_pos >= 1U && jv_is_num(args->pos_args[0])) ? jv_as_double(args->pos_args[0]) : 0.0;
+        if (val.kind == JV_FLOAT) return val;
+        if (val.kind == JV_INT) return jv_float((double)val.u.i);
+        if (val.kind == JV_BOOL) return jv_float(val.u.b ? 1.0 : 0.0);
+        if (val.kind == JV_STR) {
+            char *endp = nullptr;
+            double r = strtod(val.u.s.ptr, &endp);
+            if (endp && endp != val.u.s.ptr) return jv_float(r);
+        }
+        return jv_float(def);
+    }
+    if (eq_s(f, fl, "length") || eq_s(f, fl, "count")) return jv_int((int64_t)jv_len(val));
     if (eq_s(f, fl, "default") || eq_s(f, fl, "d")) {
         bool bool_mode = (args->n_pos >= 2U && jv_truthy(args->pos_args[1]));
+        jv kw_bm;
+        if (call_args_get_kw(args, "boolean", &kw_bm)) bool_mode = jv_truthy(kw_bm);
         if (val.kind == JV_UNDEF || (bool_mode && !jv_truthy(val))) {
             return (args->n_pos >= 1U) ? args->pos_args[0] : jv_str_view("", 0U);
         }
@@ -1067,28 +1653,312 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
         }
         return val;
     }
-    if (eq_s(f, fl, "join") && val.kind == JV_LIST) {
+    if (eq_s(f, fl, "list")) {
+        jv_list *src = jv_to_iter_list(vm, val);
+        jv_list *cp = jv_list_new(&vm->arena, src ? src->len : 0U);
+        for (size_t i = 0U; cp && src && i < src->len; ++i) {
+            jv_list_push(&vm->arena, cp, src->items[i]);
+        }
+        return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = cp};
+    }
+    if (eq_s(f, fl, "items")) {
+        if (val.kind != JV_DICT || !val.u.dict) {
+            jv_list *empty = jv_list_new(&vm->arena, 1U);
+            return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = empty};
+        }
+        j_call_args empty_args;
+        memset(&empty_args, 0, sizeof(empty_args));
+        return eval_method(vm, val, "items", 5U, &empty_args);
+    }
+    if (eq_s(f, fl, "join")) {
+        jv_list *src = jv_to_iter_list(vm, val);
         jv sep = (args->n_pos >= 1U) ? jv_to_str(&vm->arena, args->pos_args[0]) : jv_str_view("", 0U);
+        jv kw_attr;
+        bool has_attr = call_args_get_kw(args, "attribute", &kw_attr) && kw_attr.kind == JV_STR;
         oai_tbuf tmp;
         oai_tbuf_init(&tmp);
-        for (size_t i = 0U; val.u.list && i < val.u.list->len; ++i) {
+        for (size_t i = 0U; src && i < src->len; ++i) {
             if (i > 0U && sep.u.s.len > 0U) {
                 oai_tbuf_append_spans(&tmp, sep.u.s.ptr, sep.u.s.len, sep.u.s.spans,
                                       sep.u.s.num_spans, sep.u.s.trusted);
             }
-            jv s = jv_to_str(&vm->arena, val.u.list->items[i]);
+            jv elem = has_attr ? jv_get_attr_path(src->items[i], kw_attr.u.s.ptr, kw_attr.u.s.len)
+                               : src->items[i];
+            jv s = jv_to_str(&vm->arena, elem);
             oai_tbuf_append_spans(&tmp, s.u.s.ptr, s.u.s.len, s.u.s.spans, s.u.s.num_spans,
                                   s.u.s.trusted);
         }
         return jv_str_from_tbuf_consume(&vm->arena, &tmp);
     }
-    if (eq_s(f, fl, "tojson")) {
+    if (eq_s(f, fl, "indent")) {
+        jv s = (val.kind == JV_STR) ? val : jv_to_str(&vm->arena, val);
+        jv ind_str = jv_str_view("    ", 4U);
+        if (args->n_pos >= 1U) {
+            if (args->pos_args[0].kind == JV_INT && args->pos_args[0].u.i >= 0) {
+                size_t w = (size_t)args->pos_args[0].u.i;
+                if (w > 4096U) w = 4096U;
+                char *sp = (char *)j_alloc(&vm->arena, w + 1U);
+                if (!sp) return jv_fail(vm);
+                memset(sp, ' ', w);
+                sp[w] = '\0';
+                ind_str = jv_str_view_t(sp, w, !args->pos_args[0].untrusted);
+            } else if (args->pos_args[0].kind == JV_STR) {
+                ind_str = args->pos_args[0];
+            }
+        }
+        jv kw_w, kw_f, kw_b;
+        if (call_args_get_kw(args, "width", &kw_w)) {
+            if (kw_w.kind == JV_INT && kw_w.u.i >= 0) {
+                size_t w = (size_t)kw_w.u.i;
+                if (w > 4096U) w = 4096U;
+                char *sp = (char *)j_alloc(&vm->arena, w + 1U);
+                if (!sp) return jv_fail(vm);
+                memset(sp, ' ', w);
+                sp[w] = '\0';
+                ind_str = jv_str_view_t(sp, w, !kw_w.untrusted);
+            } else if (kw_w.kind == JV_STR) {
+                ind_str = kw_w;
+            }
+        }
+        bool first_line = (args->n_pos >= 2U && jv_truthy(args->pos_args[1]));
+        bool blank_lines = (args->n_pos >= 3U && jv_truthy(args->pos_args[2]));
+        if (call_args_get_kw(args, "first", &kw_f)) first_line = jv_truthy(kw_f);
+        if (call_args_get_kw(args, "blank", &kw_b)) blank_lines = jv_truthy(kw_b);
+
         oai_tbuf tmp;
         oai_tbuf_init(&tmp);
-        bool ok = jv_to_json(val, &tmp, 0U);
+        size_t p = 0U;
+        size_t line_idx = 0U;
+        while (p < s.u.s.len) {
+            size_t st = p;
+            while (p < s.u.s.len && s.u.s.ptr[p] != '\n') p++;
+            size_t content_end = p;
+            if (content_end > st && s.u.s.ptr[content_end - 1U] == '\r') content_end--;
+            if (p < s.u.s.len && s.u.s.ptr[p] == '\n') p++;
+            bool is_blank = (content_end == st);
+            bool do_ind = (line_idx == 0U ? first_line : true) && (!is_blank || blank_lines);
+            if (do_ind && ind_str.u.s.len > 0U) {
+                oai_tbuf_append_spans(&tmp, ind_str.u.s.ptr, ind_str.u.s.len, ind_str.u.s.spans,
+                                      ind_str.u.s.num_spans, ind_str.u.s.trusted);
+            }
+            jv seg = jv_str_slice_t(&vm->arena, s.u.s, st, p - st);
+            oai_tbuf_append_spans(&tmp, seg.u.s.ptr, seg.u.s.len, seg.u.s.spans, seg.u.s.num_spans,
+                                  seg.u.s.trusted);
+            line_idx++;
+        }
+        return jv_str_from_tbuf_consume(&vm->arena, &tmp);
+    }
+    if (eq_s(f, fl, "map")) {
+        jv_list *src = jv_to_iter_list(vm, val);
+        jv_list *res = jv_list_new(&vm->arena, src ? src->len : 0U);
+        if (!res) return jv_fail(vm);
+        jv kw_attr, kw_def;
+        bool has_attr = call_args_get_kw(args, "attribute", &kw_attr) && kw_attr.kind == JV_STR;
+        bool has_def = call_args_get_kw(args, "default", &kw_def);
+        if (has_attr) {
+            for (size_t i = 0U; src && i < src->len; ++i) {
+                jv v = jv_get_attr_path(src->items[i], kw_attr.u.s.ptr, kw_attr.u.s.len);
+                if (v.kind == JV_UNDEF && has_def) v = kw_def;
+                jv_list_push(&vm->arena, res, v);
+            }
+            return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
+        }
+        if (args->n_pos >= 1U && args->pos_args[0].kind == JV_STR) {
+            jv fname = args->pos_args[0];
+            j_call_args fargs;
+            memset(&fargs, 0, sizeof(fargs));
+            for (size_t k = 1U; k < args->n_pos && fargs.n_pos < 16U; ++k) {
+                fargs.pos_args[fargs.n_pos++] = args->pos_args[k];
+            }
+            for (size_t k = 0U; k < args->n_kw && fargs.n_kw < 16U; ++k) {
+                fargs.kw_names[fargs.n_kw] = args->kw_names[k];
+                fargs.kw_lens[fargs.n_kw] = args->kw_lens[k];
+                fargs.kw_vals[fargs.n_kw] = args->kw_vals[k];
+                fargs.n_kw++;
+            }
+            for (size_t i = 0U; src && i < src->len; ++i) {
+                if (!vm_tick(vm)) return jv_none();
+                jv mapped = eval_filter(vm, src->items[i], fname.u.s.ptr, fname.u.s.len, &fargs);
+                if (vm->failed) return jv_none();
+                jv_list_push(&vm->arena, res, mapped);
+            }
+            return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
+        }
+        return jv_fail(vm);
+    }
+    if (eq_s(f, fl, "select") || eq_s(f, fl, "reject")) {
+        bool is_rej = (f[0] == 'r');
+        jv_list *src = jv_to_iter_list(vm, val);
+        jv_list *res = jv_list_new(&vm->arena, src ? src->len : 0U);
+        if (!res) return jv_fail(vm);
+        j_call_args targs;
+        memset(&targs, 0, sizeof(targs));
+        for (size_t k = 1U; k < args->n_pos && targs.n_pos < 16U; ++k) {
+            targs.pos_args[targs.n_pos++] = args->pos_args[k];
+        }
+        for (size_t i = 0U; src && i < src->len; ++i) {
+            bool matched = false;
+            if (args->n_pos == 0U) {
+                matched = jv_truthy(src->items[i]);
+            } else if (args->pos_args[0].kind == JV_STR) {
+                matched = eval_test(vm, src->items[i], args->pos_args[0].u.s.ptr,
+                                    args->pos_args[0].u.s.len, &targs);
+            }
+            if (is_rej ? !matched : matched) {
+                jv_list_push(&vm->arena, res, src->items[i]);
+            }
+        }
+        return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
+    }
+    if (eq_s(f, fl, "selectattr") || eq_s(f, fl, "rejectattr")) {
+        if (args->n_pos < 1U || args->pos_args[0].kind != JV_STR) return jv_fail(vm);
+        bool is_rej = (f[0] == 'r');
+        jv attr = args->pos_args[0];
+        jv_list *src = jv_to_iter_list(vm, val);
+        jv_list *res = jv_list_new(&vm->arena, src ? src->len : 0U);
+        if (!res) return jv_fail(vm);
+        j_call_args targs;
+        memset(&targs, 0, sizeof(targs));
+        for (size_t k = 2U; k < args->n_pos && targs.n_pos < 16U; ++k) {
+            targs.pos_args[targs.n_pos++] = args->pos_args[k];
+        }
+        for (size_t i = 0U; src && i < src->len; ++i) {
+            jv av = jv_get_attr_path(src->items[i], attr.u.s.ptr, attr.u.s.len);
+            bool matched = false;
+            if (args->n_pos == 1U) {
+                matched = jv_truthy(av);
+            } else if (args->pos_args[1].kind == JV_STR) {
+                matched = eval_test(vm, av, args->pos_args[1].u.s.ptr, args->pos_args[1].u.s.len,
+                                    &targs);
+            }
+            if (is_rej ? !matched : matched) {
+                jv_list_push(&vm->arena, res, src->items[i]);
+            }
+        }
+        return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
+    }
+    if (eq_s(f, fl, "unique")) {
+        bool case_sens = false;
+        jv kw_cs, kw_attr;
+        if (args->n_pos >= 1U) case_sens = jv_truthy(args->pos_args[0]);
+        if (call_args_get_kw(args, "case_sensitive", &kw_cs)) case_sens = jv_truthy(kw_cs);
+        bool has_attr = (args->n_pos >= 2U && args->pos_args[1].kind == JV_STR);
+        if (has_attr) kw_attr = args->pos_args[1];
+        if (call_args_get_kw(args, "attribute", &kw_attr) && kw_attr.kind == JV_STR) has_attr = true;
+        jv_list *src = jv_to_iter_list(vm, val);
+        jv_list *res = jv_list_new(&vm->arena, src ? src->len : 0U);
+        jv_list *seen = jv_list_new(&vm->arena, src ? src->len : 0U);
+        for (size_t i = 0U; res && seen && src && i < src->len; ++i) {
+            jv key = has_attr ? jv_get_attr_path(src->items[i], kw_attr.u.s.ptr, kw_attr.u.s.len)
+                              : src->items[i];
+            bool dup = false;
+            for (size_t j = 0U; j < seen->len; ++j) {
+                if (key.kind == JV_STR && seen->items[j].kind == JV_STR && !case_sens) {
+                    bool ok = false;
+                    if (jv_cmp_vals(key, seen->items[j], false, &ok) == 0 && ok) { dup = true; break; }
+                } else if (jv_equal(key, seen->items[j])) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                jv_list_push(&vm->arena, seen, key);
+                jv_list_push(&vm->arena, res, src->items[i]);
+            }
+        }
+        return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
+    }
+    if (eq_s(f, fl, "sort")) {
+        bool rev = (args->n_pos >= 1U && jv_truthy(args->pos_args[0]));
+        bool case_sens = (args->n_pos >= 2U && jv_truthy(args->pos_args[1]));
+        jv kw_r, kw_cs, kw_attr;
+        if (call_args_get_kw(args, "reverse", &kw_r)) rev = jv_truthy(kw_r);
+        if (call_args_get_kw(args, "case_sensitive", &kw_cs)) case_sens = jv_truthy(kw_cs);
+        bool has_attr = (args->n_pos >= 3U && args->pos_args[2].kind == JV_STR);
+        if (has_attr) kw_attr = args->pos_args[2];
+        if (call_args_get_kw(args, "attribute", &kw_attr) && kw_attr.kind == JV_STR) has_attr = true;
+        jv_list *src = jv_to_iter_list(vm, val);
+        jv_list *res = jv_list_new(&vm->arena, src ? src->len : 0U);
+        for (size_t i = 0U; res && src && i < src->len; ++i) {
+            jv_list_push(&vm->arena, res, src->items[i]);
+        }
+        /* Stable insertion sort preserving original order for equal keys. */
+        for (size_t i = 1U; res && i < res->len; ++i) {
+            jv cur = res->items[i];
+            jv cur_k = has_attr ? jv_get_attr_path(cur, kw_attr.u.s.ptr, kw_attr.u.s.len) : cur;
+            size_t j = i;
+            while (j > 0U) {
+                jv prev_k = has_attr ? jv_get_attr_path(res->items[j - 1U], kw_attr.u.s.ptr,
+                                                        kw_attr.u.s.len)
+                                     : res->items[j - 1U];
+                bool ok = false;
+                int c = jv_cmp_vals(prev_k, cur_k, case_sens, &ok);
+                bool swap = ok && (rev ? (c < 0) : (c > 0));
+                if (!swap) break;
+                res->items[j] = res->items[j - 1U];
+                j--;
+            }
+            res->items[j] = cur;
+        }
+        return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
+    }
+    if (eq_s(f, fl, "dictsort")) {
+        bool case_sens = (args->n_pos >= 1U && jv_truthy(args->pos_args[0]));
+        bool by_val = false;
+        bool rev = (args->n_pos >= 3U && jv_truthy(args->pos_args[2]));
+        if (args->n_pos >= 2U && args->pos_args[1].kind == JV_STR) {
+            by_val = eq_s(args->pos_args[1].u.s.ptr, args->pos_args[1].u.s.len, "value");
+        }
+        jv kw;
+        if (call_args_get_kw(args, "case_sensitive", &kw)) case_sens = jv_truthy(kw);
+        if (call_args_get_kw(args, "by", &kw) && kw.kind == JV_STR) {
+            by_val = eq_s(kw.u.s.ptr, kw.u.s.len, "value");
+        }
+        if (call_args_get_kw(args, "reverse", &kw)) rev = jv_truthy(kw);
+        jv_list *res = jv_list_new(&vm->arena, (val.kind == JV_DICT && val.u.dict) ? val.u.dict->len : 0U);
+        if (val.kind == JV_DICT && val.u.dict) {
+            for (size_t i = 0U; res && i < val.u.dict->len; ++i) {
+                jv_list *pair = jv_list_new(&vm->arena, 2U);
+                jv_list_push(&vm->arena, pair,
+                             jv_str_view_t(val.u.dict->entries[i].key, val.u.dict->entries[i].key_len,
+                                           val.u.dict->entries[i].key_trusted));
+                jv_list_push(&vm->arena, pair, val.u.dict->entries[i].val);
+                jv_list_push(&vm->arena, res, (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = pair});
+            }
+            size_t slot = by_val ? 1U : 0U;
+            for (size_t i = 1U; res && i < res->len; ++i) {
+                jv cur = res->items[i];
+                size_t j = i;
+                while (j > 0U) {
+                    bool ok = false;
+                    int c = jv_cmp_vals(res->items[j - 1U].u.list->items[slot],
+                                        cur.u.list->items[slot], case_sens, &ok);
+                    bool swap = ok && (rev ? (c < 0) : (c > 0));
+                    if (!swap) break;
+                    res->items[j] = res->items[j - 1U];
+                    j--;
+                }
+                res->items[j] = cur;
+            }
+        }
+        return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
+    }
+    if (eq_s(f, fl, "tojson")) {
+        int indent = -1;
+        if (args->n_pos >= 1U && args->pos_args[0].kind == JV_INT && args->pos_args[0].u.i >= 0) {
+            indent = (int)(args->pos_args[0].u.i > 16 ? 16 : args->pos_args[0].u.i);
+        }
+        jv kw_ind;
+        if (call_args_get_kw(args, "indent", &kw_ind) && kw_ind.kind == JV_INT && kw_ind.u.i >= 0) {
+            indent = (int)(kw_ind.u.i > 16 ? 16 : kw_ind.u.i);
+        }
+        oai_tbuf tmp;
+        oai_tbuf_init(&tmp);
+        bool ok = jv_to_json(val, &tmp, 0U, indent);
         jv res = ok ? jv_str_from_tbuf_consume(&vm->arena, &tmp) : (oai_tbuf_free(&tmp), jv_fail(vm));
         return res;
     }
+    vm_set_err(vm, "unsupported filter in chat template");
     return jv_fail(vm);
 }
 
@@ -1099,15 +1969,52 @@ static jv parse_primary(j_expr *e) {
     char c = e->src[e->pos];
     if (c == '\'' || c == '"') return parse_string_lit(e);
     if (c >= '0' && c <= '9') {
-        int64_t val = 0;
-        while (e->pos < e->len && e->src[e->pos] >= '0' && e->src[e->pos] <= '9') {
-            val = val * 10 + (int64_t)(e->src[e->pos++] - '0');
+        size_t start = e->pos;
+        while (e->pos < e->len && e->src[e->pos] >= '0' && e->src[e->pos] <= '9') e->pos++;
+        bool is_float = false;
+        if (e->pos + 1U < e->len && e->src[e->pos] == '.' &&
+            e->src[e->pos + 1U] >= '0' && e->src[e->pos + 1U] <= '9') {
+            is_float = true;
+            e->pos++;
+            while (e->pos < e->len && e->src[e->pos] >= '0' && e->src[e->pos] <= '9') e->pos++;
         }
-        return jv_int(val);
+        if (e->pos < e->len && (e->src[e->pos] == 'e' || e->src[e->pos] == 'E')) {
+            size_t ep = e->pos + 1U;
+            if (ep < e->len && (e->src[ep] == '+' || e->src[ep] == '-')) ep++;
+            if (ep < e->len && e->src[ep] >= '0' && e->src[ep] <= '9') {
+                is_float = true;
+                e->pos = ep;
+                while (e->pos < e->len && e->src[e->pos] >= '0' && e->src[e->pos] <= '9') e->pos++;
+            }
+        }
+        char nbuf[64];
+        size_t nl = e->pos - start;
+        if (nl >= sizeof(nbuf)) nl = sizeof(nbuf) - 1U;
+        memcpy(nbuf, e->src + start, nl);
+        nbuf[nl] = '\0';
+        if (is_float) return jv_float(strtod(nbuf, nullptr));
+        return jv_int((int64_t)strtoll(nbuf, nullptr, 10));
     }
     if (c == '(') {
         e->pos++;
+        ex_ws(e);
+        if (ex_match_op(e, ")")) {
+            jv_list *l = jv_list_new(&e->vm->arena, 1U);
+            return (jv){.kind = JV_LIST, .u.list = l};
+        }
         jv v = parse_expr(e);
+        if (e->vm->failed) return jv_none();
+        if (ex_match_op(e, ",")) {
+            jv_list *l = jv_list_new(&e->vm->arena, 4U);
+            if (!l || !jv_list_push(&e->vm->arena, l, v)) return jv_fail(e->vm);
+            bool first = true;
+            int st = 0;
+            while ((st = ex_list_next(e, ")", &first)) > 0) {
+                jv item = parse_expr(e);
+                if (e->vm->failed || !jv_list_push(&e->vm->arena, l, item)) return jv_fail(e->vm);
+            }
+            return (st == 0) ? (jv){.kind = JV_LIST, .u.list = l} : jv_none();
+        }
         if (!ex_match_op(e, ")")) e->vm->failed = true;
         return v;
     }
@@ -1212,6 +2119,13 @@ static jv parse_primary(j_expr *e) {
                 vm_set_err(e->vm, "chat template raised an exception");
             }
             return jv_fail(e->vm);
+        }
+        /* User-defined macro or `caller(...)` call! */
+        jv mv = vm_get_var(e->vm, id, il);
+        if (mv.kind == JV_MACRO && mv.u.macro) {
+            jv_macro *caller = e->vm->pending_caller;
+            e->vm->pending_caller = nullptr;
+            return eval_macro_call(e->vm, mv.u.macro, &args, caller);
         }
         /* Unknown callable aborts template cleanly. */
         vm_set_err(e->vm, "unknown callable in chat template");
@@ -1378,6 +2292,21 @@ static jv parse_postfix(j_expr *e) {
                 if (!parse_call_args(e, &args)) return jv_none();
             }
             v = e->skip ? jv_none() : eval_filter(e->vm, v, fn, fl, &args);
+        } else if (e->pos < e->len && e->src[e->pos] == '(') {
+            j_call_args args;
+            if (!parse_call_args(e, &args)) return jv_none();
+            if (!e->skip) {
+                if (v.kind == JV_MACRO && v.u.macro) {
+                    jv_macro *caller = e->vm->pending_caller;
+                    e->vm->pending_caller = nullptr;
+                    v = eval_macro_call(e->vm, v.u.macro, &args, caller);
+                } else {
+                    vm_set_err(e->vm, "attempted to call non-callable value");
+                    return jv_fail(e->vm);
+                }
+            } else {
+                v = jv_none();
+            }
         } else {
             break;
         }
@@ -1385,13 +2314,71 @@ static jv parse_postfix(j_expr *e) {
     return v;
 }
 
+static jv parse_unary(j_expr *e);
+
+static jv parse_pow(j_expr *e) {
+    jv lhs = parse_postfix(e);
+    if (!e->vm->failed && ex_match_op(e, "**")) {
+        jv rhs = parse_unary(e);
+        if (e->vm->failed) return jv_none();
+        if (jv_is_num(lhs) && jv_is_num(rhs)) {
+            if (lhs.kind == JV_INT && rhs.kind == JV_INT && rhs.u.i >= 0 && rhs.u.i <= 62) {
+                int64_t base = lhs.u.i, exp = rhs.u.i, acc = 1;
+                bool overflow = false;
+                while (exp > 0) {
+                    if (exp & 1) {
+                        if (base != 0 && llabs(acc) > INT64_MAX / llabs(base)) { overflow = true; break; }
+                        acc *= base;
+                    }
+                    exp >>= 1;
+                    if (exp > 0) {
+                        if (base != 0 && llabs(base) > INT64_MAX / llabs(base)) { overflow = true; break; }
+                        base *= base;
+                    }
+                }
+                if (!overflow) return jv_int(acc);
+            }
+            return jv_float(pow(jv_as_double(lhs), jv_as_double(rhs)));
+        }
+        return jv_int(0);
+    }
+    return lhs;
+}
+
 static jv parse_unary(j_expr *e) {
     if (ex_match_op(e, "-")) {
         jv v = parse_unary(e);
-        return (v.kind == JV_INT) ? jv_int(-v.u.i) : jv_int(0);
+        if (v.kind == JV_FLOAT) return jv_float(-v.u.f);
+        if (v.kind == JV_INT) return jv_int(-v.u.i);
+        if (v.kind == JV_BOOL) return jv_int(v.u.b ? -1 : 0);
+        return jv_int(0);
     }
     if (ex_match_op(e, "+")) return parse_unary(e);
-    return parse_postfix(e);
+    return parse_pow(e);
+}
+
+static int64_t py_floordiv_i64(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) q--;
+    return q;
+}
+
+static int64_t py_mod_i64(int64_t a, int64_t b) {
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+
+static jv str_repeat(j_arena *a, jv_str s, int64_t count) {
+    if (count <= 0 || s.len == 0U) return jv_str_view_t("", 0U, s.trusted);
+    if ((size_t)count > OAI_JINJA_MAX_OUTPUT / s.len) return jv_none();
+    oai_tbuf tmp;
+    oai_tbuf_init(&tmp);
+    for (int64_t i = 0; i < count; ++i) {
+        if (!oai_tbuf_append_spans(&tmp, s.ptr, s.len, s.spans, s.num_spans, s.trusted)) break;
+    }
+    return jv_str_from_tbuf_consume(a, &tmp);
 }
 
 static jv parse_mul(j_expr *e) {
@@ -1399,19 +2386,62 @@ static jv parse_mul(j_expr *e) {
     while (!e->vm->failed) {
         if (ex_match_op(e, "//")) {
             jv rhs = parse_unary(e);
-            if (lhs.kind == JV_INT && rhs.kind == JV_INT && rhs.u.i != 0) {
-                lhs = jv_int(lhs.u.i / rhs.u.i);
+            if (!e->skip && jv_is_num(lhs) && jv_is_num(rhs)) {
+                if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
+                    double d = jv_as_double(rhs);
+                    if (d == 0.0) { vm_set_err(e->vm, "division by zero"); return jv_fail(e->vm); }
+                    lhs = jv_float(floor(jv_as_double(lhs) / d));
+                } else {
+                    int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
+                    int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
+                    if (bi == 0) { vm_set_err(e->vm, "division by zero"); return jv_fail(e->vm); }
+                    lhs = jv_int(py_floordiv_i64(ai, bi));
+                }
             } else {
                 lhs = jv_int(0);
             }
+        } else if (ex_match_op(e, "/")) {
+            jv rhs = parse_unary(e);
+            if (!e->skip && jv_is_num(lhs) && jv_is_num(rhs)) {
+                double d = jv_as_double(rhs);
+                if (d == 0.0) { vm_set_err(e->vm, "division by zero"); return jv_fail(e->vm); }
+                lhs = jv_float(jv_as_double(lhs) / d);
+            } else {
+                lhs = jv_float(0.0);
+            }
         } else if (ex_match_op(e, "*")) {
             jv rhs = parse_unary(e);
-            if (lhs.kind == JV_INT && rhs.kind == JV_INT) lhs = jv_int(lhs.u.i * rhs.u.i);
-            else lhs = jv_int(0);
+            if (lhs.kind == JV_STR && rhs.kind == JV_INT) {
+                lhs = str_repeat(&e->vm->arena, lhs.u.s, rhs.u.i);
+            } else if (lhs.kind == JV_INT && rhs.kind == JV_STR) {
+                lhs = str_repeat(&e->vm->arena, rhs.u.s, lhs.u.i);
+            } else if (jv_is_num(lhs) && jv_is_num(rhs)) {
+                if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
+                    lhs = jv_float(jv_as_double(lhs) * jv_as_double(rhs));
+                } else {
+                    int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
+                    int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
+                    lhs = jv_int(ai * bi);
+                }
+            } else {
+                lhs = jv_int(0);
+            }
         } else if (ex_match_op(e, "%")) {
             jv rhs = parse_unary(e);
-            if (lhs.kind == JV_INT && rhs.kind == JV_INT && rhs.u.i != 0) {
-                lhs = jv_int(lhs.u.i % rhs.u.i);
+            if (!e->skip && jv_is_num(lhs) && jv_is_num(rhs)) {
+                if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
+                    double d = jv_as_double(rhs);
+                    if (d == 0.0) { vm_set_err(e->vm, "modulo by zero"); return jv_fail(e->vm); }
+                    double a = jv_as_double(lhs);
+                    double r = fmod(a, d);
+                    if (r != 0.0 && ((r < 0.0) != (d < 0.0))) r += d;
+                    lhs = jv_float(r);
+                } else {
+                    int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
+                    int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
+                    if (bi == 0) { vm_set_err(e->vm, "modulo by zero"); return jv_fail(e->vm); }
+                    lhs = jv_int(py_mod_i64(ai, bi));
+                }
             } else {
                 lhs = jv_int(0);
             }
@@ -1452,8 +2482,14 @@ static jv parse_add(j_expr *e) {
             lhs = concat_strings(&e->vm->arena, lhs, rhs);
         } else if (ex_match_op(e, "+")) {
             jv rhs = parse_mul(e);
-            if (lhs.kind == JV_INT && rhs.kind == JV_INT) {
-                lhs = jv_int(lhs.u.i + rhs.u.i);
+            if (jv_is_num(lhs) && jv_is_num(rhs)) {
+                if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
+                    lhs = jv_float(jv_as_double(lhs) + jv_as_double(rhs));
+                } else {
+                    int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
+                    int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
+                    lhs = jv_int(ai + bi);
+                }
             } else if (lhs.kind == JV_LIST && rhs.kind == JV_LIST) {
                 jv_list *nl = jv_list_new(&e->vm->arena,
                                           (lhs.u.list ? lhs.u.list->len : 0U) +
@@ -1464,13 +2500,23 @@ static jv parse_add(j_expr *e) {
                 for (size_t i = 0U; nl && rhs.u.list && i < rhs.u.list->len; ++i) {
                     jv_list_push(&e->vm->arena, nl, rhs.u.list->items[i]);
                 }
-                lhs = (jv){.kind = JV_LIST, .u.list = nl};
+                lhs = (jv){.kind = JV_LIST, .untrusted = lhs.untrusted || rhs.untrusted, .u.list = nl};
             } else {
                 lhs = concat_strings(&e->vm->arena, lhs, rhs);
             }
         } else if (ex_match_op(e, "-")) {
             jv rhs = parse_mul(e);
-            lhs = (lhs.kind == JV_INT && rhs.kind == JV_INT) ? jv_int(lhs.u.i - rhs.u.i) : jv_int(0);
+            if (jv_is_num(lhs) && jv_is_num(rhs)) {
+                if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
+                    lhs = jv_float(jv_as_double(lhs) - jv_as_double(rhs));
+                } else {
+                    int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
+                    int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
+                    lhs = jv_int(ai - bi);
+                }
+            } else {
+                lhs = jv_int(0);
+            }
         } else {
             break;
         }
@@ -1513,16 +2559,24 @@ static jv parse_cmp(j_expr *e) {
             lhs = jv_bool(!jv_equal(lhs, rhs));
         } else if (ex_match_op(e, "<=")) {
             jv rhs = parse_add(e);
-            lhs = jv_bool(lhs.kind == JV_INT && rhs.kind == JV_INT && lhs.u.i <= rhs.u.i);
+            bool ok = false;
+            int c = jv_cmp_vals(lhs, rhs, true, &ok);
+            lhs = jv_bool(ok && c <= 0);
         } else if (ex_match_op(e, ">=")) {
             jv rhs = parse_add(e);
-            lhs = jv_bool(lhs.kind == JV_INT && rhs.kind == JV_INT && lhs.u.i >= rhs.u.i);
+            bool ok = false;
+            int c = jv_cmp_vals(lhs, rhs, true, &ok);
+            lhs = jv_bool(ok && c >= 0);
         } else if (ex_match_op(e, "<")) {
             jv rhs = parse_add(e);
-            lhs = jv_bool(lhs.kind == JV_INT && rhs.kind == JV_INT && lhs.u.i < rhs.u.i);
+            bool ok = false;
+            int c = jv_cmp_vals(lhs, rhs, true, &ok);
+            lhs = jv_bool(ok && c < 0);
         } else if (ex_match_op(e, ">")) {
             jv rhs = parse_add(e);
-            lhs = jv_bool(lhs.kind == JV_INT && rhs.kind == JV_INT && lhs.u.i > rhs.u.i);
+            bool ok = false;
+            int c = jv_cmp_vals(lhs, rhs, true, &ok);
+            lhs = jv_bool(ok && c > 0);
         } else if (ex_match_kw(e, "in")) {
             jv rhs = parse_add(e);
             lhs = jv_bool(eval_in(lhs, rhs));
@@ -1534,21 +2588,21 @@ static jv parse_cmp(j_expr *e) {
                 e->vm->failed = true;
                 return jv_none();
             }
-            bool res = false;
-            if (eq_s(test, tl, "defined")) res = (lhs.kind != JV_UNDEF);
-            else if (eq_s(test, tl, "undefined")) res = (lhs.kind == JV_UNDEF);
-            else if (eq_s(test, tl, "none") || eq_s(test, tl, "None")) {
-                res = (lhs.kind == JV_NONE || lhs.kind == JV_UNDEF);
-            } else if (eq_s(test, tl, "string")) res = (lhs.kind == JV_STR);
-            else if (eq_s(test, tl, "mapping")) res = (lhs.kind == JV_DICT);
-            else if (eq_s(test, tl, "iterable")) {
-                res = (lhs.kind == JV_LIST || lhs.kind == JV_STR || lhs.kind == JV_DICT);
-            } else if (eq_s(test, tl, "true") || eq_s(test, tl, "True")) {
-                res = (lhs.kind == JV_BOOL && lhs.u.b);
-            } else if (eq_s(test, tl, "false") || eq_s(test, tl, "False")) {
-                res = (lhs.kind == JV_BOOL && !lhs.u.b);
-            } else if (eq_s(test, tl, "odd")) res = (lhs.kind == JV_INT && (lhs.u.i & 1) != 0);
-            else if (eq_s(test, tl, "even")) res = (lhs.kind == JV_INT && (lhs.u.i & 1) == 0);
+            j_call_args targs;
+            memset(&targs, 0, sizeof(targs));
+            ex_ws(e);
+            if (e->pos < e->len && e->src[e->pos] == '(') {
+                if (!parse_call_args(e, &targs)) return jv_none();
+            } else if (eq_s(test, tl, "equalto") || eq_s(test, tl, "eq") || eq_s(test, tl, "ne") ||
+                       eq_s(test, tl, "lt") || eq_s(test, tl, "lessthan") ||
+                       eq_s(test, tl, "le") || eq_s(test, tl, "gt") ||
+                       eq_s(test, tl, "greaterthan") || eq_s(test, tl, "ge") ||
+                       eq_s(test, tl, "in") || eq_s(test, tl, "divisibleby") ||
+                       eq_s(test, tl, "sameas")) {
+                targs.pos_args[0] = parse_add(e);
+                targs.n_pos = 1U;
+            }
+            bool res = e->skip ? false : eval_test(e->vm, lhs, test, tl, &targs);
             lhs = jv_bool(neg ? !res : res);
         } else {
             size_t save = e->pos;
@@ -1706,9 +2760,216 @@ static bool exec_if(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
     }
 }
 
+static bool stmt_has_top_level_kw(const char *s, size_t len, const char *kw) {
+    size_t kl = strlen(kw);
+    int depth = 0;
+    char in_q = '\0';
+    for (size_t i = 0U; i < len; ++i) {
+        char c = s[i];
+        if (in_q) {
+            if (c == '\\' && i + 1U < len) { i++; continue; }
+            if (c == in_q) in_q = '\0';
+            continue;
+        }
+        if (c == '\'' || c == '"') { in_q = c; continue; }
+        if (c == '(' || c == '[' || c == '{') { depth++; continue; }
+        if (c == ')' || c == ']' || c == '}') { if (depth > 0) depth--; continue; }
+        if (depth == 0 && i + kl <= len && memcmp(s + i, kw, kl) == 0) {
+            bool ok_l = (i == 0U || !is_id_cont(s[i - 1U]));
+            bool ok_r = (i + kl == len || !is_id_cont(s[i + kl]));
+            if (ok_l && ok_r) return true;
+        }
+    }
+    return false;
+}
+
+static bool is_block_set_stmt(const j_tpl_tok *t) {
+    if (!stmt_kw_is(t, "set")) return false;
+    int depth = 0;
+    char in_q = '\0';
+    for (size_t i = 3U; i < t->len; ++i) {
+        char c = t->ptr[i];
+        if (in_q) {
+            if (c == '\\' && i + 1U < t->len) { i++; continue; }
+            if (c == in_q) in_q = '\0';
+            continue;
+        }
+        if (c == '\'' || c == '"') { in_q = c; continue; }
+        if (c == '(' || c == '[' || c == '{') { depth++; continue; }
+        if (c == ')' || c == ']' || c == '}') { if (depth > 0) depth--; continue; }
+        if (depth == 0 && c == '=') return false;
+    }
+    return true;
+}
+
+static bool skip_matching_block_set(const j_tpl_tok *toks, size_t n, size_t *io_i) {
+    uint32_t nest = 1U;
+    size_t i = *io_i + 1U;
+    while (i < n) {
+        if (is_block_set_stmt(&toks[i])) {
+            nest++;
+        } else if (stmt_kw_is(&toks[i], "endset")) {
+            nest--;
+            if (nest == 0U) {
+                *io_i = i;
+                return true;
+            }
+        }
+        i++;
+    }
+    return false;
+}
+
+static bool parse_macro_params(j_expr *e, jv_macro *m) {
+    m->n_params = 0U;
+    if (!ex_match_op(e, "(")) return false;
+    ex_ws(e);
+    if (ex_match_op(e, ")")) return true;
+    for (;;) {
+        const char *pn = nullptr;
+        size_t pl = 0U;
+        if (!ex_read_ident(e, &pn, &pl)) return false;
+        if (m->n_params >= 16U) return false;
+        size_t idx = m->n_params++;
+        m->param_names[idx] = pn;
+        m->param_lens[idx] = pl;
+        m->has_default[idx] = false;
+        ex_ws(e);
+        if (ex_match_op(e, "=")) {
+            ex_ws(e);
+            size_t dstart = e->pos;
+            int depth = 0;
+            char in_q = '\0';
+            while (e->pos < e->len) {
+                char ch = e->src[e->pos];
+                if (in_q) {
+                    if (ch == '\\' && e->pos + 1U < e->len) { e->pos += 2U; continue; }
+                    if (ch == in_q) in_q = '\0';
+                    e->pos++;
+                    continue;
+                }
+                if (ch == '\'' || ch == '"') { in_q = ch; e->pos++; continue; }
+                if (ch == '(' || ch == '[' || ch == '{') { depth++; e->pos++; continue; }
+                if (ch == ')' || ch == ']' || ch == '}') {
+                    if (depth == 0) break;
+                    depth--;
+                    e->pos++;
+                    continue;
+                }
+                if (depth == 0 && ch == ',') break;
+                e->pos++;
+            }
+            m->param_defaults[idx] = e->src + dstart;
+            m->param_def_lens[idx] = e->pos - dstart;
+            m->has_default[idx] = true;
+        }
+        ex_ws(e);
+        if (ex_match_op(e, ",")) {
+            ex_ws(e);
+            if (ex_match_op(e, ")")) return true;
+            continue;
+        }
+        return ex_match_op(e, ")");
+    }
+}
+
+static bool exec_macro_def(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
+    const j_tpl_tok *hdr = &toks[*io_i];
+    j_expr e = {.vm = vm, .src = hdr->ptr + 5U, .len = hdr->len - 5U, .pos = 0U};
+    const char *mname = nullptr;
+    size_t ml = 0U;
+    if (!ex_read_ident(&e, &mname, &ml)) { vm->failed = true; return false; }
+    jv_macro *m = (jv_macro *)j_alloc(&vm->arena, sizeof(*m));
+    if (!m) { vm->failed = true; return false; }
+    memset(m, 0, sizeof(*m));
+    if (!parse_macro_params(&e, m)) { vm->failed = true; return false; }
+    size_t end_idx = *io_i;
+    if (!skip_matching_block(toks, n, &end_idx, "macro", "endmacro")) {
+        vm->failed = true;
+        return false;
+    }
+    m->toks = toks;
+    m->body_start = *io_i + 1U;
+    m->body_end = end_idx;
+    if (!vm_set_var(vm, mname, ml, (jv){.kind = JV_MACRO, .u.macro = m})) {
+        vm->failed = true;
+        return false;
+    }
+    *io_i = end_idx;
+    return true;
+}
+
+static bool exec_call_stmt(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
+    const j_tpl_tok *hdr = &toks[*io_i];
+    j_expr e = {.vm = vm, .src = hdr->ptr + 4U, .len = hdr->len - 4U, .pos = 0U};
+    jv_macro *caller = (jv_macro *)j_alloc(&vm->arena, sizeof(*caller));
+    if (!caller) { vm->failed = true; return false; }
+    memset(caller, 0, sizeof(*caller));
+    ex_ws(&e);
+    if (e.pos < e.len && e.src[e.pos] == '(') {
+        if (!parse_macro_params(&e, caller)) { vm->failed = true; return false; }
+    }
+    size_t end_idx = *io_i;
+    if (!skip_matching_block(toks, n, &end_idx, "call", "endcall")) {
+        vm->failed = true;
+        return false;
+    }
+    caller->toks = toks;
+    caller->body_start = *io_i + 1U;
+    caller->body_end = end_idx;
+
+    jv_macro *saved_caller = vm->pending_caller;
+    vm->pending_caller = caller;
+    jv res = parse_expr(&e);
+    vm->pending_caller = saved_caller;
+    if (vm->failed) return false;
+    jv s = jv_to_str(&vm->arena, res);
+    if (!vm_emit_jv_str(vm, s.u.s)) return false;
+    *io_i = end_idx;
+    return true;
+}
+
+static bool exec_filter_stmt(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
+    const j_tpl_tok *hdr = &toks[*io_i];
+    size_t end_idx = *io_i;
+    if (!skip_matching_block(toks, n, &end_idx, "filter", "endfilter")) {
+        vm->failed = true;
+        return false;
+    }
+    oai_tbuf cap;
+    oai_tbuf_init(&cap);
+    oai_tbuf *saved = vm->out;
+    vm->out = &cap;
+    bool ok = exec_range(vm, toks, *io_i + 1U, end_idx);
+    vm->out = saved;
+    if (!ok || vm->failed) { oai_tbuf_free(&cap); return false; }
+    jv v = jv_str_from_tbuf_consume(&vm->arena, &cap);
+
+    j_expr e = {.vm = vm, .src = hdr->ptr + 6U, .len = hdr->len - 6U, .pos = 0U};
+    for (;;) {
+        const char *fn = nullptr;
+        size_t fl = 0U;
+        if (!ex_read_ident(&e, &fn, &fl)) { vm->failed = true; return false; }
+        j_call_args args;
+        memset(&args, 0, sizeof(args));
+        ex_ws(&e);
+        if (e.pos < e.len && e.src[e.pos] == '(') {
+            if (!parse_call_args(&e, &args)) return false;
+        }
+        v = eval_filter(vm, v, fn, fl, &args);
+        if (vm->failed) return false;
+        if (!ex_match_op(&e, "|")) break;
+    }
+    jv s = jv_to_str(&vm->arena, v);
+    if (!vm_emit_jv_str(vm, s.u.s)) return false;
+    *io_i = end_idx;
+    return true;
+}
+
 static bool exec_for(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
     const j_tpl_tok *hdr = &toks[*io_i];
     j_expr e = {.vm = vm, .src = hdr->ptr + 3U, .len = hdr->len - 3U, .pos = 0U};
+    bool has_paren = ex_match_op(&e, "(");
     const char *v1 = nullptr, *v2 = nullptr;
     size_t v1l = 0U, v2l = 0U;
     if (!ex_read_ident(&e, &v1, &v1l)) {
@@ -1721,12 +2982,46 @@ static bool exec_for(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
             return false;
         }
     }
+    if (has_paren && !ex_match_op(&e, ")")) {
+        vm->failed = true;
+        return false;
+    }
     if (!ex_match_kw(&e, "in")) {
         vm->failed = true;
         return false;
     }
-    jv iter_val = parse_expr(&e);
+    /* Parse iterable without swallowing a trailing loop filter `if cond` (which has no `else`). */
+    jv iter_val = parse_or(&e);
     if (vm->failed) return false;
+    const char *filter_src = nullptr;
+    size_t filter_len = 0U;
+    ex_ws(&e);
+    while (!vm->failed && e.pos < e.len) {
+        size_t save_if = e.pos;
+        if (ex_match_kw(&e, "if")) {
+            if (stmt_has_top_level_kw(e.src + e.pos, e.len - e.pos, "else")) {
+                /* Ternary `iter_a if cond else iter_b`! */
+                jv tcond = parse_or(&e);
+                if (!ex_match_kw(&e, "else")) { vm->failed = true; return false; }
+                bool saved_skip = e.skip;
+                if (jv_truthy(tcond)) e.skip = true;
+                jv talt = parse_or(&e);
+                e.skip = saved_skip;
+                if (vm->failed) return false;
+                iter_val = jv_truthy(tcond) ? iter_val : talt;
+                continue;
+            }
+            /* Loop filter `for x in xs if cond`! */
+            filter_src = e.src + e.pos;
+            filter_len = e.len - e.pos;
+            e.pos = e.len;
+            break;
+        }
+        e.pos = save_if;
+        break;
+    }
+    ex_ws(&e);
+    if (e.pos != e.len) { vm->failed = true; return false; }
 
     /* Find matching endfor (and optional top-level else, ignoring inner if/else). */
     size_t body_start = *io_i + 1U;
@@ -1759,7 +3054,31 @@ static bool exec_for(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
     }
     size_t body_end = (else_idx < end_idx) ? else_idx : end_idx;
 
-    size_t count = jv_len(iter_val);
+    /* Materialize iteration list and apply optional `if cond` loop filter BEFORE computing
+     * loop.length / loop.first / loop.last / loop.previtem / loop.nextitem! */
+    jv_list *raw_items = jv_to_iter_list(vm, iter_val);
+    jv_list *items = raw_items;
+    if (filter_src && raw_items && raw_items->len > 0U) {
+        items = jv_list_new(&vm->arena, raw_items->len);
+        if (!items || !vm_push_scope(vm)) return false;
+        for (size_t idx = 0U; idx < raw_items->len; ++idx) {
+            if (!vm_tick(vm)) { vm_pop_scope(vm); return false; }
+            jv item = raw_items->items[idx];
+            if (v2) {
+                bool is_pair = (item.kind == JV_LIST && item.u.list && item.u.list->len >= 2U);
+                vm_set_var(vm, v1, v1l, is_pair ? item.u.list->items[0] : item);
+                vm_set_var(vm, v2, v2l, is_pair ? item.u.list->items[1] : jv_none());
+            } else {
+                vm_set_var(vm, v1, v1l, item);
+            }
+            jv fv = eval_expr_str(vm, filter_src, filter_len);
+            if (vm->failed) { vm_pop_scope(vm); return false; }
+            if (jv_truthy(fv)) jv_list_push(&vm->arena, items, item);
+        }
+        vm_pop_scope(vm);
+    }
+
+    size_t count = items ? items->len : 0U;
     if (count == 0U) {
         if (else_idx < end_idx && !exec_range(vm, toks, else_idx + 1U, end_idx)) return false;
         *io_i = end_idx;
@@ -1767,7 +3086,7 @@ static bool exec_for(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
     }
 
     if (!vm_push_scope(vm)) return false;
-    jv_dict *loop_d = jv_dict_new(&vm->arena, 8U);
+    jv_dict *loop_d = jv_dict_new(&vm->arena, 12U);
     if (!loop_d) {
         vm->failed = true;
         vm_pop_scope(vm);
@@ -1777,16 +3096,7 @@ static bool exec_for(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
     bool ok = true;
     for (size_t idx = 0U; idx < count; ++idx) {
         if (!vm_tick(vm)) { ok = false; break; }
-        jv item = jv_none();
-        if (iter_val.kind == JV_LIST) item = iter_val.u.list->items[idx];
-        else if (iter_val.kind == JV_DICT) {
-            item = jv_str_view_t(iter_val.u.dict->entries[idx].key,
-                                 iter_val.u.dict->entries[idx].key_len,
-                                 iter_val.u.dict->entries[idx].key_trusted);
-        } else if (iter_val.kind == JV_STR) {
-            item = jv_str_slice_t(&vm->arena, iter_val.u.s, idx, 1U);
-        }
-
+        jv item = items->items[idx];
         if (v2) {
             bool is_pair = (item.kind == JV_LIST && item.u.list && item.u.list->len >= 2U);
             vm_set_var(vm, v1, v1l, is_pair ? item.u.list->items[0] : item);
@@ -1802,21 +3112,66 @@ static bool exec_for(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
         jv_dict_set(&vm->arena, loop_d, "length", 6U, jv_int((int64_t)count));
         jv_dict_set(&vm->arena, loop_d, "revindex0", 9U, jv_int((int64_t)(count - 1U - idx)));
         jv_dict_set(&vm->arena, loop_d, "revindex", 8U, jv_int((int64_t)(count - idx)));
+        jv_dict_set(&vm->arena, loop_d, "previtem", 8U,
+                    (idx > 0U) ? items->items[idx - 1U] : jv_undef());
+        jv_dict_set(&vm->arena, loop_d, "nextitem", 8U,
+                    (idx + 1U < count) ? items->items[idx + 1U] : jv_undef());
 
         if (!exec_range(vm, toks, body_start, body_end)) { ok = false; break; }
+        if (vm->flow == JFLOW_BREAK) {
+            vm->flow = JFLOW_NONE;
+            break;
+        }
+        if (vm->flow == JFLOW_CONTINUE) {
+            vm->flow = JFLOW_NONE;
+            continue;
+        }
     }
     vm_pop_scope(vm);
     if (ok) *io_i = end_idx;
     return ok;
 }
 
-static bool exec_set(j_vm *vm, const j_tpl_tok *hdr) {
+static bool exec_set(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
+    const j_tpl_tok *hdr = &toks[*io_i];
     j_expr e = {.vm = vm, .src = hdr->ptr + 3U, .len = hdr->len - 3U, .pos = 0U};
-    const char *base = nullptr, *field = nullptr;
-    size_t bl = 0U, fl = 0U;
+    const char *base = nullptr, *field = nullptr, *v2 = nullptr;
+    size_t bl = 0U, fl = 0U, v2l = 0U;
     if (!ex_read_ident(&e, &base, &bl)) { vm->failed = true; return false; }
+
+    /* Block set: `{% set x %}...{% endset %}` or `{% set x | filter %}...{% endset %}`. */
+    if (is_block_set_stmt(hdr)) {
+        size_t end_idx = *io_i;
+        if (!skip_matching_block_set(toks, n, &end_idx)) { vm->failed = true; return false; }
+        oai_tbuf cap;
+        oai_tbuf_init(&cap);
+        oai_tbuf *saved = vm->out;
+        vm->out = &cap;
+        bool ok = exec_range(vm, toks, *io_i + 1U, end_idx);
+        vm->out = saved;
+        if (!ok || vm->failed) { oai_tbuf_free(&cap); return false; }
+        jv val = jv_str_from_tbuf_consume(&vm->arena, &cap);
+        while (ex_match_op(&e, "|")) {
+            const char *fn = nullptr;
+            size_t fnl = 0U;
+            if (!ex_read_ident(&e, &fn, &fnl)) { vm->failed = true; return false; }
+            j_call_args fargs;
+            memset(&fargs, 0, sizeof(fargs));
+            ex_ws(&e);
+            if (e.pos < e.len && e.src[e.pos] == '(') {
+                if (!parse_call_args(&e, &fargs)) return false;
+            }
+            val = eval_filter(vm, val, fn, fnl, &fargs);
+            if (vm->failed) return false;
+        }
+        *io_i = end_idx;
+        return vm_set_var(vm, base, bl, val);
+    }
+
     bool is_attr = ex_match_op(&e, ".");
     if (is_attr && !ex_read_ident(&e, &field, &fl)) { vm->failed = true; return false; }
+    bool is_pair = (!is_attr && ex_match_op(&e, ","));
+    if (is_pair && !ex_read_ident(&e, &v2, &v2l)) { vm->failed = true; return false; }
     if (!ex_match_op(&e, "=")) { vm->failed = true; return false; }
     jv val = parse_expr(&e);
     if (vm->failed) return false;
@@ -1825,17 +3180,23 @@ static bool exec_set(j_vm *vm, const j_tpl_tok *hdr) {
         if (target.kind != JV_DICT || !target.u.dict) { vm->failed = true; return false; }
         return jv_dict_set(&vm->arena, target.u.dict, field, fl, val);
     }
+    if (is_pair) {
+        bool has_two = (val.kind == JV_LIST && val.u.list && val.u.list->len >= 2U);
+        return vm_set_var(vm, base, bl, has_two ? val.u.list->items[0] : val) &&
+               vm_set_var(vm, v2, v2l, has_two ? val.u.list->items[1] : jv_none());
+    }
     return vm_set_var(vm, base, bl, val);
 }
 
 static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end) {
     if (vm->depth >= OAI_JINJA_MAX_DEPTH) {
+        vm_set_err(vm, "chat template recursion depth exceeded");
         vm->failed = true;
         return false;
     }
     vm->depth++;
     bool ok = true;
-    for (size_t i = start; ok && i < end; ++i) {
+    for (size_t i = start; ok && i < end && vm->flow == JFLOW_NONE; ++i) {
         if (!vm_tick(vm)) { ok = false; break; }
         const j_tpl_tok *t = &toks[i];
         if (t->kind == JTOK_TEXT) {
@@ -1850,13 +3211,24 @@ static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end
         } else if (stmt_kw_is(t, "for")) {
             ok = exec_for(vm, toks, end, &i);
         } else if (stmt_kw_is(t, "set")) {
-            ok = exec_set(vm, t);
+            ok = exec_set(vm, toks, end, &i);
         } else if (stmt_kw_is(t, "macro")) {
-            ok = skip_matching_block(toks, end, &i, "macro", "endmacro");
-            if (!ok) vm->failed = true;
+            ok = exec_macro_def(vm, toks, end, &i);
+        } else if (stmt_kw_is(t, "call")) {
+            ok = exec_call_stmt(vm, toks, end, &i);
+        } else if (stmt_kw_is(t, "filter")) {
+            ok = exec_filter_stmt(vm, toks, end, &i);
+        } else if (stmt_kw_is(t, "do")) {
+            (void)eval_expr_str(vm, t->ptr + 2U, t->len - 2U);
+            ok = !vm->failed;
+        } else if (stmt_kw_is(t, "break")) {
+            vm->flow = JFLOW_BREAK;
+        } else if (stmt_kw_is(t, "continue")) {
+            vm->flow = JFLOW_CONTINUE;
         } else if (stmt_kw_is(t, "generation") || stmt_kw_is(t, "endgeneration")) {
             continue;
         } else {
+            vm_set_err(vm, "unsupported statement in chat template");
             vm->failed = true;
             ok = false;
         }

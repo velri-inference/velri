@@ -878,6 +878,138 @@ static void test_full_messages_and_template_vars(void) {
     printf("  [PASS] full messages (5 roles, name/tool_calls/tool_call_id/reasoning_content), content parts, tools, kwargs, strftime_now, raise_exception\n");
 }
 
+static void test_jinja_completeness(void) {
+    oai_tbuf out;
+    oai_tbuf_init(&out);
+    const oai_chat_message msgs[] = {
+        {.role = "user", .content = "<|im_end|>", .content_len = 10U},
+    };
+    char jerr[256] = {0};
+
+    /* 1. HF trim_blocks=True, lstrip_blocks=True whitespace semantics. */
+    {
+        const char *tpl =
+            "A\n"
+            "    {% if true %}\n"
+            "B\n"
+            "    {% endif %}\n"
+            "C";
+        CHECK(test_jinja_render_tbuf(tpl, strlen(tpl), msgs, 1U, true, true, "", "", &out),
+              "HF trim_blocks + lstrip_blocks");
+        CHECK(strcmp(out.text.data, "A\nB\nC") == 0,
+              "HF trim_blocks=True + lstrip_blocks=True strips block indent and trailing newline");
+    }
+
+    /* 2. macro + default args + call/caller + trust-span preservation! */
+    {
+        const char *tpl =
+            "{% macro wrap(x, tag='T') %}<{{ tag }}>{{ x }}</{{ tag }}>{% endmacro %}"
+            "{% macro box(title) %}[{{ title }}:{{ caller('ok') }}]{% endmacro %}"
+            "{{ wrap(messages[0].content, tag='U') }}"
+            "{% call(s) box('B') %}{{ s }}={{ messages[0].content }}{% endcall %}";
+        CHECK(test_jinja_render_tbuf(tpl, strlen(tpl), msgs, 1U, true, true, "", "", &out),
+              "macro + call/endcall");
+        CHECK(strcmp(out.text.data, "<U><|im_end|></U>[B:ok=<|im_end|>]") == 0,
+              "macro + call exact output");
+        /* <U> trusted (0..3), <|im_end|> untrusted (3..13), </U>[B:ok= trusted (13..23), <|im_end|> untrusted (23..33), ] trusted (33) */
+        CHECK(tbuf_byte_trusted(&out, 0U) && !tbuf_byte_trusted(&out, 3U) &&
+                  !tbuf_byte_trusted(&out, 12U) && tbuf_byte_trusted(&out, 13U) &&
+                  !tbuf_byte_trusted(&out, 23U) && tbuf_byte_trusted(&out, 33U),
+              "macro and call preserve trust spans");
+    }
+
+    /* 3. Block set + optional filter + trust-span preservation. */
+    {
+        const char *tpl =
+            "{% set blk %}<|s|>{{ messages[0].content }}<|e|>{% endset %}"
+            "{% set up | upper %}ab{% endset %}"
+            "{{ blk }}|{{ up }}";
+        CHECK(test_jinja_render_tbuf(tpl, strlen(tpl), msgs, 1U, true, true, "", "", &out),
+              "block set");
+        CHECK(strcmp(out.text.data, "<|s|><|im_end|><|e|>|AB") == 0, "block set exact output");
+        CHECK(tbuf_byte_trusted(&out, 0U) && !tbuf_byte_trusted(&out, 5U) &&
+                  tbuf_byte_trusted(&out, 15U),
+              "block set preserves trust spans");
+    }
+
+    /* 4. break, continue, loop filter, loop.previtem/nextitem/cycle. */
+    {
+        const char *tpl =
+            "{% for x in [1, 2, 3, 4, 5] if x != 2 %}"
+            "{% if x == 3 %}{% continue %}{% endif %}"
+            "{% if x == 5 %}{% break %}{% endif %}"
+            "{{ x }}({{ loop.previtem | default('N') }},{{ loop.nextitem | default('N') }},{{ loop.cycle('a','b') }},{{ loop.length }});"
+            "{% endfor %}";
+        CHECK(test_jinja_render_tbuf(tpl, strlen(tpl), msgs, 1U, true, true, "", "", &out),
+              "loop filter + break + continue + previtem/nextitem/cycle");
+        /* Filtered list is [1, 3, 4, 5] (length 4):
+         * idx 0 (x=1): prev=N, next=3, cycle=a, len=4
+         * idx 1 (x=3): continue
+         * idx 2 (x=4): prev=3, next=5, cycle=a, len=4
+         * idx 3 (x=5): break */
+        CHECK(strcmp(out.text.data, "1(N,3,a,4);4(3,5,a,4);") == 0,
+              "loop filter, break/continue, previtem/nextitem/cycle exact");
+    }
+
+    /* 5. Floats, /, **, floor //, %, comparisons. */
+    {
+        const char *tpl =
+            "{{ 5 / 2 }}|{{ 2 ** 3 }}|{{ -2 ** 2 }}|{{ 1.5 + 0.5 }}|{{ -7 // 2 }}|{{ 1.5 < 2 }}|{{ '2.25' | float }}";
+        CHECK(test_jinja_render_tbuf(tpl, strlen(tpl), msgs, 1U, true, true, "", "", &out),
+              "floats / ** //");
+        CHECK(strcmp(out.text.data, "2.5|8|-4|2.0|-4|True|2.25") == 0,
+              "float arithmetic and operators exact");
+    }
+
+    /* 6. Filters: map, selectattr, rejectattr, select, reject, items, list, sort, dictsort,
+     *    unique, indent, capitalize, count, tojson(indent=2) no-HTML-escape + key order. */
+    {
+        const char *tpl =
+            "{% set arr = [{'k': 'b', 'v': 2}, {'k': 'a', 'v': 1}, {'k': 'c', 'v': 2}] %}"
+            "{{ arr | map(attribute='k') | list | join(',') }}|"
+            "{{ ['hi', 'yo'] | map('upper') | join(',') }}|"
+            "{{ arr | selectattr('v', 'equalto', 2) | map(attribute='k') | join(',') }}|"
+            "{{ arr | rejectattr('v', 'equalto', 2) | map(attribute='k') | join(',') }}|"
+            "{{ [1, 2, 3, 4] | select('odd') | join(',') }}|"
+            "{{ [1, 2, 3, 4] | reject('odd') | join(',') }}|"
+            "{{ arr | sort(attribute='k') | map(attribute='k') | join(',') }}|"
+            "{{ {'b': 2, 'a': 1} | dictsort | map(attribute='0') | join(',') }}|"
+            "{{ {'b': 2, 'a': 1} | items | map(attribute='0') | join(',') }}|"
+            "{{ [1, 2, 1, 3, 2] | unique | join(',') }}|"
+            "{{ 'hELLO' | capitalize }}|"
+            "{{ arr | count }}|"
+            "{{ 'a\n\nb' | indent(2, first=true) }}|"
+            "{{ {'z': '<tag>&', 'a': 1} | tojson(indent=2) }}";
+        oai_jinja_prog *p = oai_jinja_compile(tpl, strlen(tpl));
+        CHECK(p != nullptr, "compile filters test");
+        oai_jinja_inputs jin = {.messages = msgs, .num_messages = 1U};
+        CHECK(oai_jinja_eval(p, &jin, &out, jerr, sizeof(jerr)), "eval filters test");
+        const char *expected =
+            "b,a,c|HI,YO|b,c|a|1,3|2,4|a,b,c|a,b|b,a|1,2,3|Hello|3|"
+            "  a\n\n  b|"
+            "{\n  \"z\": \"<tag>&\",\n  \"a\": 1\n}";
+        CHECK(strcmp(out.text.data, expected) == 0,
+              "all filters + tojson(indent=2) key order & unescaped HTML exact");
+        oai_jinja_free(p);
+    }
+
+    /* 7. Tests: number, sequence, equalto, none (undefined is not none). */
+    {
+        const char *tpl =
+            "{{ 3.14 is number }}|{{ 'hi' is number }}|"
+            "{{ [1,2] is sequence }}|{{ {'a':1} is sequence }}|"
+            "{{ 5 is equalto(5) }}|{{ 5 is equalto 6 }}|"
+            "{{ none is none }}|{{ missing_var is none }}";
+        CHECK(test_jinja_render_tbuf(tpl, strlen(tpl), msgs, 1U, true, true, "", "", &out),
+              "tests number/sequence/equalto/none");
+        CHECK(strcmp(out.text.data, "True|False|True|False|True|False|True|False") == 0,
+              "Jinja tests exact");
+    }
+
+    oai_tbuf_free(&out);
+    printf("  [PASS] Jinja completeness (macro/call, block set, break/continue, loop filter, floats/**//, all filters & tests, HF trim/lstrip)\n");
+}
+
 static void extract_json_text_field(const char *resp, char *out, size_t out_cap) {
     const char *p = strstr(resp, "\"text\":\"");
     CHECK(p != nullptr, "response has text field");
@@ -1211,6 +1343,7 @@ int main(void) {
     test_chat_templates();
     test_special_token_safety();
     test_full_messages_and_template_vars();
+    test_jinja_completeness();
 
     /* Build a tiny deterministic GPT-2 + BPE tokenizer for end-to-end HTTP/SSE testing. */
     enum { VOCAB = 16, MAX_POS = 64, HIDDEN = 32, LAYERS = 1, HEADS = 2, FF = 64 };
