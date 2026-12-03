@@ -1107,25 +1107,37 @@ static velri_status qtest_validate_invalid(const velri_resolved_op *op, void *ud
     return VELRI_ERR_INVALID;
 }
 
+#ifdef VELRI_TEST_WRAP_PROBE
 typedef struct {
+    bool active;
     uint32_t calls;
     uint32_t fail_on_call;
     velri_status fail_status;
     bool force_unsupported;
 } qtest_probe_inject_ctx;
 
-static velri_status qtest_probe_inject_cb(velri_context *vl_ctx, const velri_graph *probe_graph,
-                                          void *user) {
-    qtest_probe_inject_ctx *ic = (qtest_probe_inject_ctx *)user;
-    ic->calls++;
-    if (ic->fail_on_call != 0U && ic->calls == ic->fail_on_call) {
-        return ic->fail_status;
+static qtest_probe_inject_ctx g_probe_inject = {0};
+
+extern velri_status __real_velri_format_device_supports_graph(velri_context *vl_ctx,
+                                                              const velri_graph *probe_graph);
+velri_status __wrap_velri_format_device_supports_graph(velri_context *vl_ctx,
+                                                       const velri_graph *probe_graph);
+velri_status __wrap_velri_format_device_supports_graph(velri_context *vl_ctx,
+                                                       const velri_graph *probe_graph) {
+    if (!g_probe_inject.active) {
+        return __real_velri_format_device_supports_graph(vl_ctx, probe_graph);
     }
-    if (ic->force_unsupported) {
+    g_probe_inject.calls++;
+    if (g_probe_inject.fail_on_call != 0U &&
+        g_probe_inject.calls == g_probe_inject.fail_on_call) {
+        return g_probe_inject.fail_status;
+    }
+    if (g_probe_inject.force_unsupported) {
         return VELRI_ERR_UNSUPPORTED;
     }
-    return velri_format_device_supports_graph(vl_ctx, probe_graph);
+    return __real_velri_format_device_supports_graph(vl_ctx, probe_graph);
 }
+#endif
 
 static velri_graph *qtest_make_custom_probe_graph(velri_ext_op_id op_id, velri_device_id dev) {
     velri_graph *g = nullptr;
@@ -1161,11 +1173,7 @@ static velri_graph *qtest_make_custom_probe_graph(velri_ext_op_id op_id, velri_d
     return g;
 }
 
-static void test_vtq_trellis_custom_op_fallback_parity(void) {
-    /* Full synthetic 2-layer GQA Llama model in `.vtq` v2 with Trellis-quantized tied embeddings,
-     * Inner-DCT / Block-FWHT / unrotated projections, non-multiple orig_m (VOCAB=30 < padded_m=32)
-     * and non-multiple orig_k (FF=240 < padded_k=256). Verifies provider-disabled pure-MatOp
-     * fallback matches native provider logits within VTQ tolerance (< 1e-4f) on every device. */
+static void qtest_build_synth_llama_vtq(const char *vpath) {
     enum {
         VOCAB = 30, MAX_POS = 32, HIDDEN = 256, LAYERS = 2, HEADS = 4, KV_HEADS = 2, HD = 64,
         FF = 240
@@ -1255,6 +1263,99 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
              "67,71,75,79,83,87,91,95,99,103,107,111,115,119,123,127]}}]}",
              VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
 
+    qtest_write_vtq(vpath, footer, &list);
+    for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+}
+
+static bool qtest_run_probe_error_propagation(const char *vpath) {
+#ifdef VELRI_TEST_WRAP_PROBE
+    /* 3d. attach_builder probe-loop error propagation via velri_program_prepare (W2/F2):
+     * Drives the per-device `pst != VELRI_ERR_UNSUPPORTED` branches inside
+     * `velri_vtq_attach_builder` for BOTH linear and gather probes using test-local
+     * `-Wl,--wrap=velri_format_device_supports_graph` (zero hooks in production structs).
+     * If either branch is reverted, program_prepare silently falls back to F32 and returns OK. */
+    velri_ctx *probe_ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &probe_ctx), "create probe_ctx");
+    velri_model *probe_model = nullptr;
+    CHECK_RC(velri_model_load_file(probe_ctx, vpath, &probe_model), "load model on probe_ctx");
+
+    /* 3d-1. Linear probe returns non-UNSUPPORTED error (EXEC) -> propagates out of prepare */
+    g_probe_inject = (qtest_probe_inject_ctx){
+        .active = true,
+        .calls = 0U,
+        .fail_on_call = 1U,
+        .fail_status = VELRI_ERR_EXEC,
+        .force_unsupported = false,
+    };
+    velri_program *probe_prog = nullptr;
+    velri_rc prc = velri_program_prepare(probe_ctx, probe_model, nullptr, &probe_prog);
+    g_probe_inject.active = false;
+    CHECK(prc == VELRI_RC_ERR_EXEC && probe_prog == nullptr && g_probe_inject.calls == 1U,
+          "attach_builder propagates non-UNSUPPORTED linear probe error out of program_prepare");
+
+    /* 3d-2. Gather probe returns non-UNSUPPORTED error (NOT_FOUND) -> propagates out of prepare */
+    g_probe_inject = (qtest_probe_inject_ctx){
+        .active = true,
+        .calls = 0U,
+        .fail_on_call = 2U,
+        .fail_status = VELRI_ERR_NOT_FOUND,
+        .force_unsupported = false,
+    };
+    prc = velri_program_prepare(probe_ctx, probe_model, nullptr, &probe_prog);
+    g_probe_inject.active = false;
+    CHECK(prc == VELRI_RC_ERR_NOT_FOUND && probe_prog == nullptr && g_probe_inject.calls == 2U,
+          "attach_builder propagates non-UNSUPPORTED gather probe error out of program_prepare");
+
+    /* 3d-3. Control: UNSUPPORTED from both probes succeeds via pure-MatOp .vtq.deq fallback */
+    g_probe_inject = (qtest_probe_inject_ctx){
+        .active = true,
+        .calls = 0U,
+        .fail_on_call = 0U,
+        .fail_status = VELRI_OK,
+        .force_unsupported = true,
+    };
+    prc = velri_program_prepare(probe_ctx, probe_model, nullptr, &probe_prog);
+    g_probe_inject.active = false;
+    CHECK(prc == VELRI_RC_OK && probe_prog != nullptr && g_probe_inject.calls >= 2U,
+          "UNSUPPORTED from probes selects pure-MatOp fallback cleanly");
+    CHECK(velri_manifest_find_weight(&probe_prog->decode_manifest,
+                                     "model.layers.0.self_attn.q_proj.vtq.deq") != nullptr,
+          "probe-UNSUPPORTED control binds .vtq.deq fallback weights");
+    CHECK_RC(velri_program_destroy(probe_prog), "destroy probe_prog");
+    CHECK_RC(velri_model_destroy(probe_model), "destroy probe_model");
+    CHECK_RC(velri_ctx_destroy(probe_ctx), "destroy probe_ctx");
+    return true;
+#else
+    (void)vpath;
+    return false;
+#endif
+}
+
+static int run_vtq_probe_error_only(void) {
+#ifdef VELRI_TEST_WRAP_PROBE
+    char vpath[256];
+    snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_probe_err_%ld.vtq", (long)getpid());
+    qtest_build_synth_llama_vtq(vpath);
+    CHECK(qtest_run_probe_error_propagation(vpath), "probe error propagation ran");
+    remove(vpath);
+    printf("  [PASS] vtq_probe_error: attach_builder propagates non-UNSUPPORTED linear/gather "
+           "probe errors via -Wl,--wrap=velri_format_device_supports_graph\n");
+    return 0;
+#else
+    printf("  [SKIP] vtq_probe_error: requires -Wl,--wrap=velri_format_device_supports_graph "
+           "(Linux GCC/Clang).\n");
+    return 77;
+#endif
+}
+
+static void test_vtq_trellis_custom_op_fallback_parity(void) {
+    /* Full synthetic 2-layer GQA Llama model in `.vtq` v2 with Trellis-quantized tied embeddings,
+     * Inner-DCT / Block-FWHT / unrotated projections, non-multiple orig_m (VOCAB=30 < padded_m=32)
+     * and non-multiple orig_k (FF=240 < padded_k=256). Verifies provider-disabled pure-MatOp
+     * fallback matches native provider logits within VTQ tolerance (< 1e-4f) on every device. */
+    enum { VOCAB = 30 };
+
     char vpath[256];
     snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_fallback_%ld.vtq",
 #if !defined(_WIN32)
@@ -1263,7 +1364,7 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
              1L
 #endif
     );
-    qtest_write_vtq(vpath, footer, &list);
+    qtest_build_synth_llama_vtq(vpath);
 
     velri_ctx *ectx = nullptr;
     velri_ctx *fb_ctx = nullptr;
@@ -1655,69 +1756,23 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
         CHECK_RC(velri_model_destroy(full_model), "destroy full_model");
         CHECK_RC(velri_ctx_destroy(full_ctx), "destroy full_ctx");
 
-        /* 3d. attach_builder probe-loop error propagation via velri_program_prepare (W2):
-         * Drives the per-device `pst != VELRI_ERR_UNSUPPORTED` branches inside
-         * `velri_vtq_attach_builder` for BOTH linear and gather probes. If either branch is
-         * reverted, program_prepare silently falls back to F32 and returns VELRI_RC_OK. */
-        velri_ctx *probe_ctx = nullptr;
-        CHECK_RC(velri_ctx_create(nullptr, &probe_ctx), "create probe_ctx");
-        velri_model *probe_model = nullptr;
-        CHECK_RC(velri_model_load_file(probe_ctx, vpath, &probe_model), "load model on probe_ctx");
-
-        /* 3d-1. Linear probe returns non-UNSUPPORTED error (EXEC) -> propagates out of prepare */
-        qtest_probe_inject_ctx inj = {
-            .calls = 0U,
-            .fail_on_call = 1U,
-            .fail_status = VELRI_ERR_EXEC,
-            .force_unsupported = false,
-        };
-        probe_ctx->custom_provider_probe_fn = qtest_probe_inject_cb;
-        probe_ctx->custom_provider_probe_user = &inj;
-        velri_program *probe_prog = nullptr;
-        velri_rc prc = velri_program_prepare(probe_ctx, probe_model, nullptr, &probe_prog);
-        CHECK(prc == VELRI_RC_ERR_EXEC && probe_prog == nullptr && inj.calls == 1U,
-              "attach_builder propagates non-UNSUPPORTED linear probe error out of program_prepare");
-
-        /* 3d-2. Gather probe returns non-UNSUPPORTED error (NOT_FOUND) -> propagates out of prepare */
-        inj = (qtest_probe_inject_ctx){
-            .calls = 0U,
-            .fail_on_call = 2U,
-            .fail_status = VELRI_ERR_NOT_FOUND,
-            .force_unsupported = false,
-        };
-        prc = velri_program_prepare(probe_ctx, probe_model, nullptr, &probe_prog);
-        CHECK(prc == VELRI_RC_ERR_NOT_FOUND && probe_prog == nullptr && inj.calls == 2U,
-              "attach_builder propagates non-UNSUPPORTED gather probe error out of program_prepare");
-
-        /* 3d-3. Control: UNSUPPORTED from both probes succeeds via pure-MatOp .vtq.deq fallback */
-        inj = (qtest_probe_inject_ctx){
-            .calls = 0U,
-            .fail_on_call = 0U,
-            .fail_status = VELRI_OK,
-            .force_unsupported = true,
-        };
-        prc = velri_program_prepare(probe_ctx, probe_model, nullptr, &probe_prog);
-        CHECK(prc == VELRI_RC_OK && probe_prog != nullptr && inj.calls >= 2U,
-              "UNSUPPORTED from probes selects pure-MatOp fallback cleanly");
-        CHECK(velri_manifest_find_weight(&probe_prog->decode_manifest,
-                                         "model.layers.0.self_attn.q_proj.vtq.deq") != nullptr,
-              "probe-UNSUPPORTED control binds .vtq.deq fallback weights");
-        CHECK_RC(velri_program_destroy(probe_prog), "destroy probe_prog");
-        CHECK_RC(velri_model_destroy(probe_model), "destroy probe_model");
-        CHECK_RC(velri_ctx_destroy(probe_ctx), "destroy probe_ctx");
-
-        printf("  [OK] Device probe status & attach_builder error propagation (INVALID / NOT_FOUND / UNSUPPORTED / BUSY / NOMEM / EXEC)\n");
+        if (qtest_run_probe_error_propagation(vpath)) {
+            printf("  [OK] Device probe status & attach_builder error propagation (INVALID / NOT_FOUND / UNSUPPORTED / BUSY / NOMEM / EXEC)\n");
+        } else {
+            printf("  [SKIP] 3d probe-loop error injection requires -Wl,--wrap (see vtq_probe_error)\n");
+        }
     }
 
     remove(vpath);
-    for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);
-    free(list.items);
 }
 
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--verify-vtq") == 0) {
         verify_vtq_file_against_ref(argv[2], argv[3]);
         return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--probe-error") == 0) {
+        return run_vtq_probe_error_only();
     }
 
     velri_context *ctx = nullptr;

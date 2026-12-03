@@ -32,8 +32,6 @@ struct velri_ctx {
     velri_cfg_backend_option *active_options;
     uint32_t num_active_options;
     uint64_t custom_provider_disable_mask; /* Per-context device-ID bitmask suppressing custom providers (0 = none) */
-    velri_format_probe_graph_fn custom_provider_probe_fn; /* Optional per-device probe override (nullptr = default) */
-    void *custom_provider_probe_user;
     _Atomic uint32_t live_children; /* Models + Programs; high bit = VELRI_EXCLUSIVE_BIT */
     atomic_flag err_lock;
     char last_error[256];
