@@ -4,6 +4,7 @@
 
 #include "formats/format.h"
 #include "models/arch_registry.h"
+#include "tokenizer/tokenizer_internal.h"
 #include "velri/velri.h"
 
 #include <math.h>
@@ -1486,6 +1487,160 @@ static void test_canonical_tensor_name_contract(void) {
     printf("  [PASS] canonical tensor name contract (identity + foreign mapping + detect_from_tensors)\n");
 }
 
+static void test_typed_tokenizer_source(void) {
+    char err[256] = {0};
+
+    /* 1. Typed ByteLevel BPE source (zero JSON) matches equivalent HF tokenizer.json bit-for-bit. */
+    const velri_tok_vocab_entry vocab[] = {
+        {0, "h", 1U, 0.0f, 0U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {1, "e", 1U, 0.0f, 1U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {2, "l", 1U, 0.0f, 2U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {3, "o", 1U, 0.0f, 3U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {4, "he", 2U, -1.0f, 4U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {5, "hel", 3U, -2.0f, 5U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {6, "hell", 4U, -3.0f, 6U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {7, "hello", 5U, -4.0f, 7U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {8, "\xC4\xA0", 2U, 0.0f, 8U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {9, "w", 1U, 0.0f, 9U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {10, "r", 1U, 0.0f, 10U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {11, "d", 1U, 0.0f, 11U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {12, "\xC4\xA0w", 3U, -1.5f, 12U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {13, "wo", 2U, -1.5f, 13U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {14, "wor", 3U, -2.5f, 14U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {15, "worl", 4U, -3.5f, 15U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {16, "world", 5U, -4.5f, 16U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {17, "\xC4\xA0world", 7U, -5.0f, 17U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {18, "!", 1U, 0.0f, 18U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {19, "<|endoftext|>", 13U, 0.0f, 19U, VELRI_TOK_TYPE_CONTROL, 0U},
+        {20, "<|begin_of_text|>", 17U, 0.0f, 20U, VELRI_TOK_TYPE_CONTROL, 0U},
+    };
+    /* Intentionally supply merges out of order with explicit ranks to verify explicit rank handling. */
+    const velri_tok_merge_entry merges[] = {
+        {"\xC4\xA0", 2U, "world", 5U, 8U},
+        {"worl", 4U, "d", 1U, 7U},
+        {"wor", 3U, "l", 1U, 6U},
+        {"wo", 2U, "r", 1U, 5U},
+        {"w", 1U, "o", 1U, 4U},
+        {"hell", 4U, "o", 1U, 3U},
+        {"hel", 3U, "l", 1U, 2U},
+        {"he", 2U, "l", 1U, 1U},
+        {"h", 1U, "e", 1U, 0U},
+    };
+    const int32_t eos_ids[2] = {19, 18};
+    const char *tmpl = "<|user|>\n{{msg}}";
+    const velri_tokenizer_source src = {
+        .vocab = vocab,
+        .num_vocab = sizeof(vocab) / sizeof(vocab[0]),
+        .merges = merges,
+        .num_merges = sizeof(merges) / sizeof(merges[0]),
+        .has_explicit_merge_ranks = true,
+        .pretok_mode = VELRI_PRETOK_LLAMA3,
+        .dec_mode = VELRI_DEC_BYTELEVEL,
+        .bos_id = 20,
+        .unk_id = -1,
+        .pad_id = -1,
+        .eos_ids = eos_ids,
+        .num_eos_ids = 2U,
+        .chat_template = tmpl,
+        .chat_template_len = strlen(tmpl),
+    };
+
+    /* Load through velri_format_metadata with zero JSON slices. */
+    const velri_format_metadata meta = {.tokenizer_source = &src};
+    velri_tokenizer *ttok = nullptr;
+    CHECK_RC(velri_tokenizer_load_from_metadata(&meta, &ttok, err, sizeof(err)),
+             "load typed tokenizer from metadata");
+    CHECK(velri_tokenizer_vocab_size(ttok) == 21U, "typed vocab_size == 21");
+    CHECK(velri_tokenizer_bos_id(ttok) == 20, "typed bos_id == 20");
+    CHECK(velri_tokenizer_eos_id(ttok) == 19 && velri_tokenizer_is_eos(ttok, 19) &&
+              velri_tokenizer_is_eos(ttok, 18),
+          "typed multi-eos");
+    CHECK(velri_tokenizer_chat_template(ttok) &&
+              strcmp(velri_tokenizer_chat_template(ttok), tmpl) == 0,
+          "typed chat_template");
+
+    const char *sample = "<|begin_of_text|>hello world!<|endoftext|>";
+    int32_t tids[16];
+    size_t tlen = 0U;
+    CHECK_RC(velri_tokenizer_encode(ttok, sample, strlen(sample), false, tids, 16U, &tlen),
+             "encode typed");
+    CHECK(tlen == 5U && tids[0] == 20 && tids[1] == 7 && tids[2] == 17 && tids[3] == 18 &&
+              tids[4] == 19,
+          "typed explicit-rank BPE + CONTROL token IDs exact");
+
+    char dec[64];
+    size_t dlen = 0U;
+    CHECK_RC(velri_tokenizer_decode(ttok, tids, tlen, true, dec, sizeof(dec), &dlen),
+             "decode typed skip special");
+    CHECK(strcmp(dec, "hello world!") == 0, "typed CONTROL skipped when skip_special=true");
+    CHECK_RC(velri_tokenizer_decode(ttok, tids, tlen, false, dec, sizeof(dec), &dlen),
+             "decode typed keep special");
+    CHECK(strcmp(dec, sample) == 0, "typed round-trip with specials exact");
+    velri_tokenizer_destroy(ttok);
+
+    /* 2. Typed Metaspace source with UNKNOWN token type auto-detected + USER_DEFINED token. */
+    const velri_tok_vocab_entry mvocab[] = {
+        {0, "<unk>", 5U, 0.0f, 0U, VELRI_TOK_TYPE_UNKNOWN, 0U},
+        {1, "\xE2\x96\x81", 3U, 0.0f, 1U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {2, "a", 1U, 0.0f, 2U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {3, "b", 1U, 0.0f, 3U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {4, "\xE2\x96\x81" "a", 4U, -1.0f, 4U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {5, "\xE2\x96\x81" "ab", 5U, -2.0f, 5U, VELRI_TOK_TYPE_NORMAL, 0U},
+        {6, "@tag", 4U, 0.0f, 6U, VELRI_TOK_TYPE_USER_DEFINED, VELRI_TOK_FLAG_LSTRIP},
+    };
+    const velri_tok_merge_entry mmerges[] = {
+        {"\xE2\x96\x81", 3U, "a", 1U, 0U},
+        {"\xE2\x96\x81" "a", 4U, "b", 1U, 0U},
+    };
+    const velri_tokenizer_source msrc = {
+        .vocab = mvocab,
+        .num_vocab = sizeof(mvocab) / sizeof(mvocab[0]),
+        .merges = mmerges,
+        .num_merges = sizeof(mmerges) / sizeof(mmerges[0]),
+        .pretok_mode = VELRI_PRETOK_METASPACE,
+        .dec_mode = VELRI_DEC_METASPACE,
+        .add_prefix_space = true,
+        .dec_strip_prefix = true,
+        .bos_id = -1,
+        .unk_id = -1, /* Auto-filled from VELRI_TOK_TYPE_UNKNOWN entry (id 0). */
+        .pad_id = -1,
+    };
+    velri_tokenizer *mtok = nullptr;
+    CHECK_RC(velri_tokenizer_build_from_source(&msrc, &mtok, err, sizeof(err)),
+             "build typed metaspace tok");
+    CHECK_RC(velri_tokenizer_encode(mtok, "ab @tag?", 8U, false, tids, 16U, &tlen),
+             "encode typed metaspace");
+    CHECK(tlen == 3U && tids[0] == 5 && tids[1] == 6 && tids[2] == 0,
+          "typed metaspace + USER_DEFINED(lstrip) + UNKNOWN auto-detect exact");
+    CHECK_RC(velri_tokenizer_decode(mtok, tids, 2U, true, dec, sizeof(dec), &dlen),
+             "decode typed metaspace keeps USER_DEFINED");
+    CHECK(strcmp(dec, "ab@tag") == 0, "USER_DEFINED token preserved on skip_special=true");
+    velri_tokenizer_destroy(mtok);
+
+    /* 3. Negative validation checks on malformed typed source. */
+    velri_tokenizer *bad = nullptr;
+    velri_tokenizer_source empty_src = {.bos_id = -1, .unk_id = -1, .pad_id = -1};
+    CHECK(velri_tokenizer_build_from_source(&empty_src, &bad, err, sizeof(err)) ==
+                  VELRI_RC_ERR_INVALID &&
+              bad == nullptr,
+          "empty typed vocab rejected");
+    velri_tok_vocab_entry neg_v[1] = {{-1, "x", 1U, 0.0f, 0U, VELRI_TOK_TYPE_NORMAL, 0U}};
+    velri_tokenizer_source neg_src = {
+        .vocab = neg_v, .num_vocab = 1U, .bos_id = -1, .unk_id = -1, .pad_id = -1};
+    CHECK(velri_tokenizer_build_from_source(&neg_src, &bad, err, sizeof(err)) ==
+                  VELRI_RC_ERR_INVALID &&
+              bad == nullptr,
+          "negative token ID rejected");
+    velri_tokenizer_source bad_eos = src;
+    bad_eos.num_eos_ids = VELRI_TOK_MAX_EOS_IDS + 1U;
+    CHECK(velri_tokenizer_build_from_source(&bad_eos, &bad, err, sizeof(err)) ==
+                  VELRI_RC_ERR_INVALID &&
+              bad == nullptr,
+          "excessive eos_ids rejected");
+
+    printf("  [PASS] typed tokenizer source (ByteLevel, Metaspace, ranks/types, zero-JSON metadata)\n");
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -1588,6 +1743,7 @@ int main(void) {
     test_vtq_direct_stream_sharded();
     test_wave2_vtq_metadata_and_mixed_dtypes(dir);
     test_canonical_tensor_name_contract();
+    test_typed_tokenizer_source();
     test_tokenizer_edge_cases();
 
 #if !defined(_WIN32)
