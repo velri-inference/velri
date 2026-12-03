@@ -443,7 +443,20 @@ static velri_rc toy_open(const char *path, velri_format_reader **out_reader, cha
         }
         e->toy_dtype = (toy_tensor_dtype)dt;
         e->orig_rank = rank;
-        for (uint32_t d = 0U; d < rank; ++d) e->orig_dims[d] = (size_t)dims64[d];
+        for (uint32_t d = 0U; d < rank; ++d) {
+            if (dims64[d] == 0U || dims64[d] > (uint64_t)SIZE_MAX) {
+                velri_set_errf(err_msg, err_cap, "toy: zero or overflowing dim on '%s'",
+                               e->native_name);
+                toy_close(rd);
+                return VELRI_RC_ERR_INVALID;
+            }
+            e->orig_dims[d] = (size_t)dims64[d];
+        }
+        if (bsz > (uint64_t)SIZE_MAX) {
+            velri_set_errf(err_msg, err_cap, "toy: byte size overflow on '%s'", e->native_name);
+            toy_close(rd);
+            return VELRI_RC_ERR_INVALID;
+        }
         e->file_offset = rd->hdr.data_offset + rel_off;
         e->raw_bytes = (size_t)bsz;
 
@@ -454,9 +467,23 @@ static velri_rc toy_open(const char *path, velri_format_reader **out_reader, cha
         td->byte_size = e->raw_bytes;
 
         if (e->toy_dtype == TOY_DTYPE_F32) {
+            if ((e->file_offset & (alignof(float) - 1U)) != 0U) {
+                velri_set_errf(err_msg, err_cap, "toy: unaligned F32 offset on '%s'",
+                               e->native_name);
+                toy_close(rd);
+                return VELRI_RC_ERR_INVALID;
+            }
             size_t elems = 1U;
-            for (uint32_t d = 0U; d < rank; ++d) elems *= e->orig_dims[d];
-            if (e->raw_bytes != elems * sizeof(float)) {
+            for (uint32_t d = 0U; d < rank; ++d) {
+                if (elems > SIZE_MAX / e->orig_dims[d]) {
+                    velri_set_errf(err_msg, err_cap, "toy: F32 element count overflow on '%s'",
+                                   e->native_name);
+                    toy_close(rd);
+                    return VELRI_RC_ERR_INVALID;
+                }
+                elems *= e->orig_dims[d];
+            }
+            if (elems > SIZE_MAX / sizeof(float) || e->raw_bytes != elems * sizeof(float)) {
                 velri_set_errf(err_msg, err_cap, "toy: F32 byte size mismatch on '%s'",
                                e->native_name);
                 toy_close(rd);
@@ -468,7 +495,8 @@ static velri_rc toy_open(const char *path, velri_format_reader **out_reader, cha
             td->rank = rank;
             for (uint32_t d = 0U; d < rank; ++d) td->dims[d] = e->orig_dims[d];
         } else if (e->toy_dtype == TOY_DTYPE_Q8_ROW) {
-            if (rank != 2U || e->orig_dims[0] == 0U || e->orig_dims[1] == 0U ||
+            if (rank != 2U || e->orig_dims[1] > SIZE_MAX - sizeof(float) ||
+                e->orig_dims[0] > SIZE_MAX / (sizeof(float) + e->orig_dims[1]) ||
                 e->raw_bytes != toy_q8_row_bytes(e->orig_dims[0], e->orig_dims[1])) {
                 velri_set_errf(err_msg, err_cap, "toy: Q8_ROW shape/size mismatch on '%s'",
                                e->native_name);

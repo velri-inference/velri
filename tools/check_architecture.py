@@ -457,9 +457,11 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                     errors.append(f"[app-boundary] {rel(f, root)}: app includes internal/lib header '{inc}'")
 
     # 4. Zero orphan .c / .slang files in src/ (excluding arch/*.c and auto-globbed
-    #    top-level src/formats/<name>/*.c when no format.cmake is present).
+    #    top-level non-test src/formats/<name>/*.c when no format.cmake is present).
+    #    Accept references from per-format tests.cmake for format tests, and flag any
+    #    test source (`test_*.c` or under `tests/`) compiled into the engine.
     root_cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
-    format_cmake_cache: dict[Path, str | None] = {}
+    format_cmake_cache: dict[Path, tuple[str | None, str | None]] = {}
     formats_root = root / "src" / "formats"
     for cf in iter_files(root / "src", (".c", ".slang")):
         rpath = rel(cf, root)
@@ -471,26 +473,67 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                 fmt_dir = formats_root / fmt_rel.parts[0]
                 if fmt_dir not in format_cmake_cache:
                     fcmake = fmt_dir / "format.cmake"
+                    tcmake = fmt_dir / "tests.cmake"
                     format_cmake_cache[fmt_dir] = (
-                        fcmake.read_text(encoding="utf-8") if fcmake.is_file() else None
+                        fcmake.read_text(encoding="utf-8") if fcmake.is_file() else None,
+                        tcmake.read_text(encoding="utf-8") if tcmake.is_file() else None,
                     )
-                fcmake_text = format_cmake_cache[fmt_dir]
+                fcmake_text, tcmake_text = format_cmake_cache[fmt_dir]
+                is_test_src = cf.suffix == ".c" and (
+                    cf.name.startswith("test_") or "tests" in fmt_rel.parts[1:-1]
+                )
+                in_fcmake = fcmake_text is not None and has_filename_ref(fcmake_text, cf.name)
+                in_tcmake = tcmake_text is not None and has_filename_ref(tcmake_text, cf.name)
+                if is_test_src:
+                    if in_fcmake:
+                        errors.append(
+                            f"[test-in-engine] {rpath}: test source must not be referenced in "
+                            f"{rel(fmt_dir / 'format.cmake', root)} (reference only from tests.cmake)"
+                        )
+                    elif not in_tcmake:
+                        errors.append(
+                            f"[orphan-engine-source] {rpath}: test source not referenced in "
+                            f"{rel(fmt_dir / 'tests.cmake', root)}"
+                        )
+                    continue
                 if fcmake_text is not None:
-                    if not has_filename_ref(fcmake_text, cf.name):
+                    if not in_fcmake and not in_tcmake:
                         errors.append(
                             f"[orphan-engine-source] {rpath}: not referenced in "
-                            f"{rel(fmt_dir / 'format.cmake', root)}"
+                            f"{rel(fmt_dir / 'format.cmake', root)} or tests.cmake"
                         )
                     continue
                 if cf.suffix == ".c" and len(fmt_rel.parts) == 2:
+                    continue
+                if in_tcmake:
                     continue
                 errors.append(
                     f"[orphan-engine-source] {rpath}: nested source/shader requires "
                     f"{rel(fmt_dir / 'format.cmake', root)}"
                 )
                 continue
-        if cf.suffix == ".c" and not has_filename_ref(root_cmake, cf.name):
-            errors.append(f"[orphan-engine-source] {rpath}: not referenced in root CMakeLists.txt")
+        if cf.suffix == ".c":
+            if cf.name.startswith("test_"):
+                errors.append(
+                    f"[test-in-engine] {rpath}: test source must not live in engine src/ (move under tests/)"
+                )
+            elif not has_filename_ref(root_cmake, cf.name):
+                errors.append(f"[orphan-engine-source] {rpath}: not referenced in root CMakeLists.txt")
+
+    # 5. Test-only format bricks under tests/formats/<name>/ must not add test_*.c to format.cmake.
+    test_formats_root = root / "tests" / "formats"
+    if test_formats_root.is_dir():
+        for fmt_dir in sorted(p for p in test_formats_root.iterdir() if p.is_dir()):
+            fcmake = fmt_dir / "format.cmake"
+            if not fcmake.is_file():
+                continue
+            fcmake_text = fcmake.read_text(encoding="utf-8")
+            for cf in iter_files(fmt_dir, (".c",)):
+                if cf.name.startswith("test_") and has_filename_ref(fcmake_text, cf.name):
+                    errors.append(
+                        f"[test-in-engine] {rel(cf, root)}: test source must not be referenced in "
+                        f"{rel(fcmake, root)}"
+                    )
 
 
 def main() -> int:
