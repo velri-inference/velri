@@ -2,6 +2,79 @@
 
 #include <stdlib.h>
 
+/* ---- Scope Path Formatting & Placement Resolution ---- */
+
+static size_t current_scope_path_len(const velri_model_builder *mb) {
+    size_t len = 0U;
+    for (uint32_t i = 0U; i < mb->scope_depth; ++i) {
+        if (i > 0U) {
+            len += 1U;
+        }
+        len += strlen(mb->scopes[i]);
+    }
+    return len;
+}
+
+static void format_scope_path(const velri_model_builder *mb,
+                              char out_path[VELRI_BUILDER_MAX_SCOPE_PATH]) {
+    size_t pos = 0U;
+    out_path[0] = '\0';
+    for (uint32_t i = 0U; i < mb->scope_depth; ++i) {
+        if (i > 0U && pos + 1U < VELRI_BUILDER_MAX_SCOPE_PATH) {
+            out_path[pos++] = '/';
+        }
+        const char *seg = mb->scopes[i];
+        size_t slen = strlen(seg);
+        size_t avail = (VELRI_BUILDER_MAX_SCOPE_PATH - 1U) - pos;
+        if (slen > avail) {
+            slen = avail;
+        }
+        if (slen > 0U) {
+            memcpy(out_path + pos, seg, slen);
+            pos += slen;
+        }
+    }
+    out_path[pos] = '\0';
+}
+
+static velri_status current_devices(const velri_model_builder *mb, velri_device_id *out_store,
+                                    velri_device_id *out_compute) {
+    velri_device_id store = mb ? mb->default_store_dev : 0U;
+    velri_device_id compute = mb ? mb->default_compute_dev : 0U;
+    velri_status st = velri_mb_status(mb);
+
+    if (st == VELRI_OK && mb->resolve_fn) {
+        char path[VELRI_BUILDER_MAX_SCOPE_PATH];
+        format_scope_path(mb, path);
+        st = mb->resolve_fn(path, mb->current_layer, mb->resolve_user,
+                            out_store ? &store : nullptr, out_compute ? &compute : nullptr);
+        if (st != VELRI_OK) {
+            store = mb->default_store_dev;
+            compute = mb->default_compute_dev;
+        }
+    }
+    if (out_store) {
+        *out_store = store;
+    }
+    if (out_compute) {
+        *out_compute = compute;
+    }
+    return st;
+}
+
+static bool prepare_store_device(velri_model_builder *mb) {
+    if (!mb || velri_b_status(mb->gb) != VELRI_OK) {
+        return false;
+    }
+    velri_device_id store_dev = mb->default_store_dev;
+    if (velri_mb_resolve_devices(mb, &store_dev, nullptr) != VELRI_OK) {
+        return false;
+    }
+    mb->cur_store_dev = store_dev;
+    velri_b_set_devices(mb->gb, mb->cur_store_dev, mb->cur_compute_dev);
+    return true;
+}
+
 /* ---- Model Builder Lifecycle & Accessors ---- */
 
 velri_status velri_mb_create(velri_graph *graph, velri_manifest *manifest,
@@ -19,13 +92,20 @@ velri_status velri_mb_create(velri_graph *graph, velri_manifest *manifest,
     if (!mb) {
         return VELRI_ERR_NOMEM;
     }
-    velri_status st = velri_b_create(graph, manifest, default_store_dev, default_compute_dev,
-                                     resolve_fn, resolve_user, &mb->gb);
+    velri_status st =
+        velri_b_create(graph, manifest, default_store_dev, default_compute_dev, &mb->gb);
     if (st != VELRI_OK) {
         free(mb);
         return st;
     }
     mb->manifest = manifest;
+    mb->default_store_dev = default_store_dev;
+    mb->default_compute_dev = default_compute_dev;
+    mb->cur_store_dev = default_store_dev;
+    mb->cur_compute_dev = default_compute_dev;
+    mb->resolve_fn = resolve_fn;
+    mb->resolve_user = resolve_user;
+    mb->current_layer = -1;
     *out_mb = mb;
     return VELRI_OK;
 }
@@ -43,7 +123,18 @@ velri_builder *velri_mb_graph(velri_model_builder *mb) {
 }
 
 velri_builder *velri_mb_compute(velri_model_builder *mb) {
-    return mb ? mb->gb : nullptr;
+    if (!mb) {
+        return nullptr;
+    }
+    if (velri_b_status(mb->gb) != VELRI_OK) {
+        return mb->gb;
+    }
+    velri_device_id compute_dev = mb->default_compute_dev;
+    if (velri_mb_resolve_devices(mb, nullptr, &compute_dev) == VELRI_OK) {
+        mb->cur_compute_dev = compute_dev;
+        velri_b_set_devices(mb->gb, mb->cur_store_dev, mb->cur_compute_dev);
+    }
+    return mb->gb;
 }
 
 bool velri_mb_has_manifest(const velri_model_builder *mb) {
@@ -76,64 +167,144 @@ void velri_mb_set_error(velri_model_builder *mb, velri_status err) {
     }
 }
 
+/* ---- Scope & Layer Stack ---- */
+
 void velri_mb_push_scope(velri_model_builder *mb, const char *name) {
-    if (mb) {
-        velri_b_push_scope(mb->gb, name);
+    if (!mb) {
+        return;
     }
+    if (velri_mb_status(mb) != VELRI_OK) {
+        mb->skipped_scope_pushes++;
+        return;
+    }
+    if (!name || name[0] == '\0') {
+        velri_mb_set_error(mb, VELRI_ERR_INVALID);
+        mb->skipped_scope_pushes++;
+        return;
+    }
+    if (mb->scope_depth >= VELRI_BUILDER_MAX_SCOPE_DEPTH) {
+        velri_mb_set_error(mb, VELRI_ERR_OVERFLOW);
+        mb->skipped_scope_pushes++;
+        return;
+    }
+    size_t cur_len = current_scope_path_len(mb);
+    size_t add_len = strlen(name) + (mb->scope_depth > 0U ? 1U : 0U);
+    if (add_len >= VELRI_BUILDER_MAX_SCOPE_PATH ||
+        cur_len >= VELRI_BUILDER_MAX_SCOPE_PATH - add_len) {
+        velri_mb_set_error(mb, VELRI_ERR_OVERFLOW);
+        mb->skipped_scope_pushes++;
+        return;
+    }
+    mb->scopes[mb->scope_depth++] = name;
 }
 
 void velri_mb_pop_scope(velri_model_builder *mb) {
-    if (mb) {
-        velri_b_pop_scope(mb->gb);
+    if (!mb) {
+        return;
     }
+    if (mb->skipped_scope_pushes > 0U) {
+        mb->skipped_scope_pushes--;
+        return;
+    }
+    if (mb->scope_depth == 0U) {
+        velri_mb_set_error(mb, VELRI_ERR_INVALID);
+        return;
+    }
+    mb->scope_depth--;
+    mb->scopes[mb->scope_depth] = nullptr;
 }
 
 void velri_mb_push_layer(velri_model_builder *mb, int32_t layer_idx) {
-    if (mb) {
-        velri_b_push_layer(mb->gb, layer_idx);
+    if (!mb) {
+        return;
     }
+    if (velri_mb_status(mb) != VELRI_OK) {
+        mb->skipped_layer_pushes++;
+        return;
+    }
+    if (layer_idx < 0) {
+        velri_mb_set_error(mb, VELRI_ERR_INVALID);
+        mb->skipped_layer_pushes++;
+        return;
+    }
+    if (mb->layer_depth >= VELRI_BUILDER_MAX_SCOPE_DEPTH) {
+        velri_mb_set_error(mb, VELRI_ERR_OVERFLOW);
+        mb->skipped_layer_pushes++;
+        return;
+    }
+    mb->layer_stack[mb->layer_depth++] = mb->current_layer;
+    mb->current_layer = layer_idx;
 }
 
 void velri_mb_pop_layer(velri_model_builder *mb) {
-    if (mb) {
-        velri_b_pop_layer(mb->gb);
+    if (!mb) {
+        return;
     }
+    if (mb->skipped_layer_pushes > 0U) {
+        mb->skipped_layer_pushes--;
+        return;
+    }
+    if (mb->layer_depth == 0U) {
+        velri_mb_set_error(mb, VELRI_ERR_INVALID);
+        return;
+    }
+    mb->layer_depth--;
+    mb->current_layer = mb->layer_stack[mb->layer_depth];
+    mb->layer_stack[mb->layer_depth] = 0;
 }
 
 void velri_mb_devices(const velri_model_builder *mb, velri_device_id *out_store,
                       velri_device_id *out_compute) {
-    velri_b_devices(mb ? mb->gb : nullptr, out_store, out_compute);
+    (void)current_devices(mb, out_store, out_compute);
 }
 
 velri_status velri_mb_resolve_devices(velri_model_builder *mb, velri_device_id *out_store,
                                       velri_device_id *out_compute) {
-    return velri_b_resolve_devices(mb ? mb->gb : nullptr, out_store, out_compute);
+    velri_status st = current_devices(mb, out_store, out_compute);
+    velri_mb_set_error(mb, st);
+    return st;
 }
+
+/* ---- Named Storage Registration ---- */
 
 velri_tensor velri_mb_weight(velri_model_builder *mb, const char *name, velri_dtype dtype,
                              uint32_t rank, const size_t *dims) {
-    return mb ? velri_b_weight(mb->gb, name, dtype, rank, dims) : VELRI_TENSOR_NONE;
+    if (!prepare_store_device(mb)) {
+        return VELRI_TENSOR_NONE;
+    }
+    return velri_b_weight(mb->gb, name, dtype, rank, dims);
 }
 
 velri_tensor velri_mb_weight_shared(velri_model_builder *mb, const char *name, velri_dtype dtype,
                                     uint32_t rank, const size_t *dims) {
-    return mb ? velri_b_weight_shared(mb->gb, name, dtype, rank, dims) : VELRI_TENSOR_NONE;
+    if (!prepare_store_device(mb)) {
+        return VELRI_TENSOR_NONE;
+    }
+    return velri_b_weight_shared(mb->gb, name, dtype, rank, dims);
 }
 
 velri_tensor velri_mb_weight_tied(velri_model_builder *mb, const char *name, const char *tie_to,
                                   velri_dtype dtype, uint32_t rank, const size_t *dims) {
-    return mb ? velri_b_weight_tied(mb->gb, name, tie_to, dtype, rank, dims) : VELRI_TENSOR_NONE;
+    if (!prepare_store_device(mb)) {
+        return VELRI_TENSOR_NONE;
+    }
+    return velri_b_weight_tied(mb->gb, name, tie_to, dtype, rank, dims);
 }
 
 velri_tensor velri_mb_state(velri_model_builder *mb, const char *name, velri_dtype dtype,
                             uint32_t rank, const size_t *dims) {
-    return mb ? velri_b_state(mb->gb, name, dtype, rank, dims) : VELRI_TENSOR_NONE;
+    if (!prepare_store_device(mb)) {
+        return VELRI_TENSOR_NONE;
+    }
+    return velri_b_state(mb->gb, name, dtype, rank, dims);
 }
 
 velri_tensor velri_mb_state_ex(velri_model_builder *mb, const char *name, velri_dtype dtype,
                                uint32_t rank, const size_t *dims, uint32_t storage_flags) {
-    return mb ? velri_b_state_ex(mb->gb, name, dtype, rank, dims, storage_flags)
-              : VELRI_TENSOR_NONE;
+    if (!prepare_store_device(mb)) {
+        return VELRI_TENSOR_NONE;
+    }
+    return velri_b_state_ex(mb->gb, name, dtype, rank, dims, storage_flags);
 }
 
 /* ---- Shared Projection Helpers & Format Hook Dispatch ---- */

@@ -18,6 +18,17 @@
  * never depends on backend names or private `velri-lib` headers.
  */
 
+enum {
+    VELRI_BUILDER_MAX_SCOPE_DEPTH = 8,
+    VELRI_BUILDER_MAX_SCOPE_PATH = 256
+};
+
+/* Checked placement resolver: only the requested placement outputs are non-null.
+ * A failing resolver aborts the tensor or operation being built and sets the builder error. */
+typedef velri_status (*velri_placement_resolve_fn)(
+    const char *scope_path, int32_t layer_idx, void *user, velri_device_id *out_store,
+    velri_device_id *out_compute);
+
 typedef struct velri_model_builder velri_model_builder;
 
 /* Optional format-plugin linear projection hook: if `logical_weight_name` uses a custom
