@@ -287,6 +287,15 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
           "default attention precision");
     CHECK(dense_cfg.kv_k_bits == 16U && dense_cfg.kv_v_bits == 16U, "dense kv quant 16/16");
     CHECK(dense_cfg.attn_mechanism == VELRI_ATTN_MECH_AUTO, "dense attn mech");
+    {
+        const char *lkv_json = "{\"model\":{},\"attention-mechanism\":\"latent-kv\"}";
+        velri_engine_config lkv_cfg;
+        velri_engine_config_init(&lkv_cfg);
+        CHECK_OK(velri_engine_config_parse(lkv_json, strlen(lkv_json), &lkv_cfg, err, sizeof(err)),
+                 "parse latent-kv attention-mechanism");
+        CHECK(lkv_cfg.attn_mechanism == VELRI_ATTN_MECH_LATENT_KV, "latent-kv attn mech");
+        velri_engine_config_destroy(&lkv_cfg);
+    }
     CHECK(fabsf(dense_cfg.sampling.temperature - 0.6f) < 1e-5f && dense_cfg.sampling.top_k == 20U,
           "dense sampling cfg");
 
@@ -345,7 +354,6 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
         "{\"model\":{\"hidden-layers\":{\"moe\":{\"routed-experts\":{\"store\":\"ram:0\"}}}}}",
         "{\"model\":{\"hidden-layers\":{\"gdn\":{\"store\":\"ram:0\"}}}}",
         "{\"model\":{\"hidden-layers\":{\"conv\":{\"store\":\"ram:0\"}}}}",
-        "{\"model\":{},\"attention-mechanism\":\"flash-attention\"}",
         "{\"model\":{},\"kv-quantization\":{\"k-bits\":8,\"v-bits\":5}}",
         "{\"model\":{},\"kv-quantization\":{\"k-bits\":16}}",
     };
@@ -534,6 +542,7 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         {"{\"model\":{\"sampling\":{\"top-p\":1e-46}}}", "top-p"},
         {"{\"model\":{\"sampling\":{\"min-p\":1e-100}}}", "min-p"},
         {"{\"model\":{},\"kv-quantization\":{\"k-bits\":99}}", "1..16"},
+        {"{\"model\":{},\"attention-mechanism\":\"flash-attention\"}", "attention-mechanism"},
         {"{\"model\":{\"hidden-layers\":{\"0-3\":{},\"3-5\":{}}}}", "overlapping"},
         {"{\"model\":{\"hidden-layers\":{\"1,1-2\":{}}}}", "duplicated"},
         {"{\"model\":{\"hidden-layers\":{\"5-2\":{}}}}", "invalid layer range"},
