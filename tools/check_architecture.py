@@ -6,9 +6,10 @@ Enforces the invariants documented in AGENTS.md:
      `src/blocks/` may use only own headers, C stdlib, or public `velri_lib/*` headers).
   2. Zero concrete backend leaks (vulkan / cpu / vk_ / device_hooks / allow_f16_matmul)
      in public headers, velri-lib core/ops/graph/plan/runtime, or Velri engine (including `src/blocks/`).
-  3. Zero model concepts in `velri-lib`: no `velri-lib/src/{blocks,layers}`, no `velri_lib/blocks.h`,
-     no name-taking tensor constructors, and no manifest/scope/block/layer/format-hook symbols in
-     `velri-lib/include/velri_lib/`.
+  3. Zero model concepts in `velri-lib`: only `{platform,core,ops,graph,plan,runtime,math,backend}`
+     under `velri-lib/src/`, no `velri_lib/blocks.h`, no `char`-typed parameters in `velri_b_*` /
+     `velri_region_*` public declarations, and no model/manifest/scope/block/layer/format-hook
+     identifiers in `velri-lib` headers, generic src dirs, tests, or tools.
   4. Pure MatOps + sanctioned `VELRI_OP_CUSTOM` only in `velri_op_kind` (16-op allowlist).
   5. Shared math (`velri-lib/src/math/slang/`) stays hardware-agnostic.
   6. Canonical symmetric file layout for every backend brick in `velri-lib/src/backend/<name>/`.
@@ -82,33 +83,40 @@ SHARED_MATH_FORBIDDEN = [
     (re.compile(r"\b_cpu\b"), "CPU identifier in shared math"),
 ]
 
+ALLOWED_VELRI_LIB_SRC_DIRS = frozenset({
+    "platform",
+    "core",
+    "ops",
+    "graph",
+    "plan",
+    "runtime",
+    "math",
+    "backend",
+})
+
 VELRI_LIB_MODEL_LEAK_PATTERNS = [
-    (
-        re.compile(
-            r"\bvelri_b_(?:weight|state|input|output|scratch)\w*\s*\([^;)]*\b(?:const\s+char|char\s+const)\s*\*"
-        ),
-        "name-taking tensor constructor in velri-lib public API",
-    ),
-    (
-        re.compile(
-            r"\bvelri_graph_add_(?:storage|tensor)\w*\s*\([^;)]*\b(?:const\s+char|char\s+const)\s*\*"
-        ),
-        "name-taking graph storage/tensor constructor in velri-lib public API",
-    ),
-    (re.compile(r"\bvelri_manifest\w*\b"), "model manifest symbol in velri-lib public API"),
-    (re.compile(r"\bvelri_block_\w+\b"), "model block symbol in velri-lib public API"),
-    (re.compile(r"\bvelri_layer_\w+\b"), "model layer symbol in velri-lib public API"),
-    (re.compile(r"\bvelri_b_(?:push|pop)_(?:scope|layer)\b"), "builder scope/layer symbol in velri-lib public API"),
+    (re.compile(r"\bvelri_manifest\w*\b"), "model manifest identifier in velri-lib"),
+    (re.compile(r"\bVELRI_MANIFEST_\w+\b"), "model manifest constant in velri-lib"),
+    (re.compile(r"\bVELRI_BUILDER_MAX_SCOPE_\w+\b"), "builder scope constant in velri-lib"),
+    (re.compile(r"\bvelri_model_builder\b|\bvelri_mb_\w+\b"), "engine model builder identifier in velri-lib"),
+    (re.compile(r"\bvelri_block_\w+\b"), "model block identifier in velri-lib"),
+    (re.compile(r"\bvelri_layer_\w+\b"), "model layer identifier in velri-lib"),
+    (re.compile(r"\bvelri_b_(?:push|pop)_(?:scope|layer)\b"), "builder scope/layer identifier in velri-lib"),
     (
         re.compile(r"\bvelri_b_(?:has_manifest|weight_shared|weight_tied|resolve_devices)\b"),
-        "manifest/scope builder helper in velri-lib public API",
+        "manifest/scope builder helper in velri-lib",
     ),
-    (re.compile(r"\bvelri_placement_resolve_fn\b"), "placement resolver callback in velri-lib public API"),
+    (re.compile(r"\bvelri_placement_resolve_fn\b"), "placement resolver callback in velri-lib"),
     (
         re.compile(r"\bvelri_custom_(?:linear|gather)_fn\b|\bvelri_b_set_custom_\w+\b"),
-        "format hook symbol in velri-lib public API",
+        "format hook identifier in velri-lib",
     ),
 ]
+
+BUILDER_REGION_DECL_RE = re.compile(
+    r"\b((?:velri_b_|velri_region_|velri_graph_add_(?:storage|tensor))\w*)\s*\("
+)
+CHAR_PARAM_RE = re.compile(r"\bchar\b")
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
 SLANG_IMPORT_RE = re.compile(r'^\s*import\s+([A-Za-z0-9_./]+)\s*;', re.MULTILINE)
@@ -158,6 +166,42 @@ def strip_c_comments(text: str) -> str:
         return "\n" * tok.count("\n") if "\n" in tok else " "
 
     return C_TOKEN_RE.sub(_replace, text)
+
+
+def strip_c_comments_and_strings(text: str) -> str:
+    def _replace(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        return "\n" * tok.count("\n") if "\n" in tok else " "
+
+    return C_TOKEN_RE.sub(_replace, text)
+
+
+def find_char_param_builder_decls(code: str) -> list[str]:
+    """Return names of `velri_b_*` / `velri_region_*` decls that take a `char`-typed parameter."""
+    hits: list[str] = []
+    n = len(code)
+    for m in BUILDER_REGION_DECL_RE.finditer(code):
+        fn_name = m.group(1)
+        # Walk balanced parentheses from the opening '(' of the parameter list.
+        i = m.end()
+        depth = 1
+        while i < n and depth > 0:
+            ch = code[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            continue
+        params = code[m.end() : i - 1]
+        # Skip whitespace after ')' and check for declaration/definition terminator (';' or '{').
+        j = i
+        while j < n and code[j].isspace():
+            j += 1
+        if j < n and code[j] in (";", "{") and CHAR_PARAM_RE.search(params):
+            hits.append(fn_name)
+    return hits
 
 
 def _strip_outer_parens(expr: str) -> str:
@@ -297,13 +341,15 @@ def iter_files(base: Path, exts: tuple[str, ...]) -> list[Path]:
 def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
     vl = root / "velri-lib"
 
-    # 0. velri-lib is graph + backends only: forbid model blocks/layers dirs and legacy blocks.h.
-    for forbidden_dir in (vl / "src" / "blocks", vl / "src" / "layers"):
-        if forbidden_dir.exists():
-            errors.append(
-                f"[forbidden-lib-layer] {rel(forbidden_dir, root)}: velri-lib must not contain "
-                f"model blocks/layers (belongs in engine src/blocks/)"
-            )
+    # 0. velri-lib is graph + backends only: allow only canonical src/* subdirs and forbid legacy blocks.h.
+    vl_src = vl / "src"
+    if vl_src.is_dir():
+        for entry in sorted(vl_src.iterdir()):
+            if entry.is_dir() and entry.name not in ALLOWED_VELRI_LIB_SRC_DIRS:
+                errors.append(
+                    f"[forbidden-lib-layer] {rel(entry, root)}: unexpected velri-lib/src/ "
+                    f"subdirectory '{entry.name}' (allowed: {sorted(ALLOWED_VELRI_LIB_SRC_DIRS)})"
+                )
     legacy_blocks_h = vl / "include" / "velri_lib" / "blocks.h"
     if legacy_blocks_h.exists():
         errors.append(
@@ -312,7 +358,8 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
         )
 
     # 1. Public headers and core/ops/graph/plan/runtime must have zero backend leaks;
-    #    public headers must also have zero model vocabulary or name-taking tensor constructors.
+    #    public headers must have zero `char`-typed params in `velri_b_*` / `velri_region_*` decls;
+    #    and all velri-lib generic dirs, tests, and tools must have zero model identifiers.
     pub_dir = vl / "include" / "velri_lib"
     generic_dirs = [
         pub_dir,
@@ -325,14 +372,18 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
     ]
     for d in generic_dirs:
         for f in iter_files(d, (".c", ".h")):
-            code = strip_c_comments(f.read_text(encoding="utf-8"))
+            raw_text = f.read_text(encoding="utf-8")
+            code = strip_c_comments(raw_text)
             for pat, desc in BACKEND_LEAK_PATTERNS:
                 if pat.search(code):
                     errors.append(f"[backend-leak] {rel(f, root)}: {desc}")
             if d == pub_dir:
-                for pat, desc in VELRI_LIB_MODEL_LEAK_PATTERNS:
-                    if pat.search(code):
-                        errors.append(f"[lib-model-leak] {rel(f, root)}: {desc}")
+                ident_code = strip_c_comments_and_strings(raw_text)
+                for fn_name in find_char_param_builder_decls(ident_code):
+                    errors.append(
+                        f"[lib-model-leak] {rel(f, root)}: '{fn_name}' declaration takes a "
+                        f"`char`-typed parameter in velri-lib public API"
+                    )
             for inc in INCLUDE_RE.findall(code):
                 inc_base = include_basename(inc)
                 if (
@@ -344,6 +395,25 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
                     or BACKEND_EXT_HEADER_RE.search(inc) is not None
                 ):
                     errors.append(f"[illegal-include] {rel(f, root)}: includes '{inc}'")
+
+    model_leak_dirs = [
+        pub_dir,
+        vl / "src" / "platform",
+        vl / "src" / "core",
+        vl / "src" / "ops",
+        vl / "src" / "graph",
+        vl / "src" / "plan",
+        vl / "src" / "runtime",
+        vl / "src" / "math",
+        vl / "tests",
+        vl / "tools",
+    ]
+    for d in model_leak_dirs:
+        for f in iter_files(d, (".c", ".h", ".slang")):
+            ident_code = strip_c_comments_and_strings(f.read_text(encoding="utf-8"))
+            for pat, desc in VELRI_LIB_MODEL_LEAK_PATTERNS:
+                if pat.search(ident_code):
+                    errors.append(f"[lib-model-leak] {rel(f, root)}: {desc}")
 
     # 2. Pure MatOps + VELRI_OP_CUSTOM allowlist in velri_op_kind.
     backend_h = vl / "include" / "velri_lib" / "backend.h"
