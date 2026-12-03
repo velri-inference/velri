@@ -888,10 +888,6 @@ static velri_tensor vtq_apply_forward_rot(velri_builder *b, velri_tensor x_f32, 
 
 static bool vtq_consumers_have_providers(const vtq_builder_attach_state *st, velri_builder *b,
                                          bool is_gather, bool is_tied, bool *out_use_provider) {
-    if (!st->query_consumers) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        return false;
-    }
     velri_format_weight_consumers c = {0};
     velri_status qst = st->query_consumers(b, is_gather, is_tied, st->query_consumers_user, &c);
     if (qst != VELRI_OK) {
