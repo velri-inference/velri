@@ -247,9 +247,11 @@ typedef struct velri_format_vtable {
      *   - For off-host store devices, prepare additionally allocates a transient host staging
      *     buffer whose peak size equals the largest materialized tensor (freed before
      *     `velri_program_prepare` returns).
-     *   - Formats implementing `release_host_pages` (e.g. VTQ) advise the OS to evict clean
-     *     quantized source mmap pages immediately after materialization; formats without
-     *     `release_host_pages` leave those quantized pages mapped until model teardown. */
+     *   - The generic runtime does not call `release_host_pages` after materialization (it does
+     *     not know a format's quantized source ranges). `materialize_weight` MAY advise the OS
+     *     to evict its own clean quantized source mmap pages immediately after dequantizing
+     *     (VTQ does so via `release_host_pages`); otherwise those quantized pages stay mapped
+     *     until model teardown. */
     velri_rc (*materialize_weight)(const velri_format_reader *reader, const char *name,
                                    velri_dtype dst_dtype, uint32_t rank, const size_t *dims,
                                    void *dst, size_t dst_bytes);
