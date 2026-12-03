@@ -54,8 +54,6 @@ static void log_unlock(void) {
 #endif
 }
 
-uint64_t cli_monotonic_ns(void) { return velri_monotonic_ns(); }
-
 void cli_ui_init_term(bool no_color, bool *out_is_tty, bool *out_use_color) {
 #if defined(_WIN32)
     bool tty = (_isatty(_fileno(stderr)) != 0);
@@ -100,7 +98,10 @@ static const char *dtype_name(velri_type t) {
     }
 }
 
-static void fput_json_str(FILE *out, const char *s) { velri_json_fput_str(out, s); }
+static bool file_json_sink(void *ctx, const char *data, size_t len) {
+    FILE *out = (FILE *)ctx;
+    return len == 0U || fwrite(data, 1U, len, out) == len;
+}
 
 void cli_ui_print_banner(const char *subcmd, const char *config_label, bool use_color) {
     const char *b = use_color ? C_BOLD C_CYAN : "";
@@ -133,7 +134,7 @@ void cli_prepare_progress_cb(void *user_ctx, velri_prepare_stage stage, uint64_t
                              uint64_t bytes_total, uint32_t tensors_done, uint32_t tensors_total) {
     cli_progress_state *ps = (cli_progress_state *)user_ctx;
     if (!ps) return;
-    uint64_t now = cli_monotonic_ns();
+    uint64_t now = velri_monotonic_ns();
 
     if (stage == VELRI_PREPARE_STAGE_PLAN) {
         ps->plan_start_ns = now;
@@ -521,14 +522,14 @@ static void fput_devices_json(FILE *out, const velri_ctx *ctx, bool include_spec
             char spec[64];
             snprintf(spec, sizeof(spec), "%s:%u", di.backend_name, di.local_index);
             fputs(",\"spec\":", out);
-            fput_json_str(out, spec);
+            (void)velri_json_write_str(spec, strlen(spec), file_json_sink, out);
         }
         fputs(",\"store\":", out);
-        fput_json_str(out, store_s);
+        (void)velri_json_write_str(store_s, strlen(store_s), file_json_sink, out);
         fputs(",\"backend\":", out);
-        fput_json_str(out, di.backend_name);
+        (void)velri_json_write_str(di.backend_name, strlen(di.backend_name), file_json_sink, out);
         fprintf(out, ",\"local_index\":%u,\"name\":", di.local_index);
-        fput_json_str(out, di.device_name);
+        (void)velri_json_write_str(di.device_name, strlen(di.device_name), file_json_sink, out);
         fprintf(out,
                 ",\"is_host_memory\":%s,\"is_uma\":%s,\"total_memory_bytes\":%" PRIu64
                 ",\"worker_count\":%u}",
@@ -587,13 +588,9 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
     velri_program_mem_report srv_mr = mr;
     bool srv_uses_batch = false;
     if (srv_conc > 1U) {
-        velri_batch_options bopts = {
-            .max_batch_seqs = srv_conc,
-            .max_batch_tokens = 0U,
-            .kv_block_size = (mr.max_ctx <= 256U) ? 4U : 16U,
-            .num_kv_blocks = 0U,
-        };
-        if (velri_program_batch_memory_report(prog, &bopts, &srv_mr) == VELRI_RC_OK) {
+        velri_batch_options bopts;
+        if (velri_oai_batch_options(prog, srv_conc, &bopts) == VELRI_RC_OK &&
+            velri_program_batch_memory_report(prog, &bopts, &srv_mr) == VELRI_RC_OK) {
             srv_uses_batch = true;
         }
     }
@@ -603,12 +600,15 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
     (void)velri_program_default_sampling(prog, &sp);
 
     if (as_json) {
+        const char *mpath = model_path ? model_path : "";
+        const char *aname = arch_name(md.arch);
+        const char *wlbl = model_weight_label(&md);
         fputs("{\"model\":{\"path\":", stdout);
-        fput_json_str(stdout, model_path ? model_path : "");
+        (void)velri_json_write_str(mpath, strlen(mpath), file_json_sink, stdout);
         fputs(",\"arch\":", stdout);
-        fput_json_str(stdout, arch_name(md.arch));
+        (void)velri_json_write_str(aname, strlen(aname), file_json_sink, stdout);
         fputs(",\"weight_type\":", stdout);
-        fput_json_str(stdout, model_weight_label(&md));
+        (void)velri_json_write_str(wlbl, strlen(wlbl), file_json_sink, stdout);
         fprintf(stdout,
                 ",\"is_quantized\":%s,\"layers\":%u,\"hidden_size\":%u,\"attention_heads\":%u,"
                 "\"kv_heads\":%u,\"head_dim\":%u,\"intermediate_size\":%u,\"vocab_size\":%u,"
@@ -622,7 +622,7 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
                 md.vocab_size, md.max_position_embeddings, md.tie_word_embeddings ? "true" : "false",
                 mr.max_ctx, mr.prefill_chunk_size, mr.has_distinct_prefill_plan ? "true" : "false",
                 (double)sp.temperature, (double)sp.top_p, sp.top_k, (double)sp.min_p);
-        fput_json_str(stdout, eff_srv.host);
+        (void)velri_json_write_str(eff_srv.host, strlen(eff_srv.host), file_json_sink, stdout);
         fprintf(stdout, ",\"port\":%u,\"max_concurrent_requests\":%u,\"mode\":\"%s\"},\"devices\":[",
                 (unsigned)eff_srv.port, srv_conc,
                 srv_uses_batch ? "paged-batch" : "single-session");
@@ -647,13 +647,14 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
             format_ctx_device_store(ctx, ri->replica_device_id, dst_s, sizeof(dst_s));
             if (i > 0U) fputc(',', stdout);
             fputs("{\"source\":", stdout);
-            fput_json_str(stdout, ri->source_name);
+            (void)velri_json_write_str(ri->source_name, strlen(ri->source_name), file_json_sink,
+                                       stdout);
             fputs(",\"replica\":", stdout);
-            fput_json_str(stdout, ri->name);
+            (void)velri_json_write_str(ri->name, strlen(ri->name), file_json_sink, stdout);
             fputs(",\"source_store\":", stdout);
-            fput_json_str(stdout, src_s);
+            (void)velri_json_write_str(src_s, strlen(src_s), file_json_sink, stdout);
             fputs(",\"replica_store\":", stdout);
-            fput_json_str(stdout, dst_s);
+            (void)velri_json_write_str(dst_s, strlen(dst_s), file_json_sink, stdout);
             fprintf(stdout, ",\"byte_size\":%zu}", ri->byte_size);
         }
         fputs("],\"out_of_range_selectors\":[", stdout);
@@ -664,7 +665,7 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
             const velri_out_of_range_selector_info *oi = &mr.out_of_range_selectors[i];
             if (i > 0U) fputc(',', stdout);
             fputs("{\"key\":", stdout);
-            fput_json_str(stdout, oi->raw_key);
+            (void)velri_json_write_str(oi->raw_key, strlen(oi->raw_key), file_json_sink, stdout);
             fprintf(stdout, ",\"max_layer\":%u}", oi->max_layer);
         }
         fputs("],\"per_device\":[", stdout);

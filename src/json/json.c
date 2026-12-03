@@ -609,47 +609,66 @@ velri_rc velri_json_finish(velri_json_reader *r) {
     return VELRI_RC_OK;
 }
 
-void velri_json_fput_str(FILE *out, const char *s) {
+bool velri_json_write_str(const char *s, size_t len, velri_json_write_fn write_fn, void *ctx) {
     static const char k_fffd[3] = {'\xEF', '\xBF', '\xBD'};
-    if (!out) return;
-    if (!s) s = "";
-    size_t n = strlen(s);
-    fputc('"', out);
-    for (size_t i = 0U; i < n;) {
+    if (!write_fn || (!s && len > 0U)) {
+        return false;
+    }
+    if (!write_fn(ctx, "\"", 1U)) {
+        return false;
+    }
+    for (size_t i = 0U; i < len;) {
         size_t run = i;
-        while (run < n) {
+        while (run < len) {
             unsigned char ch = (unsigned char)s[run];
-            if (ch < 0x20U || ch >= 0x80U || ch == '"' || ch == '\\') break;
+            if (ch < 0x20U || ch >= 0x80U || ch == '"' || ch == '\\') {
+                break;
+            }
             run++;
         }
         if (run > i) {
-            (void)fwrite(s + i, 1U, run - i, out);
+            if (!write_fn(ctx, s + i, run - i)) {
+                return false;
+            }
             i = run;
             continue;
         }
         unsigned char c = (unsigned char)s[i];
         if (c < 0x80U) {
+            char esc[7];
+            const char *out = esc;
+            size_t out_len = 2U;
             switch (c) {
-            case '"':  fputs("\\\"", out); break;
-            case '\\': fputs("\\\\", out); break;
-            case '\b': fputs("\\b", out);  break;
-            case '\f': fputs("\\f", out);  break;
-            case '\n': fputs("\\n", out);  break;
-            case '\r': fputs("\\r", out);  break;
-            case '\t': fputs("\\t", out);  break;
-            default:   fprintf(out, "\\u%04x", (unsigned)c); break;
+            case '"':  out = "\\\""; break;
+            case '\\': out = "\\\\"; break;
+            case '\b': out = "\\b";  break;
+            case '\f': out = "\\f";  break;
+            case '\n': out = "\\n";  break;
+            case '\r': out = "\\r";  break;
+            case '\t': out = "\\t";  break;
+            default:
+                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+                out_len = 6U;
+                break;
+            }
+            if (!write_fn(ctx, out, out_len)) {
+                return false;
             }
             i++;
         } else {
-            size_t ulen = velri_json_valid_utf8_len((const unsigned char *)(s + i), n - i);
+            size_t ulen = velri_json_valid_utf8_len((const unsigned char *)(s + i), len - i);
             if (ulen > 0U) {
-                (void)fwrite(s + i, 1U, ulen, out);
+                if (!write_fn(ctx, s + i, ulen)) {
+                    return false;
+                }
                 i += ulen;
             } else {
-                (void)fwrite(k_fffd, 1U, sizeof(k_fffd), out);
+                if (!write_fn(ctx, k_fffd, sizeof(k_fffd))) {
+                    return false;
+                }
                 i++;
             }
         }
     }
-    fputc('"', out);
+    return write_fn(ctx, "\"", 1U);
 }

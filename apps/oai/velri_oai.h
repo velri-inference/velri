@@ -80,6 +80,11 @@ const char *velri_oai_server_host(const velri_oai_server *srv);
 const char *velri_oai_server_model_id(const velri_oai_server *srv);
 uint32_t velri_oai_server_concurrency(const velri_oai_server *srv);
 
+/* Populate the server's canonical paged-KV batch options for `prog` and `concurrency`
+ * (`1..VELRI_SERVER_MAX_CONCURRENT_REQUESTS`). */
+velri_rc velri_oai_batch_options(const velri_program *prog, uint32_t concurrency,
+                                 velri_batch_options *out_opts);
+
 /* Return the active server's exact per-device memory report (shared paged-KV batch engine when
  * active, or single-session program report otherwise). */
 velri_rc velri_oai_server_memory_report(const velri_oai_server *srv,

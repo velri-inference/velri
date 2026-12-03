@@ -964,15 +964,162 @@ static void test_shipped_example_files(void) {
 }
 
 static void test_format_registry(void) {
-    CHECK(velri_format_count() >= 1U, "static format table has built-in vtq");
-    const velri_format_vtable *vtq = velri_format_find("vtq");
-    CHECK(vtq != nullptr && strcmp(vtq->name, "vtq") == 0, "find built-in vtq format");
-    CHECK(velri_format_find("unknown-fmt") == nullptr, "unknown format returns nullptr");
+    const velri_format_vtable *vtq = velri_format_vtq_vtable();
+    CHECK(vtq != nullptr && vtq->name != nullptr && strcmp(vtq->name, "vtq") == 0,
+          "built-in vtq format vtable");
     const uint8_t magic_ok[4] = {'V', 'T', 'Q', '\0'};
     const uint8_t magic_no[4] = {'G', 'G', 'U', 'F'};
     CHECK(velri_format_probe(magic_ok, sizeof(magic_ok)) == vtq, "probe matching VTQ magic");
     CHECK(velri_format_probe(magic_no, sizeof(magic_no)) == nullptr, "probe non-matching magic");
-    printf("  [PASS] static built-in format table (count, find, probe)\n");
+    printf("  [PASS] static built-in format table (vtq vtable, probe)\n");
+}
+
+static void test_prefill_chunk_precedence(bool has_vk) {
+    char err[256] = {0};
+    const velri_model_desc md = {
+        .arch = VELRI_ARCH_GPT2,
+        .vocab_size = 64U,
+        .max_position_embeddings = 1024U,
+        .hidden_size = 32U,
+        .num_hidden_layers = 2U,
+        .num_attention_heads = 2U,
+        .num_key_value_heads = 2U,
+        .head_dim = 16U,
+        .intermediate_size = 64U,
+        .norm_eps = 1e-5f,
+        .hidden_act = VELRI_ACTIVATION_GELU_TANH,
+        .tie_word_embeddings = true,
+        .weight_type = VELRI_TYPE_F32,
+        .qkv_bias = true,
+        .o_bias = true,
+        .mlp_bias = true,
+        .fused_qkv = true,
+    };
+
+    /* Single-device CPU precedence: explicit program prefill-chunk-size overrides context preferred. */
+    {
+        const char *ctx_json =
+            "{\"backends\":{\"cpu\":{\"threads\":2,\"prefill-chunk-size\":128}}}";
+        velri_ctx *rt_ctx = nullptr;
+        CHECK_RC(velri_ctx_create_from_json(nullptr, ctx_json, strlen(ctx_json), &rt_ctx, err,
+                                            sizeof(err)),
+                 "create cpu prefill-chunk ctx");
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(rt_ctx, &md, &m), "create synthetic gpt2");
+
+        const char *p_inherit = "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
+        velri_program *prog = nullptr;
+        velri_program_options popts = {
+            .dry_run = true,
+            .placement_json = p_inherit,
+            .placement_json_len = strlen(p_inherit),
+        };
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare cpu inherit chunk");
+        velri_program_mem_report rep;
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report cpu inherit chunk");
+        CHECK(rep.prefill_chunk_size == 128U,
+              "program without explicit prefill-chunk-size uses context preferred (128)");
+        CHECK_RC(velri_program_destroy(prog), "destroy cpu inherit prog");
+
+        const char *p_override =
+            "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"},"
+            "\"backends\":{\"cpu\":{\"prefill-chunk-size\":512}}}";
+        popts.placement_json = p_override;
+        popts.placement_json_len = strlen(p_override);
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare cpu override chunk");
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report cpu override chunk");
+        CHECK(rep.prefill_chunk_size == 512U,
+              "explicit program backends.cpu.prefill-chunk-size=512 overrides context 128");
+        CHECK_RC(velri_program_destroy(prog), "destroy cpu override prog");
+
+        CHECK_RC(velri_model_destroy(m), "destroy synthetic gpt2");
+        CHECK_RC(velri_ctx_destroy(rt_ctx), "destroy cpu prefill-chunk ctx");
+    }
+
+    if (has_vk) {
+        /* Multi-device precedence (context vulkan=128, program cpu=512 -> 512): an explicit
+         * program-level `backends.<x>.prefill-chunk-size` beats every device's preferred value. */
+        const char *ctx_json =
+            "{\"backends\":{\"cpu\":{\"threads\":2},\"vulkan\":{\"prefill-chunk-size\":128}}}";
+        velri_ctx *rt_ctx = nullptr;
+        CHECK_RC(velri_ctx_create_from_json(nullptr, ctx_json, strlen(ctx_json), &rt_ctx, err,
+                                            sizeof(err)),
+                 "create hybrid prefill-chunk ctx");
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(rt_ctx, &md, &m), "create synthetic hybrid gpt2");
+
+        const char *p_cpu_exp =
+            "{"
+            "  \"model\": {"
+            "    \"store\": \"vram:0\","
+            "    \"compute\": \"vulkan:0\","
+            "    \"hidden-layers\": {"
+            "      \"dense-mlp\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" }"
+            "    }"
+            "  },"
+            "  \"backends\": { \"cpu\": { \"prefill-chunk-size\": 512 } }"
+            "}";
+        velri_program *prog = nullptr;
+        velri_program_options popts = {
+            .dry_run = true,
+            .placement_json = p_cpu_exp,
+            .placement_json_len = strlen(p_cpu_exp),
+        };
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare hybrid cpu=512");
+        velri_program_mem_report rep;
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report hybrid cpu=512");
+        CHECK(rep.prefill_chunk_size == 512U,
+              "context vulkan=128 + program cpu=512 resolves to 512 (explicit beats preferred)");
+        CHECK_RC(velri_program_destroy(prog), "destroy hybrid cpu=512");
+
+        /* Without program overrides, device preferred chunk (vulkan=128) applies. */
+        const char *p_no_exp =
+            "{"
+            "  \"model\": {"
+            "    \"store\": \"vram:0\","
+            "    \"compute\": \"vulkan:0\","
+            "    \"hidden-layers\": {"
+            "      \"dense-mlp\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" }"
+            "    }"
+            "  }"
+            "}";
+        popts.placement_json = p_no_exp;
+        popts.placement_json_len = strlen(p_no_exp);
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare hybrid preferred");
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report hybrid preferred");
+        CHECK(rep.prefill_chunk_size == 128U,
+              "hybrid without program override uses context preferred vulkan=128");
+        CHECK_RC(velri_program_destroy(prog), "destroy hybrid preferred");
+
+        /* With both program overrides active, minimum across explicit overrides applies (256). */
+        const char *p_both_exp =
+            "{"
+            "  \"model\": {"
+            "    \"store\": \"vram:0\","
+            "    \"compute\": \"vulkan:0\","
+            "    \"hidden-layers\": {"
+            "      \"dense-mlp\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" }"
+            "    }"
+            "  },"
+            "  \"backends\": {"
+            "    \"cpu\": { \"prefill-chunk-size\": 512 },"
+            "    \"vulkan\": { \"prefill-chunk-size\": 256 }"
+            "  }"
+            "}";
+        popts.placement_json = p_both_exp;
+        popts.placement_json_len = strlen(p_both_exp);
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare hybrid both explicit");
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report hybrid both explicit");
+        CHECK(rep.prefill_chunk_size == 256U,
+              "hybrid with both explicit overrides takes min(512, 256) == 256");
+        CHECK_RC(velri_program_destroy(prog), "destroy hybrid both explicit");
+
+        CHECK_RC(velri_model_destroy(m), "destroy synthetic hybrid gpt2");
+        CHECK_RC(velri_ctx_destroy(rt_ctx), "destroy hybrid prefill-chunk ctx");
+        printf("  [PASS] prefill-chunk-size precedence (context vulkan=128 + program cpu=512 -> 512)\n");
+    } else {
+        printf("  [PASS] prefill-chunk-size precedence (CPU; vulkan skipped in this build)\n");
+    }
 }
 
 int main(void) {
@@ -998,6 +1145,7 @@ int main(void) {
     test_example_configs_and_cascade(ctx, cpu_dev, has_vk, vk_dev);
     test_placement_validation_errors(ctx, cpu_dev);
     test_json_driven_gpt2_hybrid(ctx, cpu_dev, has_vk, vk_dev);
+    test_prefill_chunk_precedence(has_vk);
 
     velri_context_destroy(ctx);
     printf("=== Config & Placement Suite PASSED ===\n");
