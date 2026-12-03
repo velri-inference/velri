@@ -21,7 +21,13 @@ Every change in this repository MUST obey these hard boundaries. They are enforc
 - Backends MUST NOT `#include` files from another backend (`src/backend/<A>/` ↛ `src/backend/<B>/`).
 - Backend-specific settings are passed generically as `(backend_name, key, value)` options and parsed/validated solely in `src/backend/<name>/device.c`.
 
-## 4. Code & Kernel Hygiene
+## 4. Plug-In Weight Formats (`src/formats/<name>/`)
+- **One directory per format:** adding a weight container format (e.g. GGUF, safetensors) means adding one self-contained directory `src/formats/<name>/` (or `tests/formats/<name>/` in test builds) with **zero edits anywhere else**. CMake auto-discovers formats into generated `formats.h` and includes optional per-format `format.cmake` (for custom kernel/shader rules) and `tests.cmake`.
+- **Canonical HuggingFace tensor names:** model architectures (`src/models/arch/`) use canonical HuggingFace tensor names (`model.layers.N.self_attn.q_proj.weight`, etc.) exclusively. Each format maps its native names to canonical names inside the format (`canonical_name`, `find_tensor`, `tensor_at`, `detect_from_tensors`).
+- **Typed metadata & typed tokenizer source:** formats supply typed model descriptors via `read_desc` and typed tokenizer data via `velri_format_metadata.tokenizer_source` (`velri_tokenizer_source`: vocab + scores/ranks, merges, token types, special IDs, pre-tokenizer/decoder kind, chat template). HuggingFace `tokenizer.json` parsing is one producer of that typed source.
+- **Mandatory pure-MatOp fallback for `VELRI_OP_CUSTOM`:** every format-specific `VELRI_OP_CUSTOM` path MUST have a pure-MatOp fallback (`LINEAR` / `GATHER` / `FWHT`, with optional load/bind-time dequantization via `materialize_weight`) when a backend lacks a provider (probed via `velri_format_device_supports_graph`). Never return `UNSUPPORTED` solely because a custom provider is absent.
+
+## 5. Code & Kernel Hygiene
 - **C23 strict:** `-std=c23 -Wall -Wextra -Wpedantic -Werror -fno-fast-math`; zero warnings on Clang Release and GCC Debug + ASan/UBSan.
 - **Zero hot-path heap/device allocations (`0 B`)** during `velri_slot_run` / `velri_session_step`.
 - **No dead/superseded kernels:** every `.c` and `.slang` file in `src/` must be actively compiled/imported. When a new kernel strictly supersedes an older one, delete the old variant in the same change.
