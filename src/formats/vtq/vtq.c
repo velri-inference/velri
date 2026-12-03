@@ -976,11 +976,6 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
     return VELRI_RC_OK;
 }
 
-static bool vtq_has_tensor_cb(const void *ctx, const char *name) {
-    const velri_format_reader *reader = (const velri_format_reader *)ctx;
-    return velri_vtq_find_tensor(reader, name, nullptr, nullptr) == VELRI_RC_OK;
-}
-
 static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_desc *out_desc,
                             char *err_msg, size_t err_cap) {
     if (!reader || !out_desc) {
@@ -1024,7 +1019,11 @@ static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_des
     }
 
     if (arch->policy->detect_from_tensors) {
-        arch->policy->detect_from_tensors(&cfg, vtq_has_tensor_cb, reader, &d);
+        const velri_format_tensor_probe probe = {
+            .vt = velri_format_vtq_vtable(),
+            .reader = reader,
+        };
+        arch->policy->detect_from_tensors(&cfg, velri_format_has_tensor_cb, &probe, &d);
     }
 
     /* Deterministic weight_type detection independent of footer JSON key / shard ordering:
@@ -1125,8 +1124,8 @@ static velri_rc vtq_read_metadata(const velri_format_reader *reader,
     return VELRI_RC_OK;
 }
 
-static void vtq_release_host_pages(const velri_format_reader *reader, const void *data,
-                                   size_t bytes) {
+void velri_vtq_release_host_pages(const velri_format_reader *reader, const void *data,
+                                  size_t bytes) {
     if (!reader || !reader->shards) {
         return;
     }
@@ -1718,8 +1717,9 @@ const velri_format_vtable *velri_format_vtq_vtable(void) {
         .tensor_at = vtq_tensor_at,
         .read_metadata = vtq_read_metadata,
         .attach_builder = velri_vtq_attach_builder,
+        .materialize_weight = velri_vtq_materialize_weight,
         .read_quant_codecs = velri_vtq_read_quant_codecs,
-        .release_host_pages = vtq_release_host_pages,
+        .release_host_pages = velri_vtq_release_host_pages,
         .stream_begin = vtq_stream_begin,
         .stream_tensor = vtq_stream_tensor,
         .stream_end = vtq_stream_end,

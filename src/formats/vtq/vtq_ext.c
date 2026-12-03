@@ -15,6 +15,8 @@
 #define VELRI_VTQ_HAS_SPIRV_EXT 0
 #endif
 
+#include <limits.h>
+#include <stdio.h>
 #include <string.h>
 
 /*
@@ -682,10 +684,160 @@ typedef struct {
     const velri_format_reader *reader;
     velri_ext_op_id trellis_op_id;
     velri_ext_op_id gather_op_id;
+    uint64_t linear_provider_mask; /* Bit d => device d natively supports trellis_op_id */
+    uint64_t gather_provider_mask; /* Bit d => device d natively supports gather_op_id */
+    velri_format_query_consumers_fn query_consumers;
+    void *query_consumers_user;
 } vtq_builder_attach_state;
 
 static_assert(sizeof(vtq_builder_attach_state) <= sizeof(velri_format_builder_ctx),
               "vtq_builder_attach_state fits in velri_format_builder_ctx");
+
+static bool vtq_format_deq_name(const char *logical_weight_name,
+                                char out_name[VELRI_MANIFEST_NAME_MAX]) {
+    size_t wlen = strlen(logical_weight_name);
+    size_t base_len = velri_vtq_has_suffix(logical_weight_name, ".weight") ? (wlen - 7U) : wlen;
+    if (base_len == 0U || base_len > (size_t)INT_MAX) {
+        return false;
+    }
+    int n = snprintf(out_name, VELRI_MANIFEST_NAME_MAX, "%.*s.vtq.deq", (int)base_len,
+                     logical_weight_name);
+    return n > 0 && (size_t)n < (size_t)VELRI_MANIFEST_NAME_MAX;
+}
+
+static velri_status vtq_add_probe_view(velri_graph *g, velri_device_id dev,
+                                       velri_storage_kind kind, velri_dtype dt, uint32_t rank,
+                                       const size_t *dims, velri_view_id *out_vid) {
+    size_t bytes = velri_dtype_bytes(dt);
+    for (uint32_t d = 0U; d < rank; ++d) {
+        bytes *= dims[d];
+    }
+    velri_storage_desc sd = {
+        .kind = kind,
+        .dtype = dt,
+        .byte_size = bytes,
+        .align = 64U,
+        .device_id = dev,
+    };
+    velri_storage_id sid = VELRI_INVALID_ID;
+    velri_status st = velri_graph_add_storage(g, &sd, &sid);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    velri_tensor_view tv;
+    st = velri_tensor_view_contiguous(sid, dt, rank, dims, 0U, &tv);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    return velri_graph_add_view(g, &tv, out_vid);
+}
+
+static velri_status vtq_probe_trellis_linear(velri_context *vl_ctx, velri_ext_op_id trellis_id,
+                                             velri_device_id dev,
+                                             velri_format_probe_graph_fn probe_fn,
+                                             void *probe_user) {
+    velri_graph *g = nullptr;
+    velri_status st = velri_graph_create(&g);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    const size_t dx[2] = {1U, VTQ_TRELLIS_TILE_COLS};
+    const size_t dw[1] = {816U};
+    const size_t ddr[1] = {VTQ_TRELLIS_SUPER_ROWS};
+    const size_t dsl[2] = {1U, 5U};
+    const size_t dcb[1] = {sizeof(vtq_trellis_codec_entry)};
+    const size_t dy[2] = {1U, VTQ_TRELLIS_SUPER_ROWS};
+    velri_view_id vx, vw, vdr, vsl, vcb, vy;
+    st = vtq_add_probe_view(g, dev, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, 2U, dx, &vx);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 1U, dw, &vw);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, 1U, ddr, &vdr);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_I32, 2U, dsl, &vsl);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 1U, dcb, &vcb);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 2U, dy, &vy);
+    if (st == VELRI_OK) {
+        velri_op_desc op;
+        memset(&op, 0, sizeof(op));
+        op.kind = VELRI_OP_CUSTOM;
+        op.dynamic_seq = true;
+        op.num_inputs = 6U;
+        op.num_outputs = 1U;
+        for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+        op.inputs[0] = vx;
+        op.inputs[1] = vw;
+        op.inputs[3] = vdr;
+        op.inputs[4] = vsl;
+        op.inputs[5] = vcb;
+        op.outputs[0] = vy;
+        const vtq_trellis_op_params tp = {
+            .padded_m = VTQ_TRELLIS_SUPER_ROWS,
+            .padded_k = VTQ_TRELLIS_TILE_COLS,
+        };
+        op.attr.custom.ext_op_id = trellis_id;
+        op.attr.custom.params_size = (uint32_t)sizeof(tp);
+        memcpy(op.attr.custom.params, &tp, sizeof(tp));
+        st = velri_graph_add_op(g, &op, dev, nullptr);
+        if (st == VELRI_OK) {
+            st = probe_fn ? probe_fn(vl_ctx, g, probe_user)
+                          : velri_format_device_supports_graph(vl_ctx, g);
+        }
+    }
+    velri_graph_destroy(g);
+    return st;
+}
+
+static velri_status vtq_probe_trellis_gather(velri_context *vl_ctx, velri_ext_op_id gather_id,
+                                             velri_device_id dev,
+                                             velri_format_probe_graph_fn probe_fn,
+                                             void *probe_user) {
+    velri_graph *g = nullptr;
+    velri_status st = velri_graph_create(&g);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    const size_t dids[1] = {1U};
+    const size_t dw[1] = {816U};
+    const size_t ddr[1] = {VTQ_TRELLIS_SUPER_ROWS};
+    const size_t dsl[2] = {1U, 5U};
+    const size_t dcb[1] = {sizeof(vtq_trellis_codec_entry)};
+    const size_t dy[2] = {1U, VTQ_TRELLIS_TILE_COLS};
+    velri_view_id vids, vw, vdr, vsl, vcb, vy;
+    st = vtq_add_probe_view(g, dev, VELRI_STORAGE_INPUT, VELRI_DTYPE_I32, 1U, dids, &vids);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 1U, dw, &vw);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, 1U, ddr, &vdr);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_I32, 2U, dsl, &vsl);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 1U, dcb, &vcb);
+    if (st == VELRI_OK) st = vtq_add_probe_view(g, dev, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 2U, dy, &vy);
+    if (st == VELRI_OK) {
+        velri_op_desc op;
+        memset(&op, 0, sizeof(op));
+        op.kind = VELRI_OP_CUSTOM;
+        op.dynamic_seq = true;
+        op.num_inputs = 5U;
+        op.num_outputs = 1U;
+        for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+        op.inputs[0] = vids;
+        op.inputs[1] = vw;
+        op.inputs[2] = vdr;
+        op.inputs[3] = vsl;
+        op.inputs[4] = vcb;
+        op.outputs[0] = vy;
+        const vtq_trellis_gather_params gp = {
+            .orig_m = VTQ_TRELLIS_SUPER_ROWS,
+            .padded_m = VTQ_TRELLIS_SUPER_ROWS,
+            .padded_k = VTQ_TRELLIS_TILE_COLS,
+        };
+        op.attr.custom.ext_op_id = gather_id;
+        op.attr.custom.params_size = (uint32_t)sizeof(gp);
+        memcpy(op.attr.custom.params, &gp, sizeof(gp));
+        st = velri_graph_add_op(g, &op, dev, nullptr);
+        if (st == VELRI_OK) {
+            st = probe_fn ? probe_fn(vl_ctx, g, probe_user)
+                          : velri_format_device_supports_graph(vl_ctx, g);
+        }
+    }
+    velri_graph_destroy(g);
+    return st;
+}
 
 static velri_tensor vtq_weight_or_shared(velri_builder *b, const char *name, velri_dtype dtype,
                                          uint32_t rank, const size_t *dims, bool allow_shared) {
@@ -716,6 +868,52 @@ static bool vtq_bind_trellis_weights(velri_builder *b, const vtq_trellis_weight_
     return velri_b_status(b) == VELRI_OK;
 }
 
+static velri_tensor vtq_apply_forward_rot(velri_builder *b, velri_tensor x_f32, velri_tensor w_suh,
+                                          const vtq_trellis_weight_info *qi,
+                                          bool require_padded_width) {
+    if (qi->rot_kind == VTQ_ROT_INNER_DCT) {
+        return velri_b_fwht(b, x_f32, w_suh, 0U, (size_t)qi->padded_k, false);
+    }
+    if (qi->rot_kind == VTQ_ROT_BLOCK_FWHT) {
+        if (qi->rot_block_size == 0U) {
+            velri_b_set_error(b, VELRI_ERR_INVALID);
+            return VELRI_TENSOR_NONE;
+        }
+        return velri_b_fwht(b, x_f32, w_suh, (size_t)qi->rot_block_size, (size_t)qi->padded_k,
+                            false);
+    }
+    if (qi->rot_kind == VTQ_ROT_NONE) {
+        if (w_suh.valid || (require_padded_width && x_f32.dims[1] < (size_t)qi->padded_k)) {
+            return velri_b_fwht(b, x_f32, w_suh, 1U, (size_t)qi->padded_k, false);
+        }
+        return x_f32;
+    }
+    velri_b_set_error(b, VELRI_ERR_UNSUPPORTED);
+    return VELRI_TENSOR_NONE;
+}
+
+static bool vtq_consumers_have_providers(const vtq_builder_attach_state *st, velri_builder *b,
+                                         bool is_gather, bool is_tied, bool *out_use_provider) {
+    if (!st->query_consumers) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return false;
+    }
+    velri_format_weight_consumers c = {0};
+    velri_status qst = st->query_consumers(b, is_gather, is_tied, st->query_consumers_user, &c);
+    if (qst != VELRI_OK) {
+        velri_b_set_error(b, qst);
+        return false;
+    }
+    if (c.force_fallback || (c.linear_consumers | c.gather_consumers) == 0U) {
+        *out_use_provider = false;
+        return true;
+    }
+    bool lin_ok = ((c.linear_consumers & st->linear_provider_mask) == c.linear_consumers);
+    bool gat_ok = ((c.gather_consumers & st->gather_provider_mask) == c.gather_consumers);
+    *out_use_provider = lin_ok && gat_ok;
+    return true;
+}
+
 static bool vtq_custom_linear_cb(velri_builder *b, const char *logical_weight_name,
                                  const char *bias_name_or_null, velri_tensor x_f32,
                                  velri_tensor out_or_none, size_t out_dim, bool is_tied,
@@ -740,37 +938,54 @@ static bool vtq_custom_linear_cb(velri_builder *b, const char *logical_weight_na
         return true;
     }
 
+    bool use_provider = false;
+    if (!vtq_consumers_have_providers(&st, b, false, is_tied, &use_provider)) {
+        return true;
+    }
+
+    velri_tensor w_bias = VELRI_TENSOR_NONE;
+    if (bias_name_or_null) {
+        const size_t bias_dims[1] = {out_dim};
+        w_bias = velri_b_weight(b, bias_name_or_null, VELRI_DTYPE_F32, 1U, bias_dims);
+        if (velri_b_status(b) != VELRI_OK) {
+            return true;
+        }
+    }
+
+    if (!use_provider) {
+        /* Pure-MatOp fallback: bind host-dequantized F32 weight `[out_dim, padded_k]` + FWHT + LINEAR. */
+        char deq_name[VELRI_MANIFEST_NAME_MAX];
+        if (!vtq_format_deq_name(logical_weight_name, deq_name)) {
+            velri_b_set_error(b, VELRI_ERR_OVERFLOW);
+            return true;
+        }
+        const size_t deq_dims[2] = {out_dim, (size_t)qi.padded_k};
+        velri_tensor w_deq =
+            vtq_weight_or_shared(b, deq_name, VELRI_DTYPE_F32, 2U, deq_dims, is_tied);
+        velri_tensor w_suh = VELRI_TENSOR_NONE;
+        if (qi.has_suh) {
+            const size_t suh_dims[1] = {(size_t)qi.padded_k};
+            w_suh = vtq_weight_or_shared(b, qi.suh_name, qi.suh_dtype, 1U, suh_dims, is_tied);
+        }
+        if (velri_b_status(b) != VELRI_OK) {
+            return true;
+        }
+        velri_tensor x_in = vtq_apply_forward_rot(b, x_f32, w_suh, &qi, true);
+        if (!x_in.valid) {
+            return true;
+        }
+        *out_result = out_or_none.valid ? velri_b_linear_into(b, x_in, w_deq, w_bias, out_or_none)
+                                        : velri_b_linear(b, x_in, w_deq, w_bias);
+        return true;
+    }
+
     velri_tensor w_data, w_d_row, w_slices, w_codecs, w_suh;
     if (!vtq_bind_trellis_weights(b, &qi, is_tied, &w_data, &w_d_row, &w_slices, &w_codecs,
                                   &w_suh)) {
         return true;
     }
-    velri_tensor w_bias = VELRI_TENSOR_NONE;
-    if (bias_name_or_null) {
-        const size_t bias_dims[1] = {out_dim};
-        w_bias = velri_b_weight(b, bias_name_or_null, VELRI_DTYPE_F32, 1U, bias_dims);
-    }
-    if (velri_b_status(b) != VELRI_OK) {
-        return true;
-    }
 
-    velri_tensor x_in = x_f32;
-    if (qi.rot_kind == VTQ_ROT_INNER_DCT) {
-        x_in = velri_b_fwht(b, x_f32, w_suh, 0U, (size_t)qi.padded_k, false);
-    } else if (qi.rot_kind == VTQ_ROT_BLOCK_FWHT) {
-        if (qi.rot_block_size == 0U) {
-            velri_b_set_error(b, VELRI_ERR_INVALID);
-            return true;
-        }
-        x_in = velri_b_fwht(b, x_f32, w_suh, (size_t)qi.rot_block_size, (size_t)qi.padded_k, false);
-    } else if (qi.rot_kind == VTQ_ROT_NONE) {
-        if (w_suh.valid) {
-            x_in = velri_b_fwht(b, x_f32, w_suh, 1U, (size_t)qi.padded_k, false);
-        }
-    } else {
-        velri_b_set_error(b, VELRI_ERR_UNSUPPORTED);
-        return true;
-    }
+    velri_tensor x_in = vtq_apply_forward_rot(b, x_f32, w_suh, &qi, false);
     if (!x_in.valid) {
         return true;
     }
@@ -815,24 +1030,51 @@ static bool vtq_custom_gather_cb(velri_builder *b, const char *logical_weight_na
         return true;
     }
 
-    velri_tensor w_data, w_d_row, w_slices, w_codecs, w_suh;
-    if (!vtq_bind_trellis_weights(b, &qi, true, &w_data, &w_d_row, &w_slices, &w_codecs, &w_suh)) {
+    bool use_provider = false;
+    if (!vtq_consumers_have_providers(&st, b, true, true, &use_provider)) {
         return true;
     }
 
-    const size_t rot_dims[2] = {max_seq_len, (size_t)qi.padded_k};
-    velri_tensor out_rot = velri_b_scratch(b, VELRI_DTYPE_F32, 2U, rot_dims);
-    if (!out_rot.valid) {
-        return true;
+    velri_tensor w_suh = VELRI_TENSOR_NONE;
+    velri_tensor out_rot = VELRI_TENSOR_NONE;
+    if (!use_provider) {
+        /* Pure-MatOp fallback: bind host-dequantized F32 table `[vocab_size, padded_k]` + GATHER. */
+        char deq_name[VELRI_MANIFEST_NAME_MAX];
+        if (!vtq_format_deq_name(logical_weight_name, deq_name)) {
+            velri_b_set_error(b, VELRI_ERR_OVERFLOW);
+            return true;
+        }
+        const size_t deq_dims[2] = {vocab_size, (size_t)qi.padded_k};
+        velri_tensor w_deq =
+            vtq_weight_or_shared(b, deq_name, VELRI_DTYPE_F32, 2U, deq_dims, true);
+        if (qi.has_suh) {
+            const size_t suh_dims[1] = {(size_t)qi.padded_k};
+            w_suh = vtq_weight_or_shared(b, qi.suh_name, qi.suh_dtype, 1U, suh_dims, true);
+        }
+        if (velri_b_status(b) != VELRI_OK) {
+            return true;
+        }
+        out_rot = velri_b_embedding(b, w_deq, ids, 0U, max_seq_len);
+    } else {
+        velri_tensor w_data, w_d_row, w_slices, w_codecs;
+        if (!vtq_bind_trellis_weights(b, &qi, true, &w_data, &w_d_row, &w_slices, &w_codecs,
+                                      &w_suh)) {
+            return true;
+        }
+        const size_t rot_dims[2] = {max_seq_len, (size_t)qi.padded_k};
+        out_rot = velri_b_scratch(b, VELRI_DTYPE_F32, 2U, rot_dims);
+        if (!out_rot.valid) {
+            return true;
+        }
+        velri_tensor inputs[5] = {ids, w_data, w_d_row, w_slices, w_codecs};
+        vtq_trellis_gather_params params = {
+            .orig_m = (uint32_t)vocab_size,
+            .padded_m = qi.padded_m,
+            .padded_k = qi.padded_k,
+        };
+        out_rot = velri_b_custom_op(b, st.gather_op_id, inputs, 5U, out_rot, &params,
+                                    (uint32_t)sizeof(params), true);
     }
-    velri_tensor inputs[5] = {ids, w_data, w_d_row, w_slices, w_codecs};
-    vtq_trellis_gather_params params = {
-        .orig_m = (uint32_t)vocab_size,
-        .padded_m = qi.padded_m,
-        .padded_k = qi.padded_k,
-    };
-    out_rot = velri_b_custom_op(b, st.gather_op_id, inputs, 5U, out_rot, &params,
-                                (uint32_t)sizeof(params), true);
     if (!out_rot.valid) {
         return true;
     }
@@ -872,8 +1114,9 @@ static bool vtq_custom_gather_cb(velri_builder *b, const char *logical_weight_na
 }
 
 velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_context *vl_ctx,
-                                  velri_builder *b, velri_format_builder_ctx *bctx) {
-    if (!reader || !vl_ctx || !b || !bctx) {
+                                  velri_builder *b, const velri_format_attach_opts *opts,
+                                  velri_format_builder_ctx *bctx) {
+    if (!reader || !vl_ctx || !b || !opts || !opts->query_consumers || !bctx) {
         return VELRI_RC_ERR_INVALID;
     }
     if (reader->num_codecs == 0U) {
@@ -886,15 +1129,97 @@ velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_conte
         st = velri_vtq_register_gather_ext_op(vl_ctx, &gather_id);
     }
     if (st != VELRI_OK) {
-        return VELRI_RC_ERR_UNSUPPORTED;
+        return velri_format_rc_from_status(st);
     }
+
+    const uint64_t disabled_mask = opts->disabled_provider_mask;
+    uint64_t linear_mask = 0U;
+    uint64_t gather_mask = 0U;
+    uint32_t ndev = velri_context_device_count(vl_ctx);
+    if (ndev > 64U) ndev = 64U;
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        if ((disabled_mask & (UINT64_C(1) << d)) != 0U) {
+            continue;
+        }
+        velri_status pst = vtq_probe_trellis_linear(vl_ctx, trellis_id, d, opts->probe_graph,
+                                                    opts->probe_graph_user);
+        if (pst == VELRI_OK) {
+            linear_mask |= (UINT64_C(1) << d);
+        } else if (pst != VELRI_ERR_UNSUPPORTED) {
+            return velri_format_rc_from_status(pst);
+        }
+        pst = vtq_probe_trellis_gather(vl_ctx, gather_id, d, opts->probe_graph,
+                                       opts->probe_graph_user);
+        if (pst == VELRI_OK) {
+            gather_mask |= (UINT64_C(1) << d);
+        } else if (pst != VELRI_ERR_UNSUPPORTED) {
+            return velri_format_rc_from_status(pst);
+        }
+    }
+
     vtq_builder_attach_state state = {
         .reader = reader,
         .trellis_op_id = trellis_id,
         .gather_op_id = gather_id,
+        .linear_provider_mask = linear_mask,
+        .gather_provider_mask = gather_mask,
+        .query_consumers = opts->query_consumers,
+        .query_consumers_user = opts->query_consumers_user,
     };
     memcpy(bctx->storage, &state, sizeof(state));
     velri_b_set_custom_linear(b, vtq_custom_linear_cb, bctx->storage);
     velri_b_set_custom_gather(b, vtq_custom_gather_cb, bctx->storage);
+    return VELRI_RC_OK;
+}
+
+velri_rc velri_vtq_materialize_weight(const velri_format_reader *reader, const char *name,
+                                      velri_dtype dst_dtype, uint32_t rank, const size_t *dims,
+                                      void *dst, size_t dst_bytes) {
+    if (!reader || !name || !dims || !dst) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (reader->num_codecs == 0U || !velri_vtq_has_suffix(name, ".vtq.deq")) {
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+    size_t nlen = strlen(name);
+    size_t base_len = nlen - 8U; /* strip ".vtq.deq" */
+    if (base_len == 0U || base_len > (size_t)INT_MAX) {
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+    char logical_name[VELRI_MANIFEST_NAME_MAX];
+    int n = snprintf(logical_name, sizeof(logical_name), "%.*s.weight", (int)base_len, name);
+    if (n <= 0 || (size_t)n >= sizeof(logical_name)) {
+        return VELRI_RC_ERR_OVERFLOW;
+    }
+    vtq_trellis_weight_info qi;
+    if (!velri_vtq_query_trellis_weight(reader, logical_name, &qi)) {
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+    if (dst_dtype != VELRI_DTYPE_F32 || rank != 2U || dims[0] == 0U ||
+        dims[0] > (size_t)qi.padded_m || dims[1] != (size_t)qi.padded_k ||
+        (qi.orig_m != 0U && dims[0] > (size_t)qi.orig_m)) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (dims[0] > SIZE_MAX / dims[1] || (dims[0] * dims[1]) > SIZE_MAX / sizeof(float) ||
+        dst_bytes != dims[0] * dims[1] * sizeof(float)) {
+        return VELRI_RC_ERR_INVALID;
+    }
+
+    const void *w_data = nullptr;
+    const void *d_row = nullptr;
+    const void *slices = nullptr;
+    velri_format_tensor_desc data_desc, drow_desc, slices_desc;
+    if (velri_vtq_find_tensor(reader, qi.data_name, &data_desc, &w_data) != VELRI_RC_OK ||
+        velri_vtq_find_tensor(reader, qi.d_row_name, &drow_desc, &d_row) != VELRI_RC_OK ||
+        velri_vtq_find_tensor(reader, qi.slices_name, &slices_desc, &slices) != VELRI_RC_OK ||
+        !w_data || !d_row || !slices) {
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+    vtq_trellis_dequant_host_f32((const uint8_t *)w_data, d_row, qi.d_row_dtype == VELRI_DTYPE_F16,
+                                 (const int32_t *)slices, qi.num_slices, qi.slice_cols,
+                                 reader->codecs, (float *)dst, (uint32_t)dims[0], qi.padded_k);
+    velri_vtq_release_host_pages(reader, w_data, data_desc.byte_size);
+    velri_vtq_release_host_pages(reader, d_row, drow_desc.byte_size);
+    velri_vtq_release_host_pages(reader, slices, slices_desc.byte_size);
     return VELRI_RC_OK;
 }

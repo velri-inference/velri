@@ -7,22 +7,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum {
-    VELRI_PRETOK_NONE = 0,
-    VELRI_PRETOK_GPT2 = 1,
-    VELRI_PRETOK_LLAMA3 = 2,
-    VELRI_PRETOK_QWEN2 = 3,
-    VELRI_PRETOK_DEEPSEEK = 4,
-    VELRI_PRETOK_O200K = 5,
-    VELRI_PRETOK_METASPACE = 6
-} velri_pretok_mode;
-
-typedef enum {
-    VELRI_DEC_RAW = 0,
-    VELRI_DEC_BYTELEVEL = 1,
-    VELRI_DEC_METASPACE = 2
-} velri_dec_mode;
-
 typedef struct {
     uint32_t offset;
     uint32_t len;
@@ -76,14 +60,10 @@ struct velri_tokenizer {
     bool add_prefix_space;
     bool dec_strip_prefix;
     bool byte_fallback;
-    bool eos_from_explicit;
-    bool bos_explicit_null;
-    bool has_add_bos_token;
-    bool add_bos_token;
 
     int32_t unk_id;
     int32_t bos_id;
-    int32_t eos_ids[16];
+    int32_t eos_ids[VELRI_TOK_MAX_EOS_IDS];
     uint32_t num_eos_ids;
     char *chat_template;
 };
@@ -100,6 +80,9 @@ bool velri_tok_utf8_decode_cp(const char *s, size_t len, uint32_t *out_cp, size_
 void velri_tok_byte_to_utf8(uint8_t b, char out[2], size_t *out_len);
 bool velri_tok_utf8_to_byte(const char *s, size_t len, size_t *consumed, uint8_t *out_byte);
 
+velri_rc velri_tokenizer_build_from_source(const velri_tokenizer_source *src,
+                                           velri_tokenizer **out_tok, char *err_msg,
+                                           size_t err_cap);
 velri_rc velri_tokenizer_load_from_metadata(const velri_format_metadata *meta,
                                             velri_tokenizer **out_tok, char *err_msg,
                                             size_t err_cap);

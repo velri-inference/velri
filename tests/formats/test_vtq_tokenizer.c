@@ -2,6 +2,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "formats/format.h"
+#include "models/arch_registry.h"
+#include "tokenizer/tokenizer_internal.h"
 #include "velri/velri.h"
 
 #include <math.h>
@@ -1387,6 +1390,373 @@ static void test_wave2_vtq_metadata_and_mixed_dtypes(const char *dir) {
     printf("  [PASS] Wave 2: mistral alias, partial_rotary_factor, rope_scaling & mixed-dtype VTQ\n");
 }
 
+/* ---- Canonical Tensor Name Contract Test (Mock Foreign-Named Format) ---- */
+
+struct mock_foreign_reader {
+    const char *const *native_names;
+    size_t count;
+};
+
+static velri_rc mock_foreign_canonical_name(const velri_format_reader *reader,
+                                            const char *native_name, char *out_canonical,
+                                            size_t out_cap) {
+    (void)reader;
+    static const struct {
+        const char *native;
+        const char *canonical;
+    } k_map[] = {
+        {"blk.0.attn_q", "model.layers.0.self_attn.q_proj.weight"},
+        {"blk.0.attn_qkv", "model.layers.0.self_attn.qkv_proj.weight"},
+        {"blk.0.attn_q_norm", "model.layers.0.self_attn.q_norm.weight"},
+    };
+    for (size_t i = 0U; i < sizeof(k_map) / sizeof(k_map[0]); ++i) {
+        if (strcmp(native_name, k_map[i].native) == 0) {
+            size_t len = strlen(k_map[i].canonical);
+            if (len >= out_cap) {
+                return VELRI_RC_ERR_OVERFLOW;
+            }
+            memcpy(out_canonical, k_map[i].canonical, len + 1U);
+            return VELRI_RC_OK;
+        }
+    }
+    return VELRI_RC_ERR_NOT_FOUND;
+}
+
+static velri_rc mock_foreign_find_tensor(const velri_format_reader *reader, const char *name,
+                                         velri_format_tensor_desc *out_desc,
+                                         const void **out_data) {
+    const struct mock_foreign_reader *mr = (const struct mock_foreign_reader *)reader;
+    for (size_t i = 0U; i < mr->count; ++i) {
+        char canon[VELRI_FORMAT_TENSOR_NAME_MAX];
+        if (mock_foreign_canonical_name(reader, mr->native_names[i], canon, sizeof(canon)) ==
+                VELRI_RC_OK &&
+            strcmp(canon, name) == 0) {
+            if (out_desc) {
+                memset(out_desc, 0, sizeof(*out_desc));
+                snprintf(out_desc->name, sizeof(out_desc->name), "%s", canon);
+            }
+            if (out_data) *out_data = nullptr;
+            return VELRI_RC_OK;
+        }
+    }
+    return VELRI_RC_ERR_NOT_FOUND;
+}
+
+static void test_canonical_tensor_name_contract(void) {
+    /* 1. Identity mapping when canonical_name hook is nullptr (VTQ). */
+    const velri_format_vtable *vtq = velri_format_find("vtq");
+    CHECK(vtq != nullptr && vtq->canonical_name == nullptr, "vtq uses identity canonical names");
+    char buf[VELRI_FORMAT_TENSOR_NAME_MAX];
+    CHECK_RC(velri_format_canonical_name(vtq, nullptr, "model.layers.0.self_attn.q_proj.weight",
+                                         buf, sizeof(buf)),
+             "identity canonical_name");
+    CHECK(strcmp(buf, "model.layers.0.self_attn.q_proj.weight") == 0, "identity matches input");
+    CHECK(velri_format_canonical_name(vtq, nullptr, "model.layers.0.self_attn.q_proj.weight", buf,
+                                      8U) == VELRI_RC_ERR_OVERFLOW,
+          "identity rejects short buffer");
+
+    /* 2. Foreign-name format maps to canonical HF names and drives detect_from_tensors. */
+    const velri_format_vtable mock_vt = {
+        .name = "mock_foreign",
+        .find_tensor = mock_foreign_find_tensor,
+        .canonical_name = mock_foreign_canonical_name,
+    };
+    const char *foreign_tensors[2] = {"blk.0.attn_q_norm", "blk.0.attn_qkv"};
+    struct mock_foreign_reader mr = {.native_names = foreign_tensors, .count = 2U};
+    const velri_format_reader *rd = (const velri_format_reader *)&mr;
+
+    CHECK_RC(velri_format_canonical_name(&mock_vt, rd, "blk.0.attn_q", buf, sizeof(buf)),
+             "map blk.0.attn_q");
+    CHECK(strcmp(buf, "model.layers.0.self_attn.q_proj.weight") == 0, "canonical q_proj name");
+    CHECK(velri_format_canonical_name(&mock_vt, rd, "blk.0.unknown", buf, sizeof(buf)) ==
+              VELRI_RC_ERR_NOT_FOUND,
+          "unmapped foreign name returns NOT_FOUND");
+    CHECK(velri_format_canonical_name(&mock_vt, rd, "blk.0.attn_q", buf, 10U) ==
+              VELRI_RC_ERR_OVERFLOW,
+          "short buffer returns OVERFLOW");
+
+    const velri_arch_ops *llama = velri_arch_find(VELRI_ARCH_LLAMA);
+    CHECK(llama != nullptr && llama->policy && llama->policy->detect_from_tensors != nullptr,
+          "llama detect_from_tensors available");
+    velri_model_desc d;
+    memset(&d, 0, sizeof(d));
+    const velri_format_tensor_probe probe = {.vt = &mock_vt, .reader = rd};
+    llama->policy->detect_from_tensors(nullptr, velri_format_has_tensor_cb, &probe, &d);
+    CHECK(d.qk_norm && d.fused_qkv,
+          "detect_from_tensors detects qk_norm & fused_qkv on canonical names mapped from foreign names");
+    printf("  [PASS] canonical tensor name contract (identity + foreign mapping + detect_from_tensors)\n");
+}
+
+static void test_typed_tokenizer_source(void) {
+    char err[256] = {0};
+
+    /* 1. Typed ByteLevel BPE source (zero JSON) with added/special tokens. */
+    const velri_tok_vocab_entry vocab[] = {
+        {0, "h", 1U, 0U},
+        {1, "e", 1U, 0U},
+        {2, "l", 1U, 0U},
+        {3, "o", 1U, 0U},
+        {4, "he", 2U, 0U},
+        {5, "hel", 3U, 0U},
+        {6, "hell", 4U, 0U},
+        {7, "hello", 5U, 0U},
+        {8, "\xC4\xA0", 2U, 0U},
+        {9, "w", 1U, 0U},
+        {10, "r", 1U, 0U},
+        {11, "d", 1U, 0U},
+        {12, "\xC4\xA0w", 3U, 0U},
+        {13, "wo", 2U, 0U},
+        {14, "wor", 3U, 0U},
+        {15, "worl", 4U, 0U},
+        {16, "world", 5U, 0U},
+        {17, "\xC4\xA0world", 7U, 0U},
+        {18, "!", 1U, 0U},
+        {19, "<|endoftext|>", 13U, VELRI_TOK_FLAG_ADDED | VELRI_TOK_FLAG_SPECIAL},
+        {20, "<|begin_of_text|>", 17U, VELRI_TOK_FLAG_ADDED | VELRI_TOK_FLAG_SPECIAL},
+    };
+    const velri_tok_merge_entry merges[] = {
+        {"\xC4\xA0", 2U, "world", 5U, 8U},
+        {"worl", 4U, "d", 1U, 7U},
+        {"wor", 3U, "l", 1U, 6U},
+        {"wo", 2U, "r", 1U, 5U},
+        {"w", 1U, "o", 1U, 4U},
+        {"hell", 4U, "o", 1U, 3U},
+        {"hel", 3U, "l", 1U, 2U},
+        {"he", 2U, "l", 1U, 1U},
+        {"h", 1U, "e", 1U, 0U},
+    };
+    const int32_t eos_ids[2] = {19, 18};
+    const char *tmpl = "<|user|>\n{{msg}}";
+    const velri_tokenizer_source src = {
+        .vocab = vocab,
+        .num_vocab = sizeof(vocab) / sizeof(vocab[0]),
+        .merges = merges,
+        .num_merges = sizeof(merges) / sizeof(merges[0]),
+        .has_explicit_merge_ranks = true,
+        .pretok_mode = VELRI_PRETOK_LLAMA3,
+        .dec_mode = VELRI_DEC_BYTELEVEL,
+        .bos_id = 20,
+        .unk_id = -1,
+        .eos_ids = eos_ids,
+        .num_eos_ids = 2U,
+        .chat_template = tmpl,
+        .chat_template_len = strlen(tmpl),
+    };
+
+    /* Load through velri_format_metadata with zero JSON slices. */
+    const velri_format_metadata meta = {.tokenizer_source = &src};
+    velri_tokenizer *ttok = nullptr;
+    CHECK_RC(velri_tokenizer_load_from_metadata(&meta, &ttok, err, sizeof(err)),
+             "load typed tokenizer from metadata");
+    CHECK(velri_tokenizer_vocab_size(ttok) == 21U, "typed vocab_size == 21");
+    CHECK(velri_tokenizer_bos_id(ttok) == 20, "typed bos_id == 20");
+    CHECK(velri_tokenizer_eos_id(ttok) == 19 && velri_tokenizer_is_eos(ttok, 19) &&
+              velri_tokenizer_is_eos(ttok, 18),
+          "typed multi-eos");
+    CHECK(velri_tokenizer_chat_template(ttok) &&
+              strcmp(velri_tokenizer_chat_template(ttok), tmpl) == 0,
+          "typed chat_template");
+
+    const char *sample = "<|begin_of_text|>hello world!<|endoftext|>";
+    int32_t tids[16];
+    size_t tlen = 0U;
+    CHECK_RC(velri_tokenizer_encode(ttok, sample, strlen(sample), false, tids, 16U, &tlen),
+             "encode typed");
+    CHECK(tlen == 5U && tids[0] == 20 && tids[1] == 7 && tids[2] == 17 && tids[3] == 18 &&
+              tids[4] == 19,
+          "typed ByteLevel + special token IDs exact");
+
+    char dec[64];
+    size_t dlen = 0U;
+    CHECK_RC(velri_tokenizer_decode(ttok, tids, tlen, true, dec, sizeof(dec), &dlen),
+             "decode typed skip special");
+    CHECK(strcmp(dec, "hello world!") == 0, "typed special skipped when skip_special=true");
+    CHECK_RC(velri_tokenizer_decode(ttok, tids, tlen, false, dec, sizeof(dec), &dlen),
+             "decode typed keep special");
+    CHECK(strcmp(dec, sample) == 0, "typed round-trip with specials exact");
+    velri_tokenizer_destroy(ttok);
+
+    /* 2. Typed Metaspace source with explicit unk_id + non-special added token (lstrip). */
+    const velri_tok_vocab_entry mvocab[] = {
+        {0, "<unk>", 5U, 0U},
+        {1, "\xE2\x96\x81", 3U, 0U},
+        {2, "a", 1U, 0U},
+        {3, "b", 1U, 0U},
+        {4, "\xE2\x96\x81" "a", 4U, 0U},
+        {5, "\xE2\x96\x81" "ab", 5U, 0U},
+        {6, "@tag", 4U, VELRI_TOK_FLAG_ADDED | VELRI_TOK_FLAG_LSTRIP},
+    };
+    const velri_tok_merge_entry mmerges[] = {
+        {"\xE2\x96\x81", 3U, "a", 1U, 0U},
+        {"\xE2\x96\x81" "a", 4U, "b", 1U, 0U},
+    };
+    const velri_tokenizer_source msrc = {
+        .vocab = mvocab,
+        .num_vocab = sizeof(mvocab) / sizeof(mvocab[0]),
+        .merges = mmerges,
+        .num_merges = sizeof(mmerges) / sizeof(mmerges[0]),
+        .pretok_mode = VELRI_PRETOK_METASPACE,
+        .dec_mode = VELRI_DEC_METASPACE,
+        .add_prefix_space = true,
+        .dec_strip_prefix = true,
+        .bos_id = -1,
+        .unk_id = 0,
+    };
+    velri_tokenizer *mtok = nullptr;
+    CHECK_RC(velri_tokenizer_build_from_source(&msrc, &mtok, err, sizeof(err)),
+             "build typed metaspace tok");
+    CHECK_RC(velri_tokenizer_encode(mtok, "ab @tag?", 8U, false, tids, 16U, &tlen),
+             "encode typed metaspace");
+    CHECK(tlen == 3U && tids[0] == 5 && tids[1] == 6 && tids[2] == 0,
+          "typed metaspace + added(lstrip) + unk_id exact");
+    CHECK_RC(velri_tokenizer_decode(mtok, tids, 2U, true, dec, sizeof(dec), &dlen),
+             "decode typed metaspace keeps non-special added token");
+    CHECK(strcmp(dec, "ab@tag") == 0, "non-special added token preserved on skip_special=true");
+    velri_tokenizer_destroy(mtok);
+
+    /* 3. Out-of-vocab competing merges: explicit rank swap, implicit array-order fallback,
+     *    duplicate-pair minimum-rank retention, and HF tokenizer.json parity. */
+    {
+        const velri_tok_vocab_entry m3_vocab[] = {
+            {0, "a", 1U, 0U},
+            {1, "b", 1U, 0U},
+            {2, "c", 1U, 0U},
+            {3, "ab", 2U, 0U},
+            {4, "bc", 2U, 0U},
+        };
+        /* "abc" is intentionally NOT in m3_vocab so BPE merges must execute (no fast path). */
+        const velri_tok_merge_entry merges_bc_first[] = {
+            {"a", 1U, "b", 1U, 10U},
+            {"b", 1U, "c", 1U, 1U},
+        };
+        const velri_tok_merge_entry merges_ab_first[] = {
+            {"a", 1U, "b", 1U, 1U},
+            {"b", 1U, "c", 1U, 10U},
+        };
+        const velri_tok_merge_entry merges_dup_lower_second[] = {
+            {"a", 1U, "b", 1U, 20U},
+            {"b", 1U, "c", 1U, 5U},
+            {"a", 1U, "b", 1U, 1U},
+        };
+        const velri_tok_merge_entry merges_dup_lower_first[] = {
+            {"a", 1U, "b", 1U, 1U},
+            {"b", 1U, "c", 1U, 5U},
+            {"a", 1U, "b", 1U, 20U},
+        };
+        const velri_tok_merge_entry merges_implicit_order[] = {
+            {"a", 1U, "b", 1U, 99U}, /* rank ignored when has_explicit_merge_ranks == false */
+            {"b", 1U, "c", 1U, 0U},
+        };
+
+        velri_tokenizer_source rsrc = {
+            .vocab = m3_vocab,
+            .num_vocab = sizeof(m3_vocab) / sizeof(m3_vocab[0]),
+            .merges = merges_bc_first,
+            .num_merges = sizeof(merges_bc_first) / sizeof(merges_bc_first[0]),
+            .has_explicit_merge_ranks = true,
+            .pretok_mode = VELRI_PRETOK_NONE,
+            .dec_mode = VELRI_DEC_RAW,
+            .bos_id = -1,
+            .unk_id = -1,
+        };
+        velri_tokenizer *rtok = nullptr;
+        int32_t rids[8];
+        size_t rlen = 0U;
+
+        /* Explicit rank: b+c (rank 1) beats a+b (rank 10) -> [a=0, bc=4]. */
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)), "build bc-first");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen), "enc abc bc-first");
+        CHECK(rlen == 2U && rids[0] == 0 && rids[1] == 4,
+              "explicit merge rank: b+c (1) < a+b (10) yields [a, bc]");
+
+        /* Compare against equivalent HF tokenizer.json (merges ordered ["b c", "a b"]). */
+        const char *hf_abc_json =
+            "{\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"ab\":3,\"bc\":4},"
+            "\"merges\":[\"b c\",\"a b\"]}}";
+        velri_tokenizer *hftok = nullptr;
+        int32_t hfids[8];
+        size_t hflen = 0U;
+        CHECK_RC(velri_tokenizer_load_from_json(hf_abc_json, strlen(hf_abc_json), &hftok, err,
+                                                sizeof(err)),
+                 "load hf abc json");
+        CHECK_RC(velri_tokenizer_encode(hftok, "abc", 3U, false, hfids, 8U, &hflen), "enc hf abc");
+        CHECK(hflen == rlen && memcmp(hfids, rids, rlen * sizeof(int32_t)) == 0,
+              "typed explicit-rank BPE matches equivalent HF tokenizer.json on OOV merge");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abcb", 4U, false, rids, 8U, &rlen), "enc typed abcb");
+        CHECK_RC(velri_tokenizer_encode(hftok, "abcb", 4U, false, hfids, 8U, &hflen), "enc hf abcb");
+        CHECK(rlen == 3U && rids[0] == 0 && rids[1] == 4 && rids[2] == 1 && hflen == rlen &&
+                  memcmp(hfids, rids, rlen * sizeof(int32_t)) == 0,
+              "typed and HF BPE match on multi-step OOV piece abcb");
+        velri_tokenizer_destroy(hftok);
+        velri_tokenizer_destroy(rtok);
+
+        /* Swapped ranks: a+b (rank 1) beats b+c (rank 10) -> [ab=3, c=2]. */
+        rsrc.merges = merges_ab_first;
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)), "build ab-first");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen), "enc abc ab-first");
+        CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
+              "swapping explicit merge ranks changes token IDs from [0,4] to [3,2]");
+        velri_tokenizer_destroy(rtok);
+
+        /* Duplicate merge pair keeps MINIMUM rank regardless of insertion order. */
+        rsrc.merges = merges_dup_lower_second;
+        rsrc.num_merges = sizeof(merges_dup_lower_second) / sizeof(merges_dup_lower_second[0]);
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)),
+                 "build dup lower-second");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen),
+                 "enc abc dup lower-second");
+        CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
+              "merge_insert keeps minimum rank (1 < 5) when lower rank appears second");
+        velri_tokenizer_destroy(rtok);
+
+        rsrc.merges = merges_dup_lower_first;
+        rsrc.num_merges = sizeof(merges_dup_lower_first) / sizeof(merges_dup_lower_first[0]);
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)),
+                 "build dup lower-first");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen),
+                 "enc abc dup lower-first");
+        CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
+              "merge_insert keeps minimum rank (1 < 5) when lower rank appears first");
+        velri_tokenizer_destroy(rtok);
+
+        /* Implicit rank mode (has_explicit_merge_ranks == false) uses array index. */
+        rsrc.merges = merges_implicit_order;
+        rsrc.num_merges = sizeof(merges_implicit_order) / sizeof(merges_implicit_order[0]);
+        rsrc.has_explicit_merge_ranks = false;
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)),
+                 "build implicit order");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen),
+                 "enc abc implicit order");
+        CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
+              "implicit merge ranks follow array index order");
+        velri_tokenizer_destroy(rtok);
+    }
+
+    /* 4. Negative validation checks on malformed typed source. */
+    velri_tokenizer *bad = nullptr;
+    velri_tokenizer_source empty_src = {.bos_id = -1, .unk_id = -1};
+    CHECK(velri_tokenizer_build_from_source(&empty_src, &bad, err, sizeof(err)) ==
+                  VELRI_RC_ERR_INVALID &&
+              bad == nullptr,
+          "empty typed vocab rejected");
+    velri_tok_vocab_entry neg_v[1] = {{-1, "x", 1U, 0U}};
+    velri_tokenizer_source neg_src = {
+        .vocab = neg_v, .num_vocab = 1U, .bos_id = -1, .unk_id = -1};
+    CHECK(velri_tokenizer_build_from_source(&neg_src, &bad, err, sizeof(err)) ==
+                  VELRI_RC_ERR_INVALID &&
+              bad == nullptr,
+          "negative token ID rejected");
+    velri_tokenizer_source bad_eos = src;
+    bad_eos.num_eos_ids = VELRI_TOK_MAX_EOS_IDS + 1U;
+    CHECK(velri_tokenizer_build_from_source(&bad_eos, &bad, err, sizeof(err)) ==
+                  VELRI_RC_ERR_INVALID &&
+              bad == nullptr,
+          "excessive eos_ids rejected");
+
+    printf("  [PASS] typed tokenizer source (ByteLevel, Metaspace, added/special flags, zero-JSON metadata)\n");
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -1488,6 +1858,8 @@ int main(void) {
     test_gpt2_sharded_and_config_placement(dir);
     test_vtq_direct_stream_sharded();
     test_wave2_vtq_metadata_and_mixed_dtypes(dir);
+    test_canonical_tensor_name_contract();
+    test_typed_tokenizer_source();
     test_tokenizer_edge_cases();
 
 #if !defined(_WIN32)

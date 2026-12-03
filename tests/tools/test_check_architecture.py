@@ -371,6 +371,87 @@ class TestCheckArchitecture(unittest.TestCase):
             arch.check_velri_engine_boundaries(errors, root)
             self.assertTrue(any("[engine-private-inc]" in e for e in errors), errors)
 
+    def test_format_brick_discovery_and_orphan_checks(self) -> None:
+        # Format brick without format.cmake auto-globs top-level *.c cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "src" / "formats" / "demo" / "demo.c", "int demo_ok(void) { return 0; }\n")
+            errors: list[str] = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+        # Format brick with format.cmake checks every .c/.slang against format.cmake.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root / "src" / "formats" / "demo" / "format.cmake",
+                "target_sources(${VELRI_FORMAT_TARGET} PRIVATE ${VELRI_FORMAT_DIR}/demo.c)\n",
+            )
+            _write(root / "src" / "formats" / "demo" / "demo.c", "int demo_ok(void) { return 0; }\n")
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+            _write(root / "src" / "formats" / "demo" / "unused.c", "int dead(void) { return 1; }\n")
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertTrue(any("[orphan-engine-source]" in e and "unused.c" in e for e in errors), errors)
+
+        # Format brick test_*.c referenced from tests.cmake passes (with or without format.cmake),
+        # while referencing test_*.c in format.cmake or leaving it unreferenced is flagged.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "src" / "formats" / "demo" / "demo.c", "int demo_ok(void) { return 0; }\n")
+            _write(
+                root / "src" / "formats" / "demo" / "test_demo.c",
+                "int main(void) { return 0; }\n",
+            )
+            # Without tests.cmake reference, test_demo.c is flagged as an orphan.
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertTrue(any("[orphan-engine-source]" in e and "test_demo.c" in e for e in errors), errors)
+
+            # Adding tests.cmake referencing test_demo.c passes cleanly (auto-glob excludes test_*.c).
+            _write(
+                root / "src" / "formats" / "demo" / "tests.cmake",
+                "add_executable(test_demo ${VELRI_FORMAT_DIR}/test_demo.c)\n",
+            )
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+            # With format.cmake referencing demo.c and tests.cmake referencing test_demo.c -> passes.
+            _write(
+                root / "src" / "formats" / "demo" / "format.cmake",
+                "target_sources(${VELRI_FORMAT_TARGET} PRIVATE ${VELRI_FORMAT_DIR}/demo.c)\n",
+            )
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+            # Compiling test_demo.c via format.cmake into the engine MUST be flagged.
+            _write(
+                root / "src" / "formats" / "demo" / "format.cmake",
+                "target_sources(${VELRI_FORMAT_TARGET} PRIVATE "
+                "${VELRI_FORMAT_DIR}/demo.c ${VELRI_FORMAT_DIR}/test_demo.c)\n",
+            )
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertTrue(any("[test-in-engine]" in e and "test_demo.c" in e for e in errors), errors)
+
+        # A test_*.c placed directly under engine src/ is also flagged as [test-in-engine].
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "src" / "runtime" / "test_leak.c", "int main(void) { return 0; }\n")
+            _write(root / "CMakeLists.txt", "add_library(velri_engine src/runtime/eng.c src/runtime/test_leak.c)\n")
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertTrue(any("[test-in-engine]" in e and "test_leak.c" in e for e in errors), errors)
+
     def test_real_repo_passes(self) -> None:
         errors: list[str] = []
         arch.check_velri_lib_boundaries(errors, REPO_ROOT)

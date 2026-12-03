@@ -378,7 +378,11 @@ void vtq_trellis_gather_host_f32(const int32_t *ids, const uint8_t *w_data, cons
                                  uint32_t slice_cols, const vtq_trellis_codec_entry *codecs,
                                  float *y, uint32_t y_stride, uint32_t orig_m, uint32_t padded_k,
                                  uint32_t t_start, uint32_t t_end);
-#if VELRI_VTQ_X86_AVX2
+void vtq_trellis_dequant_host_f32(const uint8_t *w_data, const void *d_row, bool d_row_f16,
+                                  const int32_t *slices, uint32_t num_slices, uint32_t slice_cols,
+                                  const vtq_trellis_codec_entry *codecs, float *out,
+                                  uint32_t orig_m, uint32_t padded_k);
+#if defined(VELRI_VTQ_X86_AVX2) && VELRI_VTQ_X86_AVX2
 void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
                                  const uint8_t *w_data, const float *bias, const void *d_row,
                                  bool d_row_f16, const int32_t *slices, uint32_t num_slices,
@@ -387,11 +391,19 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
                                  uint32_t padded_k, uint32_t bg_start, uint32_t bg_end);
 #endif
 
+const velri_format_vtable *velri_format_vtq_vtable(void);
+void velri_vtq_release_host_pages(const velri_format_reader *reader, const void *data,
+                                  size_t bytes);
+
 /* vtq_ext.c */
 velri_status velri_vtq_register_ext_ops(velri_context *vl_ctx, velri_ext_op_id *out_trellis_id);
 velri_status velri_vtq_register_gather_ext_op(velri_context *vl_ctx,
                                               velri_ext_op_id *out_gather_id);
 velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_context *vl_ctx,
-                                  velri_builder *b, velri_format_builder_ctx *bctx);
+                                  velri_builder *b, const velri_format_attach_opts *opts,
+                                  velri_format_builder_ctx *bctx);
+velri_rc velri_vtq_materialize_weight(const velri_format_reader *reader, const char *name,
+                                      velri_dtype dst_dtype, uint32_t rank, const size_t *dims,
+                                      void *dst, size_t dst_bytes);
 
 #endif /* VELRI_FORMATS_VTQ_INTERNAL_H */
