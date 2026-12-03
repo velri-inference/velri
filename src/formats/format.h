@@ -249,8 +249,15 @@ typedef struct {
 bool velri_format_has_tensor_cb(const void *ctx, const char *canonical_name);
 
 /* Probe whether `vl_ctx` natively executes `probe_graph` without host fallback (dry-run,
- * 0 B device allocations). Used by format plugins to select `VELRI_OP_CUSTOM` providers when
- * available on a device and pure-MatOp fallback otherwise. */
-bool velri_format_device_supports_graph(velri_context *vl_ctx, const velri_graph *probe_graph);
+ * 0 B device allocations). Returns `VELRI_OK` when a native provider supports the graph,
+ * `VELRI_ERR_UNSUPPORTED` when no native provider exists on the target device (triggering
+ * pure-MatOp fallback), or any other `velri_status` (`VELRI_ERR_INVALID`, `VELRI_ERR_NOMEM`,
+ * `VELRI_ERR_NOT_FOUND`, etc.) which format plugins MUST propagate out of `attach_builder`
+ * rather than silently falling back. */
+velri_status velri_format_device_supports_graph(velri_context *vl_ctx,
+                                                const velri_graph *probe_graph);
+
+/* Convert a `velri-lib` status code into the corresponding engine `velri_rc`. */
+velri_rc velri_format_rc_from_status(velri_status st);
 
 #endif /* VELRI_FORMATS_FORMAT_H */

@@ -1095,6 +1095,52 @@ static void qtest_write_vtq(const char *path, const char *extra_footer, const qt
     free(offs);
 }
 
+static velri_status qtest_validate_ok(const velri_resolved_op *op, void *ud) {
+    (void)op;
+    (void)ud;
+    return VELRI_OK;
+}
+
+static velri_status qtest_validate_invalid(const velri_resolved_op *op, void *ud) {
+    (void)op;
+    (void)ud;
+    return VELRI_ERR_INVALID;
+}
+
+static velri_graph *qtest_make_custom_probe_graph(velri_ext_op_id op_id, velri_device_id dev) {
+    velri_graph *g = nullptr;
+    CHECK_OK(velri_graph_create(&g), "create probe graph");
+    const size_t d1[1] = {4U};
+    velri_storage_desc sd_in = {
+        .kind = VELRI_STORAGE_INPUT, .dtype = VELRI_DTYPE_F32, .byte_size = 16U, .align = 64U,
+        .device_id = dev,
+    };
+    velri_storage_desc sd_out = {
+        .kind = VELRI_STORAGE_OUTPUT, .dtype = VELRI_DTYPE_F32, .byte_size = 16U, .align = 64U,
+        .device_id = dev,
+    };
+    velri_storage_id sid_in = VELRI_INVALID_ID, sid_out = VELRI_INVALID_ID;
+    CHECK_OK(velri_graph_add_storage(g, &sd_in, &sid_in), "add probe input storage");
+    CHECK_OK(velri_graph_add_storage(g, &sd_out, &sid_out), "add probe output storage");
+    velri_tensor_view tv_in, tv_out;
+    CHECK_OK(velri_tensor_view_contiguous(sid_in, VELRI_DTYPE_F32, 1U, d1, 0U, &tv_in), "view in");
+    CHECK_OK(velri_tensor_view_contiguous(sid_out, VELRI_DTYPE_F32, 1U, d1, 0U, &tv_out), "view out");
+    velri_view_id vid_in = VELRI_INVALID_ID, vid_out = VELRI_INVALID_ID;
+    CHECK_OK(velri_graph_add_view(g, &tv_in, &vid_in), "add view in");
+    CHECK_OK(velri_graph_add_view(g, &tv_out, &vid_out), "add view out");
+    velri_op_desc op;
+    memset(&op, 0, sizeof(op));
+    op.kind = VELRI_OP_CUSTOM;
+    op.num_inputs = 1U;
+    op.num_outputs = 1U;
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+    op.inputs[0] = vid_in;
+    op.outputs[0] = vid_out;
+    op.attr.custom.ext_op_id = op_id;
+    CHECK_OK(velri_graph_add_op(g, &op, dev, nullptr), "add probe custom op");
+    return g;
+}
+
 static void test_vtq_trellis_custom_op_fallback_parity(void) {
     /* Full synthetic 2-layer GQA Llama model in `.vtq` v2 with Trellis-quantized tied embeddings,
      * Inner-DCT / Block-FWHT / unrotated projections, non-multiple orig_m (VOCAB=30 < padded_m=32)
@@ -1311,6 +1357,102 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
     CHECK_RC(velri_model_destroy(model), "destroy synth trellis model");
     CHECK_RC(velri_ctx_destroy(fb_ctx), "destroy fallback ctx");
     CHECK_RC(velri_ctx_destroy(ectx), "destroy engine ctx");
+
+    /* 3. Device probe status & attach_builder error propagation (Y5):
+     * Only VELRI_ERR_UNSUPPORTED means "no provider" (-> fallback). Real errors (INVALID,
+     * NOT_FOUND, BUSY, NOMEM) MUST propagate out of velri_format_device_supports_graph() and
+     * attach_builder rather than silently triggering F32 fallback. */
+    {
+        /* 3a. Direct velri_format_device_supports_graph status checks */
+        velri_context *vl_ctx = nullptr;
+        CHECK_OK(velri_context_create(nullptr, &vl_ctx), "create vl_ctx for probe status checks");
+        CHECK(velri_format_device_supports_graph(nullptr, nullptr) == VELRI_ERR_INVALID,
+              "probe null args -> VELRI_ERR_INVALID");
+
+        /* Graph targeting an out-of-range device returns VELRI_ERR_NOT_FOUND, not UNSUPPORTED. */
+        velri_graph *oob_g = nullptr;
+        CHECK_OK(velri_graph_create(&oob_g), "create oob probe graph");
+        velri_storage_desc oob_sd = {
+            .kind = VELRI_STORAGE_INPUT,
+            .dtype = VELRI_DTYPE_F32,
+            .byte_size = 16U,
+            .align = 64U,
+            .device_id = 9999U,
+        };
+        velri_storage_id oob_sid = VELRI_INVALID_ID;
+        CHECK_OK(velri_graph_add_storage(oob_g, &oob_sd, &oob_sid), "add oob storage");
+        CHECK(velri_format_device_supports_graph(vl_ctx, oob_g) == VELRI_ERR_NOT_FOUND,
+              "probe OOB device -> VELRI_ERR_NOT_FOUND (not UNSUPPORTED)");
+        velri_graph_destroy(oob_g);
+
+        /* Valid custom op with 0 providers -> VELRI_ERR_UNSUPPORTED. */
+        velri_ext_op_id noprov_id = VELRI_EXT_OP_INVALID_ID;
+        velri_ext_op_desc noprov_desc = {
+            .name = "test.probe_noprov",
+            .validate_op = qtest_validate_ok,
+        };
+        CHECK_OK(velri_context_register_ext_op(vl_ctx, &noprov_desc, &noprov_id),
+                 "register probe_noprov ext op");
+        velri_graph *noprov_g = qtest_make_custom_probe_graph(noprov_id, 0U);
+        CHECK(velri_format_device_supports_graph(vl_ctx, noprov_g) == VELRI_ERR_UNSUPPORTED,
+              "probe providerless custom op -> VELRI_ERR_UNSUPPORTED");
+        velri_graph_destroy(noprov_g);
+
+        /* Custom op whose validator fails -> VELRI_ERR_INVALID (not UNSUPPORTED). */
+        velri_ext_op_id badop_id = VELRI_EXT_OP_INVALID_ID;
+        velri_ext_op_desc badop_desc = {
+            .name = "test.probe_badop",
+            .validate_op = qtest_validate_invalid,
+        };
+        CHECK_OK(velri_context_register_ext_op(vl_ctx, &badop_desc, &badop_id),
+                 "register probe_badop ext op");
+        velri_graph *badop_g = qtest_make_custom_probe_graph(badop_id, 0U);
+        CHECK(velri_format_device_supports_graph(vl_ctx, badop_g) == VELRI_ERR_INVALID,
+              "probe invalid custom op -> VELRI_ERR_INVALID (not UNSUPPORTED)");
+        velri_graph_destroy(badop_g);
+        velri_context_destroy(vl_ctx);
+
+        /* 3b. attach_builder propagates BUSY (conflicting ext-op descriptor) via program_prepare */
+        velri_ctx *busy_ctx = nullptr;
+        CHECK_RC(velri_ctx_create(nullptr, &busy_ctx), "create busy_ctx");
+        velri_ext_op_desc conflict_desc = {
+            .name = VELRI_VTQ_TRELLIS_EXT_OP_NAME,
+            .validate_op = qtest_validate_invalid,
+        };
+        velri_ext_op_id cid = VELRI_EXT_OP_INVALID_ID;
+        CHECK_OK(velri_context_register_ext_op(busy_ctx->vl_ctx, &conflict_desc, &cid),
+                 "pre-register conflicting vtq ext op");
+        velri_model *busy_model = nullptr;
+        CHECK_RC(velri_model_load_file(busy_ctx, vpath, &busy_model), "load model on busy_ctx");
+        velri_program *busy_prog = nullptr;
+        velri_rc busy_rc = velri_program_prepare(busy_ctx, busy_model, nullptr, &busy_prog);
+        CHECK(busy_rc == VELRI_RC_ERR_BUSY && busy_prog == nullptr,
+              "attach_builder propagates BUSY instead of silently falling back or returning UNSUPPORTED");
+        CHECK_RC(velri_model_destroy(busy_model), "destroy busy_model");
+        CHECK_RC(velri_ctx_destroy(busy_ctx), "destroy busy_ctx");
+
+        /* 3c. attach_builder propagates NOMEM (ext-op registry exhausted) via program_prepare */
+        velri_ctx *full_ctx = nullptr;
+        CHECK_RC(velri_ctx_create(nullptr, &full_ctx), "create full_ctx");
+        for (uint32_t i = 0U; i < VELRI_EXT_OP_MAX_REGISTERED; ++i) {
+            char dname[32];
+            snprintf(dname, sizeof(dname), "test.filler_%u", i);
+            velri_ext_op_desc fd = {.name = dname, .validate_op = qtest_validate_ok};
+            velri_ext_op_id fid = VELRI_EXT_OP_INVALID_ID;
+            CHECK_OK(velri_context_register_ext_op(full_ctx->vl_ctx, &fd, &fid), "fill ext_ops");
+        }
+        velri_model *full_model = nullptr;
+        CHECK_RC(velri_model_load_file(full_ctx, vpath, &full_model), "load model on full_ctx");
+        velri_program *full_prog = nullptr;
+        velri_rc full_rc = velri_program_prepare(full_ctx, full_model, nullptr, &full_prog);
+        CHECK(full_rc == VELRI_RC_ERR_NOMEM && full_prog == nullptr,
+              "attach_builder propagates NOMEM instead of silently falling back or returning UNSUPPORTED");
+        CHECK_RC(velri_model_destroy(full_model), "destroy full_model");
+        CHECK_RC(velri_ctx_destroy(full_ctx), "destroy full_ctx");
+
+        printf("  [OK] Device probe status & attach_builder error propagation (INVALID / NOT_FOUND / UNSUPPORTED / BUSY / NOMEM)\n");
+    }
+
     remove(vpath);
     for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);
     free(list.items);

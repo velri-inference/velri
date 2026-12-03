@@ -94,9 +94,10 @@ bool velri_format_has_tensor_cb(const void *ctx, const char *canonical_name) {
     return probe->vt->find_tensor(probe->reader, canonical_name, nullptr, nullptr) == VELRI_RC_OK;
 }
 
-bool velri_format_device_supports_graph(velri_context *vl_ctx, const velri_graph *probe_graph) {
+velri_status velri_format_device_supports_graph(velri_context *vl_ctx,
+                                                const velri_graph *probe_graph) {
     if (!vl_ctx || !probe_graph) {
-        return false;
+        return VELRI_ERR_INVALID;
     }
     const velri_plan_options popts = {
         .allow_host_fallback = false,
@@ -108,5 +109,30 @@ bool velri_format_device_supports_graph(velri_context *vl_ctx, const velri_graph
     if (plan) {
         velri_plan_destroy(plan);
     }
-    return st == VELRI_OK;
+    return st;
+}
+
+velri_rc velri_format_rc_from_status(velri_status st) {
+    switch (st) {
+    case VELRI_OK:
+        return VELRI_RC_OK;
+    case VELRI_ERR_INVALID:
+        return VELRI_RC_ERR_INVALID;
+    case VELRI_ERR_OVERFLOW:
+        return VELRI_RC_ERR_OVERFLOW;
+    case VELRI_ERR_UNSUPPORTED:
+        return VELRI_RC_ERR_UNSUPPORTED;
+    case VELRI_ERR_NOMEM:
+        return VELRI_RC_ERR_NOMEM;
+    case VELRI_ERR_CANCELLED:
+        return VELRI_RC_ERR_CANCELLED;
+    case VELRI_ERR_EXEC:
+        return VELRI_RC_ERR_EXEC;
+    case VELRI_ERR_BUSY:
+        return VELRI_RC_ERR_BUSY;
+    case VELRI_ERR_NOT_FOUND:
+        return VELRI_RC_ERR_NOT_FOUND;
+    default:
+        return VELRI_RC_ERR_EXEC;
+    }
 }
