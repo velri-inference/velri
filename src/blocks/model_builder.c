@@ -62,7 +62,7 @@ static velri_status current_devices(const velri_model_builder *mb, velri_device_
     return st;
 }
 
-static bool prepare_store_device(velri_model_builder *mb) {
+bool velri_mb_prepare_store_device(velri_model_builder *mb, velri_device_id *out_store) {
     if (!mb || velri_b_status(mb->gb) != VELRI_OK) {
         return false;
     }
@@ -72,6 +72,9 @@ static bool prepare_store_device(velri_model_builder *mb) {
     }
     mb->cur_store_dev = store_dev;
     velri_b_set_devices(mb->gb, mb->cur_store_dev, mb->cur_compute_dev);
+    if (out_store) {
+        *out_store = store_dev;
+    }
     return true;
 }
 
@@ -92,8 +95,7 @@ velri_status velri_mb_create(velri_graph *graph, velri_manifest *manifest,
     if (!mb) {
         return VELRI_ERR_NOMEM;
     }
-    velri_status st =
-        velri_b_create(graph, manifest, default_store_dev, default_compute_dev, &mb->gb);
+    velri_status st = velri_b_create(graph, default_store_dev, default_compute_dev, &mb->gb);
     if (st != VELRI_OK) {
         free(mb);
         return st;
@@ -263,48 +265,6 @@ velri_status velri_mb_resolve_devices(velri_model_builder *mb, velri_device_id *
     velri_status st = current_devices(mb, out_store, out_compute);
     velri_mb_set_error(mb, st);
     return st;
-}
-
-/* ---- Named Storage Registration ---- */
-
-velri_tensor velri_mb_weight(velri_model_builder *mb, const char *name, velri_dtype dtype,
-                             uint32_t rank, const size_t *dims) {
-    if (!prepare_store_device(mb)) {
-        return VELRI_TENSOR_NONE;
-    }
-    return velri_b_weight(mb->gb, name, dtype, rank, dims);
-}
-
-velri_tensor velri_mb_weight_shared(velri_model_builder *mb, const char *name, velri_dtype dtype,
-                                    uint32_t rank, const size_t *dims) {
-    if (!prepare_store_device(mb)) {
-        return VELRI_TENSOR_NONE;
-    }
-    return velri_b_weight_shared(mb->gb, name, dtype, rank, dims);
-}
-
-velri_tensor velri_mb_weight_tied(velri_model_builder *mb, const char *name, const char *tie_to,
-                                  velri_dtype dtype, uint32_t rank, const size_t *dims) {
-    if (!prepare_store_device(mb)) {
-        return VELRI_TENSOR_NONE;
-    }
-    return velri_b_weight_tied(mb->gb, name, tie_to, dtype, rank, dims);
-}
-
-velri_tensor velri_mb_state(velri_model_builder *mb, const char *name, velri_dtype dtype,
-                            uint32_t rank, const size_t *dims) {
-    if (!prepare_store_device(mb)) {
-        return VELRI_TENSOR_NONE;
-    }
-    return velri_b_state(mb->gb, name, dtype, rank, dims);
-}
-
-velri_tensor velri_mb_state_ex(velri_model_builder *mb, const char *name, velri_dtype dtype,
-                               uint32_t rank, const size_t *dims, uint32_t storage_flags) {
-    if (!prepare_store_device(mb)) {
-        return VELRI_TENSOR_NONE;
-    }
-    return velri_b_state_ex(mb->gb, name, dtype, rank, dims, storage_flags);
 }
 
 /* ---- Shared Projection Helpers & Format Hook Dispatch ---- */
