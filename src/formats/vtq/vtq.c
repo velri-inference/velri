@@ -1124,8 +1124,8 @@ static velri_rc vtq_read_metadata(const velri_format_reader *reader,
     return VELRI_RC_OK;
 }
 
-static void vtq_release_host_pages(const velri_format_reader *reader, const void *data,
-                                   size_t bytes) {
+void velri_vtq_release_host_pages(const velri_format_reader *reader, const void *data,
+                                  size_t bytes) {
     if (!reader || !reader->shards) {
         return;
     }
@@ -1719,7 +1719,7 @@ const velri_format_vtable *velri_format_vtq_vtable(void) {
         .attach_builder = velri_vtq_attach_builder,
         .materialize_weight = velri_vtq_materialize_weight,
         .read_quant_codecs = velri_vtq_read_quant_codecs,
-        .release_host_pages = vtq_release_host_pages,
+        .release_host_pages = velri_vtq_release_host_pages,
         .stream_begin = vtq_stream_begin,
         .stream_tensor = vtq_stream_tensor,
         .stream_end = vtq_stream_end,
