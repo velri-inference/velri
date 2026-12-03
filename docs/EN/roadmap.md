@@ -14,10 +14,10 @@ This stage built the initial handwritten C23/SIMD CPU suite (`VelriLib::cpu` and
 ---
 
 ### Stage 1 *(Completed)* — Minimal `velri-lib` Core and Backend Contract
-Implemented the `VelriLib::core` library core ([velri-lib/docs/EN/architecture.md](../../velri-lib/docs/EN/architecture.md)):
+Implemented the `VelriLib::velri` library core ([velri-lib/docs/EN/architecture.md](../../velri-lib/docs/EN/architecture.md)):
 - `Storage` / `TensorView`, explicit K/V roles (`VELRI_KV_SEPARATE` / `SHARED` / `DERIVED`), central operation registry, graph builder, and liveness-based scratch arena memory planner with UMA-aware reporting;
 - 6-group C backend contract (`query_operation`, `prepare_op`, `submit`, `poll`, `wait`), static registration, and automatic `Device A → RAM staging → Device B` transfers;
-- thin CPU adapter over `VelriLib::cpu`, optional Vulkan adapter (`-DVELRI_ENABLE_VULKAN=ON`), and controllable `mock_async` backend (`tests/core/test_core_contract.c`: 2 concurrent SwiGLU MLP slots, pre-accept rejection, post-accept/partial-accept drain, 3-window cancellation, RAM bus transfers, and hybrid CPU↔Vulkan).
+- modular backend bricks (`-DVELRI_BACKENDS="cpu;vulkan"`, verified down to `""`), plus controllable `mock_async` backend (`tests/core/test_core_contract.c`: 2 concurrent SwiGLU MLP slots, pre-accept rejection, post-accept/partial-accept drain, 3-window cancellation, RAM bus transfers, and hybrid CPU↔Vulkan).
 
 ---
 

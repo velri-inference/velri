@@ -2,7 +2,8 @@
 #define VELRI_FORMATS_VTQ_INTERNAL_H
 
 #include "formats/format.h"
-#include "json/json.h"
+#include "formats/vtq/vtq_trellis_constants.h"
+#include <velri/json.h>
 #include "platform/os.h"
 #include "util/bytes.h"
 #include "util/float16.h"
@@ -31,19 +32,19 @@ typedef enum {
 } vtq_rot_kind;
 
 typedef enum {
-    VTQ_TRELLIS_FRAC_PLAIN = 0,
-    VTQ_TRELLIS_FRAC_GOSSET84 = 1,
-    VTQ_TRELLIS_FRAC_D4 = 2,
-    VTQ_TRELLIS_FRAC_D4_EQ = 3
+    VTQ_TRELLIS_FRAC_PLAIN = VTQ_TRELLIS_FRAC_PLAIN_VAL,
+    VTQ_TRELLIS_FRAC_GOSSET84 = VTQ_TRELLIS_FRAC_GOSSET84_VAL,
+    VTQ_TRELLIS_FRAC_D4 = VTQ_TRELLIS_FRAC_D4_VAL,
+    VTQ_TRELLIS_FRAC_D4_EQ = VTQ_TRELLIS_FRAC_D4_EQ_VAL
 } vtq_trellis_frac_kind;
 
 typedef enum {
-    VTQ_TRELLIS_U_LSB_ONLY = 0,
-    VTQ_TRELLIS_U_EO1 = 1,
-    VTQ_TRELLIS_U_EO_U2 = 2,
-    VTQ_TRELLIS_U_EO_U2_EO = 3,
-    VTQ_TRELLIS_U_EO_U4 = 4,
-    VTQ_TRELLIS_U_GENERAL_EO_LSB = 5
+    VTQ_TRELLIS_U_LSB_ONLY = VTQ_TRELLIS_U_LSB_ONLY_VAL,
+    VTQ_TRELLIS_U_EO1 = VTQ_TRELLIS_U_EO1_VAL,
+    VTQ_TRELLIS_U_EO_U2 = VTQ_TRELLIS_U_EO_U2_VAL,
+    VTQ_TRELLIS_U_EO_U2_EO = VTQ_TRELLIS_U_EO_U2_EO_VAL,
+    VTQ_TRELLIS_U_EO_U4 = VTQ_TRELLIS_U_EO_U4_VAL,
+    VTQ_TRELLIS_U_GENERAL_EO_LSB = VTQ_TRELLIS_U_GENERAL_EO_LSB_VAL
 } vtq_trellis_u_layout;
 
 typedef enum {
@@ -54,8 +55,8 @@ typedef enum {
 } vtq_trellis_cb_kind;
 
 enum {
-    VTQ_TRELLIS_SUPER_ROWS = 16U,
-    VTQ_TRELLIS_TILE_COLS = 256U,
+    VTQ_TRELLIS_SUPER_ROWS = VTQ_TRELLIS_SUPER_ROWS_VAL,
+    VTQ_TRELLIS_TILE_COLS = VTQ_TRELLIS_TILE_COLS_VAL,
     VTQ_TRELLIS_MAX_CODECS = 64U
 };
 
@@ -82,13 +83,21 @@ typedef struct {
     int8_t signed_lut[512];
 } vtq_trellis_codec_entry;
 
-static_assert(sizeof(vtq_trellis_codec_entry) == 640U, "vtq_trellis_codec_entry must be 640 B");
-static_assert(offsetof(vtq_trellis_codec_entry, tab_unit) == 12U, "tab_unit offset");
-static_assert(offsetof(vtq_trellis_codec_entry, gain_u8) == 24U, "gain_u8 offset");
-static_assert(offsetof(vtq_trellis_codec_entry, gain_f32) == 32U, "gain_f32 offset");
-static_assert(offsetof(vtq_trellis_codec_entry, hw_ta) == 64U, "hw_ta offset");
-static_assert(offsetof(vtq_trellis_codec_entry, hw_tb) == 96U, "hw_tb offset");
-static_assert(offsetof(vtq_trellis_codec_entry, signed_lut) == 128U, "signed_lut offset");
+static_assert(sizeof(vtq_trellis_codec_entry) == VTQ_TRELLIS_CODEC_STRIDE_VAL,
+              "vtq_trellis_codec_entry stride mismatch");
+static_assert(offsetof(vtq_trellis_codec_entry, k_bits) == VTQ_TRELLIS_CODEC_OFF_K_BITS, "k_bits");
+static_assert(offsetof(vtq_trellis_codec_entry, frac_kind) == VTQ_TRELLIS_CODEC_OFF_FRAC_KIND, "frac_kind");
+static_assert(offsetof(vtq_trellis_codec_entry, nl) == VTQ_TRELLIS_CODEC_OFF_NL, "nl");
+static_assert(offsetof(vtq_trellis_codec_entry, h_bits) == VTQ_TRELLIS_CODEC_OFF_H_BITS, "h_bits");
+static_assert(offsetof(vtq_trellis_codec_entry, u_layout) == VTQ_TRELLIS_CODEC_OFF_U_LAYOUT, "u_layout");
+static_assert(offsetof(vtq_trellis_codec_entry, st_bytes) == VTQ_TRELLIS_CODEC_OFF_ST_BYTES, "st_bytes");
+static_assert(offsetof(vtq_trellis_codec_entry, tab_unit) == VTQ_TRELLIS_CODEC_OFF_TAB_UNIT, "tab_unit");
+static_assert(offsetof(vtq_trellis_codec_entry, usb_unit) == VTQ_TRELLIS_CODEC_OFF_USB_UNIT, "usb_unit");
+static_assert(offsetof(vtq_trellis_codec_entry, gain_u8) == VTQ_TRELLIS_CODEC_OFF_GAIN_U8, "gain_u8");
+static_assert(offsetof(vtq_trellis_codec_entry, gain_f32) == VTQ_TRELLIS_CODEC_OFF_GAIN_F32, "gain_f32");
+static_assert(offsetof(vtq_trellis_codec_entry, hw_ta) == VTQ_TRELLIS_CODEC_OFF_HW_TA, "hw_ta");
+static_assert(offsetof(vtq_trellis_codec_entry, hw_tb) == VTQ_TRELLIS_CODEC_OFF_HW_TB, "hw_tb");
+static_assert(offsetof(vtq_trellis_codec_entry, signed_lut) == VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT, "signed_lut");
 
 /* Opaque parameter payload stored in `VELRI_OP_CUSTOM` for `vtq.trellis_16x256`. */
 typedef struct {
@@ -299,7 +308,6 @@ typedef struct {
 
 #include "util/errf.h"
 
-#define velri_vtq_set_errf velri_set_errf
 bool velri_vtq_has_suffix(const char *s, const char *suffix);
 velri_rc velri_vtq_find_tensor(const velri_format_reader *reader, const char *name,
                                velri_format_tensor_desc *out_desc, const void **out_data);

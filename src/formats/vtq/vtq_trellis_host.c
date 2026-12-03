@@ -75,7 +75,7 @@ const vtq_trellis_luts *vtq_trellis_get_luts(void) {
         atomic_store_explicit(&g_vtq_luts_state, 2U, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_vtq_luts_state, memory_order_acquire) != 2U) {
-            velri_sys_cpu_relax();
+            velri_os_cpu_relax();
         }
     }
     return &g_vtq_luts;

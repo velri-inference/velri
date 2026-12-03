@@ -1,15 +1,14 @@
 #ifndef VELRI_JSON_H
 #define VELRI_JSON_H
 
-#include <velri_lib/types.h>
+#include <velri/velri.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /*
  * Minimal Zero-Dependency Streaming C23 JSON Scanner (RFC 8259).
- *
- * Designed for:
- *   1. Cascading placement & engine configuration files (`src/config/{config_parse,placement_rules}.c`).
- *   2. Unbounded JSON footers in `.vtq` weight containers (`mmap`-backed buffers,
- *      skipping large unused sections like `tokenizer` in O(n) with 0 B heap allocations).
  *
  * Guarantees:
  *   - 0 B heap allocations across all operations.
@@ -62,32 +61,43 @@ void velri_json_init(velri_json_reader *r, const char *data, size_t len);
 velri_json_type velri_json_peek(velri_json_reader *r);
 
 /* Object iteration: begin_object -> loop next_member until !has_more. */
-velri_status velri_json_begin_object(velri_json_reader *r, velri_json_iter *it);
-velri_status velri_json_next_member(velri_json_reader *r, velri_json_iter *it,
-                                    velri_json_str *out_key, bool *out_has_more);
+velri_rc velri_json_begin_object(velri_json_reader *r, velri_json_iter *it);
+velri_rc velri_json_next_member(velri_json_reader *r, velri_json_iter *it,
+                                velri_json_str *out_key, bool *out_has_more);
 
 /* Array iteration: begin_array -> loop next_elem until !has_more. */
-velri_status velri_json_begin_array(velri_json_reader *r, velri_json_iter *it);
-velri_status velri_json_next_elem(velri_json_reader *r, velri_json_iter *it, bool *out_has_more);
+velri_rc velri_json_begin_array(velri_json_reader *r, velri_json_iter *it);
+velri_rc velri_json_next_elem(velri_json_reader *r, velri_json_iter *it, bool *out_has_more);
 
 /* Scalar readers. */
-velri_status velri_json_read_string(velri_json_reader *r, velri_json_str *out);
-velri_status velri_json_read_string_buf(velri_json_reader *r, char *dst, size_t dst_cap,
-                                        size_t *out_len);
-velri_status velri_json_read_i64(velri_json_reader *r, int64_t *out);
-velri_status velri_json_read_u64(velri_json_reader *r, uint64_t *out);
-velri_status velri_json_read_f64(velri_json_reader *r, double *out);
-velri_status velri_json_read_bool(velri_json_reader *r, bool *out);
-velri_status velri_json_read_null(velri_json_reader *r);
+velri_rc velri_json_read_string(velri_json_reader *r, velri_json_str *out);
+velri_rc velri_json_read_string_buf(velri_json_reader *r, char *dst, size_t dst_cap,
+                                    size_t *out_len);
+velri_rc velri_json_read_i64(velri_json_reader *r, int64_t *out);
+velri_rc velri_json_read_u64(velri_json_reader *r, uint64_t *out);
+velri_rc velri_json_read_f64(velri_json_reader *r, double *out);
+velri_rc velri_json_read_bool(velri_json_reader *r, bool *out);
+velri_rc velri_json_read_null(velri_json_reader *r);
 
 /* Non-recursive O(n), 0 B-allocation skip of any valid JSON value. */
-velri_status velri_json_skip(velri_json_reader *r);
+velri_rc velri_json_skip(velri_json_reader *r);
 
 /* Ensure only whitespace remains after the top-level JSON value. */
-velri_status velri_json_finish(velri_json_reader *r);
+velri_rc velri_json_finish(velri_json_reader *r);
 
-/* String helpers (handling escape decoding when `s.has_escapes` is true). */
-velri_status velri_json_str_decode(velri_json_str s, char *dst, size_t dst_cap, size_t *out_len);
+/* String & UTF-8 helpers (handling escape decoding when `s.has_escapes` is true). */
+velri_rc velri_json_str_decode(velri_json_str s, char *dst, size_t dst_cap, size_t *out_len);
 bool velri_json_str_eq(velri_json_str s, const char *lit);
+
+/* Sink callback invoked sequentially by `velri_json_write_str` to emit JSON string chunks. */
+typedef bool (*velri_json_write_fn)(void *ctx, const char *data, size_t len);
+
+/* Write `s[0..len)` as an RFC 8259 JSON string literal via `write_fn` (0 B heap allocs), escaping
+ * control characters and replacing any invalid/truncated UTF-8 byte sequence with U+FFFD. */
+bool velri_json_write_str(const char *s, size_t len, velri_json_write_fn write_fn, void *ctx);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* VELRI_JSON_H */

@@ -30,7 +30,6 @@ static PFN_vkBeginCommandBuffer real_begin;
 static PFN_vkEndCommandBuffer real_end;
 static PFN_vkAllocateCommandBuffers real_alloc_cmds;
 static PFN_vkDestroyCommandPool real_destroy_cmd_pool;
-static PFN_vkQueueSubmit real_submit;
 static PFN_vkQueueSubmit2 real_submit2;
 static PFN_vkDestroyDevice real_destroy;
 static PFN_vkCreateQueryPool create_pool;
@@ -121,7 +120,8 @@ static VkResult VKAPI_CALL end_cmd(VkCommandBuffer cmd) {
 }
 
 static void VKAPI_CALL bind(VkCommandBuffer cmd, VkPipelineBindPoint bp, VkPipeline p) {
-    for (pipeline = 0; pipeline < PIPE_COUNT && device->pipes[pipeline] != p; ++pipeline) {}
+    for (pipeline = 0; pipeline < PIPE_COUNT && velri_vk_load_pipe(device, pipeline) != p;
+         ++pipeline) {}
     real_bind(cmd, bp, p);
 }
 
@@ -219,20 +219,6 @@ void __wrap_velri_vk_record_readback(velri_backend_device *dev, VkCommandBuffer 
     if (c && c->count) event_end(c);
 }
 
-static VkResult VKAPI_CALL submit(VkQueue queue, uint32_t count, const VkSubmitInfo *info, VkFence fence) {
-    if (trace_active) {
-        for (uint32_t s = 0; s < count; ++s) {
-            for (uint32_t i = 0; i < info[s].commandBufferCount; ++i) {
-                command_trace *c = find_command(info[s].pCommandBuffers[i]);
-                if (!c || !c->count) continue;
-                if (c->submitted) trace_fail("repeated command buffer in a single step");
-                c->submitted = true;
-            }
-        }
-    }
-    return real_submit(queue, count, info, fence);
-}
-
 static VkResult VKAPI_CALL submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *info, VkFence fence) {
     if (trace_active) {
         for (uint32_t s = 0; s < count; ++s) {
@@ -306,7 +292,6 @@ static void install(velri_backend_device *dev) {
     real_end = dev->vkEndCommandBuffer; dev->vkEndCommandBuffer = end_cmd;
     real_alloc_cmds = dev->vkAllocateCommandBuffers; dev->vkAllocateCommandBuffers = alloc_cmds;
     real_destroy_cmd_pool = dev->vkDestroyCommandPool; dev->vkDestroyCommandPool = destroy_cmd_pool;
-    real_submit = dev->vkQueueSubmit; dev->vkQueueSubmit = submit;
     real_submit2 = dev->vkQueueSubmit2; dev->vkQueueSubmit2 = submit2;
     real_destroy = dev->vkDestroyDevice; dev->vkDestroyDevice = destroy;
 }

@@ -142,6 +142,16 @@ velri_rc velri_model_create_synthetic(velri_ctx *ctx, const velri_model_desc *de
         velri_rt_ctx_set_error(ctx, "model_create_synthetic: norm_eps must be finite and > 0");
         goto fail;
     }
+    if (!isfinite(norm.attn_logit_softcap) || norm.attn_logit_softcap < 0.0f ||
+        !isfinite(norm.final_logit_softcap) || norm.final_logit_softcap < 0.0f) {
+        velri_rt_ctx_set_error(ctx, "model_create_synthetic: logit softcap must be finite and >= 0");
+        goto fail;
+    }
+    if (norm.attn_logit_softcap > 0.0f || norm.final_logit_softcap > 0.0f) {
+        velri_rt_ctx_set_error(ctx, "model_create_synthetic: logit softcapping is not yet supported");
+        rc = VELRI_RC_ERR_UNSUPPORTED;
+        goto fail;
+    }
     if (arch_ops->policy->validate_desc) {
         char arch_err[192] = {0};
         rc = arch_ops->policy->validate_desc(&norm, arch_err, sizeof(arch_err));
@@ -194,7 +204,7 @@ static const uint32_t *get_f16_to_f32_lut(void) {
         atomic_store_explicit(&g_f16_lut_state, 2U, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_f16_lut_state, memory_order_acquire) != 2U) {
-            velri_sys_cpu_relax();
+            velri_os_cpu_relax();
         }
     }
     return g_f16_to_f32_lut;
@@ -248,32 +258,14 @@ velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **o
         return VELRI_RC_ERR_INVALID;
     }
     velri_rt_ctx_clear_tls_error(ctx);
-    velri_formats_register_builtin();
 
-    uint8_t magic[64] = {0};
-    size_t nread = 0U;
-    char io_err[256] = {0};
-    velri_sys_io_status ist =
-        velri_sys_read_file_prefix(path, magic, sizeof(magic), &nread, io_err, sizeof(io_err));
-    if (ist == VELRI_SYS_IO_ERR_IS_DIR) {
-        velri_rt_ctx_set_error(ctx, "model_load_file: '%s' is a directory; expected a model file",
-                               path);
-        return VELRI_RC_ERR_INVALID;
-    }
-    if (ist != VELRI_SYS_IO_OK) {
+    const velri_format_vtable *vt = nullptr;
+    char probe_err[256] = {0};
+    velri_rc prc = velri_format_probe_file(path, &vt, probe_err, sizeof(probe_err));
+    if (prc != VELRI_RC_OK) {
         velri_rt_ctx_set_error(ctx, "model_load_file: %s",
-                               io_err[0] ? io_err : "failed reading file header");
-        return (ist == VELRI_SYS_IO_ERR_INVALID) ? VELRI_RC_ERR_INVALID : VELRI_RC_ERR_IO;
-    }
-    if (nread == 0U) {
-        velri_rt_ctx_set_error(ctx, "model_load_file: failed reading header of '%s'", path);
-        return VELRI_RC_ERR_IO;
-    }
-
-    const velri_format_vtable *vt = velri_format_probe(magic, nread);
-    if (!vt) {
-        velri_rt_ctx_set_error(ctx, "model_load_file: unrecognized container format in '%s'", path);
-        return VELRI_RC_ERR_UNSUPPORTED;
+                               probe_err[0] ? probe_err : velri_rc_str(prc));
+        return prc;
     }
 
     char fmt_err[256] = {0};

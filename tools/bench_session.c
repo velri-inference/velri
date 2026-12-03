@@ -1,4 +1,4 @@
-#include "os.h"
+#include <velri_lib/platform.h>
 #include "runtime_fixture.h"
 
 #include <errno.h>
@@ -14,44 +14,6 @@ static unsigned parse_number(const char *word, unsigned minimum, unsigned maximu
     return (unsigned)value;
 }
 
-/* prepare_session_weights.py emits one text descriptor followed by length-prefixed
- * little-endian payloads. The public binding API borrows each allocation. */
-static velri_model *load_weights(velri_ctx *ctx, const char *path, velri_model_desc *d, weight_pool *pool) {
-    FILE *file = fopen(path, "rb");
-    char line[512], precision[8], flag[8] = "", extra;
-    uint32_t count;
-    CHECK(file && fgets(line, sizeof(line), file), "open checkpoint fixture");
-    const uint32_t one = 1;
-    CHECK(*(const unsigned char *)&one == 1, "checkpoint fixture expects a little-endian host");
-    int fields = sscanf(line, "VELRI-BENCH-1 %7s %" SCNu32 " %" SCNu32 " %" SCNu32 " %" SCNu32
-                 " %" SCNu32 " %" SCNu32 " %" SCNu32 " %" SCNu32 " %f %f %" SCNu32 " %7s %c",
-                 precision, &d->vocab_size, &d->max_position_embeddings, &d->hidden_size,
-                 &d->num_hidden_layers, &d->num_attention_heads, &d->num_key_value_heads, &d->head_dim,
-                 &d->intermediate_size, &d->norm_eps, &d->rope_theta, &count, flag, &extra);
-    CHECK(fields == 12 || (fields == 13 && !strcmp(flag, "tied")), "bad fixture descriptor or flags");
-    d->tie_word_embeddings = fields == 13;
-    CHECK(!strcmp(precision, "w8a8") || !strcmp(precision, "f32"), "unknown fixture precision");
-    d->weight_type = !strcmp(precision, "w8a8") ? VELRI_TYPE_W8A8 : VELRI_TYPE_F32;
-    d->rotary_dim = d->head_dim;
-    velri_model *model;
-    CHECK_RC(velri_model_create_synthetic(ctx, d, &model), "checkpoint descriptor");
-    pool->ptrs = calloc(count, sizeof(*pool->ptrs));
-    CHECK(pool->ptrs, "weight array");
-    for (uint32_t i = 0; i < count; ++i) {
-        char name[192];
-        size_t size;
-        CHECK(fgets(line, sizeof(line), file) && sscanf(line, "%191s %zu", name, &size) == 2 && size,
-              "invalid weight header");
-        void *data = malloc(size);
-        CHECK(data && fread(data, 1, size, file) == size, "incomplete weight payload");
-        pool->ptrs[pool->count++] = data;
-        CHECK_RC(velri_model_bind_weight(model, name, data, size), name);
-    }
-    CHECK(fgetc(file) == EOF && !ferror(file) && !fclose(file), "bad fixture end");
-    CHECK(velri_model_weight_count(model) == count, "duplicate weight name");
-    return model;
-}
-
 static void save_logits(FILE *file, const velri_step_result *result) {
     if (file) CHECK(fwrite(result->logits, sizeof(float), result->vocab_size, file) == result->vocab_size,
                     "save logits");
@@ -59,7 +21,7 @@ static void save_logits(FILE *file, const velri_step_result *result) {
 
 int main(int argc, char **argv) {
     if (argc < 2 || (strcmp(argv[1], "cpu") && strcmp(argv[1], "vulkan"))) {
-        fprintf(stderr, "usage: %s cpu|vulkan [cpu-workers] [--weights FILE] [--isa auto|base|avx2|avx512]"
+        fprintf(stderr, "usage: %s cpu|vulkan [cpu-workers] [--weights MODEL.vtq] [--isa auto|base|avx2|avx512]"
                         " [--warmups N] [--runs N] [--logits FILE]\n", argv[0]);
         return 2;
     }
@@ -108,8 +70,10 @@ int main(int argc, char **argv) {
     };
     velri_model *model;
     weight_pool pool = {0};
-    if (weights) model = load_weights(ctx, weights, &desc, &pool);
-    else {
+    if (weights) {
+        CHECK_RC(velri_model_load_file(ctx, weights, &model), velri_ctx_last_error(ctx));
+        CHECK_RC(velri_model_get_desc(model, &desc), velri_ctx_last_error(ctx));
+    } else {
         CHECK_RC(velri_model_create_synthetic(ctx, &desc, &model), "synthetic Llama");
         populate_llama_weights(model, &desc, &pool);
     }

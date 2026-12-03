@@ -1,7 +1,8 @@
 #include "config/placement.h"
 #include "formats/format.h"
-#include "json/json.h"
 #include "models/arch_registry.h"
+
+#include <velri/json.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -26,23 +27,14 @@
         }                                                                                          \
     } while (0)
 
-static char *read_entire_file(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    CHECK(f != nullptr, "open example json");
-    CHECK(fseek(f, 0, SEEK_END) == 0, "fseek end");
-    long sz = ftell(f);
-    CHECK(sz >= 0, "ftell");
-    rewind(f);
-    char *buf = (char *)malloc((size_t)sz + 1U);
-    CHECK(buf != nullptr, "malloc file");
-    if (sz > 0) {
-        CHECK(fread(buf, 1U, (size_t)sz, f) == (size_t)sz, "fread");
-    }
-    buf[sz] = '\0';
-    fclose(f);
-    *out_len = (size_t)sz;
-    return buf;
-}
+#define CHECK_RC(rc, msg)                                                                          \
+    do {                                                                                           \
+        velri_rc _rc = (rc);                                                                       \
+        if (_rc != VELRI_RC_OK) {                                                                  \
+            fprintf(stderr, "FAIL [%s:%d]: %s (rc=%d)\n", __FILE__, __LINE__, (msg), (int)_rc);    \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
 
 /* ---- 1. Streaming C23 JSON Scanner Tests ---- */
 
@@ -61,54 +53,54 @@ static void test_json_scanner(void) {
     velri_json_reader r;
     velri_json_init(&r, exact, raw_len);
     velri_json_iter it;
-    CHECK_OK(velri_json_begin_object(&r, &it), "begin root");
+    CHECK_RC(velri_json_begin_object(&r, &it), "begin root");
 
     bool more = false;
     velri_json_str key;
     int seen = 0;
-    while (velri_json_next_member(&r, &it, &key, &more) == VELRI_OK && more) {
+    while (velri_json_next_member(&r, &it, &key, &more) == VELRI_RC_OK && more) {
         if (velri_json_str_eq(key, "s")) {
             char buf[64];
             size_t len = 0U;
-            CHECK_OK(velri_json_read_string_buf(&r, buf, sizeof(buf), &len), "read str");
+            CHECK_RC(velri_json_read_string_buf(&r, buf, sizeof(buf), &len), "read str");
             /* "hi\n\tA" + U+1F600 (F0 9F 98 80) = 9 bytes */
             CHECK(len == 9U, "decoded string length");
             CHECK(memcmp(buf, "hi\n\tA\xF0\x9F\x98\x80", 9U) == 0, "UTF-8 surrogate decode");
             seen |= 1;
         } else if (velri_json_str_eq(key, "i")) {
             int64_t v = 0;
-            CHECK_OK(velri_json_read_i64(&r, &v), "read i64");
+            CHECK_RC(velri_json_read_i64(&r, &v), "read i64");
             CHECK(v == -42, "i64 value");
             seen |= 2;
         } else if (velri_json_str_eq(key, "u")) {
             uint64_t v = 0U;
-            CHECK_OK(velri_json_read_u64(&r, &v), "read u64");
+            CHECK_RC(velri_json_read_u64(&r, &v), "read u64");
             CHECK(v == UINT64_MAX, "u64 max");
             seen |= 4;
         } else if (velri_json_str_eq(key, "f")) {
             double v = 0.0;
-            CHECK_OK(velri_json_read_f64(&r, &v), "read f64");
+            CHECK_RC(velri_json_read_f64(&r, &v), "read f64");
             CHECK(fabs(v - 0.035) < 1e-12, "f64 value");
             seen |= 8;
         } else if (velri_json_str_eq(key, "t")) {
             bool b = false;
-            CHECK_OK(velri_json_read_bool(&r, &b), "read bool");
+            CHECK_RC(velri_json_read_bool(&r, &b), "read bool");
             CHECK(b == true, "bool true");
             seen |= 16;
         } else if (velri_json_str_eq(key, "n")) {
-            CHECK_OK(velri_json_read_null(&r), "read null");
+            CHECK_RC(velri_json_read_null(&r), "read null");
             seen |= 32;
         } else if (velri_json_str_eq(key, "skip")) {
-            CHECK_OK(velri_json_skip(&r), "skip nested object");
+            CHECK_RC(velri_json_skip(&r), "skip nested object");
             seen |= 64;
         } else if (velri_json_str_eq(key, "arr")) {
             velri_json_iter ait;
-            CHECK_OK(velri_json_begin_array(&r, &ait), "begin arr");
+            CHECK_RC(velri_json_begin_array(&r, &ait), "begin arr");
             bool amore = false;
             int64_t sum = 0;
-            while (velri_json_next_elem(&r, &ait, &amore) == VELRI_OK && amore) {
+            while (velri_json_next_elem(&r, &ait, &amore) == VELRI_RC_OK && amore) {
                 int64_t e = 0;
-                CHECK_OK(velri_json_read_i64(&r, &e), "arr elem");
+                CHECK_RC(velri_json_read_i64(&r, &e), "arr elem");
                 sum += e;
             }
             CHECK(sum == 30, "arr sum");
@@ -118,7 +110,7 @@ static void test_json_scanner(void) {
         }
     }
     CHECK(seen == 255, "all fields parsed");
-    CHECK_OK(velri_json_finish(&r), "json finish");
+    CHECK_RC(velri_json_finish(&r), "json finish");
     free(exact);
 
     /* Negative syntax tests */
@@ -135,11 +127,11 @@ static void test_json_scanner(void) {
     for (size_t i = 0U; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
         velri_json_reader br;
         velri_json_init(&br, bad_cases[i], strlen(bad_cases[i]));
-        velri_status st = velri_json_skip(&br);
-        if (st == VELRI_OK) {
+        velri_rc st = velri_json_skip(&br);
+        if (st == VELRI_RC_OK) {
             st = velri_json_finish(&br);
         }
-        CHECK(st != VELRI_OK, "invalid JSON must be rejected");
+        CHECK(st != VELRI_RC_OK, "invalid JSON must be rejected");
     }
 
     /* Depth overflow test (VELRI_JSON_MAX_DEPTH + 2 nested arrays) */
@@ -149,45 +141,45 @@ static void test_json_scanner(void) {
     for (int i = 0; i < VELRI_JSON_MAX_DEPTH + 2; ++i) deep[dpos++] = ']';
     velri_json_reader dr;
     velri_json_init(&dr, deep, dpos);
-    CHECK(velri_json_skip(&dr) == VELRI_ERR_OVERFLOW, "excessive nesting must return OVERFLOW");
+    CHECK(velri_json_skip(&dr) == VELRI_RC_ERR_OVERFLOW, "excessive nesting must return OVERFLOW");
 
     /* IEEE-754 subnormals, underflow-to-zero, overflow, -0, and invalid raw UTF-8. */
     {
         velri_json_reader nr;
         double dv = -1.0;
         velri_json_init(&nr, "1e-310", 6U);
-        CHECK_OK(velri_json_read_f64(&nr, &dv), "subnormal 1e-310 must succeed");
+        CHECK_RC(velri_json_read_f64(&nr, &dv), "subnormal 1e-310 must succeed");
         CHECK(dv > 0.0 && dv < 1e-308, "subnormal 1e-310 positive");
 
         velri_json_init(&nr, "5e-324", 6U);
-        CHECK_OK(velri_json_read_f64(&nr, &dv), "DBL_TRUE_MIN 5e-324 must succeed");
+        CHECK_RC(velri_json_read_f64(&nr, &dv), "DBL_TRUE_MIN 5e-324 must succeed");
         CHECK(dv > 0.0, "DBL_TRUE_MIN nonzero");
 
         velri_json_init(&nr, "1e-400", 6U);
-        CHECK_OK(velri_json_read_f64(&nr, &dv), "underflow 1e-400 rounds to 0.0");
+        CHECK_RC(velri_json_read_f64(&nr, &dv), "underflow 1e-400 rounds to 0.0");
         CHECK(dv == 0.0, "1e-400 == 0.0");
 
         velri_json_init(&nr, "1e309", 5U);
-        CHECK(velri_json_read_f64(&nr, &dv) == VELRI_ERR_OVERFLOW, "1e309 overflows double");
+        CHECK(velri_json_read_f64(&nr, &dv) == VELRI_RC_ERR_OVERFLOW, "1e309 overflows double");
 
         int64_t iv = 99;
         uint64_t uv = 99U;
         velri_json_init(&nr, "-0", 2U);
-        CHECK_OK(velri_json_read_i64(&nr, &iv), "-0 valid i64");
+        CHECK_RC(velri_json_read_i64(&nr, &iv), "-0 valid i64");
         CHECK(iv == 0, "-0 == 0");
         velri_json_init(&nr, "-0", 2U);
-        CHECK(velri_json_read_u64(&nr, &uv) == VELRI_ERR_INVALID, "-0 rejected for u64");
+        CHECK(velri_json_read_u64(&nr, &uv) == VELRI_RC_ERR_INVALID, "-0 rejected for u64");
 
         /* Invalid raw UTF-8 (0xFF, overlong 0xC0 0x80, raw UTF-8 surrogate ED A0 80). */
         const char bad_utf8_1[] = "\"\xFF\"";
         const char bad_utf8_2[] = "\"\xC0\x80\"";
         const char bad_utf8_3[] = "\"\xED\xA0\x80\"";
         velri_json_init(&nr, bad_utf8_1, sizeof(bad_utf8_1) - 1U);
-        CHECK(velri_json_read_string(&nr, nullptr) == VELRI_ERR_INVALID, "0xFF UTF-8 rejected");
+        CHECK(velri_json_read_string(&nr, nullptr) == VELRI_RC_ERR_INVALID, "0xFF UTF-8 rejected");
         velri_json_init(&nr, bad_utf8_2, sizeof(bad_utf8_2) - 1U);
-        CHECK(velri_json_read_string(&nr, nullptr) == VELRI_ERR_INVALID, "overlong UTF-8 rejected");
+        CHECK(velri_json_read_string(&nr, nullptr) == VELRI_RC_ERR_INVALID, "overlong UTF-8 rejected");
         velri_json_init(&nr, bad_utf8_3, sizeof(bad_utf8_3) - 1U);
-        CHECK(velri_json_read_string(&nr, nullptr) == VELRI_ERR_INVALID, "raw surrogate rejected");
+        CHECK(velri_json_read_string(&nr, nullptr) == VELRI_RC_ERR_INVALID, "raw surrogate rejected");
 
         /* Streaming escaped string eq > 256 bytes (no fixed buffer cap). */
         char long_lit[300];
@@ -200,7 +192,7 @@ static void test_json_scanner(void) {
         long_json[296] = '"';
         velri_json_init(&nr, long_json, 297U);
         velri_json_str ls;
-        CHECK_OK(velri_json_read_string(&nr, &ls), "read long escaped str");
+        CHECK_RC(velri_json_read_string(&nr, &ls), "read long escaped str");
         CHECK(ls.has_escapes && velri_json_str_eq(ls, long_lit),
               "velri_json_str_eq handles >256-byte escaped strings");
     }
@@ -208,31 +200,81 @@ static void test_json_scanner(void) {
     printf("  [PASS] streaming C23 JSON scanner (escapes, surrogates, subnormals, UTF-8, skip)\n");
 }
 
-/* ---- 2. Example Configs & Cascading Placement Tests ---- */
+/* ---- 2. Cascading Placement, Implemented Schema & Parse-Time Rejection Tests ---- */
+
+static velri_status failing_store_resolver(const char *scope_path, int32_t layer_idx, void *user,
+                                           velri_device_id *out_store,
+                                           velri_device_id *out_compute) {
+    (void)scope_path;
+    (void)layer_idx;
+    velri_device_id dev = *(const velri_device_id *)user;
+    if (out_store) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    if (out_compute) {
+        *out_compute = dev;
+    }
+    return VELRI_OK;
+}
 
 static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id cpu_dev,
                                              bool has_vk, velri_device_id vk_dev) {
     char err[VELRI_CFG_ERR_MAX] = {0};
 
-    /* Parse real examples/example-dense.json and examples/example-moe.json from disk. */
-    char dense_path[512], moe_path[512];
-    snprintf(dense_path, sizeof(dense_path), "%s/examples/example-dense.json", VELRI_SOURCE_DIR);
-    snprintf(moe_path, sizeof(moe_path), "%s/examples/example-moe.json", VELRI_SOURCE_DIR);
+    const char *dense_txt =
+        "{"
+        "  \"model\": {"
+        "    \"path\": \"models/qwen3.8-27b/model.vtq\","
+        "    \"compute\": \"vulkan:0\","
+        "    \"store\": \"vram:0\","
+        "    \"input-layer\": { \"store\": \"ram:0\" },"
+        "    \"hidden-layers\": {"
+        "      \"dense-mlp\": {"
+        "        \"compute\": \"cpu:0\","
+        "        \"store\": \"ram:0\","
+        "        \"prefill-compute\": \"vulkan:0\""
+        "      },"
+        "      \"36-63\": {"
+        "        \"dense-mlp\": {"
+        "          \"compute\": \"vulkan:0\","
+        "          \"store\": \"vram:0\""
+        "        }"
+        "      }"
+        "    },"
+        "    \"sampling\": {"
+        "      \"temperature\": 0.6,"
+        "      \"top-p\": 0.95,"
+        "      \"top-k\": 20,"
+        "      \"min-p\": 0.0"
+        "    }"
+        "  },"
+        "  \"chat-template\": {"
+        "    \"name\": \"chatml\","
+        "    \"kwargs\": { \"enable_thinking\": false }"
+        "  },"
+        "  \"context\": { \"size\": 262144 },"
+        "  \"kv-quantization\": { \"k-bits\": 16, \"v-bits\": 16 },"
+        "  \"backends\": {"
+        "    \"vulkan\": { \"prefill-chunk-size\": 512 },"
+        "    \"cpu\": { \"threads\": 16, \"reserve-cores\": 1, \"affinity\": \"auto\" }"
+        "  },"
+        "  \"disk\": { \"io-threads\": 4 },"
+        "  \"server\": { \"host\": \"127.0.0.1\", \"port\": 8080, \"max-concurrent-requests\": 4 },"
+        "  \"attention-mechanism\": \"auto\""
+        "}";
 
-    size_t dense_len = 0U, moe_len = 0U;
-    char *dense_txt = read_entire_file(dense_path, &dense_len);
-    char *moe_txt = read_entire_file(moe_path, &moe_len);
-
-    velri_engine_config dense_cfg, moe_cfg;
+    velri_engine_config dense_cfg;
     velri_engine_config_init(&dense_cfg);
-    velri_engine_config_init(&moe_cfg);
-    CHECK_OK(velri_engine_config_parse(dense_txt, dense_len, &dense_cfg, err, sizeof(err)),
-             "parse example-dense.json");
-    CHECK_OK(velri_engine_config_parse(moe_txt, moe_len, &moe_cfg, err, sizeof(err)),
-             "parse example-moe.json");
+    CHECK_OK(velri_engine_config_parse(dense_txt, strlen(dense_txt), &dense_cfg, err, sizeof(err)),
+             "parse implemented dense config");
 
     CHECK(strcmp(dense_cfg.model_path, "models/qwen3.8-27b/model.vtq") == 0, "dense model path");
     CHECK(dense_cfg.context_size == 262144U, "dense context size");
+    CHECK(strcmp(dense_cfg.chat_template_name, "chatml") == 0 &&
+              !dense_cfg.chat_template_enable_thinking,
+          "chat-template name and enable_thinking parsed");
+    CHECK(dense_cfg.disk_io_threads == 4U, "disk io threads");
+    CHECK(dense_cfg.server_max_concurrent_requests == 4U, "server concurrency");
     const char *d_thr = velri_engine_config_find_backend_opt(&dense_cfg, "cpu", "threads");
     const char *d_res = velri_engine_config_find_backend_opt(&dense_cfg, "cpu", "reserve-cores");
     const char *d_vkc = velri_engine_config_find_backend_opt(&dense_cfg, "vulkan", "prefill-chunk-size");
@@ -243,16 +285,10 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
           "default matmul precision");
     CHECK(velri_engine_config_find_backend_opt(&dense_cfg, "vulkan", "prefill-attention-bits") == nullptr,
           "default attention precision");
-    CHECK(dense_cfg.kv_k_bits == 8U && dense_cfg.kv_v_bits == 5U, "dense kv quant");
-    CHECK(dense_cfg.attn_mechanism == VELRI_ATTN_MECH_FLASH, "dense attn mech");
+    CHECK(dense_cfg.kv_k_bits == 16U && dense_cfg.kv_v_bits == 16U, "dense kv quant 16/16");
+    CHECK(dense_cfg.attn_mechanism == VELRI_ATTN_MECH_AUTO, "dense attn mech");
     CHECK(fabsf(dense_cfg.sampling.temperature - 0.6f) < 1e-5f && dense_cfg.sampling.top_k == 20U,
           "dense sampling cfg");
-
-    CHECK(strcmp(moe_cfg.model_path, "models/qwen3.8-flash-next/model-00001-of-00004.vtq") == 0,
-          "moe model path");
-    CHECK(moe_cfg.disk_io_threads == 4U, "moe disk io threads");
-    const char *m_vkc = velri_engine_config_find_backend_opt(&moe_cfg, "vulkan", "prefill-chunk-size");
-    CHECK(m_vkc && strcmp(m_vkc, "4096") == 0, "moe vk chunk");
 
     /* Strict vs non-strict layer range validation. */
     CHECK(velri_engine_config_validate_layers(&dense_cfg, 16U, true, err, sizeof(err)) ==
@@ -292,25 +328,35 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
               "l36 dense-mlp selector wins with vram:0 store");
         CHECK(strstr(r.compute_source, "[36-63]") != nullptr, "provenance records [36-63]");
 
-        /* MoE plan with disk rule: bind succeeds, builder cb rejects disk cleanly. */
-        velri_placement_plan moe_plan;
-        CHECK_OK(velri_placement_plan_bind(&moe_cfg, ctx, vk_dev, &moe_plan, err, sizeof(err)),
-                 "bind moe plan");
-        CHECK(moe_plan.has_disk_rules, "moe plan flags disk rules");
-        CHECK_OK(velri_placement_resolve(&moe_plan, "ple/table", -1, &r, err, sizeof(err)),
-                 "resolve ple/table");
-        CHECK(r.store_is_disk, "ple/table resolves to disk");
+        char dense_inspect[8192];
+        size_t dlen = velri_placement_format_inspect(&plan, 64U, nullptr, dense_inspect,
+                                                     sizeof(dense_inspect));
+        CHECK(dlen > 0U && strstr(dense_inspect, "store=vram:0") != nullptr &&
+                  strstr(dense_inspect, "layers[0..35].dense-mlp") != nullptr &&
+                  strstr(dense_inspect, "layers[36..63].dense-mlp") != nullptr,
+              "inspect displays vram:0 and dense selector groups");
+    }
 
-        /* Inspect on example-moe.json must display PLE, indexer, and MoE routed-experts scopes. */
-        char moe_inspect[8192];
-        size_t mlen = velri_placement_format_inspect(&moe_plan, 48U, nullptr, moe_inspect,
-                                                     sizeof(moe_inspect));
-        CHECK(mlen > 0U && strstr(moe_inspect, "store=vram:0") != nullptr &&
-                  strstr(moe_inspect, "ple.table") != nullptr &&
-                  strstr(moe_inspect, "attention.indexer.keys") != nullptr &&
-                  strstr(moe_inspect, "layers[0..31].moe.routed-experts") != nullptr &&
-                  strstr(moe_inspect, "layers[32..47].moe.routed-experts") != nullptr,
-              "inspect displays vram:0, PLE, indexer, and MoE selector groups");
+    /* Unimplemented scopes/fields/store='disk' must be rejected at parse time from one schema. */
+    const char *unsup_cases[] = {
+        "{\"model\":{\"store\":\"disk\",\"compute\":\"cpu:0\"}}",
+        "{\"model\":{\"ple\":{\"table\":{\"store\":\"ram:0\"}}}}",
+        "{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"store\":\"ram:0\"}}}}}}",
+        "{\"model\":{\"hidden-layers\":{\"moe\":{\"routed-experts\":{\"store\":\"ram:0\"}}}}}",
+        "{\"model\":{\"hidden-layers\":{\"gdn\":{\"store\":\"ram:0\"}}}}",
+        "{\"model\":{\"hidden-layers\":{\"conv\":{\"store\":\"ram:0\"}}}}",
+        "{\"model\":{},\"attention-mechanism\":\"flash-attention\"}",
+        "{\"model\":{},\"kv-quantization\":{\"k-bits\":8,\"v-bits\":5}}",
+        "{\"model\":{},\"kv-quantization\":{\"k-bits\":16}}",
+    };
+    for (size_t i = 0U; i < sizeof(unsup_cases) / sizeof(unsup_cases[0]); ++i) {
+        velri_engine_config ucfg;
+        velri_engine_config_init(&ucfg);
+        velri_status ust =
+            velri_engine_config_parse(unsup_cases[i], strlen(unsup_cases[i]), &ucfg, err, sizeof(err));
+        CHECK(ust == VELRI_ERR_UNSUPPORTED,
+              "unimplemented config feature/scope rejected with VELRI_ERR_UNSUPPORTED at parse time");
+        velri_engine_config_destroy(&ucfg);
     }
 
     /* Default store spec formatting when omitted: ram:0 on host fallback, vram:0 on GPU fallback. */
@@ -378,27 +424,19 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
 
     /* A storage-only resolver failure aborts the builder even without a back pointer. */
     {
-        const char *disk_json = "{\"model\":{\"store\":\"disk\",\"compute\":\"cpu:0\"}}";
-        velri_engine_config cfg;
-        velri_engine_config_init(&cfg);
-        CHECK_OK(velri_engine_config_parse(disk_json, strlen(disk_json), &cfg, err, sizeof(err)),
-                 "parse disk store");
-        velri_placement_plan plan;
-        CHECK_OK(velri_placement_plan_bind(&cfg, ctx, cpu_dev, &plan, err, sizeof(err)),
-                 "bind disk store");
         velri_graph *g = nullptr;
-        CHECK_OK(velri_graph_create(&g), "disk builder graph");
-        velri_builder b;
-        velri_placement_builder_adapter ad = {.plan = &plan};
-        velri_b_init_checked(&b, g, nullptr, cpu_dev, cpu_dev, velri_placement_builder_cb, &ad);
+        CHECK_OK(velri_graph_create(&g), "checked-resolver builder graph");
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, nullptr, cpu_dev, cpu_dev, failing_store_resolver, &cpu_dev, &b),
+                 "create builder");
         const size_t dims[] = {2U};
-        CHECK(velri_b_scratch(&b, VELRI_DTYPE_F32, 1U, dims).valid,
-              "compute-only scratch does not request disk storage");
-        CHECK(!velri_b_state(&b, "kv", VELRI_DTYPE_F32, 1U, dims).valid &&
-                  velri_b_status(&b) == VELRI_ERR_UNSUPPORTED && strstr(ad.err_msg, "disk"),
-              "disk state retains resolver status and diagnostic");
+        CHECK(velri_b_scratch(b, VELRI_DTYPE_F32, 1U, dims).valid,
+              "compute-only scratch succeeds when only store fails");
+        CHECK(!velri_b_state(b, "kv", VELRI_DTYPE_F32, 1U, dims).valid &&
+                  velri_b_status(b) == VELRI_ERR_UNSUPPORTED,
+              "failing store resolver aborts builder and retains status");
+        velri_b_destroy(b);
         velri_graph_destroy(g);
-        velri_engine_config_destroy(&cfg);
     }
 
     /* Inspect grouping must NOT merge differing storage specs or provenance. */
@@ -410,7 +448,7 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
             "    \"compute\": \"cpu:0\","
             "    \"hidden-layers\": {"
             "      \"0\": { \"dense-mlp\": { \"store\": \"ram:0\" } },"
-            "      \"1\": { \"dense-mlp\": { \"store\": \"disk\" } }"
+            "      \"1\": { \"dense-mlp\": { \"compute\": \"cpu:0\" } }"
             "    }"
             "  }"
             "}";
@@ -426,7 +464,7 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
         CHECK(strstr(ibuf, "layers[0..0].dense-mlp") != nullptr &&
                   strstr(ibuf, "layers[1..1].dense-mlp") != nullptr &&
                   strstr(ibuf, "layers[2..2].dense-mlp") != nullptr,
-              "inspect must not falsely merge differing store specs or rule provenance");
+              "inspect must not falsely merge differing rule provenance");
         velri_engine_config_destroy(&scfg);
     }
 
@@ -458,10 +496,7 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
     }
 
     velri_engine_config_destroy(&dense_cfg);
-    velri_engine_config_destroy(&moe_cfg);
-    free(dense_txt);
-    free(moe_txt);
-    printf("  [PASS] example-dense.json, example-moe.json & cascading placement resolution\n");
+    printf("  [PASS] implemented placement schema, parse-time rejection & cascading resolution\n");
 }
 
 /* ---- 3. Negative Validation & Migration Diagnostics ---- */
@@ -471,7 +506,6 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         const char *json;
         const char *expected_substr;
     } cases[] = {
-        {"{\"model\":{\"compute\":\"cuda:0\"}}", "migrate"},
         {"{\"model\":{\"compute\":\"vram:0\"}}", "store-only"},
         {"{\"model\":{\"prefill-compute\":\"vram:0\"}}", "store-only"},
         {"{\"model\":{\"store\":\"vulkan:0\"}}", "storage location"},
@@ -483,15 +517,15 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         {"{\"model\":{\"prefill-compute\":\"disk\"}}", "store-only"},
         {"{\"model\":{\"input-layer\":{\"compute\":\"cpu:0\"}}}", "store-only"},
         {"{\"model\":{\"input-layer\":{\"prefill-compute\":\"vulkan:0\"}}}", "store-only"},
-        {"{\"model\":{\"ple\":{\"table\":{\"compute\":\"cpu:0\"}}}}", "store-only"},
         {"{\"model\":{\"hidden-layers\":{\"attention\":{\"kv-cache\":{\"compute\":\"cpu:0\"}}}}}",
          "store-only"},
         {"{\"model\":{\"hidden-layers\":{\"attention\":{\"kv-cache\":{\"prefill-compute\":\"vulkan:0\"}}}}}",
          "store-only"},
-        {"{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"compute\":\"cpu:0\"}}}}}}",
-         "store-only"},
         {"{\"model\":{\"store\":\"ram:1\"}}", "ram:0"},
         {"{\"model\":{\"store\":\"disk:0\"}}", "without a device index"},
+        {"{\"model\":{},\"server\":{\"max-concurrent-requests\":65}}", "1..64"},
+        {"{\"model\":{},\"chat-template\":{\"unknown\":1}}", "unknown key"},
+        {"{\"model\":{},\"chat-template\":{\"kwargs\":{\"enable_thinking\":\"yes\"}}}", "boolean"},
         {"{\"model\":{\"compute\":\"cpu:0\\u0000evil\"}}", "NUL"},
         {"{\"model\":{\"path\":\"ok\\u0000evil\"}}", "NUL"},
         {"{\"model\":{\"hidden-layers\":{\"0-3\\u0000x\":{}}}}", "NUL"},
@@ -568,18 +602,26 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
 
     /* Missing backend / device index out of range at bind time. */
     {
-        const char *bad_dev = "{\"model\":{\"compute\":\"nonexistent:0\"}}";
-        velri_engine_config cfg;
-        velri_engine_config_init(&cfg);
-        char err[VELRI_CFG_ERR_MAX] = {0};
-        CHECK_OK(velri_engine_config_parse(bad_dev, strlen(bad_dev), &cfg, err, sizeof(err)),
-                 "parse unknown backend");
-        velri_placement_plan plan;
-        CHECK(velri_placement_plan_bind(&cfg, ctx, cpu_dev, &plan, err, sizeof(err)) ==
-                  VELRI_ERR_NOT_FOUND,
-              "missing backend fails at bind time");
-        CHECK(strstr(err, "not available") != nullptr, "missing backend diagnostic");
-        velri_engine_config_destroy(&cfg);
+        const char *missing_backends[] = {"nonexistent:0", "cuda:0"};
+        for (size_t bi = 0U; bi < 2U; ++bi) {
+            if (bi == 1U && velri_builtin_backend_exists("cuda")) {
+                continue;
+            }
+            char bad_dev[96];
+            snprintf(bad_dev, sizeof(bad_dev), "{\"model\":{\"compute\":\"%s\"}}",
+                     missing_backends[bi]);
+            velri_engine_config cfg;
+            velri_engine_config_init(&cfg);
+            char err[VELRI_CFG_ERR_MAX] = {0};
+            CHECK_OK(velri_engine_config_parse(bad_dev, strlen(bad_dev), &cfg, err, sizeof(err)),
+                     "parse unknown backend");
+            velri_placement_plan plan;
+            CHECK(velri_placement_plan_bind(&cfg, ctx, cpu_dev, &plan, err, sizeof(err)) ==
+                      VELRI_ERR_NOT_FOUND,
+                  "missing backend fails at bind time");
+            CHECK(strstr(err, "not available") != nullptr, "missing backend diagnostic");
+            velri_engine_config_destroy(&cfg);
+        }
     }
     {
         const char *bad_idx = "{\"model\":{\"compute\":\"cpu:99\"}}";
@@ -657,16 +699,18 @@ static bool run_json_gpt2(velri_context *ctx, const velri_placement_plan *pplan,
     velri_manifest manifest;
     velri_manifest_init(&manifest);
 
-    velri_builder b;
+    velri_builder *b = nullptr;
     velri_placement_builder_adapter ad = {
         .plan = pplan,
         .is_prefill = is_prefill,
     };
-    velri_b_init_checked(&b, g, &manifest, pplan->default_store_dev, pplan->default_compute_dev,
-                         velri_placement_builder_cb, &ad);
+    CHECK_OK(velri_b_create(g, &manifest, pplan->default_store_dev, pplan->default_compute_dev,
+                            velri_placement_builder_cb, &ad, &b),
+             "create builder");
     const velri_arch_ops *ops = velri_arch_find(VELRI_ARCH_GPT2);
     CHECK(ops && ops->build_graph, "registered GPT-2 graph builder");
-    CHECK_OK(ops->build_graph(&b, meta), "build gpt2 from placement plan");
+    CHECK_OK(ops->build_graph(b, meta), "build gpt2 from placement plan");
+    velri_b_destroy(b);
 
     velri_plan *plan = nullptr;
     CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare gpt2");
@@ -749,6 +793,10 @@ static void test_json_driven_gpt2_hybrid(velri_context *ctx, velri_device_id cpu
         .norm_eps = 1e-5f,
         .hidden_act = VELRI_ACT_GELU_TANH,
         .tie_word_embeddings = true,
+        .qkv_bias = true,
+        .o_bias = true,
+        .mlp_bias = true,
+        .fused_qkv = true,
         .dtype = VELRI_DTYPE_F32,
         .max_seq_len = 8U,
         .max_ctx = 32U,
@@ -856,52 +904,229 @@ static void test_json_driven_gpt2_hybrid(velri_context *ctx, velri_device_id cpu
     velri_engine_config_destroy(&cpu_cfg);
 }
 
-static bool dummy_fmt_probe(const uint8_t *magic, size_t len) {
-    return len >= 4U && memcmp(magic, "VTQ1", 4U) == 0;
+static char *read_file_alloc(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return nullptr;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1U);
+    if (!buf) {
+        fclose(f);
+        return nullptr;
+    }
+    size_t got = fread(buf, 1U, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) {
+        free(buf);
+        return nullptr;
+    }
+    buf[sz] = '\0';
+    if (out_len) *out_len = (size_t)sz;
+    return buf;
 }
-static velri_rc dummy_fmt_open(const char *path, velri_format_reader **out, char *err, size_t cap) {
-    (void)path; (void)out; (void)err; (void)cap;
-    return VELRI_RC_ERR_UNSUPPORTED;
+
+static void test_shipped_example_files(void) {
+    char err[VELRI_CFG_ERR_MAX] = {0};
+    velri_engine_config cfg;
+
+    size_t len = 0U;
+    char *serve_txt = read_file_alloc(VELRI_SOURCE_DIR "/examples/serve-dense.json", &len);
+    CHECK(serve_txt != nullptr && len > 0U, "read examples/serve-dense.json");
+    velri_engine_config_init(&cfg);
+    CHECK_OK(velri_engine_config_parse(serve_txt, len, &cfg, err, sizeof(err)),
+             "examples/serve-dense.json parses cleanly");
+    velri_engine_config_destroy(&cfg);
+    free(serve_txt);
+
+    const char *aspirational[] = {
+        VELRI_SOURCE_DIR "/examples/target-schema/example-dense.json",
+        VELRI_SOURCE_DIR "/examples/target-schema/example-moe.json",
+    };
+    for (size_t i = 0U; i < sizeof(aspirational) / sizeof(aspirational[0]); ++i) {
+        size_t alen = 0U;
+        char *txt = read_file_alloc(aspirational[i], &alen);
+        CHECK(txt != nullptr && alen > 0U, "read target-schema example");
+        velri_engine_config_init(&cfg);
+        velri_status st = velri_engine_config_parse(txt, alen, &cfg, err, sizeof(err));
+        CHECK(st == VELRI_ERR_UNSUPPORTED,
+              "aspirational target-schema example rejected at parse time");
+        velri_engine_config_destroy(&cfg);
+        free(txt);
+    }
+    printf("  [PASS] shipped examples (serve-dense runnable; target-schema rejected at parse)\n");
 }
-static velri_rc dummy_fmt_desc(const velri_format_reader *r, velri_model_desc *out, char *err, size_t cap) {
-    (void)r; (void)out; (void)err; (void)cap;
-    return VELRI_RC_ERR_UNSUPPORTED;
-}
-static velri_rc dummy_fmt_find(const velri_format_reader *r, const char *n, velri_format_tensor_desc *d,
-                               const void **p) {
-    (void)r; (void)n; (void)d; (void)p;
-    return VELRI_RC_ERR_NOT_FOUND;
-}
-static void dummy_fmt_close(velri_format_reader *r) { (void)r; }
 
 static void test_format_registry(void) {
-    static const velri_format_vtable k_vt = {
-        .name = "vtq-test",
-        .probe = dummy_fmt_probe,
-        .open = dummy_fmt_open,
-        .read_desc = dummy_fmt_desc,
-        .find_tensor = dummy_fmt_find,
-        .close = dummy_fmt_close,
-    };
-    uint32_t before = velri_format_count();
-    CHECK(velri_format_register(&k_vt) == VELRI_RC_OK, "register format");
-    CHECK(velri_format_register(&k_vt) == VELRI_RC_ERR_INVALID, "reject duplicate format");
-    CHECK(velri_format_count() == before + 1U, "format count incremented");
-    CHECK(velri_format_find("vtq-test") == &k_vt, "find registered format");
-    const uint8_t magic_ok[4] = {'V', 'T', 'Q', '1'};
+    const velri_format_vtable *vtq = velri_format_vtq_vtable();
+    CHECK(vtq != nullptr && vtq->name != nullptr && strcmp(vtq->name, "vtq") == 0,
+          "built-in vtq format vtable");
+    const uint8_t magic_ok[4] = {'V', 'T', 'Q', '\0'};
     const uint8_t magic_no[4] = {'G', 'G', 'U', 'F'};
-    CHECK(velri_format_probe(magic_ok, sizeof(magic_ok)) == &k_vt, "probe matching magic");
+    CHECK(velri_format_probe(magic_ok, sizeof(magic_ok)) == vtq, "probe matching VTQ magic");
     CHECK(velri_format_probe(magic_no, sizeof(magic_no)) == nullptr, "probe non-matching magic");
-    CHECK(velri_format_unregister("vtq-test") == VELRI_RC_OK, "unregister format");
-    CHECK(velri_format_unregister("vtq-test") == VELRI_RC_ERR_NOT_FOUND, "double unregister fails");
-    CHECK(velri_format_count() == before, "format count restored");
-    printf("  [PASS] pluggable format registry (register, probe, find, unregister)\n");
+    printf("  [PASS] static built-in format table (vtq vtable, probe)\n");
+}
+
+static void test_prefill_chunk_precedence(bool has_vk) {
+    char err[256] = {0};
+    const velri_model_desc md = {
+        .arch = VELRI_ARCH_GPT2,
+        .vocab_size = 64U,
+        .max_position_embeddings = 1024U,
+        .hidden_size = 32U,
+        .num_hidden_layers = 2U,
+        .num_attention_heads = 2U,
+        .num_key_value_heads = 2U,
+        .head_dim = 16U,
+        .intermediate_size = 64U,
+        .norm_eps = 1e-5f,
+        .hidden_act = VELRI_ACTIVATION_GELU_TANH,
+        .tie_word_embeddings = true,
+        .weight_type = VELRI_TYPE_F32,
+        .qkv_bias = true,
+        .o_bias = true,
+        .mlp_bias = true,
+        .fused_qkv = true,
+    };
+
+    /* Single-device CPU precedence: explicit program prefill-chunk-size overrides context preferred. */
+    {
+        const char *ctx_json =
+            "{\"backends\":{\"cpu\":{\"threads\":2,\"prefill-chunk-size\":128}}}";
+        velri_ctx *rt_ctx = nullptr;
+        CHECK_RC(velri_ctx_create_from_json(nullptr, ctx_json, strlen(ctx_json), &rt_ctx, err,
+                                            sizeof(err)),
+                 "create cpu prefill-chunk ctx");
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(rt_ctx, &md, &m), "create synthetic gpt2");
+
+        const char *p_inherit = "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
+        velri_program *prog = nullptr;
+        velri_program_options popts = {
+            .dry_run = true,
+            .placement_json = p_inherit,
+            .placement_json_len = strlen(p_inherit),
+        };
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare cpu inherit chunk");
+        velri_program_mem_report rep;
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report cpu inherit chunk");
+        CHECK(rep.prefill_chunk_size == 128U,
+              "program without explicit prefill-chunk-size uses context preferred (128)");
+        CHECK_RC(velri_program_destroy(prog), "destroy cpu inherit prog");
+
+        const char *p_override =
+            "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"},"
+            "\"backends\":{\"cpu\":{\"prefill-chunk-size\":512}}}";
+        popts.placement_json = p_override;
+        popts.placement_json_len = strlen(p_override);
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare cpu override chunk");
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report cpu override chunk");
+        CHECK(rep.prefill_chunk_size == 512U,
+              "explicit program backends.cpu.prefill-chunk-size=512 overrides context 128");
+        CHECK_RC(velri_program_destroy(prog), "destroy cpu override prog");
+
+        CHECK_RC(velri_model_destroy(m), "destroy synthetic gpt2");
+        CHECK_RC(velri_ctx_destroy(rt_ctx), "destroy cpu prefill-chunk ctx");
+    }
+
+    if (has_vk) {
+        /* Multi-device precedence (context vulkan=128, program cpu=512 -> 512): an explicit
+         * program-level `backends.<x>.prefill-chunk-size` beats every device's preferred value. */
+        const char *ctx_json =
+            "{\"backends\":{\"cpu\":{\"threads\":2},\"vulkan\":{\"prefill-chunk-size\":128}}}";
+        velri_ctx *rt_ctx = nullptr;
+        CHECK_RC(velri_ctx_create_from_json(nullptr, ctx_json, strlen(ctx_json), &rt_ctx, err,
+                                            sizeof(err)),
+                 "create hybrid prefill-chunk ctx");
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_create_synthetic(rt_ctx, &md, &m), "create synthetic hybrid gpt2");
+
+        const char *p_cpu_exp =
+            "{"
+            "  \"model\": {"
+            "    \"store\": \"vram:0\","
+            "    \"compute\": \"vulkan:0\","
+            "    \"hidden-layers\": {"
+            "      \"dense-mlp\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" }"
+            "    }"
+            "  },"
+            "  \"backends\": { \"cpu\": { \"prefill-chunk-size\": 512 } }"
+            "}";
+        velri_program *prog = nullptr;
+        velri_program_options popts = {
+            .dry_run = true,
+            .placement_json = p_cpu_exp,
+            .placement_json_len = strlen(p_cpu_exp),
+        };
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare hybrid cpu=512");
+        velri_program_mem_report rep;
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report hybrid cpu=512");
+        CHECK(rep.prefill_chunk_size == 512U,
+              "context vulkan=128 + program cpu=512 resolves to 512 (explicit beats preferred)");
+        CHECK_RC(velri_program_destroy(prog), "destroy hybrid cpu=512");
+
+        /* Without program overrides, device preferred chunk (vulkan=128) applies. */
+        const char *p_no_exp =
+            "{"
+            "  \"model\": {"
+            "    \"store\": \"vram:0\","
+            "    \"compute\": \"vulkan:0\","
+            "    \"hidden-layers\": {"
+            "      \"dense-mlp\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" }"
+            "    }"
+            "  }"
+            "}";
+        popts.placement_json = p_no_exp;
+        popts.placement_json_len = strlen(p_no_exp);
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare hybrid preferred");
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report hybrid preferred");
+        CHECK(rep.prefill_chunk_size == 128U,
+              "hybrid without program override uses context preferred vulkan=128");
+        CHECK_RC(velri_program_destroy(prog), "destroy hybrid preferred");
+
+        /* With both program overrides active, minimum across explicit overrides applies (256). */
+        const char *p_both_exp =
+            "{"
+            "  \"model\": {"
+            "    \"store\": \"vram:0\","
+            "    \"compute\": \"vulkan:0\","
+            "    \"hidden-layers\": {"
+            "      \"dense-mlp\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" }"
+            "    }"
+            "  },"
+            "  \"backends\": {"
+            "    \"cpu\": { \"prefill-chunk-size\": 512 },"
+            "    \"vulkan\": { \"prefill-chunk-size\": 256 }"
+            "  }"
+            "}";
+        popts.placement_json = p_both_exp;
+        popts.placement_json_len = strlen(p_both_exp);
+        CHECK_RC(velri_program_prepare(rt_ctx, m, &popts, &prog), "prepare hybrid both explicit");
+        CHECK_RC(velri_program_memory_report(prog, &rep), "report hybrid both explicit");
+        CHECK(rep.prefill_chunk_size == 256U,
+              "hybrid with both explicit overrides takes min(512, 256) == 256");
+        CHECK_RC(velri_program_destroy(prog), "destroy hybrid both explicit");
+
+        CHECK_RC(velri_model_destroy(m), "destroy synthetic hybrid gpt2");
+        CHECK_RC(velri_ctx_destroy(rt_ctx), "destroy hybrid prefill-chunk ctx");
+        printf("  [PASS] prefill-chunk-size precedence (context vulkan=128 + program cpu=512 -> 512)\n");
+    } else {
+        printf("  [PASS] prefill-chunk-size precedence (CPU; vulkan skipped in this build)\n");
+    }
 }
 
 int main(void) {
     printf("=== Velri Config, Streaming JSON & Cascading Placement Suite ===\n");
     test_json_scanner();
     test_format_registry();
+    test_shipped_example_files();
 
     const velri_backend_option c_opts[] = {
         {.backend_name = "cpu", .key = "threads", .value = "4"},
@@ -920,6 +1145,7 @@ int main(void) {
     test_example_configs_and_cascade(ctx, cpu_dev, has_vk, vk_dev);
     test_placement_validation_errors(ctx, cpu_dev);
     test_json_driven_gpt2_hybrid(ctx, cpu_dev, has_vk, vk_dev);
+    test_prefill_chunk_precedence(has_vk);
 
     velri_context_destroy(ctx);
     printf("=== Config & Placement Suite PASSED ===\n");

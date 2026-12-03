@@ -500,6 +500,9 @@ static void test_gpt2_sharded_and_config_placement(const char *dir) {
         .tie_word_embeddings = true,
         .weight_type = VELRI_TYPE_F32,
         .qkv_bias = true,
+        .o_bias = true,
+        .mlp_bias = true,
+        .fused_qkv = true,
     };
 
     velri_ctx *ctx = nullptr;
@@ -636,7 +639,7 @@ static void test_gpt2_sharded_and_config_placement(const char *dir) {
     /* Tokenizer loaded directly from shard 3 reads metadata bundled in shard 1. */
     velri_tokenizer *tok3 = nullptr;
     char terr[256] = {0};
-    CHECK_RC(velri_tokenizer_load_from_vtq(spaths[2], &tok3, terr, sizeof(terr)),
+    CHECK_RC(velri_tokenizer_load_from_file(spaths[2], &tok3, terr, sizeof(terr)),
              "load tokenizer from shard 3");
     CHECK(velri_tokenizer_vocab_size(tok3) == 20U, "shard 3 tokenizer vocab size");
     velri_tokenizer_destroy(tok3);
@@ -1368,7 +1371,7 @@ static void test_wave2_vtq_metadata_and_mixed_dtypes(const char *dir) {
     write_vtq_v2(mpath, footer, &list);
     velri_tokenizer *etok = nullptr;
     char terr[256] = {0};
-    CHECK_RC(velri_tokenizer_load_from_vtq(mpath, &etok, terr, sizeof(terr)),
+    CHECK_RC(velri_tokenizer_load_from_file(mpath, &etok, terr, sizeof(terr)),
              "load explicit eos + text_config + add_bos_token=false vtq");
     CHECK(velri_tokenizer_bos_id(etok) == -1,
           "add_bos_token=false disables auto BOS even when text_config has bos_token_id");

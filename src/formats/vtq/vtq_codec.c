@@ -61,28 +61,28 @@ static velri_rc read_i32_array(velri_json_reader *r, int32_t *out, uint32_t max_
                                uint32_t *out_len, char *err_msg, size_t err_cap,
                                const char *field_name) {
     velri_json_iter ait;
-    if (velri_json_begin_array(r, &ait) != VELRI_OK) {
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: %s: %s", field_name, r->err_msg);
+    if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "vtq: %s: %s", field_name, r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
     uint32_t n = 0U;
     bool more = false;
-    velri_status st;
-    while ((st = velri_json_next_elem(r, &ait, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_elem(r, &ait, &more)) == VELRI_RC_OK && more) {
         int64_t v = 0;
-        if (velri_json_read_i64(r, &v) != VELRI_OK || v < INT32_MIN || v > INT32_MAX) {
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: %s: invalid integer element", field_name);
+        if (velri_json_read_i64(r, &v) != VELRI_RC_OK || v < INT32_MIN || v > INT32_MAX) {
+            velri_set_errf(err_msg, err_cap, "vtq: %s: invalid integer element", field_name);
             return VELRI_RC_ERR_INVALID;
         }
         if (n >= max_len) {
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: %s: array exceeds max length %u",
+            velri_set_errf(err_msg, err_cap, "vtq: %s: array exceeds max length %u",
                                field_name, max_len);
             return VELRI_RC_ERR_INVALID;
         }
         out[n++] = (int32_t)v;
     }
-    if (st != VELRI_OK) {
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: %s: %s", field_name, r->err_msg);
+    if (st != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "vtq: %s: %s", field_name, r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
     *out_len = n;
@@ -110,32 +110,32 @@ static velri_rc parse_hw_codebook(velri_json_reader *r, vtq_hw_cb_parsed *out, c
     out->tab_div = 64;
 
     velri_json_iter it;
-    if (velri_json_begin_object(r, &it) != VELRI_OK) {
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: hw_codebook: %s", r->err_msg);
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "vtq: hw_codebook: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
     bool more = false;
     velri_json_str k;
-    velri_status st;
-    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
         if (velri_json_str_eq(k, "type")) {
             size_t tlen = 0U;
             if (velri_json_read_string_buf(r, out->type_str, sizeof(out->type_str), &tlen) !=
-                VELRI_OK) {
-                velri_vtq_set_errf(err_msg, err_cap, "vtq: invalid hw_codebook.type");
+                VELRI_RC_OK) {
+                velri_set_errf(err_msg, err_cap, "vtq: invalid hw_codebook.type");
                 return VELRI_RC_ERR_INVALID;
             }
         } else if (velri_json_str_eq(k, "qmax")) {
             int64_t v = 0;
-            if (velri_json_read_i64(r, &v) != VELRI_OK || v <= 0 || v > 255) {
-                velri_vtq_set_errf(err_msg, err_cap, "vtq: invalid hw_codebook.qmax");
+            if (velri_json_read_i64(r, &v) != VELRI_RC_OK || v <= 0 || v > 255) {
+                velri_set_errf(err_msg, err_cap, "vtq: invalid hw_codebook.qmax");
                 return VELRI_RC_ERR_INVALID;
             }
             out->qmax = (int32_t)v;
         } else if (velri_json_str_eq(k, "tab_div")) {
             int64_t v = 0;
-            if (velri_json_read_i64(r, &v) != VELRI_OK || v <= 0 || v > 65536) {
-                velri_vtq_set_errf(err_msg, err_cap, "vtq: invalid hw_codebook.tab_div");
+            if (velri_json_read_i64(r, &v) != VELRI_RC_OK || v <= 0 || v > 65536) {
+                velri_set_errf(err_msg, err_cap, "vtq: invalid hw_codebook.tab_div");
                 return VELRI_RC_ERR_INVALID;
             }
             out->tab_div = (int32_t)v;
@@ -155,12 +155,12 @@ static velri_rc parse_hw_codebook(velri_json_reader *r, vtq_hw_cb_parsed *out, c
             velri_rc rc =
                 read_i32_array(r, out->tb_u8, 32U, &out->tb_u8_len, err_msg, err_cap, "TB_u8");
             if (rc != VELRI_RC_OK) return rc;
-        } else if (velri_json_skip(r) != VELRI_OK) {
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: hw_codebook: %s", r->err_msg);
+        } else if (velri_json_skip(r) != VELRI_RC_OK) {
+            velri_set_errf(err_msg, err_cap, "vtq: hw_codebook: %s", r->err_msg);
             return VELRI_RC_ERR_INVALID;
         }
     }
-    return (st == VELRI_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+    return (st == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
 }
 
 static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
@@ -168,12 +168,12 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
                                   vtq_trellis_codec_entry *out, char *err_msg, size_t err_cap) {
     const vtq_fmt_meta_row *meta = find_fmt_meta(fmt_code);
     if (!meta) {
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: unsupported fmt_code %u", fmt_code);
+        velri_set_errf(err_msg, err_cap, "vtq: unsupported fmt_code %u", fmt_code);
         return VELRI_RC_ERR_UNSUPPORTED;
     }
     uint32_t n_gains = 1U << meta->h_bits;
     if (gain_len != n_gains) {
-        velri_vtq_set_errf(err_msg, err_cap,
+        velri_set_errf(err_msg, err_cap,
                            "vtq: fmt_code %u requires exactly %u gains, got %u", fmt_code, n_gains,
                            gain_len);
         return VELRI_RC_ERR_INVALID;
@@ -194,7 +194,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
     for (uint32_t g = 0U; g < n_gains; ++g) {
         int32_t gv = gain_raw[g];
         if (gv < 1 || gv > 255) {
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: gain_u8[%u]=%d out of [1,255] range", g, gv);
+            velri_set_errf(err_msg, err_cap, "vtq: gain_u8[%u]=%d out of [1,255] range", g, gv);
             return VELRI_RC_ERR_INVALID;
         }
         out->gain_u8[g] = (uint8_t)gv;
@@ -206,7 +206,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
 
     if (strcmp(hw->type_str, "s8_32") == 0) {
         if ((fmt_code != 15U && fmt_code != 17U) || hw->tab_s8_len != 32U) {
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: invalid s8_32 codebook for fmt_code %u",
+            velri_set_errf(err_msg, err_cap, "vtq: invalid s8_32 codebook for fmt_code %u",
                                fmt_code);
             return VELRI_RC_ERR_INVALID;
         }
@@ -214,7 +214,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
         for (uint32_t i = 0U; i < 32U; ++i) {
             int32_t v = hw->tab_s8[i];
             if (v < -128 || v > 127) {
-                velri_vtq_set_errf(err_msg, err_cap, "vtq: tab_s8 out of int8 range");
+                velri_set_errf(err_msg, err_cap, "vtq: tab_s8 out of int8 range");
                 return VELRI_RC_ERR_INVALID;
             }
             out->hw_ta[i] = (uint8_t)(int8_t)v;
@@ -228,7 +228,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
     }
 
     if (hw->qmax > 127) {
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: hw_codebook.qmax=%d exceeds 127", hw->qmax);
+        velri_set_errf(err_msg, err_cap, "vtq: hw_codebook.qmax=%d exceeds 127", hw->qmax);
         return VELRI_RC_ERR_UNSUPPORTED;
     }
 
@@ -238,7 +238,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
 
     if (strcmp(hw->type_str, "u8") == 0) {
         if (m_mag == 0U || m_mag > 32U || hw->tab_u8_len != m_mag) {
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: invalid u8 codebook for fmt_code %u",
+            velri_set_errf(err_msg, err_cap, "vtq: invalid u8 codebook for fmt_code %u",
                                fmt_code);
             return VELRI_RC_ERR_INVALID;
         }
@@ -246,7 +246,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
         for (uint32_t i = 0U; i < m_mag; ++i) {
             int32_t v = hw->tab_u8[i];
             if (v < 0 || v > 127) {
-                velri_vtq_set_errf(err_msg, err_cap, "vtq: tab_u8 out of [0,127] range");
+                velri_set_errf(err_msg, err_cap, "vtq: tab_u8 out of [0,127] range");
                 return VELRI_RC_ERR_INVALID;
             }
             canon[i] = (uint8_t)v;
@@ -254,14 +254,14 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
         }
     } else if (strcmp(hw->type_str, "at2_16_16") == 0) {
         if (meta->k_base != 4U || nl != 16U || hw->ta_u8_len != 16U || hw->tb_u8_len != 16U) {
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: invalid at2_16_16 codebook for fmt_code %u",
+            velri_set_errf(err_msg, err_cap, "vtq: invalid at2_16_16 codebook for fmt_code %u",
                                fmt_code);
             return VELRI_RC_ERR_INVALID;
         }
         out->cb_kind = VTQ_TRELLIS_CB_AT2_16_16;
         for (uint32_t i = 0U; i < 16U; ++i) {
             if (hw->ta_u8[i] < 0 || hw->ta_u8[i] > 255 || hw->tb_u8[i] < 0 || hw->tb_u8[i] > 255) {
-                velri_vtq_set_errf(err_msg, err_cap, "vtq: at2_16_16 entry out of uint8 range");
+                velri_set_errf(err_msg, err_cap, "vtq: at2_16_16 entry out of uint8 range");
                 return VELRI_RC_ERR_INVALID;
             }
             out->hw_ta[i] = (uint8_t)hw->ta_u8[i];
@@ -279,14 +279,14 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
     } else if (strcmp(hw->type_str, "at2z_32_32") == 0) {
         if ((meta->k_base != 5U && meta->k_base != 6U) || nl != 16U ||
             hw->ta_u8_len != 32U || hw->tb_u8_len != 32U) {
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: invalid at2z_32_32 codebook for fmt_code %u",
+            velri_set_errf(err_msg, err_cap, "vtq: invalid at2z_32_32 codebook for fmt_code %u",
                                fmt_code);
             return VELRI_RC_ERR_INVALID;
         }
         out->cb_kind = VTQ_TRELLIS_CB_AT2Z_32_32;
         for (uint32_t i = 0U; i < 32U; ++i) {
             if (hw->ta_u8[i] < 0 || hw->ta_u8[i] > 255 || hw->tb_u8[i] < 0 || hw->tb_u8[i] > 255) {
-                velri_vtq_set_errf(err_msg, err_cap, "vtq: at2z_32_32 entry out of uint8 range");
+                velri_set_errf(err_msg, err_cap, "vtq: at2z_32_32 entry out of uint8 range");
                 return VELRI_RC_ERR_INVALID;
             }
             out->hw_ta[i] = (uint8_t)hw->ta_u8[i];
@@ -305,7 +305,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
             }
         }
     } else {
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: unsupported hw_codebook.type '%s'",
+        velri_set_errf(err_msg, err_cap, "vtq: unsupported hw_codebook.type '%s'",
                            hw->type_str);
         return VELRI_RC_ERR_UNSUPPORTED;
     }
@@ -328,32 +328,32 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
 static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_reader *rd,
                                     char *err_msg, size_t err_cap) {
     velri_json_iter ait;
-    if (velri_json_begin_array(r, &ait) != VELRI_OK) {
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: quantization.formats: %s", r->err_msg);
+    if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "vtq: quantization.formats: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
 
     vtq_trellis_codec_entry *entries = (vtq_trellis_codec_entry *)calloc(
         VTQ_TRELLIS_MAX_CODECS, sizeof(vtq_trellis_codec_entry));
     if (!entries) {
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: out of memory allocating codec table");
+        velri_set_errf(err_msg, err_cap, "vtq: out of memory allocating codec table");
         return VELRI_RC_ERR_NOMEM;
     }
 
     uint32_t count = 0U;
     bool more = false;
-    velri_status st;
-    while ((st = velri_json_next_elem(r, &ait, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_elem(r, &ait, &more)) == VELRI_RC_OK && more) {
         if (count >= VTQ_TRELLIS_MAX_CODECS) {
             free(entries);
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: quantization.formats exceeds %u entries",
+            velri_set_errf(err_msg, err_cap, "vtq: quantization.formats exceeds %u entries",
                                (unsigned)VTQ_TRELLIS_MAX_CODECS);
             return VELRI_RC_ERR_UNSUPPORTED;
         }
         velri_json_iter oit;
-        if (velri_json_begin_object(r, &oit) != VELRI_OK) {
+        if (velri_json_begin_object(r, &oit) != VELRI_RC_OK) {
             free(entries);
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: format entry: %s", r->err_msg);
+            velri_set_errf(err_msg, err_cap, "vtq: format entry: %s", r->err_msg);
             return VELRI_RC_ERR_INVALID;
         }
         uint32_t fmt_code = 0U;
@@ -364,12 +364,12 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
         uint32_t gain_len = 0U;
         bool omore = false;
         velri_json_str k;
-        while ((st = velri_json_next_member(r, &oit, &k, &omore)) == VELRI_OK && omore) {
+        while ((st = velri_json_next_member(r, &oit, &k, &omore)) == VELRI_RC_OK && omore) {
             if (velri_json_str_eq(k, "fmt_code")) {
                 uint64_t fc = 0U;
-                if (velri_json_read_u64(r, &fc) != VELRI_OK || fc > UINT32_MAX) {
+                if (velri_json_read_u64(r, &fc) != VELRI_RC_OK || fc > UINT32_MAX) {
                     free(entries);
-                    velri_vtq_set_errf(err_msg, err_cap, "vtq: invalid fmt_code");
+                    velri_set_errf(err_msg, err_cap, "vtq: invalid fmt_code");
                     return VELRI_RC_ERR_INVALID;
                 }
                 fmt_code = (uint32_t)fc;
@@ -388,15 +388,15 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
                     free(entries);
                     return rc;
                 }
-            } else if (velri_json_skip(r) != VELRI_OK) {
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 free(entries);
-                velri_vtq_set_errf(err_msg, err_cap, "vtq: format entry: %s", r->err_msg);
+                velri_set_errf(err_msg, err_cap, "vtq: format entry: %s", r->err_msg);
                 return VELRI_RC_ERR_INVALID;
             }
         }
-        if (st != VELRI_OK || !has_fc || !has_hw || gain_len == 0U) {
+        if (st != VELRI_RC_OK || !has_fc || !has_hw || gain_len == 0U) {
             free(entries);
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: incomplete format entry %u", count);
+            velri_set_errf(err_msg, err_cap, "vtq: incomplete format entry %u", count);
             return VELRI_RC_ERR_INVALID;
         }
         velri_rc rc = build_codec_entry(fmt_code, &hw, gain_raw, gain_len, &entries[count],
@@ -407,9 +407,9 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
         }
         count++;
     }
-    if (st != VELRI_OK) {
+    if (st != VELRI_RC_OK) {
         free(entries);
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: quantization.formats: %s", r->err_msg);
+        velri_set_errf(err_msg, err_cap, "vtq: quantization.formats: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
     if (rd->codecs != nullptr) {
@@ -418,7 +418,7 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
                              (size_t)count * sizeof(vtq_trellis_codec_entry)) == 0);
         free(entries);
         if (!match) {
-            velri_vtq_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "vtq: quantization.formats mismatch across shards");
             return VELRI_RC_ERR_INVALID;
         }
@@ -437,43 +437,43 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
 velri_rc velri_vtq_parse_quantization(velri_json_reader *r, struct velri_format_reader *rd,
                                       char *err_msg, size_t err_cap) {
     velri_json_iter it;
-    if (velri_json_begin_object(r, &it) != VELRI_OK) {
-        velri_vtq_set_errf(err_msg, err_cap, "vtq: quantization: %s", r->err_msg);
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "vtq: quantization: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
     bool more = false;
     velri_json_str k;
-    velri_status st;
-    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_OK && more) {
+    velri_rc st;
+    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
         if (velri_json_str_eq(k, "quant_method")) {
             if (velri_json_peek(r) == VELRI_JSON_STRING) {
                 char qm[32];
                 size_t qlen = 0U;
-                velri_status qst = velri_json_read_string_buf(r, qm, sizeof(qm), &qlen);
-                if (qst != VELRI_OK) {
-                    velri_vtq_set_errf(err_msg, err_cap, "vtq: invalid quant_method string");
+                velri_rc qst = velri_json_read_string_buf(r, qm, sizeof(qm), &qlen);
+                if (qst != VELRI_RC_OK) {
+                    velri_set_errf(err_msg, err_cap, "vtq: invalid quant_method string");
                     return VELRI_RC_ERR_INVALID;
                 }
                 if (strcmp(qm, "vtq") == 0) {
                     rd->meta.has_quantized_weights = true;
                 }
-            } else if (velri_json_skip(r) != VELRI_OK) {
-                velri_vtq_set_errf(err_msg, err_cap, "vtq: quant_method: %s", r->err_msg);
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
+                velri_set_errf(err_msg, err_cap, "vtq: quant_method: %s", r->err_msg);
                 return VELRI_RC_ERR_INVALID;
             }
         } else if (velri_json_str_eq(k, "formats")) {
             if (velri_json_peek(r) == VELRI_JSON_ARRAY) {
                 velri_rc rc = parse_formats_array(r, rd, err_msg, err_cap);
                 if (rc != VELRI_RC_OK) return rc;
-            } else if (velri_json_skip(r) != VELRI_OK) {
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 return VELRI_RC_ERR_INVALID;
             }
-        } else if (velri_json_skip(r) != VELRI_OK) {
-            velri_vtq_set_errf(err_msg, err_cap, "vtq: quantization: %s", r->err_msg);
+        } else if (velri_json_skip(r) != VELRI_RC_OK) {
+            velri_set_errf(err_msg, err_cap, "vtq: quantization: %s", r->err_msg);
             return VELRI_RC_ERR_INVALID;
         }
     }
-    return (st == VELRI_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+    return (st == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
 }
 
 static bool map_raw_to_vl_dtype(velri_format_raw_dtype raw, velri_dtype *out) {

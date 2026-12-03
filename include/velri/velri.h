@@ -64,6 +64,12 @@ typedef enum {
 
 const char *velri_rc_str(velri_rc rc);
 
+/* Engine semantic version string generated from CMake PROJECT_VERSION. */
+const char *velri_version_string(void);
+
+/* Monotonic steady clock in nanoseconds for latency/throughput measurements. */
+uint64_t velri_monotonic_ns(void);
+
 /* ---- Cancellation Handle ---- */
 
 velri_rc velri_cancel_create(velri_cancel **out_cancel);
@@ -263,7 +269,7 @@ typedef void (*velri_prepare_progress_fn)(void *user_ctx, velri_prepare_stage st
 typedef struct {
     uint32_t max_ctx;            /* 0 => from JSON config or model `max_position_embeddings` */
     uint32_t prefill_chunk_size; /* 0 => from JSON config or default `min(max_ctx, 64)` */
-    bool allow_cpu_fallback;     /* Default false: unsupported op on chosen device returns error */
+    bool allow_host_fallback;    /* Default false: unsupported op on chosen device returns error */
     bool strict_layer_selectors; /* Default false: selectors beyond model layers are noted, not fatal */
     bool latent_kv;              /* Enable weight-absorbed single-cache latent KV attention */
     bool dry_run;                /* True => compute placement & memory report with 0 B device allocs / weight I/O */
@@ -274,17 +280,20 @@ typedef struct {
     void *progress_ctx;                    /* Borrowed user context passed to `progress_cb` */
 } velri_program_options;
 
+enum { VELRI_SERVER_MAX_CONCURRENT_REQUESTS = 64U };
+
 typedef struct {
     char host[256];                   /* Default: "127.0.0.1" */
     uint16_t port;                    /* Default: 8080 */
-    uint32_t max_concurrent_requests; /* Default: 1 */
+    uint32_t max_concurrent_requests; /* Default: 1 (max VELRI_SERVER_MAX_CONCURRENT_REQUESTS) */
     char model_path[512];             /* `model.path` from config (empty if omitted) */
+    char chat_template[64];           /* `chat-template.name` override (empty => "auto") */
+    bool enable_thinking;             /* `chat-template.kwargs.enable_thinking` (default: true) */
 } velri_server_config;
 
-/* Extract `server` and `model.path` settings from a pre-parsed config or raw JSON. */
+/* Extract `server`, `chat-template`, and `model.path` settings from a pre-parsed config.
+ * Passing `cfg == nullptr` populates the canonical server defaults. */
 velri_rc velri_config_get_server(const velri_config *cfg, velri_server_config *out_cfg);
-velri_rc velri_config_parse_server(const char *json, size_t json_len, velri_server_config *out_cfg,
-                                   char *err_msg, size_t err_cap);
 
 typedef struct {
     uint32_t device_id;
@@ -455,14 +464,14 @@ typedef struct {
     const int32_t *token_ids; /* Tokens to append for this sequence in this step (>= 1) */
     uint32_t num_tokens;
     const velri_sampling_params *sampling; /* Optional; nullptr skips sampling for this seq */
-    bool want_logits; /* True => sample / expose final-token logits for this sequence */
+    bool want_logits; /* True => expose final-token logits (suppressed if `sampling->skip_logits`) */
 } velri_batch_seq_step_in;
 
 typedef struct {
     uint32_t seq_id;
-    int32_t sampled_token; /* Sampled token ID (>= 0) when want_logits && sampling, else -1 */
+    int32_t sampled_token; /* Sampled token ID (>= 0) when `sampling != nullptr`, else -1 */
     uint32_t kv_len;       /* Updated committed KV length for this sequence */
-    const float *logits;   /* Borrowed [vocab_size] when want_logits, valid until next step */
+    const float *logits;   /* Borrowed [vocab_size] when requested and not skipped, else nullptr */
 } velri_batch_seq_step_out;
 
 /* Create a shared paged KV block pool and ragged batch execution engine sharing 100% of
@@ -472,11 +481,20 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
 velri_rc velri_batch_engine_destroy(velri_batch_engine *eng);
 velri_rc velri_batch_engine_stats(const velri_batch_engine *eng,
                                   velri_batch_pool_stats *out_stats);
+velri_rc velri_batch_engine_memory_report(const velri_batch_engine *eng,
+                                          velri_program_mem_report *out_report);
+
+/* Compute the exact per-device memory report for a shared paged-KV batch engine configured with
+ * `opts` against `prog` without allocating device memory (works on both dry-run and live programs). */
+velri_rc velri_program_batch_memory_report(velri_program *prog, const velri_batch_options *opts,
+                                           velri_program_mem_report *out_report);
 
 /* Allocate a logical sequence handle, immediately matching any full prefix blocks in the
- * shared LRU prefix cache (always leaving at least the last prompt token for forward eval). */
+ * shared LRU prefix cache (always leaving at least the last prompt token for forward eval).
+ * When `has_prng_seed` is true, `prng_seed` (including 0) seeds the sequence; otherwise the
+ * program's default seed (from config JSON or the engine default) is used. */
 velri_rc velri_batch_seq_alloc(velri_batch_engine *eng, const int32_t *prompt_ids,
-                               uint32_t num_prompt_tokens, uint64_t prng_seed,
+                               uint32_t num_prompt_tokens, bool has_prng_seed, uint64_t prng_seed,
                                uint32_t *out_seq_id, uint32_t *out_cached_tokens);
 
 /* Release a logical sequence handle, returning full blocks to the LRU prefix cache and
@@ -488,11 +506,11 @@ velri_rc velri_batch_step(velri_batch_engine *eng, const velri_batch_seq_step_in
                           uint32_t num_seqs, velri_cancel *cancel,
                           velri_batch_seq_step_out *outputs, uint64_t *out_allocs);
 
-/* ---- Tokenizer (Zero-Dependency BPE from `.vtq` Metadata or HuggingFace `tokenizer.json`) ---- */
+/* ---- Tokenizer (Zero-Dependency BPE from Model Container Metadata or HuggingFace `tokenizer.json`) ---- */
 
 velri_rc velri_tokenizer_load_from_model(const velri_model *model, velri_tokenizer **out_tok);
-velri_rc velri_tokenizer_load_from_vtq(const char *vtq_path, velri_tokenizer **out_tok,
-                                       char *err_msg, size_t err_cap);
+velri_rc velri_tokenizer_load_from_file(const char *path, velri_tokenizer **out_tok,
+                                        char *err_msg, size_t err_cap);
 velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
                                         velri_tokenizer **out_tok, char *err_msg, size_t err_cap);
 void velri_tokenizer_destroy(velri_tokenizer *tok);

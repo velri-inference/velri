@@ -21,7 +21,7 @@
 ### Движок Velri (`docs/RU/`)
 | Документ | Содержание |
 | :--- | :--- |
-| [Архитектура и стек](architecture.md) | Устройство движка, граница с `velri-lib`, сборка и зависимости (C23, Slang AOT, Vulkan, VMA, встроенный JSON) |
+| [Архитектура и стек](architecture.md) | Устройство движка, граница с `velri-lib`, сборка и зависимости (C23, Slang AOT, Vulkan, встроенный JSON) |
 | [Блоки и конфигурация](blocks-and-config.md) | Сборка моделей из блоков, роли K/V и целевая схема JSON-размещения |
 | [Внешний C API и сервер](api.md) | `Context`, `Model`, `Program`, `Session`, ошибки/отмена, UNIX-CLI (`serve`/`inspect`) и OpenAI-совместимый HTTP/SSE сервер (`velri_oai`) |
 | [Методика измерений](performance.md) | Как измеряем скорость (TFLOPS/TOPS, ГБ/с), ориентиры потолков и таблицы сравнений |

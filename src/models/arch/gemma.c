@@ -23,10 +23,8 @@ static velri_rc parse_hf_config(const velri_hf_config *raw, velri_model_desc *d,
     d->qkv_bias = raw->has_attention_bias ? raw->attention_bias : false;
     d->o_bias = false;
     d->mlp_bias = raw->has_mlp_bias ? raw->mlp_bias : false;
-    d->rms_unit_offset = true;
     d->post_layer_norms = (is_gemma2 || is_gemma3);
     d->qk_norm = raw->has_qk_norm ? raw->qk_norm : is_gemma3;
-    d->embed_scale = (raw->hidden_size > 0U) ? sqrtf((float)raw->hidden_size) : 0.0f;
 
     velri_rc rc = velri_arch_apply_hf_rotary(raw, d, err_buf, err_cap);
     if (rc != VELRI_RC_OK) return rc;
@@ -36,10 +34,6 @@ static velri_rc parse_hf_config(const velri_hf_config *raw, velri_model_desc *d,
 }
 
 static velri_rc validate_desc(velri_model_desc *norm, char *err_buf, size_t err_cap) {
-    if (norm->attn_logit_softcap > 0.0f || norm->final_logit_softcap > 0.0f) {
-        snprintf(err_buf, err_cap, "gemma logit softcapping is not yet supported");
-        return VELRI_RC_ERR_UNSUPPORTED;
-    }
     if (norm->embed_scale == 0.0f && norm->hidden_size > 0U) {
         norm->embed_scale = sqrtf((float)norm->hidden_size);
     }
@@ -51,6 +45,7 @@ static const velri_arch_policy arch_policy = {
     .has_auto_rope = true,
     .hf_model_types = k_gemma_hf_types,
     .parse_hf_config = parse_hf_config,
+    .detect_from_tensors = velri_arch_detect_rms_pre_norm_tensors,
     .validate_desc = validate_desc,
 };
 

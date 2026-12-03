@@ -5,29 +5,72 @@
 
 /* ---- Context Binding & Cascading Resolution ---- */
 
+bool velri_placement_vram_index(const velri_context *ctx, velri_device_id dev,
+                                uint32_t *out_vram_idx) {
+    if (!ctx) {
+        return false;
+    }
+    uint32_t n_dev = velri_context_device_count(ctx);
+    if (dev >= n_dev) {
+        return false;
+    }
+    uint32_t vram_cnt = 0U;
+    for (uint32_t d = 0U; d < n_dev; ++d) {
+        velri_device_caps caps;
+        if (velri_context_device_caps(ctx, d, &caps) != VELRI_OK || caps.is_host_memory) {
+            continue;
+        }
+        if (d == dev) {
+            if (out_vram_idx) {
+                *out_vram_idx = vram_cnt;
+            }
+            return true;
+        }
+        vram_cnt++;
+    }
+    return false;
+}
+
+bool velri_placement_vram_dev(const velri_context *ctx, uint32_t vram_idx,
+                              velri_device_id *out_dev, uint32_t *out_vram_count) {
+    if (!ctx) {
+        if (out_vram_count) {
+            *out_vram_count = 0U;
+        }
+        return false;
+    }
+    uint32_t n_dev = velri_context_device_count(ctx);
+    uint32_t vram_cnt = 0U;
+    bool found = false;
+    for (uint32_t d = 0U; d < n_dev; ++d) {
+        velri_device_caps caps;
+        if (velri_context_device_caps(ctx, d, &caps) != VELRI_OK || caps.is_host_memory) {
+            continue;
+        }
+        if (vram_cnt == vram_idx) {
+            if (out_dev) {
+                *out_dev = d;
+            }
+            found = true;
+        }
+        vram_cnt++;
+    }
+    if (out_vram_count) {
+        *out_vram_count = vram_cnt;
+    }
+    return found;
+}
+
 static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_id host_ram_dev,
                                         bool has_host_ram_dev, const velri_device_spec *spec,
                                         const char *rule_label, const char *field_name,
-                                        velri_device_id *out_dev, bool *out_is_disk, char *err_msg,
-                                        size_t err_cap) {
-    if (out_is_disk) {
-        *out_is_disk = false;
-    }
+                                        velri_device_id *out_dev, char *err_msg, size_t err_cap) {
     if (spec->kind == VELRI_LOC_UNSET) {
-        return VELRI_OK;
-    }
-    if (spec->kind == VELRI_LOC_DISK) {
-        if (out_is_disk) {
-            *out_is_disk = true;
-        }
-        if (out_dev) {
-            *out_dev = VELRI_INVALID_ID;
-        }
         return VELRI_OK;
     }
     if (spec->kind == VELRI_LOC_RAM) {
         if (!has_host_ram_dev) {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "%s.%s: 'ram:0' requires a host-memory device in context",
                                rule_label, field_name);
             return VELRI_ERR_NOT_FOUND;
@@ -38,23 +81,13 @@ static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_i
         return VELRI_OK;
     }
     if (spec->kind == VELRI_LOC_VRAM) {
-        uint32_t n_dev = velri_context_device_count(ctx);
         uint32_t vram_cnt = 0U;
-        for (uint32_t d = 0U; d < n_dev; ++d) {
-            velri_device_caps caps;
-            if (velri_context_device_caps(ctx, d, &caps) == VELRI_OK && !caps.is_host_memory) {
-                if (vram_cnt == spec->local_index) {
-                    if (out_dev) {
-                        *out_dev = d;
-                    }
-                    return VELRI_OK;
-                }
-                vram_cnt++;
-            }
+        if (velri_placement_vram_dev(ctx, spec->local_index, out_dev, &vram_cnt)) {
+            return VELRI_OK;
         }
-        velri_cfg_set_errf(err_msg, err_cap,
-                           "%s.%s: 'vram:%u' not found (%u VRAM device(s) available)",
-                           rule_label, field_name, spec->local_index, vram_cnt);
+        velri_set_errf(err_msg, err_cap,
+                       "%s.%s: 'vram:%u' not found (%u VRAM device(s) available)",
+                       rule_label, field_name, spec->local_index, vram_cnt);
         return VELRI_ERR_NOT_FOUND;
     }
 
@@ -70,11 +103,11 @@ static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_i
             }
         }
         if (cnt == 0U) {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "%s.%s: backend '%s' is not available or not enabled in this build/context",
                                rule_label, field_name, spec->backend_name);
         } else {
-            velri_cfg_set_errf(err_msg, err_cap,
+            velri_set_errf(err_msg, err_cap,
                                "%s.%s: device '%s:%u' not found (%u '%s' device(s) available)",
                                rule_label, field_name, spec->backend_name, spec->local_index, cnt,
                                spec->backend_name);
@@ -94,12 +127,12 @@ velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const vel
         err_msg[0] = '\0';
     }
     if (!cfg || !ctx || !out_plan) {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid arguments to velri_placement_plan_bind");
+        velri_set_errf(err_msg, err_cap, "invalid arguments to velri_placement_plan_bind");
         return VELRI_ERR_INVALID;
     }
     uint32_t n_dev = velri_context_device_count(ctx);
     if (fallback_dev >= n_dev) {
-        velri_cfg_set_errf(err_msg, err_cap,
+        velri_set_errf(err_msg, err_cap,
                            "fallback device %u out of range (context has %u devices)", fallback_dev,
                            n_dev);
         return VELRI_ERR_NOT_FOUND;
@@ -107,7 +140,6 @@ velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const vel
 
     velri_device_id host_dev = VELRI_INVALID_ID;
     bool has_host = false;
-    bool has_disk = false;
     for (uint32_t d = 0U; d < n_dev; ++d) {
         velri_device_caps caps;
         if (velri_context_device_caps(ctx, d, &caps) == VELRI_OK && caps.is_host_memory) {
@@ -119,24 +151,20 @@ velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const vel
 
     for (uint32_t i = 0U; i < cfg->num_rules; ++i) {
         const velri_placement_rule *rule = &cfg->rules[i];
-        bool is_disk = false;
         velri_status st = resolve_spec_to_dev(ctx, host_dev, has_host, &rule->store,
-                                              rule->display_rule, "store", nullptr, &is_disk,
-                                              err_msg, err_cap);
+                                              rule->display_rule, "store", nullptr, err_msg,
+                                              err_cap);
         if (st == VELRI_OK) {
             st = resolve_spec_to_dev(ctx, host_dev, has_host, &rule->compute, rule->display_rule,
-                                     "compute", nullptr, nullptr, err_msg, err_cap);
+                                     "compute", nullptr, err_msg, err_cap);
         }
         if (st == VELRI_OK) {
             st = resolve_spec_to_dev(ctx, host_dev, has_host, &rule->prefill_compute,
-                                     rule->display_rule, "prefill-compute", nullptr, nullptr,
-                                     err_msg, err_cap);
+                                     rule->display_rule, "prefill-compute", nullptr, err_msg,
+                                     err_cap);
         }
         if (st != VELRI_OK) {
             return st;
-        }
-        if (is_disk) {
-            has_disk = true;
         }
     }
 
@@ -147,7 +175,6 @@ velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const vel
         .default_compute_dev = fallback_dev,
         .host_ram_dev = host_dev,
         .has_host_ram_dev = has_host,
-        .has_disk_rules = has_disk,
     };
 
     /* Couple an omitted root `store` or `compute` to the explicitly specified root device so
@@ -164,19 +191,17 @@ velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const vel
     bool root_has_compute = (root_rule && root_rule->compute.kind != VELRI_LOC_UNSET);
 
     velri_device_id root_store_dev = fallback_dev;
-    bool root_store_is_disk = false;
     if (root_has_store &&
         resolve_spec_to_dev(ctx, host_dev, has_host, &root_rule->store, root_rule->display_rule,
-                            "store", &root_store_dev, &root_store_is_disk, err_msg,
-                            err_cap) == VELRI_OK &&
-        !root_store_is_disk && root_store_dev != VELRI_INVALID_ID) {
+                            "store", &root_store_dev, err_msg, err_cap) == VELRI_OK &&
+        root_store_dev != VELRI_INVALID_ID) {
         out_plan->default_store_dev = root_store_dev;
     }
 
     velri_device_id root_comp_dev = fallback_dev;
     if (root_has_compute &&
         resolve_spec_to_dev(ctx, host_dev, has_host, &root_rule->compute, root_rule->display_rule,
-                            "compute", &root_comp_dev, nullptr, err_msg, err_cap) == VELRI_OK &&
+                            "compute", &root_comp_dev, err_msg, err_cap) == VELRI_OK &&
         root_comp_dev != VELRI_INVALID_ID) {
         out_plan->default_compute_dev = root_comp_dev;
     }
@@ -184,11 +209,7 @@ velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const vel
     if (root_has_compute && !root_has_store) {
         out_plan->default_store_dev = out_plan->default_compute_dev;
     } else if (root_has_store && !root_has_compute) {
-        if (!root_store_is_disk) {
-            out_plan->default_compute_dev = out_plan->default_store_dev;
-        } else if (has_host) {
-            out_plan->default_compute_dev = host_dev;
-        }
+        out_plan->default_compute_dev = out_plan->default_store_dev;
     }
     return VELRI_OK;
 }
@@ -253,15 +274,10 @@ static void fill_device_spec(const velri_context *ctx, velri_device_id dev, bool
                 spec->local_index = 0U;
             } else {
                 uint32_t vram_idx = 0U;
-                uint32_t n_dev = velri_context_device_count(ctx);
-                for (uint32_t d = 0U; d < dev && d < n_dev; ++d) {
-                    velri_device_caps dc;
-                    if (velri_context_device_caps(ctx, d, &dc) == VELRI_OK && !dc.is_host_memory) {
-                        vram_idx++;
-                    }
+                if (velri_placement_vram_index(ctx, dev, &vram_idx)) {
+                    spec->kind = VELRI_LOC_VRAM;
+                    spec->local_index = vram_idx;
                 }
-                spec->kind = VELRI_LOC_VRAM;
-                spec->local_index = vram_idx;
             }
         } else {
             spec->kind = VELRI_LOC_BACKEND;
@@ -284,7 +300,7 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
         err_msg[0] = '\0';
     }
     if (!plan || !plan->cfg || !plan->ctx || !out) {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid arguments to velri_placement_resolve");
+        velri_set_errf(err_msg, err_cap, "invalid arguments to velri_placement_resolve");
         return VELRI_ERR_INVALID;
     }
     memset(out, 0, sizeof(*out));
@@ -327,7 +343,7 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
     if (found.store) {
         st = resolve_spec_to_dev(plan->ctx, plan->host_ram_dev, plan->has_host_ram_dev,
                                  &out->store_spec, out->store_source, "store", &out->store_dev,
-                                 &out->store_is_disk, err_msg, err_cap);
+                                 err_msg, err_cap);
         if (st != VELRI_OK) {
             return st;
         }
@@ -338,23 +354,19 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
     }
 
     if (velri_cfg_scope_is_store_only(path)) {
-        out->compute_dev = out->store_is_disk
-                               ? (plan->has_host_ram_dev ? plan->host_ram_dev
-                                                         : plan->default_compute_dev)
-                               : out->store_dev;
+        out->compute_dev = out->store_dev;
         out->prefill_dev = out->compute_dev;
         fill_device_spec(plan->ctx, out->compute_dev, false, &out->compute_spec);
         out->prefill_spec = out->compute_spec;
-        snprintf(out->compute_source, sizeof(out->compute_source), "%s",
-                 out->store_is_disk ? "host-fallback" : "store-local");
-        snprintf(out->prefill_source, sizeof(out->prefill_source), "%s", out->compute_source);
+        snprintf(out->compute_source, sizeof(out->compute_source), "store-local");
+        snprintf(out->prefill_source, sizeof(out->prefill_source), "store-local");
         return VELRI_OK;
     }
 
     if (found.compute) {
         st = resolve_spec_to_dev(plan->ctx, plan->host_ram_dev, plan->has_host_ram_dev,
                                  &out->compute_spec, out->compute_source, "compute",
-                                 &out->compute_dev, nullptr, err_msg, err_cap);
+                                 &out->compute_dev, err_msg, err_cap);
         if (st != VELRI_OK) {
             return st;
         }
@@ -367,7 +379,7 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
     if (found.prefill) {
         return resolve_spec_to_dev(plan->ctx, plan->host_ram_dev, plan->has_host_ram_dev,
                                    &out->prefill_spec, out->prefill_source, "prefill-compute",
-                                   &out->prefill_dev, nullptr, err_msg, err_cap);
+                                   &out->prefill_dev, err_msg, err_cap);
     }
     out->prefill_spec = out->compute_spec;
     out->prefill_dev = out->compute_dev;
@@ -388,12 +400,6 @@ velri_status velri_placement_builder_cb(const char *scope_path, int32_t layer_id
         return st;
     }
     if (out_store) {
-        if (res.store_is_disk) {
-            velri_cfg_set_errf(ad->err_msg, sizeof(ad->err_msg),
-                               "scope '%s' (layer %d): 'disk' storage streaming is not yet implemented",
-                               scope_path ? scope_path : "", layer_idx);
-            return VELRI_ERR_UNSUPPORTED;
-        }
         *out_store = res.store_dev;
     }
     if (out_compute) {

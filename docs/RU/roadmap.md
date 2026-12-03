@@ -14,10 +14,10 @@
 ---
 
 ### Этап 1 *(выполнен)* — Минимальное ядро `velri-lib` и контракт бэкендов
-Реализован каркас библиотеки `VelriLib::core` ([velri-lib/docs/RU/architecture.md](../../velri-lib/docs/RU/architecture.md)):
+Реализован каркас библиотеки `VelriLib::velri` ([velri-lib/docs/RU/architecture.md](../../velri-lib/docs/RU/architecture.md)):
 - `Storage` / `TensorView`, явные роли K/V (`VELRI_KV_SEPARATE` / `SHARED` / `DERIVED`), центральный реестр операций, конструктор графа и планировщик памяти с упаковкой `scratch`-арен по интервалам жизни и UMA-отчётом;
 - 6-групповой C-контракт бэкендов (`query_operation`, `prepare_op`, `submit`, `poll`, `wait`), статическая регистрация и автоматический обмен `Device A → RAM staging → Device B`;
-- тонкий CPU-адаптер поверх `VelriLib::cpu`, опциональный Vulkan-адаптер (`-DVELRI_ENABLE_VULKAN=ON`) и тестовый асинхронный бэкенд `mock_async` (`tests/core/test_core_contract.c`: 2 параллельных слота на SwiGLU MLP, отказ до принятия, дренаж при ошибке после/во время принятия, отмена в 3 окнах, пересылки через RAM и гибрид CPU↔Vulkan).
+- модульные бэкенд-кирпичики (`-DVELRI_BACKENDS="cpu;vulkan"`, проверяется вплоть до `""`) и тестовый асинхронный бэкенд `mock_async` (`tests/core/test_core_contract.c`: 2 параллельных слота на SwiGLU MLP, отказ до принятия, дренаж при ошибке после/во время принятия, отмена в 3 окнах, пересылки через RAM и гибрид CPU↔Vulkan).
 
 ---
 

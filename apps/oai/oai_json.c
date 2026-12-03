@@ -1,8 +1,7 @@
 #include "oai_internal.h"
 
-#include <ctype.h>
-#include <errno.h>
-#include <math.h>
+#include <velri/json.h>
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,535 +95,43 @@ bool oai_buf_appendf(oai_buf *b, const char *fmt, ...) {
     return true;
 }
 
-static size_t valid_utf8_seq_len(const unsigned char *p, size_t rem) {
-    if (rem == 0U) return 0U;
-    unsigned char b0 = p[0];
-    if (b0 < 0x80U) return 1U;
-    if (b0 >= 0xC2U && b0 <= 0xDFU) {
-        if (rem >= 2U && (p[1] & 0xC0U) == 0x80U) return 2U;
-        return 0U;
-    }
-    if (b0 >= 0xE0U && b0 <= 0xEFU) {
-        if (rem < 3U) return 0U;
-        unsigned char b1 = p[1], b2 = p[2];
-        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) return 0U;
-        if (b0 == 0xE0U && b1 < 0xA0U) return 0U; /* overlong */
-        if (b0 == 0xEDU && b1 >= 0xA0U) return 0U; /* UTF-16 surrogate */
-        return 3U;
-    }
-    if (b0 >= 0xF0U && b0 <= 0xF4U) {
-        if (rem < 4U) return 0U;
-        unsigned char b1 = p[1], b2 = p[2], b3 = p[3];
-        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) return 0U;
-        if (b0 == 0xF0U && b1 < 0x90U) return 0U; /* overlong */
-        if (b0 == 0xF4U && b1 > 0x8FU) return 0U; /* > U+10FFFF */
-        return 4U;
-    }
-    return 0U;
+static bool oai_buf_json_sink(void *ctx, const char *data, size_t len) {
+    return oai_buf_append((oai_buf *)ctx, data, len);
 }
 
 bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n) {
-    static const char k_fffd[3] = {'\xEF', '\xBF', '\xBD'};
-    if (!oai_buf_append(b, "\"", 1U)) return false;
-    for (size_t i = 0U; i < n;) {
-        size_t run = i;
-        while (run < n) {
-            unsigned char ch = (unsigned char)s[run];
-            if (ch < 0x20U || ch >= 0x80U || ch == '"' || ch == '\\') break;
-            run++;
-        }
-        if (run > i) {
-            if (!oai_buf_append(b, s + i, run - i)) return false;
-            i = run;
-            continue;
-        }
-        unsigned char c = (unsigned char)s[i];
-        if (c < 0x80U) {
-            switch (c) {
-            case '"':
-                if (!oai_buf_append(b, "\\\"", 2U)) return false;
-                break;
-            case '\\':
-                if (!oai_buf_append(b, "\\\\", 2U)) return false;
-                break;
-            case '\b':
-                if (!oai_buf_append(b, "\\b", 2U)) return false;
-                break;
-            case '\f':
-                if (!oai_buf_append(b, "\\f", 2U)) return false;
-                break;
-            case '\n':
-                if (!oai_buf_append(b, "\\n", 2U)) return false;
-                break;
-            case '\r':
-                if (!oai_buf_append(b, "\\r", 2U)) return false;
-                break;
-            case '\t':
-                if (!oai_buf_append(b, "\\t", 2U)) return false;
-                break;
-            default: {
-                char esc[7];
-                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
-                if (!oai_buf_append(b, esc, 6U)) return false;
-                break;
-            }
-            }
-            i++;
-        } else {
-            size_t ulen = valid_utf8_seq_len((const unsigned char *)(s + i), n - i);
-            if (ulen > 0U) {
-                if (!oai_buf_append(b, s + i, ulen)) return false;
-                i += ulen;
-            } else {
-                /* Replace any invalid/truncated UTF-8 byte sequence with U+FFFD (RFC 8259). */
-                if (!oai_buf_append(b, k_fffd, sizeof(k_fffd))) return false;
-                i++;
-            }
-        }
-    }
-    return oai_buf_append(b, "\"", 1U);
+    return b && velri_json_write_str(s, n, oai_buf_json_sink, b);
 }
 
-void velri_oai_fput_json_str(FILE *out, const char *s) {
-    if (!out) return;
-    oai_buf tmp;
-    oai_buf_init(&tmp);
-    if (oai_buf_append_json_str(&tmp, s ? s : "", s ? strlen(s) : 0U) && tmp.data) {
-        fwrite(tmp.data, 1U, tmp.len, out);
-    } else {
-        fputs("\"\"", out);
-    }
-    oai_buf_free(&tmp);
-}
+/* ---- Streaming JSON Helpers (delegating to `<velri/json.h>`) ---- */
 
-/* ---- Minimal Zero-Dependency RFC 8259 JSON Scanner ---- */
-
-typedef struct {
-    const char *s;
-    size_t len;
-    size_t pos;
-    uint32_t depth;
-    char err[192];
-} jscan;
-
-static void j_err(jscan *j, const char *msg) {
-    if (j->err[0] == '\0') {
-        snprintf(j->err, sizeof(j->err), "%s (at byte %zu)", msg, j->pos);
+static void j_set_err(velri_json_reader *r, const char *msg) {
+    if (r->err_msg[0] == '\0') {
+        snprintf(r->err_msg, sizeof(r->err_msg), "%s", msg ? msg : "invalid JSON request");
     }
 }
 
-static void j_ws(jscan *j) {
-    while (j->pos < j->len) {
-        char c = j->s[j->pos];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            j->pos++;
-        } else {
-            break;
-        }
-    }
+static bool j_try_null(velri_json_reader *r) {
+    if (velri_json_peek(r) != VELRI_JSON_NULL) return false;
+    return velri_json_read_null(r) == VELRI_RC_OK;
 }
 
-static bool j_peek(jscan *j, char *out) {
-    j_ws(j);
-    if (j->pos >= j->len) return false;
-    *out = j->s[j->pos];
+static bool j_read_str_buf(velri_json_reader *r, oai_buf *out) {
+    velri_json_str s;
+    if (velri_json_read_string(r, &s) != VELRI_RC_OK) return false;
+    if (!out) return true;
+    oai_buf_clear(out);
+    if (!oai_buf_reserve(out, s.len)) {
+        j_set_err(r, "out of memory");
+        return false;
+    }
+    size_t dlen = 0U;
+    if (velri_json_str_decode(s, out->data, out->cap, &dlen) != VELRI_RC_OK) {
+        j_set_err(r, "invalid JSON string");
+        return false;
+    }
+    out->len = dlen;
     return true;
-}
-
-static bool j_hex4(const char *p, uint32_t *out) {
-    uint32_t v = 0U;
-    for (int i = 0; i < 4; ++i) {
-        char c = p[i];
-        uint32_t d = 0U;
-        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
-        else return false;
-        v = (v << 4U) | d;
-    }
-    *out = v;
-    return true;
-}
-
-static bool j_append_utf8(oai_buf *out, uint32_t cp) {
-    char tmp[4];
-    size_t n = 0U;
-    if (cp <= 0x7FU) {
-        tmp[0] = (char)cp;
-        n = 1U;
-    } else if (cp <= 0x7FFU) {
-        tmp[0] = (char)(0xC0U | (cp >> 6U));
-        tmp[1] = (char)(0x80U | (cp & 0x3FU));
-        n = 2U;
-    } else if (cp <= 0xFFFFU) {
-        tmp[0] = (char)(0xE0U | (cp >> 12U));
-        tmp[1] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
-        tmp[2] = (char)(0x80U | (cp & 0x3FU));
-        n = 3U;
-    } else if (cp <= 0x10FFFFU) {
-        tmp[0] = (char)(0xF0U | (cp >> 18U));
-        tmp[1] = (char)(0x80U | ((cp >> 12U) & 0x3FU));
-        tmp[2] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
-        tmp[3] = (char)(0x80U | (cp & 0x3FU));
-        n = 4U;
-    } else {
-        return false;
-    }
-    return oai_buf_append(out, tmp, n);
-}
-
-static bool j_read_string(jscan *j, oai_buf *out) {
-    if (out) oai_buf_clear(out);
-    j_ws(j);
-    if (j->pos >= j->len || j->s[j->pos] != '"') {
-        j_err(j, "expected JSON string");
-        return false;
-    }
-    j->pos++;
-    while (j->pos < j->len) {
-        size_t run = j->pos;
-        while (run < j->len) {
-            unsigned char ch = (unsigned char)j->s[run];
-            if (ch == '"' || ch == '\\' || ch < 0x20U) break;
-            run++;
-        }
-        if (run > j->pos) {
-            if (out && !oai_buf_append(out, j->s + j->pos, run - j->pos)) {
-                j_err(j, "out of memory");
-                return false;
-            }
-            j->pos = run;
-            if (j->pos >= j->len) break;
-        }
-        unsigned char c = (unsigned char)j->s[j->pos++];
-        if (c == '"') {
-            if (out && !out->data) (void)oai_buf_append(out, "", 0U);
-            return true;
-        }
-        if (c < 0x20U) {
-            j_err(j, "unescaped control character in string");
-            return false;
-        }
-        if (j->pos >= j->len) {
-            j_err(j, "unterminated escape in string");
-            return false;
-        }
-        char esc = j->s[j->pos++];
-        switch (esc) {
-        case '"':
-        case '\\':
-        case '/':
-            if (out && !oai_buf_append(out, &esc, 1U)) return false;
-            break;
-        case 'b':
-            if (out && !oai_buf_append(out, "\b", 1U)) return false;
-            break;
-        case 'f':
-            if (out && !oai_buf_append(out, "\f", 1U)) return false;
-            break;
-        case 'n':
-            if (out && !oai_buf_append(out, "\n", 1U)) return false;
-            break;
-        case 'r':
-            if (out && !oai_buf_append(out, "\r", 1U)) return false;
-            break;
-        case 't':
-            if (out && !oai_buf_append(out, "\t", 1U)) return false;
-            break;
-        case 'u': {
-            if (j->pos + 4U > j->len) {
-                j_err(j, "truncated \\u escape");
-                return false;
-            }
-            uint32_t u1 = 0U;
-            if (!j_hex4(j->s + j->pos, &u1)) {
-                j_err(j, "invalid hex in \\u escape");
-                return false;
-            }
-            j->pos += 4U;
-            uint32_t cp = u1;
-            if (u1 >= 0xD800U && u1 <= 0xDBFFU) {
-                if (j->pos + 6U > j->len || j->s[j->pos] != '\\' || j->s[j->pos + 1U] != 'u') {
-                    j_err(j, "unpaired UTF-16 high surrogate");
-                    return false;
-                }
-                uint32_t u2 = 0U;
-                if (!j_hex4(j->s + j->pos + 2U, &u2) || u2 < 0xDC00U || u2 > 0xDFFFU) {
-                    j_err(j, "invalid UTF-16 low surrogate");
-                    return false;
-                }
-                j->pos += 6U;
-                cp = 0x10000U + (((u1 - 0xD800U) << 10U) | (u2 - 0xDC00U));
-            } else if (u1 >= 0xDC00U && u1 <= 0xDFFFU) {
-                j_err(j, "unexpected UTF-16 low surrogate");
-                return false;
-            }
-            if (out && !j_append_utf8(out, cp)) {
-                j_err(j, "out of memory");
-                return false;
-            }
-            break;
-        }
-        default:
-            j_err(j, "invalid JSON string escape");
-            return false;
-        }
-    }
-    j_err(j, "unterminated JSON string");
-    return false;
-}
-
-static bool j_read_bool(jscan *j, bool *out) {
-    j_ws(j);
-    if (j->pos + 4U <= j->len && memcmp(j->s + j->pos, "true", 4U) == 0) {
-        j->pos += 4U;
-        *out = true;
-        return true;
-    }
-    if (j->pos + 5U <= j->len && memcmp(j->s + j->pos, "false", 5U) == 0) {
-        j->pos += 5U;
-        *out = false;
-        return true;
-    }
-    j_err(j, "expected JSON boolean");
-    return false;
-}
-
-static bool j_read_null(jscan *j) {
-    j_ws(j);
-    if (j->pos + 4U <= j->len && memcmp(j->s + j->pos, "null", 4U) == 0) {
-        j->pos += 4U;
-        return true;
-    }
-    return false;
-}
-
-static bool j_read_number_token(jscan *j, char *buf, size_t cap) {
-    j_ws(j);
-    size_t start = j->pos;
-    if (j->pos < j->len && j->s[j->pos] == '-') j->pos++;
-    if (j->pos >= j->len || !isdigit((unsigned char)j->s[j->pos])) {
-        j_err(j, "expected JSON number");
-        return false;
-    }
-    if (j->s[j->pos] == '0') {
-        j->pos++;
-    } else {
-        while (j->pos < j->len && isdigit((unsigned char)j->s[j->pos])) j->pos++;
-    }
-    if (j->pos < j->len && j->s[j->pos] == '.') {
-        j->pos++;
-        if (j->pos >= j->len || !isdigit((unsigned char)j->s[j->pos])) {
-            j_err(j, "invalid JSON fraction");
-            return false;
-        }
-        while (j->pos < j->len && isdigit((unsigned char)j->s[j->pos])) j->pos++;
-    }
-    if (j->pos < j->len && (j->s[j->pos] == 'e' || j->s[j->pos] == 'E')) {
-        j->pos++;
-        if (j->pos < j->len && (j->s[j->pos] == '+' || j->s[j->pos] == '-')) j->pos++;
-        if (j->pos >= j->len || !isdigit((unsigned char)j->s[j->pos])) {
-            j_err(j, "invalid JSON exponent");
-            return false;
-        }
-        while (j->pos < j->len && isdigit((unsigned char)j->s[j->pos])) j->pos++;
-    }
-    size_t n = j->pos - start;
-    if (n == 0U || n >= cap) {
-        j_err(j, "JSON number too long");
-        return false;
-    }
-    memcpy(buf, j->s + start, n);
-    buf[n] = '\0';
-    return true;
-}
-
-/* Locale-independent ASCII decimal-to-IEEE-754 double parser (immune to LC_NUMERIC). */
-static bool j_parse_ascii_f64(const char *s, size_t nlen, double *out) {
-    size_t i = 0U;
-    bool neg = (i < nlen && s[i] == '-');
-    if (neg) i++;
-
-    uint64_t sig = 0U;
-    uint32_t sig_digits = 0U;
-    int64_t exp10 = 0;
-    bool in_frac = false;
-
-    while (i < nlen) {
-        char c = s[i];
-        if (c == '.') {
-            in_frac = true;
-            i++;
-            continue;
-        }
-        if (c < '0' || c > '9') break;
-        uint32_t d = (uint32_t)(c - '0');
-        i++;
-        if (sig == 0U && d == 0U) {
-            if (in_frac && exp10 > -1000000) exp10--;
-            continue;
-        }
-        if (sig_digits < 19U) {
-            sig = sig * 10U + (uint64_t)d;
-            sig_digits++;
-            if (in_frac && exp10 > -1000000) exp10--;
-        } else if (!in_frac && exp10 < 1000000) {
-            exp10++;
-        }
-    }
-
-    if (i < nlen && (s[i] == 'e' || s[i] == 'E')) {
-        i++;
-        bool eneg = (i < nlen && s[i] == '-');
-        if (i < nlen && (s[i] == '+' || s[i] == '-')) i++;
-        int64_t eval = 0;
-        while (i < nlen && s[i] >= '0' && s[i] <= '9') {
-            if (eval < 1000000) eval = eval * 10 + (int64_t)(s[i] - '0');
-            i++;
-        }
-        exp10 += eneg ? -eval : eval;
-    }
-
-    if (sig == 0U) {
-        *out = neg ? -0.0 : 0.0;
-        return true;
-    }
-    int64_t sci_exp = exp10 + (int64_t)sig_digits - 1;
-    if (sci_exp > 309) return false;
-    if (sci_exp < -326) {
-        *out = neg ? -0.0 : 0.0;
-        return true;
-    }
-
-    double v = (double)sig;
-    if (exp10 > 300) {
-        v = v * pow(10.0, (double)(exp10 - 300)) * 1e300;
-    } else if (exp10 > 0) {
-        v *= pow(10.0, (double)exp10);
-    } else if (exp10 >= -22) {
-        v /= pow(10.0, (double)(-exp10));
-    } else if (exp10 < -300) {
-        v = v * pow(10.0, (double)(exp10 + 300)) * 1e-300;
-    } else {
-        v *= pow(10.0, (double)exp10);
-    }
-
-    if (!isfinite(v)) return false;
-    *out = neg ? -v : v;
-    return true;
-}
-
-static bool j_read_double(jscan *j, double *out) {
-    char tok[96];
-    if (!j_read_number_token(j, tok, sizeof(tok))) return false;
-    double v = 0.0;
-    if (!j_parse_ascii_f64(tok, strlen(tok), &v)) {
-        j_err(j, "invalid finite number");
-        return false;
-    }
-    *out = v;
-    return true;
-}
-
-static bool j_read_i64(jscan *j, int64_t *out) {
-    char tok[96];
-    if (!j_read_number_token(j, tok, sizeof(tok))) return false;
-    if (strchr(tok, '.') || strchr(tok, 'e') || strchr(tok, 'E')) {
-        j_err(j, "expected integer");
-        return false;
-    }
-    errno = 0;
-    char *end = nullptr;
-    long long v = strtoll(tok, &end, 10);
-    if (errno != 0 || !end || *end != '\0') {
-        j_err(j, "integer out of range");
-        return false;
-    }
-    *out = (int64_t)v;
-    return true;
-}
-
-/* Advance inside an already-opened `[` or `{` container: 1=next item, 0=closed, -1=error. */
-static int j_next_elem(jscan *j, char close_ch, bool *first, const char *err_msg) {
-    char c = '\0';
-    if (!j_peek(j, &c)) {
-        j_err(j, err_msg);
-        return -1;
-    }
-    if (*first) {
-        *first = false;
-        if (c == close_ch) {
-            j->pos++;
-            return 0;
-        }
-        return 1;
-    }
-    if (c == ',') {
-        j->pos++;
-        return 1;
-    }
-    if (c == close_ch) {
-        j->pos++;
-        return 0;
-    }
-    j_err(j, err_msg);
-    return -1;
-}
-
-static int j_next_member(jscan *j, oai_buf *key, bool *first, const char *err_msg) {
-    int st = j_next_elem(j, '}', first, err_msg);
-    if (st <= 0) return st;
-    char c = '\0';
-    if (!j_read_string(j, key) || !j_peek(j, &c) || c != ':') {
-        j_err(j, err_msg);
-        return -1;
-    }
-    j->pos++;
-    return 1;
-}
-
-static bool j_skip_value(jscan *j) {
-    if (j->depth >= 64U) {
-        j_err(j, "JSON nesting too deep");
-        return false;
-    }
-    char c = '\0';
-    if (!j_peek(j, &c)) {
-        j_err(j, "unexpected end of JSON");
-        return false;
-    }
-    if (c == '"') return j_read_string(j, nullptr);
-    if (c == 't' || c == 'f') {
-        bool b = false;
-        return j_read_bool(j, &b);
-    }
-    if (c == 'n') {
-        if (!j_read_null(j)) {
-            j_err(j, "invalid literal");
-            return false;
-        }
-        return true;
-    }
-    if (c == '-' || isdigit((unsigned char)c)) {
-        char tok[96];
-        return j_read_number_token(j, tok, sizeof(tok));
-    }
-    if (c == '[' || c == '{') {
-        bool is_obj = (c == '{');
-        j->pos++;
-        j->depth++;
-        bool first = true;
-        int st = 0;
-        while ((st = is_obj ? j_next_member(j, nullptr, &first, "invalid object")
-                            : j_next_elem(j, ']', &first, "invalid array")) > 0) {
-            if (!j_skip_value(j)) return false;
-        }
-        if (st < 0) return false;
-        j->depth--;
-        return true;
-    }
-    j_err(j, "unexpected JSON token");
-    return false;
 }
 
 /* ---- OpenAI Request Parsing ---- */
@@ -652,14 +159,14 @@ void oai_gen_request_free(oai_gen_request *req) {
     memset(req, 0, sizeof(*req));
 }
 
-static bool add_stop_str(jscan *j, oai_gen_request *req, const char *s, size_t n) {
+static bool add_stop_str(velri_json_reader *r, oai_gen_request *req, const char *s, size_t n) {
     if (n == 0U) return true;
     if (req->num_stops >= OAI_MAX_CLIENT_STOPS) {
-        j_err(j, "too many stop sequences (maximum 8)");
+        j_set_err(r, "too many stop sequences (maximum 8)");
         return false;
     }
     if (n >= OAI_MAX_STOP_LEN) {
-        j_err(j, "stop sequence exceeds maximum length (127 bytes)");
+        j_set_err(r, "stop sequence exceeds maximum length (127 bytes)");
         return false;
     }
     memcpy(req->stops[req->num_stops], s, n);
@@ -668,180 +175,169 @@ static bool add_stop_str(jscan *j, oai_gen_request *req, const char *s, size_t n
     return true;
 }
 
-static bool parse_stop_field(jscan *j, oai_gen_request *req) {
-    char c = '\0';
-    if (!j_peek(j, &c)) return false;
-    if (c == 'n') return j_read_null(j);
+static bool parse_stop_field(velri_json_reader *r, oai_gen_request *req) {
+    velri_json_type t = velri_json_peek(r);
+    if (t == VELRI_JSON_NULL) return velri_json_read_null(r) == VELRI_RC_OK;
     oai_buf tmp;
     oai_buf_init(&tmp);
     bool ok = false;
-    if (c == '"') {
-        ok = j_read_string(j, &tmp) && add_stop_str(j, req, tmp.data ? tmp.data : "", tmp.len);
-    } else if (c == '[') {
-        j->pos++;
-        bool first = true;
-        int st = 0;
-        while ((st = j_next_elem(j, ']', &first, "invalid stop array")) > 0) {
-            if (!j_read_string(j, &tmp) ||
-                !add_stop_str(j, req, tmp.data ? tmp.data : "", tmp.len)) {
-                st = -1;
-                break;
+    if (t == VELRI_JSON_STRING) {
+        ok = j_read_str_buf(r, &tmp) && add_stop_str(r, req, tmp.data ? tmp.data : "", tmp.len);
+    } else if (t == VELRI_JSON_ARRAY) {
+        velri_json_iter it;
+        if (velri_json_begin_array(r, &it) == VELRI_RC_OK) {
+            bool more = false;
+            velri_rc rc = VELRI_RC_OK;
+            ok = true;
+            while ((rc = velri_json_next_elem(r, &it, &more)) == VELRI_RC_OK && more) {
+                if (!j_read_str_buf(r, &tmp) ||
+                    !add_stop_str(r, req, tmp.data ? tmp.data : "", tmp.len)) {
+                    ok = false;
+                    break;
+                }
             }
+            if (rc != VELRI_RC_OK) ok = false;
         }
-        ok = (st == 0);
     } else {
-        j_err(j, "'stop' must be string, array of strings, or null");
+        j_set_err(r, "'stop' must be string, array of strings, or null");
     }
     oai_buf_free(&tmp);
     return ok;
 }
 
-static bool parse_stream_options(jscan *j, oai_gen_request *req) {
-    char c = '\0';
-    if (!j_peek(j, &c)) return false;
-    if (c == 'n') return j_read_null(j);
-    if (c != '{') {
-        j_err(j, "'stream_options' must be an object or null");
+static bool parse_stream_options(velri_json_reader *r, oai_gen_request *req) {
+    if (j_try_null(r)) return true;
+    velri_json_iter it;
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
+        r->err_msg[0] = '\0';
+        j_set_err(r, "'stream_options' must be an object or null");
         return false;
     }
-    j->pos++;
-    oai_buf k;
-    oai_buf_init(&k);
-    bool first = true;
-    int st = 0;
-    while ((st = j_next_member(j, &k, &first, "invalid stream_options object")) > 0) {
-        bool ok = (k.data && strcmp(k.data, "include_usage") == 0)
-                      ? j_read_bool(j, &req->include_usage)
-                      : j_skip_value(j);
-        if (!ok) {
-            st = -1;
-            break;
-        }
+    velri_json_str k;
+    bool more = false;
+    velri_rc rc = VELRI_RC_OK;
+    while ((rc = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
+        velri_rc vrc = velri_json_str_eq(k, "include_usage")
+                           ? velri_json_read_bool(r, &req->include_usage)
+                           : velri_json_skip(r);
+        if (vrc != VELRI_RC_OK) return false;
     }
-    oai_buf_free(&k);
-    return st == 0;
+    return rc == VELRI_RC_OK;
 }
 
-static bool parse_response_format(jscan *j) {
-    if (j_read_null(j)) return true;
-    char c = '\0';
-    if (!j_peek(j, &c) || c != '{') {
-        j_err(j, "'response_format' must be an object or null");
+static bool parse_response_format(velri_json_reader *r) {
+    if (j_try_null(r)) return true;
+    velri_json_iter it;
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
+        r->err_msg[0] = '\0';
+        j_set_err(r, "'response_format' must be an object or null");
         return false;
     }
-    j->pos++;
-    oai_buf rk, rv;
-    oai_buf_init(&rk);
-    oai_buf_init(&rv);
     bool is_plain_text = false;
-    bool first = true;
-    int st = 0;
-    while ((st = j_next_member(j, &rk, &first, "invalid response_format object")) > 0) {
-        if (rk.data && strcmp(rk.data, "type") == 0) {
-            if (!j_read_string(j, &rv)) {
-                st = -1;
-                break;
-            }
-            is_plain_text = (rv.data && strcmp(rv.data, "text") == 0);
-        } else if (!j_skip_value(j)) {
-            st = -1;
-            break;
+    velri_json_str k;
+    bool more = false;
+    velri_rc rc = VELRI_RC_OK;
+    while ((rc = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
+        if (velri_json_str_eq(k, "type")) {
+            velri_json_str v;
+            if (velri_json_read_string(r, &v) != VELRI_RC_OK) return false;
+            is_plain_text = velri_json_str_eq(v, "text");
+        } else if (velri_json_skip(r) != VELRI_RC_OK) {
+            return false;
         }
     }
-    oai_buf_free(&rk);
-    oai_buf_free(&rv);
-    if (st != 0 || !is_plain_text) {
-        j_err(j, "unsupported 'response_format' (only type=\"text\" is supported)");
+    if (rc != VELRI_RC_OK || !is_plain_text) {
+        j_set_err(r, "unsupported 'response_format' (only type=\"text\" is supported)");
         return false;
     }
     return true;
 }
 
-static bool parse_message_content(jscan *j, oai_buf *out_content) {
+static bool parse_message_content(velri_json_reader *r, oai_buf *out_content) {
     oai_buf_clear(out_content);
-    char c = '\0';
-    if (!j_peek(j, &c)) return false;
-    if (c == 'n') return j_read_null(j);
-    if (c == '"') return j_read_string(j, out_content);
-    if (c != '[') {
-        j_err(j, "message.content must be string, array, or null");
+    velri_json_type t = velri_json_peek(r);
+    if (t == VELRI_JSON_NULL) return velri_json_read_null(r) == VELRI_RC_OK;
+    if (t == VELRI_JSON_STRING) return j_read_str_buf(r, out_content);
+    if (t != VELRI_JSON_ARRAY) {
+        j_set_err(r, "message.content must be string, array, or null");
         return false;
     }
     /* Support OpenAI structured content arrays: [{"type":"text","text":"..."}] */
-    j->pos++;
-    oai_buf k, v;
-    oai_buf_init(&k);
-    oai_buf_init(&v);
-    bool arr_first = true;
-    int ast = 0;
-    while ((ast = j_next_elem(j, ']', &arr_first, "expected ',' or ']' in content array")) > 0) {
-        if (!j_peek(j, &c) || c != '{') {
-            j_err(j, "content array item must be an object");
-            ast = -1;
-            break;
+    velri_json_iter ait;
+    if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) return false;
+    oai_buf part;
+    oai_buf_init(&part);
+    bool amore = false;
+    velri_rc arc = VELRI_RC_OK;
+    while ((arc = velri_json_next_elem(r, &ait, &amore)) == VELRI_RC_OK && amore) {
+        velri_json_iter oit;
+        if (velri_json_begin_object(r, &oit) != VELRI_RC_OK) {
+            oai_buf_free(&part);
+            return false;
         }
-        j->pos++;
-        bool obj_first = true;
-        int ost = 0;
-        while ((ost = j_next_member(j, &k, &obj_first, "invalid content part object")) > 0) {
-            if (k.data && strcmp(k.data, "text") == 0) {
-                if (!j_read_string(j, &v) ||
-                    !oai_buf_append(out_content, v.data ? v.data : "", v.len)) {
-                    ost = -1;
-                    break;
+        velri_json_str k;
+        bool omore = false;
+        velri_rc orc = VELRI_RC_OK;
+        while ((orc = velri_json_next_member(r, &oit, &k, &omore)) == VELRI_RC_OK && omore) {
+            if (velri_json_str_eq(k, "text")) {
+                if (!j_read_str_buf(r, &part) ||
+                    !oai_buf_append(out_content, part.data ? part.data : "", part.len)) {
+                    oai_buf_free(&part);
+                    return false;
                 }
-            } else if (!j_skip_value(j)) {
-                ost = -1;
-                break;
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
+                oai_buf_free(&part);
+                return false;
             }
         }
-        if (ost < 0) {
-            ast = -1;
-            break;
+        if (orc != VELRI_RC_OK) {
+            oai_buf_free(&part);
+            return false;
         }
     }
-    oai_buf_free(&k);
-    oai_buf_free(&v);
-    return ast == 0;
+    oai_buf_free(&part);
+    return arc == VELRI_RC_OK;
 }
 
-static bool parse_messages_array(jscan *j, oai_gen_request *req) {
-    char c = '\0';
-    if (!j_peek(j, &c) || c != '[') {
-        j_err(j, "'messages' must be a JSON array");
+static bool parse_messages_array(velri_json_reader *r, oai_gen_request *req) {
+    velri_json_iter ait;
+    if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
+        r->err_msg[0] = '\0';
+        j_set_err(r, "'messages' must be a JSON array");
         return false;
     }
-    j->pos++;
-    oai_buf k, role_b, content_b;
-    oai_buf_init(&k);
+    oai_buf role_b, content_b;
     oai_buf_init(&role_b);
     oai_buf_init(&content_b);
-    bool arr_first = true;
-    int ast = 0;
-    while ((ast = j_next_elem(j, ']', &arr_first, "expected ',' or ']' in messages")) > 0) {
-        if (!j_peek(j, &c) || c != '{') {
-            j_err(j, "each message must be a JSON object");
+
+    bool amore = false;
+    velri_rc arc = VELRI_RC_OK;
+    while ((arc = velri_json_next_elem(r, &ait, &amore)) == VELRI_RC_OK && amore) {
+        velri_json_iter oit;
+        if (velri_json_begin_object(r, &oit) != VELRI_RC_OK) {
+            r->err_msg[0] = '\0';
+            j_set_err(r, "each message must be a JSON object");
             goto fail;
         }
-        j->pos++;
         oai_buf_clear(&role_b);
         oai_buf_clear(&content_b);
         bool has_role = false;
-        bool obj_first = true;
-        int ost = 0;
-        while ((ost = j_next_member(j, &k, &obj_first, "expected ',' or '}' in message")) > 0) {
-            if (k.data && strcmp(k.data, "role") == 0) {
-                if (!j_read_string(j, &role_b)) goto fail;
+        velri_json_str k;
+        bool omore = false;
+        velri_rc orc = VELRI_RC_OK;
+        while ((orc = velri_json_next_member(r, &oit, &k, &omore)) == VELRI_RC_OK && omore) {
+            if (velri_json_str_eq(k, "role")) {
+                if (!j_read_str_buf(r, &role_b)) goto fail;
                 has_role = true;
-            } else if (k.data && strcmp(k.data, "content") == 0) {
-                if (!parse_message_content(j, &content_b)) goto fail;
-            } else if (!j_skip_value(j)) {
+            } else if (velri_json_str_eq(k, "content")) {
+                if (!parse_message_content(r, &content_b)) goto fail;
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 goto fail;
             }
         }
-        if (ost < 0) goto fail;
+        if (orc != VELRI_RC_OK) goto fail;
         if (!has_role || role_b.len == 0U) {
-            j_err(j, "message missing required 'role'");
+            j_set_err(r, "message missing required 'role'");
             goto fail;
         }
         if (req->num_messages == req->cap_messages) {
@@ -849,7 +345,7 @@ static bool parse_messages_array(jscan *j, oai_gen_request *req) {
             oai_chat_message *nm =
                 (oai_chat_message *)realloc(req->messages, nc * sizeof(*req->messages));
             if (!nm) {
-                j_err(j, "out of memory");
+                j_set_err(r, "out of memory");
                 goto fail;
             }
             req->messages = nm;
@@ -860,7 +356,7 @@ static bool parse_messages_array(jscan *j, oai_gen_request *req) {
         snprintf(dst->role, sizeof(dst->role), "%s", role_b.data ? role_b.data : "user");
         dst->content = (char *)malloc(content_b.len + 1U);
         if (!dst->content) {
-            j_err(j, "out of memory");
+            j_set_err(r, "out of memory");
             goto fail;
         }
         if (content_b.len > 0U && content_b.data) memcpy(dst->content, content_b.data, content_b.len);
@@ -868,54 +364,54 @@ static bool parse_messages_array(jscan *j, oai_gen_request *req) {
         dst->content_len = content_b.len;
         req->num_messages++;
     }
-    if (ast < 0) goto fail;
+    if (arc != VELRI_RC_OK) goto fail;
     if (req->num_messages == 0U) {
-        j_err(j, "'messages' must not be empty");
+        j_set_err(r, "'messages' must not be empty");
         goto fail;
     }
-    oai_buf_free(&k);
     oai_buf_free(&role_b);
     oai_buf_free(&content_b);
     return true;
 
 fail:
-    oai_buf_free(&k);
     oai_buf_free(&role_b);
     oai_buf_free(&content_b);
     return false;
 }
 
-static bool parse_prompt_field(jscan *j, oai_gen_request *req) {
-    char c = '\0';
-    if (!j_peek(j, &c)) return false;
+static bool parse_prompt_field(velri_json_reader *r, oai_gen_request *req) {
+    velri_json_type t = velri_json_peek(r);
     oai_buf tmp;
     oai_buf_init(&tmp);
     bool ok = false;
-    if (c == '"') {
-        ok = j_read_string(j, &tmp);
-    } else if (c == '[') {
-        j->pos++;
-        if (j_peek(j, &c) && c == ']') {
-            j->pos++;
-            j_err(j, "'prompt' array must not be empty");
-        } else if (j_read_string(j, &tmp)) {
-            if (j_peek(j, &c) && c == ',') {
-                j_err(j, "only a single prompt is supported");
-            } else if (!j_peek(j, &c) || c != ']') {
-                j_err(j, "unterminated prompt array");
-            } else {
-                j->pos++;
-                ok = true;
+    if (t == VELRI_JSON_STRING) {
+        ok = j_read_str_buf(r, &tmp);
+    } else if (t == VELRI_JSON_ARRAY) {
+        velri_json_iter it;
+        if (velri_json_begin_array(r, &it) == VELRI_RC_OK) {
+            bool more = false;
+            if (velri_json_next_elem(r, &it, &more) == VELRI_RC_OK) {
+                if (!more) {
+                    j_set_err(r, "'prompt' array must not be empty");
+                } else if (j_read_str_buf(r, &tmp)) {
+                    if (velri_json_next_elem(r, &it, &more) == VELRI_RC_OK) {
+                        if (more) {
+                            j_set_err(r, "only a single prompt is supported");
+                        } else {
+                            ok = true;
+                        }
+                    }
+                }
             }
         }
     } else {
-        j_err(j, "'prompt' must be a string or non-empty string array");
+        j_set_err(r, "'prompt' must be a string or non-empty string array");
     }
     if (ok) {
         free(req->prompt);
         req->prompt = (char *)malloc(tmp.len + 1U);
         if (!req->prompt) {
-            j_err(j, "out of memory");
+            j_set_err(r, "out of memory");
             ok = false;
         } else {
             if (tmp.len > 0U && tmp.data) memcpy(req->prompt, tmp.data, tmp.len);
@@ -927,28 +423,29 @@ static bool parse_prompt_field(jscan *j, oai_gen_request *req) {
     return ok;
 }
 
-static bool j_read_opt_pos_f32(jscan *j, double hi, float *out, bool *has, const char *err_msg) {
-    if (j_read_null(j)) return true;
+static bool j_read_opt_pos_f32(velri_json_reader *r, double hi, float *out, const char *err_msg) {
+    if (j_try_null(r)) return true;
     double v = 0.0;
-    if (!j_read_double(j, &v) || v < 0.0 || v > hi || (v > 0.0 && (float)v == 0.0f)) {
-        j_err(j, err_msg);
+    if (velri_json_read_f64(r, &v) != VELRI_RC_OK || v < 0.0 || v > hi ||
+        (v > 0.0 && (float)v == 0.0f)) {
+        r->err_msg[0] = '\0';
+        j_set_err(r, err_msg);
         return false;
     }
     *out = (float)v;
-    *has = true;
     return true;
 }
 
-static bool j_read_opt_u32(jscan *j, int64_t lo, int64_t hi, uint32_t *out, bool *has,
+static bool j_read_opt_u32(velri_json_reader *r, int64_t lo, int64_t hi, uint32_t *out,
                            const char *err_msg) {
-    if (j_read_null(j)) return true;
+    if (j_try_null(r)) return true;
     int64_t v = 0;
-    if (!j_read_i64(j, &v) || v < lo || v > hi) {
-        j_err(j, err_msg);
+    if (velri_json_read_i64(r, &v) != VELRI_RC_OK || v < lo || v > hi) {
+        r->err_msg[0] = '\0';
+        j_set_err(r, err_msg);
         return false;
     }
     if (out) *out = (uint32_t)v;
-    if (has) *has = true;
     return true;
 }
 
@@ -958,152 +455,161 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
     if (err_msg && err_cap > 0U) err_msg[0] = '\0';
     oai_gen_request tmp;
     oai_gen_request_init(&tmp, is_chat, defaults);
-    oai_buf key, mb;
-    oai_buf_init(&key);
-    oai_buf_init(&mb);
 
-    jscan j = {.s = json, .len = json_len, .pos = 0U, .depth = 0U, .err = {0}};
-    char c = '\0';
-    if (!j_peek(&j, &c) || c != '{') {
-        j_err(&j, "request body must be a JSON object");
+    velri_json_reader r;
+    velri_json_init(&r, json, json_len);
+    velri_json_iter it;
+    if (velri_json_begin_object(&r, &it) != VELRI_RC_OK) {
+        r.err_msg[0] = '\0';
+        j_set_err(&r, "request body must be a JSON object");
         goto fail;
     }
-    j.pos++;
 
-    bool first = true;
-    int st = 0;
-    while ((st = j_next_member(&j, &key, &first, "expected ',' or '}'")) > 0) {
-        const char *ks = key.data ? key.data : "";
-        if (strcmp(ks, "model") == 0) {
-            if (!j_read_null(&j)) {
-                if (!j_read_string(&j, &mb)) goto fail;
-                if (mb.len == 0U || mb.len >= sizeof(tmp.model)) {
-                    j_err(&j, "'model' must be a non-empty string under 256 bytes");
+    velri_json_str key;
+    bool more = false;
+    velri_rc rc = VELRI_RC_OK;
+    while ((rc = velri_json_next_member(&r, &it, &key, &more)) == VELRI_RC_OK && more) {
+        if (velri_json_str_eq(key, "model")) {
+            if (!j_try_null(&r)) {
+                size_t mlen = 0U;
+                if (velri_json_read_string_buf(&r, tmp.model, sizeof(tmp.model), &mlen) !=
+                        VELRI_RC_OK ||
+                    mlen == 0U) {
+                    r.err_msg[0] = '\0';
+                    j_set_err(&r, "'model' must be a non-empty string under 256 bytes");
                     goto fail;
                 }
-                memcpy(tmp.model, mb.data, mb.len);
-                tmp.model[mb.len] = '\0';
                 tmp.has_model = true;
             }
-        } else if (!is_chat && strcmp(ks, "prompt") == 0) {
-            if (!parse_prompt_field(&j, &tmp)) goto fail;
-        } else if (is_chat && strcmp(ks, "messages") == 0) {
-            if (!parse_messages_array(&j, &tmp)) goto fail;
-        } else if (strcmp(ks, "max_tokens") == 0 || strcmp(ks, "max_completion_tokens") == 0) {
-            if (!j_read_opt_u32(&j, 1, 1048576, &tmp.max_tokens, &tmp.has_max_tokens,
+        } else if (!is_chat && velri_json_str_eq(key, "prompt")) {
+            if (!parse_prompt_field(&r, &tmp)) goto fail;
+        } else if (is_chat && velri_json_str_eq(key, "messages")) {
+            if (!parse_messages_array(&r, &tmp)) goto fail;
+        } else if (velri_json_str_eq(key, "max_tokens") ||
+                   velri_json_str_eq(key, "max_completion_tokens")) {
+            if (!j_read_opt_u32(&r, 1, 1048576, &tmp.max_tokens,
                                 "max_tokens must be integer in 1..1048576")) {
                 goto fail;
             }
-        } else if (strcmp(ks, "temperature") == 0) {
-            if (!j_read_opt_pos_f32(&j, 100.0, &tmp.sampling.temperature, &tmp.has_temperature,
-                                    "temperature must be 0 or representable positive float in 0..100")) {
+        } else if (velri_json_str_eq(key, "temperature")) {
+            if (!j_read_opt_pos_f32(
+                    &r, 100.0, &tmp.sampling.temperature,
+                    "temperature must be 0 or representable positive float in 0..100")) {
                 goto fail;
             }
-        } else if (strcmp(ks, "top_p") == 0) {
-            if (!j_read_opt_pos_f32(&j, 1.0, &tmp.sampling.top_p, &tmp.has_top_p,
+        } else if (velri_json_str_eq(key, "top_p")) {
+            if (!j_read_opt_pos_f32(&r, 1.0, &tmp.sampling.top_p,
                                     "top_p must be 0 or representable positive float in 0..1")) {
                 goto fail;
             }
-        } else if (strcmp(ks, "top_k") == 0) {
-            if (!j_read_opt_u32(&j, 0, (int64_t)UINT32_MAX, &tmp.sampling.top_k, &tmp.has_top_k,
+        } else if (velri_json_str_eq(key, "top_k")) {
+            if (!j_read_opt_u32(&r, 0, (int64_t)UINT32_MAX, &tmp.sampling.top_k,
                                 "top_k must be non-negative integer")) {
                 goto fail;
             }
-        } else if (strcmp(ks, "min_p") == 0) {
-            if (!j_read_opt_pos_f32(&j, 1.0, &tmp.sampling.min_p, &tmp.has_min_p,
+        } else if (velri_json_str_eq(key, "min_p")) {
+            if (!j_read_opt_pos_f32(&r, 1.0, &tmp.sampling.min_p,
                                     "min_p must be 0 or representable positive float in 0..1")) {
                 goto fail;
             }
-        } else if (strcmp(ks, "seed") == 0) {
-            if (!j_read_null(&j)) {
+        } else if (velri_json_str_eq(key, "seed")) {
+            if (!j_try_null(&r)) {
                 int64_t v = 0;
-                if (!j_read_i64(&j, &v)) goto fail;
+                if (velri_json_read_i64(&r, &v) != VELRI_RC_OK) goto fail;
                 tmp.sampling.seed = (uint64_t)v;
                 tmp.sampling.reseed = true;
                 tmp.has_seed = true;
             }
-        } else if (strcmp(ks, "stream") == 0) {
-            if (!j_read_null(&j) && !j_read_bool(&j, &tmp.stream)) goto fail;
-        } else if (strcmp(ks, "stream_options") == 0) {
-            if (!parse_stream_options(&j, &tmp)) goto fail;
-        } else if (strcmp(ks, "stop") == 0) {
-            if (!parse_stop_field(&j, &tmp)) goto fail;
-        } else if (strcmp(ks, "n") == 0) {
-            if (!j_read_opt_u32(&j, 1, 1, nullptr, nullptr, "only n=1 is supported")) goto fail;
-        } else if (strcmp(ks, "best_of") == 0) {
-            if (!j_read_opt_u32(&j, 1, 1, nullptr, nullptr, "only best_of=1 is supported")) {
-                goto fail;
-            }
-        } else if (strcmp(ks, "presence_penalty") == 0 || strcmp(ks, "frequency_penalty") == 0) {
-            if (!j_read_null(&j)) {
+        } else if (velri_json_str_eq(key, "stream")) {
+            if (!j_try_null(&r) && velri_json_read_bool(&r, &tmp.stream) != VELRI_RC_OK) goto fail;
+        } else if (velri_json_str_eq(key, "stream_options")) {
+            if (!parse_stream_options(&r, &tmp)) goto fail;
+        } else if (velri_json_str_eq(key, "stop")) {
+            if (!parse_stop_field(&r, &tmp)) goto fail;
+        } else if (velri_json_str_eq(key, "n")) {
+            if (!j_read_opt_u32(&r, 1, 1, nullptr, "only n=1 is supported")) goto fail;
+        } else if (velri_json_str_eq(key, "best_of")) {
+            if (!j_read_opt_u32(&r, 1, 1, nullptr, "only best_of=1 is supported")) goto fail;
+        } else if (velri_json_str_eq(key, "presence_penalty") ||
+                   velri_json_str_eq(key, "frequency_penalty")) {
+            const char *pname =
+                velri_json_str_eq(key, "presence_penalty") ? "presence_penalty" : "frequency_penalty";
+            if (!j_try_null(&r)) {
                 double v = 0.0;
-                if (!j_read_double(&j, &v)) goto fail;
+                if (velri_json_read_f64(&r, &v) != VELRI_RC_OK) goto fail;
                 if (v != 0.0) {
                     char ebuf[128];
-                    snprintf(ebuf, sizeof(ebuf), "unsupported non-zero parameter '%s'", ks);
-                    j_err(&j, ebuf);
+                    snprintf(ebuf, sizeof(ebuf), "unsupported non-zero parameter '%s'", pname);
+                    j_set_err(&r, ebuf);
                     goto fail;
                 }
             }
-        } else if (strcmp(ks, "logprobs") == 0) {
-            if (!j_read_null(&j)) {
-                char pc = '\0';
+        } else if (velri_json_str_eq(key, "logprobs")) {
+            if (!j_try_null(&r)) {
+                velri_json_type lt = velri_json_peek(&r);
                 bool bv = false;
                 int64_t iv = -1;
-                bool ok_noop = j_peek(&j, &pc) &&
-                               ((pc == 'f' && j_read_bool(&j, &bv) && !bv) ||
-                                (pc == '0' && j_read_i64(&j, &iv) && iv == 0));
+                bool ok_noop = (lt == VELRI_JSON_BOOL && velri_json_read_bool(&r, &bv) == VELRI_RC_OK &&
+                                !bv) ||
+                               (lt == VELRI_JSON_NUMBER &&
+                                velri_json_read_i64(&r, &iv) == VELRI_RC_OK && iv == 0);
                 if (!ok_noop) {
-                    j_err(&j, "unsupported parameter 'logprobs'");
+                    r.err_msg[0] = '\0';
+                    j_set_err(&r, "unsupported parameter 'logprobs'");
                     goto fail;
                 }
             }
-        } else if (strcmp(ks, "echo") == 0) {
+        } else if (velri_json_str_eq(key, "echo")) {
             bool bv = false;
-            if (!j_read_null(&j) && (!j_read_bool(&j, &bv) || bv)) {
-                j_err(&j, "unsupported parameter 'echo'");
+            if (!j_try_null(&r) && (velri_json_read_bool(&r, &bv) != VELRI_RC_OK || bv)) {
+                r.err_msg[0] = '\0';
+                j_set_err(&r, "unsupported parameter 'echo'");
                 goto fail;
             }
-        } else if (strcmp(ks, "response_format") == 0) {
-            if (!parse_response_format(&j)) goto fail;
-        } else if (strcmp(ks, "tools") == 0 || strcmp(ks, "tool_choice") == 0 ||
-                   strcmp(ks, "functions") == 0 || strcmp(ks, "function_call") == 0 ||
-                   strcmp(ks, "top_logprobs") == 0 || strcmp(ks, "logit_bias") == 0 ||
-                   strcmp(ks, "suffix") == 0) {
-            if (!j_read_null(&j)) {
-                char ebuf[128];
-                snprintf(ebuf, sizeof(ebuf), "unsupported parameter '%s'", ks);
-                j_err(&j, ebuf);
+        } else if (velri_json_str_eq(key, "response_format")) {
+            if (!parse_response_format(&r)) goto fail;
+        } else {
+            static const char *const k_unsup_keys[] = {
+                "tools", "tool_choice", "functions", "function_call",
+                "top_logprobs", "logit_bias", "suffix",
+            };
+            const char *unsup = nullptr;
+            for (size_t ui = 0U; ui < sizeof(k_unsup_keys) / sizeof(k_unsup_keys[0]); ++ui) {
+                if (velri_json_str_eq(key, k_unsup_keys[ui])) {
+                    unsup = k_unsup_keys[ui];
+                    break;
+                }
+            }
+            if (unsup) {
+                if (!j_try_null(&r)) {
+                    char ebuf[128];
+                    snprintf(ebuf, sizeof(ebuf), "unsupported parameter '%s'", unsup);
+                    j_set_err(&r, ebuf);
+                    goto fail;
+                }
+            } else if (velri_json_skip(&r) != VELRI_RC_OK) {
                 goto fail;
             }
-        } else if (!j_skip_value(&j)) {
-            goto fail;
         }
     }
-    if (st < 0) goto fail;
+    if (rc != VELRI_RC_OK) goto fail;
 
-    j_ws(&j);
-    if (j.pos != j.len) {
-        j_err(&j, "trailing data after JSON object");
+    if (velri_json_finish(&r) != VELRI_RC_OK) {
         goto fail;
     }
     if (is_chat ? (tmp.num_messages == 0U) : !tmp.prompt) {
-        j_err(&j, is_chat ? "missing required field 'messages'"
-                          : "missing required field 'prompt'");
+        j_set_err(&r, is_chat ? "missing required field 'messages'"
+                              : "missing required field 'prompt'");
         goto fail;
     }
 
-    oai_buf_free(&mb);
-    oai_buf_free(&key);
     *out_req = tmp;
     return true;
 
 fail:
-    oai_buf_free(&mb);
-    oai_buf_free(&key);
     oai_gen_request_free(&tmp);
     if (err_msg && err_cap > 0U) {
-        snprintf(err_msg, err_cap, "%s", j.err[0] ? j.err : "invalid JSON request");
+        snprintf(err_msg, err_cap, "%s", r.err_msg[0] ? r.err_msg : "invalid JSON request");
     }
     return false;
 }

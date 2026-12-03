@@ -13,15 +13,17 @@ enum {
 };
 
 /*
- * Evaluate a HuggingFace Jinja2 chat template against `msgs[0..num_msgs-1]`.
+ * Compile a HuggingFace Jinja2 chat template once into an immutable, thread-safe program
+ * (`oai_jinja_prog`), and evaluate it per request against `msgs[0..num_msgs-1]`.
  *
  * Exposes standard HF variables: `messages`, `add_generation_prompt`, `bos_token`, `eos_token`,
- * `enable_thinking` (true). Hard-bounded by depth, step count, output size, and arena size.
- * Returns true on success with rendered UTF-8 text in `out`; on unsupported syntax or limit
- * exhaustion returns false with `out` cleared (caller may fall back to static family presets).
+ * `enable_thinking`. Hard-bounded by depth, step count, output size, and arena size.
  */
-bool oai_jinja_render(const char *tpl, size_t tpl_len, const oai_chat_message *msgs,
-                      size_t num_msgs, bool add_generation_prompt, const char *bos_token,
-                      const char *eos_token, oai_buf *out);
+oai_jinja_prog *oai_jinja_compile(const char *tpl, size_t tpl_len);
+void oai_jinja_free(oai_jinja_prog *prog);
+
+bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, size_t num_msgs,
+                    bool add_generation_prompt, bool enable_thinking, const char *bos_token,
+                    const char *eos_token, oai_buf *out);
 
 #endif /* VELRI_OAI_JINJA_H */
