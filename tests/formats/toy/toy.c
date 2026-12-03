@@ -82,76 +82,27 @@ static velri_rc toy_write_str(char *dst, size_t cap, const char *src) {
 }
 
 /* Map foreign container names (`blk.N.attn_q`, `token_embd`, `blk.N.attn_qkv_w`, ...)
- * to canonical HuggingFace names expected by Velri model architectures. */
-static velri_rc toy_map_name_for_arch(velri_arch arch, const char *native_name,
-                                      char *out_canonical, size_t out_cap) {
+ * to canonical HuggingFace names via one family-agnostic lookup table. */
+static velri_rc toy_map_name(const char *native_name, char *out_canonical, size_t out_cap) {
     if (!native_name || native_name[0] == '\0' || !out_canonical || out_cap == 0U) {
         return VELRI_RC_ERR_INVALID;
     }
 
-    if (arch == VELRI_ARCH_GPT2) {
-        static const struct {
-            const char *native;
-            const char *canon;
-        } k_gpt2_top[] = {
-            {"tok_emb", "transformer.wte.weight"},
-            {"pos_emb", "transformer.wpe.weight"},
-            {"ln_final_w", "transformer.ln_f.weight"},
-            {"ln_final_b", "transformer.ln_f.bias"},
-            {"output", "lm_head.weight"},
-        };
-        for (size_t i = 0U; i < sizeof(k_gpt2_top) / sizeof(k_gpt2_top[0]); ++i) {
-            if (strcmp(native_name, k_gpt2_top[i].native) == 0) {
-                return toy_write_str(out_canonical, out_cap, k_gpt2_top[i].canon);
-            }
-        }
-        if (strncmp(native_name, "blk.", 4U) == 0) {
-            uint32_t layer = 0U;
-            const char *rest = nullptr;
-            if (!toy_parse_u32_prefix(native_name + 4U, &layer, &rest) || rest[0] != '.') {
-                return VELRI_RC_ERR_NOT_FOUND;
-            }
-            rest++;
-            static const struct {
-                const char *suffix;
-                const char *hf_suffix;
-            } k_gpt2_blk[] = {
-                {"ln1_w", "ln_1.weight"},
-                {"ln1_b", "ln_1.bias"},
-                {"attn_qkv_w", "attn.c_attn.weight"},
-                {"attn_qkv_b", "attn.c_attn.bias"},
-                {"attn_out_w", "attn.c_proj.weight"},
-                {"attn_out_b", "attn.c_proj.bias"},
-                {"ln2_w", "ln_2.weight"},
-                {"ln2_b", "ln_2.bias"},
-                {"mlp_fc_w", "mlp.c_fc.weight"},
-                {"mlp_fc_b", "mlp.c_fc.bias"},
-                {"mlp_out_w", "mlp.c_proj.weight"},
-                {"mlp_out_b", "mlp.c_proj.bias"},
-            };
-            for (size_t i = 0U; i < sizeof(k_gpt2_blk) / sizeof(k_gpt2_blk[0]); ++i) {
-                if (strcmp(rest, k_gpt2_blk[i].suffix) == 0) {
-                    int n = snprintf(out_canonical, out_cap, "transformer.h.%u.%s", layer,
-                                     k_gpt2_blk[i].hf_suffix);
-                    return (n > 0 && (size_t)n < out_cap) ? VELRI_RC_OK : VELRI_RC_ERR_OVERFLOW;
-                }
-            }
-        }
-        return VELRI_RC_ERR_NOT_FOUND;
-    }
-
-    /* Llama / RMS-pre-norm foreign naming (GGUF-like `blk.N.*`). */
     static const struct {
         const char *native;
         const char *canon;
-    } k_llama_top[] = {
+    } k_top_map[] = {
+        {"tok_emb", "transformer.wte.weight"},
+        {"pos_emb", "transformer.wpe.weight"},
+        {"ln_final_w", "transformer.ln_f.weight"},
+        {"ln_final_b", "transformer.ln_f.bias"},
         {"token_embd", "model.embed_tokens.weight"},
         {"output_norm", "model.norm.weight"},
         {"output", "lm_head.weight"},
     };
-    for (size_t i = 0U; i < sizeof(k_llama_top) / sizeof(k_llama_top[0]); ++i) {
-        if (strcmp(native_name, k_llama_top[i].native) == 0) {
-            return toy_write_str(out_canonical, out_cap, k_llama_top[i].canon);
+    for (size_t i = 0U; i < sizeof(k_top_map) / sizeof(k_top_map[0]); ++i) {
+        if (strcmp(native_name, k_top_map[i].native) == 0) {
+            return toy_write_str(out_canonical, out_cap, k_top_map[i].canon);
         }
     }
     if (strncmp(native_name, "blk.", 4U) == 0) {
@@ -163,27 +114,40 @@ static velri_rc toy_map_name_for_arch(velri_arch arch, const char *native_name,
         rest++;
         static const struct {
             const char *suffix;
+            const char *layer_prefix;
             const char *hf_suffix;
-        } k_llama_blk[] = {
-            {"attn_norm", "input_layernorm.weight"},
-            {"ffn_norm", "post_attention_layernorm.weight"},
-            {"attn_q", "self_attn.q_proj.weight"},
-            {"attn_q_bias", "self_attn.q_proj.bias"},
-            {"attn_k", "self_attn.k_proj.weight"},
-            {"attn_k_bias", "self_attn.k_proj.bias"},
-            {"attn_v", "self_attn.v_proj.weight"},
-            {"attn_v_bias", "self_attn.v_proj.bias"},
-            {"attn_output", "self_attn.o_proj.weight"},
-            {"attn_q_norm", "self_attn.q_norm.weight"},
-            {"attn_k_norm", "self_attn.k_norm.weight"},
-            {"ffn_gate", "mlp.gate_proj.weight"},
-            {"ffn_up", "mlp.up_proj.weight"},
-            {"ffn_down", "mlp.down_proj.weight"},
+        } k_blk_map[] = {
+            {"ln1_w", "transformer.h", "ln_1.weight"},
+            {"ln1_b", "transformer.h", "ln_1.bias"},
+            {"attn_qkv_w", "transformer.h", "attn.c_attn.weight"},
+            {"attn_qkv_b", "transformer.h", "attn.c_attn.bias"},
+            {"attn_out_w", "transformer.h", "attn.c_proj.weight"},
+            {"attn_out_b", "transformer.h", "attn.c_proj.bias"},
+            {"ln2_w", "transformer.h", "ln_2.weight"},
+            {"ln2_b", "transformer.h", "ln_2.bias"},
+            {"mlp_fc_w", "transformer.h", "mlp.c_fc.weight"},
+            {"mlp_fc_b", "transformer.h", "mlp.c_fc.bias"},
+            {"mlp_out_w", "transformer.h", "mlp.c_proj.weight"},
+            {"mlp_out_b", "transformer.h", "mlp.c_proj.bias"},
+            {"attn_norm", "model.layers", "input_layernorm.weight"},
+            {"ffn_norm", "model.layers", "post_attention_layernorm.weight"},
+            {"attn_q", "model.layers", "self_attn.q_proj.weight"},
+            {"attn_q_bias", "model.layers", "self_attn.q_proj.bias"},
+            {"attn_k", "model.layers", "self_attn.k_proj.weight"},
+            {"attn_k_bias", "model.layers", "self_attn.k_proj.bias"},
+            {"attn_v", "model.layers", "self_attn.v_proj.weight"},
+            {"attn_v_bias", "model.layers", "self_attn.v_proj.bias"},
+            {"attn_output", "model.layers", "self_attn.o_proj.weight"},
+            {"attn_q_norm", "model.layers", "self_attn.q_norm.weight"},
+            {"attn_k_norm", "model.layers", "self_attn.k_norm.weight"},
+            {"ffn_gate", "model.layers", "mlp.gate_proj.weight"},
+            {"ffn_up", "model.layers", "mlp.up_proj.weight"},
+            {"ffn_down", "model.layers", "mlp.down_proj.weight"},
         };
-        for (size_t i = 0U; i < sizeof(k_llama_blk) / sizeof(k_llama_blk[0]); ++i) {
-            if (strcmp(rest, k_llama_blk[i].suffix) == 0) {
-                int n = snprintf(out_canonical, out_cap, "model.layers.%u.%s", layer,
-                                 k_llama_blk[i].hf_suffix);
+        for (size_t i = 0U; i < sizeof(k_blk_map) / sizeof(k_blk_map[0]); ++i) {
+            if (strcmp(rest, k_blk_map[i].suffix) == 0) {
+                int n = snprintf(out_canonical, out_cap, "%s.%u.%s", k_blk_map[i].layer_prefix,
+                                 layer, k_blk_map[i].hf_suffix);
                 return (n > 0 && (size_t)n < out_cap) ? VELRI_RC_OK : VELRI_RC_ERR_OVERFLOW;
             }
         }
@@ -193,8 +157,8 @@ static velri_rc toy_map_name_for_arch(velri_arch arch, const char *native_name,
 
 static velri_rc toy_canonical_name(const velri_format_reader *reader, const char *native_name,
                                    char *out_canonical, size_t out_cap) {
-    velri_arch arch = reader ? reader->arch : VELRI_ARCH_LLAMA;
-    return toy_map_name_for_arch(arch, native_name, out_canonical, out_cap);
+    (void)reader;
+    return toy_map_name(native_name, out_canonical, out_cap);
 }
 
 static bool toy_probe(const uint8_t *magic, size_t magic_len) {
@@ -433,8 +397,7 @@ static velri_rc toy_open(const char *path, velri_format_reader **out_reader, cha
             toy_close(rd);
             return VELRI_RC_ERR_INVALID;
         }
-        rc = toy_map_name_for_arch(rd->arch, e->native_name, e->canonical_name,
-                                   sizeof(e->canonical_name));
+        rc = toy_map_name(e->native_name, e->canonical_name, sizeof(e->canonical_name));
         if (rc != VELRI_RC_OK) {
             velri_set_errf(err_msg, err_cap, "toy: unmapped foreign tensor name '%s'",
                            e->native_name);
@@ -693,10 +656,6 @@ static const velri_ext_op_desc k_toy_q8_gather_ext_op = {
 
 typedef struct {
     const velri_format_reader *reader;
-    velri_ext_op_id linear_op_id;
-    velri_ext_op_id gather_op_id;
-    uint64_t linear_provider_mask;
-    uint64_t gather_provider_mask;
 } toy_builder_state;
 
 static_assert(sizeof(toy_builder_state) <= sizeof(velri_format_builder_ctx),
@@ -810,11 +769,6 @@ static bool toy_custom_linear_cb(velri_builder *b, const char *logical_weight_na
         return true;
     }
 
-    velri_device_id compute_dev = 0U;
-    if (velri_b_resolve_devices(b, nullptr, &compute_dev) != VELRI_OK) return true;
-    bool use_provider = (compute_dev < 64U) &&
-                        ((st.linear_provider_mask & (UINT64_C(1) << compute_dev)) != 0U);
-
     velri_tensor w_bias = VELRI_TENSOR_NONE;
     if (bias_name_or_null) {
         const size_t bdims[1] = {out_dim};
@@ -822,36 +776,17 @@ static bool toy_custom_linear_cb(velri_builder *b, const char *logical_weight_na
         if (velri_b_status(b) != VELRI_OK) return true;
     }
 
-    if (!use_provider) {
-        /* F4 pure-MatOp fallback: declare dequantized F32 weight + standard VELRI_OP_LINEAR. */
-        char deq_name[VELRI_FORMAT_TENSOR_NAME_MAX];
-        if (!toy_format_aux_name(logical_weight_name, ".toy_deq", deq_name)) {
-            velri_b_set_error(b, VELRI_ERR_OVERFLOW);
-            return true;
-        }
-        const size_t dims[2] = {out_dim, x_f32.dims[1]};
-        velri_tensor w_deq =
-            toy_weight_or_shared(b, deq_name, VELRI_DTYPE_F32, 2U, dims, is_tied);
-        if (velri_b_status(b) != VELRI_OK) return true;
-        *out_result = out_or_none.valid ? velri_b_linear_into(b, x_f32, w_deq, w_bias, out_or_none)
-                                        : velri_b_linear(b, x_f32, w_deq, w_bias);
+    /* F4 pure-MatOp fallback: declare dequantized F32 weight + standard VELRI_OP_LINEAR. */
+    char deq_name[VELRI_FORMAT_TENSOR_NAME_MAX];
+    if (!toy_format_aux_name(logical_weight_name, ".toy_deq", deq_name)) {
+        velri_b_set_error(b, VELRI_ERR_OVERFLOW);
         return true;
     }
-
-    /* Native CUSTOM op path (unreachable without a registered provider; kept for contract symmetry). */
-    const size_t qdims[1] = {ent->raw_bytes};
-    velri_tensor w_q =
-        toy_weight_or_shared(b, ent->exposed_desc.name, VELRI_DTYPE_U8, 1U, qdims, is_tied);
-    velri_tensor out = out_or_none;
-    if (!out.valid) {
-        const size_t odims[2] = {x_f32.dims[0], out_dim};
-        out = velri_b_scratch(b, VELRI_DTYPE_F32, 2U, odims);
-    }
-    if (velri_b_status(b) != VELRI_OK || !out.valid) return true;
-    velri_tensor inputs[3] = {x_f32, w_q, w_bias};
-    const toy_q8_op_params p = {.out_dim = (uint32_t)out_dim, .in_dim = (uint32_t)x_f32.dims[1]};
-    *out_result = velri_b_custom_op(b, st.linear_op_id, inputs, 3U, out, &p, (uint32_t)sizeof(p),
-                                    x_f32.is_seq_dynamic);
+    const size_t dims[2] = {out_dim, x_f32.dims[1]};
+    velri_tensor w_deq = toy_weight_or_shared(b, deq_name, VELRI_DTYPE_F32, 2U, dims, is_tied);
+    if (velri_b_status(b) != VELRI_OK) return true;
+    *out_result = out_or_none.valid ? velri_b_linear_into(b, x_f32, w_deq, w_bias, out_or_none)
+                                    : velri_b_linear(b, x_f32, w_deq, w_bias);
     return true;
 }
 
@@ -870,35 +805,16 @@ static bool toy_custom_gather_cb(velri_builder *b, const char *logical_weight_na
         return true;
     }
 
-    velri_device_id compute_dev = 0U;
-    if (velri_b_resolve_devices(b, nullptr, &compute_dev) != VELRI_OK) return true;
-    bool use_provider = (compute_dev < 64U) &&
-                        ((st.gather_provider_mask & (UINT64_C(1) << compute_dev)) != 0U);
-
-    if (!use_provider) {
-        /* F4 pure-MatOp fallback: declare dequantized F32 table + standard VELRI_OP_GATHER. */
-        char deq_name[VELRI_FORMAT_TENSOR_NAME_MAX];
-        if (!toy_format_aux_name(logical_weight_name, ".toy_deq", deq_name)) {
-            velri_b_set_error(b, VELRI_ERR_OVERFLOW);
-            return true;
-        }
-        const size_t dims[2] = {vocab_size, dim};
-        velri_tensor w_deq = toy_weight_or_shared(b, deq_name, VELRI_DTYPE_F32, 2U, dims, true);
-        if (velri_b_status(b) != VELRI_OK) return true;
-        *out_result = velri_b_embedding(b, w_deq, ids, 0U, max_seq_len);
+    /* F4 pure-MatOp fallback: declare dequantized F32 table + standard VELRI_OP_GATHER. */
+    char deq_name[VELRI_FORMAT_TENSOR_NAME_MAX];
+    if (!toy_format_aux_name(logical_weight_name, ".toy_deq", deq_name)) {
+        velri_b_set_error(b, VELRI_ERR_OVERFLOW);
         return true;
     }
-
-    const size_t qdims[1] = {ent->raw_bytes};
-    velri_tensor w_q =
-        toy_weight_or_shared(b, ent->exposed_desc.name, VELRI_DTYPE_U8, 1U, qdims, true);
-    const size_t odims[2] = {max_seq_len, dim};
-    velri_tensor out = velri_b_scratch(b, VELRI_DTYPE_F32, 2U, odims);
-    if (velri_b_status(b) != VELRI_OK || !out.valid) return true;
-    velri_tensor inputs[2] = {ids, w_q};
-    const toy_q8_op_params p = {.out_dim = (uint32_t)vocab_size, .in_dim = (uint32_t)dim};
-    *out_result =
-        velri_b_custom_op(b, st.gather_op_id, inputs, 2U, out, &p, (uint32_t)sizeof(p), true);
+    const size_t dims[2] = {vocab_size, dim};
+    velri_tensor w_deq = toy_weight_or_shared(b, deq_name, VELRI_DTYPE_F32, 2U, dims, true);
+    if (velri_b_status(b) != VELRI_OK) return true;
+    *out_result = velri_b_embedding(b, w_deq, ids, 0U, max_seq_len);
     return true;
 }
 
@@ -908,7 +824,8 @@ static velri_rc toy_attach_builder(const velri_format_reader *reader, velri_cont
     if (!reader || !vl_ctx || !b || !bctx) return VELRI_RC_ERR_INVALID;
     if (!reader->has_quantized) return VELRI_RC_OK;
 
-    /* Register custom ops with ZERO execution providers so every backend uses the F4 fallback. */
+    /* Register custom ops with ZERO execution providers and probe every device so the
+     * probe -> UNSUPPORTED -> pure-MatOp fallback contract is exercised on every backend. */
     velri_ext_op_id lin_id = VELRI_EXT_OP_INVALID_ID;
     velri_ext_op_id gat_id = VELRI_EXT_OP_INVALID_ID;
     velri_status reg_st = velri_context_register_ext_op(vl_ctx, &k_toy_q8_linear_ext_op, &lin_id);
@@ -920,33 +837,21 @@ static velri_rc toy_attach_builder(const velri_format_reader *reader, velri_cont
     }
 
     const uint64_t disabled_mask = opts ? opts->disabled_provider_mask : 0U;
-    uint64_t lin_mask = 0U;
-    uint64_t gat_mask = 0U;
     uint32_t ndev = velri_context_device_count(vl_ctx);
     if (ndev > 64U) ndev = 64U;
     for (uint32_t d = 0U; d < ndev; ++d) {
         if ((disabled_mask & (UINT64_C(1) << d)) != 0U) continue;
         velri_status pst = toy_probe_linear_provider(vl_ctx, lin_id, d);
-        if (pst == VELRI_OK) {
-            lin_mask |= (UINT64_C(1) << d);
-        } else if (pst != VELRI_ERR_UNSUPPORTED) {
+        if (pst != VELRI_ERR_UNSUPPORTED && pst != VELRI_OK) {
             return velri_format_rc_from_status(pst);
         }
         pst = toy_probe_gather_provider(vl_ctx, gat_id, d);
-        if (pst == VELRI_OK) {
-            gat_mask |= (UINT64_C(1) << d);
-        } else if (pst != VELRI_ERR_UNSUPPORTED) {
+        if (pst != VELRI_ERR_UNSUPPORTED && pst != VELRI_OK) {
             return velri_format_rc_from_status(pst);
         }
     }
 
-    toy_builder_state st = {
-        .reader = reader,
-        .linear_op_id = lin_id,
-        .gather_op_id = gat_id,
-        .linear_provider_mask = lin_mask,
-        .gather_provider_mask = gat_mask,
-    };
+    toy_builder_state st = {.reader = reader};
     memcpy(bctx->storage, &st, sizeof(st));
     velri_b_set_custom_linear(b, toy_custom_linear_cb, bctx->storage);
     velri_b_set_custom_gather(b, toy_custom_gather_cb, bctx->storage);
