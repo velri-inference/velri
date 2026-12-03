@@ -92,15 +92,21 @@ typedef struct {
     size_t cap;
 } jv_dict;
 
+typedef struct {
+    const char *ptr;
+    size_t len;
+    const oai_trust_span *spans; /* nullptr => uniform trust given by `trusted` */
+    size_t num_spans;
+    bool trusted;
+} jv_str;
+
 struct jv {
     jv_kind kind;
+    bool untrusted; /* true for values originating from the request */
     union {
         bool b;
         int64_t i;
-        struct {
-            const char *ptr;
-            size_t len;
-        } s;
+        jv_str s;
         jv_list *list;
         jv_dict *dict;
     } u;
@@ -109,6 +115,7 @@ struct jv {
 struct jv_kv {
     const char *key;
     size_t key_len;
+    bool key_trusted;
     jv val;
 };
 
@@ -116,14 +123,93 @@ static jv jv_none(void) { return (jv){.kind = JV_NONE}; }
 static jv jv_undef(void) { return (jv){.kind = JV_UNDEF}; }
 static jv jv_bool(bool b) { return (jv){.kind = JV_BOOL, .u.b = b}; }
 static jv jv_int(int64_t i) { return (jv){.kind = JV_INT, .u.i = i}; }
-static jv jv_str_view(const char *p, size_t n) {
-    return (jv){.kind = JV_STR, .u.s = {.ptr = p ? p : "", .len = n}};
+
+static jv jv_str_view_t(const char *p, size_t n, bool trusted) {
+    return (jv){
+        .kind = JV_STR,
+        .untrusted = !trusted,
+        .u.s = {.ptr = p ? p : "", .len = n, .spans = nullptr, .num_spans = 0U, .trusted = trusted},
+    };
 }
 
-static jv jv_str_copy(j_arena *a, const char *p, size_t n) {
+static jv jv_str_view(const char *p, size_t n) { return jv_str_view_t(p, n, true); }
+
+static jv jv_str_copy_t(j_arena *a, const char *p, size_t n, bool trusted) {
     char *c = j_strdup_n(a, p ? p : "", n);
     if (!c) return jv_none();
-    return jv_str_view(c, n);
+    return jv_str_view_t(c, n, trusted);
+}
+
+static jv jv_str_from_tbuf_consume(j_arena *a, oai_tbuf *tb) {
+    char *c = j_strdup_n(a, tb->text.data ? tb->text.data : "", tb->text.len);
+    if (!c) {
+        oai_tbuf_free(tb);
+        return jv_none();
+    }
+    jv res = jv_str_view_t(c, tb->text.len, true);
+    if (tb->num_spans == 0U) {
+        res.u.s.trusted = true;
+        res.untrusted = false;
+    } else if (tb->num_spans == 1U) {
+        res.u.s.trusted = tb->spans[0].trusted;
+        res.untrusted = !tb->spans[0].trusted;
+    } else {
+        oai_trust_span *sp = (oai_trust_span *)j_alloc(a, tb->num_spans * sizeof(*sp));
+        if (!sp) {
+            oai_tbuf_free(tb);
+            return jv_none();
+        }
+        memcpy(sp, tb->spans, tb->num_spans * sizeof(*sp));
+        res.u.s.spans = sp;
+        res.u.s.num_spans = tb->num_spans;
+        res.u.s.trusted = false;
+        res.untrusted = true;
+    }
+    oai_tbuf_free(tb);
+    return res;
+}
+
+static jv jv_str_slice_t(j_arena *a, jv_str s, size_t start, size_t len) {
+    if (len == 0U || !s.spans || s.num_spans == 0U) {
+        return jv_str_view_t(s.ptr + start, len, s.trusted);
+    }
+    size_t end = start + len;
+    oai_trust_span *tmp = (oai_trust_span *)j_alloc(a, s.num_spans * sizeof(*tmp));
+    if (!tmp) return jv_none();
+    size_t n = 0U;
+    size_t off = 0U;
+    for (size_t i = 0U; i < s.num_spans && off < end; ++i) {
+        size_t sp_end = off + s.spans[i].len;
+        if (sp_end > start) {
+            size_t lo = (off > start) ? off : start;
+            size_t hi = (sp_end < end) ? sp_end : end;
+            if (hi > lo) {
+                if (n > 0U && tmp[n - 1U].trusted == s.spans[i].trusted) {
+                    tmp[n - 1U].len += (hi - lo);
+                } else {
+                    tmp[n++] = (oai_trust_span){.len = hi - lo, .trusted = s.spans[i].trusted};
+                }
+            }
+        }
+        off = sp_end;
+    }
+    if (n == 0U) return jv_str_view_t(s.ptr + start, len, s.trusted);
+    if (n == 1U) return jv_str_view_t(s.ptr + start, len, tmp[0].trusted);
+    return (jv){
+        .kind = JV_STR,
+        .untrusted = true,
+        .u.s = {.ptr = s.ptr + start, .len = len, .spans = tmp, .num_spans = n, .trusted = false},
+    };
+}
+
+static bool jv_str_byte_trusted(jv_str s, size_t idx) {
+    if (!s.spans || s.num_spans == 0U) return s.trusted;
+    size_t off = 0U;
+    for (size_t i = 0U; i < s.num_spans; ++i) {
+        if (idx < off + s.spans[i].len) return s.spans[i].trusted;
+        off += s.spans[i].len;
+    }
+    return s.trusted;
 }
 
 static bool j_grow_array(j_arena *a, void **ptr, size_t len, size_t *cap, size_t elem_sz) {
@@ -163,7 +249,8 @@ static jv_dict *jv_dict_new(j_arena *a, size_t cap) {
     return d->entries ? d : nullptr;
 }
 
-static bool jv_dict_set(j_arena *a, jv_dict *d, const char *k, size_t klen, jv v) {
+static bool jv_dict_set_t(j_arena *a, jv_dict *d, const char *k, size_t klen, bool key_trusted,
+                          jv v) {
     if (!d) return false;
     for (size_t i = 0U; i < d->len; ++i) {
         if (d->entries[i].key_len == klen && memcmp(d->entries[i].key, k, klen) == 0) {
@@ -176,8 +263,13 @@ static bool jv_dict_set(j_arena *a, jv_dict *d, const char *k, size_t klen, jv v
     d->entries = (jv_kv *)p;
     char *kc = j_strdup_n(a, k, klen);
     if (!kc) return false;
-    d->entries[d->len++] = (jv_kv){.key = kc, .key_len = klen, .val = v};
+    d->entries[d->len++] =
+        (jv_kv){.key = kc, .key_len = klen, .key_trusted = key_trusted, .val = v};
     return true;
+}
+
+static bool jv_dict_set(j_arena *a, jv_dict *d, const char *k, size_t klen, jv v) {
+    return jv_dict_set_t(a, d, k, klen, true, v);
 }
 
 static size_t jv_len(jv v) {
@@ -185,12 +277,6 @@ static size_t jv_len(jv v) {
     if (v.kind == JV_LIST && v.u.list) return v.u.list->len;
     if (v.kind == JV_DICT && v.u.dict) return v.u.dict->len;
     return 0U;
-}
-
-static jv jv_from_buf_consume(j_arena *a, oai_buf *tmp) {
-    jv res = jv_str_copy(a, tmp->data ? tmp->data : "", tmp->len);
-    oai_buf_free(tmp);
-    return res;
 }
 
 static bool jv_dict_get(const jv_dict *d, const char *k, size_t klen, jv *out) {
@@ -244,48 +330,83 @@ static bool jv_equal(jv a, jv b) {
 
 static jv jv_to_str(j_arena *a, jv v) {
     char tmp[64];
+    bool tr = !v.untrusted;
     switch (v.kind) {
     case JV_NONE:
-    case JV_UNDEF: return jv_str_view("", 0U);
-    case JV_BOOL:  return v.u.b ? jv_str_view("True", 4U) : jv_str_view("False", 5U);
+    case JV_UNDEF: return jv_str_view_t("", 0U, tr);
+    case JV_BOOL:  return v.u.b ? jv_str_view_t("True", 4U, tr) : jv_str_view_t("False", 5U, tr);
     case JV_INT: {
         int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v.u.i);
-        return jv_str_copy(a, tmp, n > 0 ? (size_t)n : 0U);
+        return jv_str_copy_t(a, tmp, n > 0 ? (size_t)n : 0U, tr);
     }
     case JV_STR: return v;
     case JV_LIST:
-    case JV_DICT: return jv_str_view("", 0U);
+    case JV_DICT: return jv_str_view_t("", 0U, tr);
     }
-    return jv_str_view("", 0U);
+    return jv_str_view_t("", 0U, tr);
 }
 
-static bool jv_to_json(jv v, oai_buf *out, uint32_t depth) {
+static bool jv_str_append_json(jv_str s, oai_tbuf *out) {
+    if (!s.spans || s.num_spans == 0U) {
+        return oai_tbuf_append_json_str(out, s.ptr, s.len, s.trusted);
+    }
+    /* Mixed-trust string: encode each span's JSON-escaped body preserving its trust bit. */
+    if (!oai_tbuf_append(out, "\"", 1U, false)) return false;
+    size_t off = 0U;
+    oai_buf seg;
+    oai_buf_init(&seg);
+    for (size_t i = 0U; i < s.num_spans && off < s.len; ++i) {
+        size_t take = s.spans[i].len;
+        if (take > s.len - off) take = s.len - off;
+        oai_buf_clear(&seg);
+        if (!oai_buf_append_json_str(&seg, s.ptr + off, take) || seg.len < 2U) {
+            oai_buf_free(&seg);
+            return false;
+        }
+        /* Strip surrounding quotes added by oai_buf_append_json_str. */
+        if (!oai_tbuf_append(out, seg.data + 1U, seg.len - 2U, s.spans[i].trusted)) {
+            oai_buf_free(&seg);
+            return false;
+        }
+        off += take;
+    }
+    oai_buf_free(&seg);
+    return oai_tbuf_append(out, "\"", 1U, false);
+}
+
+static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth) {
     if (depth > 16U) return false;
+    bool tr = !v.untrusted;
+    char nbuf[64];
     switch (v.kind) {
     case JV_NONE:
-    case JV_UNDEF: return oai_buf_append_cstr(out, "null");
-    case JV_BOOL:  return oai_buf_append_cstr(out, v.u.b ? "true" : "false");
-    case JV_INT:   return oai_buf_appendf(out, "%lld", (long long)v.u.i);
-    case JV_STR:   return oai_buf_append_json_str(out, v.u.s.ptr, v.u.s.len);
+    case JV_UNDEF: return oai_tbuf_append_cstr(out, "null", tr);
+    case JV_BOOL:  return oai_tbuf_append_cstr(out, v.u.b ? "true" : "false", tr);
+    case JV_INT: {
+        int n = snprintf(nbuf, sizeof(nbuf), "%lld", (long long)v.u.i);
+        return n > 0 && oai_tbuf_append(out, nbuf, (size_t)n, tr);
+    }
+    case JV_STR: return jv_str_append_json(v.u.s, out);
     case JV_LIST:
-        if (!oai_buf_append_cstr(out, "[")) return false;
+        if (!oai_tbuf_append_cstr(out, "[", tr)) return false;
         for (size_t i = 0U; v.u.list && i < v.u.list->len; ++i) {
-            if (i > 0U && !oai_buf_append_cstr(out, ", ")) return false;
+            if (i > 0U && !oai_tbuf_append_cstr(out, ", ", tr)) return false;
             if (!jv_to_json(v.u.list->items[i], out, depth + 1U)) return false;
         }
-        return oai_buf_append_cstr(out, "]");
+        return oai_tbuf_append_cstr(out, "]", tr);
     case JV_DICT:
-        if (!oai_buf_append_cstr(out, "{")) return false;
+        if (!oai_tbuf_append_cstr(out, "{", tr)) return false;
         for (size_t i = 0U; v.u.dict && i < v.u.dict->len; ++i) {
-            if (i > 0U && !oai_buf_append_cstr(out, ", ")) return false;
-            if (!oai_buf_append_json_str(out, v.u.dict->entries[i].key,
-                                         v.u.dict->entries[i].key_len) ||
-                !oai_buf_append_cstr(out, ": ") ||
+            if (i > 0U && !oai_tbuf_append_cstr(out, ", ", tr)) return false;
+            if (!oai_tbuf_append_json_str(out, v.u.dict->entries[i].key,
+                                          v.u.dict->entries[i].key_len,
+                                          v.u.dict->entries[i].key_trusted) ||
+                !oai_tbuf_append_cstr(out, ": ", tr) ||
                 !jv_to_json(v.u.dict->entries[i].val, out, depth + 1U)) {
                 return false;
             }
         }
-        return oai_buf_append_cstr(out, "}");
+        return oai_tbuf_append_cstr(out, "}", tr);
     }
     return false;
 }
@@ -412,7 +533,7 @@ typedef struct {
     uint32_t steps;
     uint32_t depth;
     bool failed;
-    oai_buf *out;
+    oai_tbuf *out;
 } j_vm;
 
 static bool vm_tick(j_vm *vm) {
@@ -460,13 +581,26 @@ static bool vm_set_var(j_vm *vm, const char *name, size_t len, jv val) {
     return jv_dict_set(&vm->arena, vm->scopes[vm->num_scopes - 1U], name, len, val);
 }
 
-static bool vm_emit(j_vm *vm, const char *s, size_t len) {
+static bool vm_emit_trusted(j_vm *vm, const char *s, size_t len) {
     if (len == 0U) return true;
-    if (vm->out->len + len > OAI_JINJA_MAX_OUTPUT) {
+    if (vm->out->text.len + len > OAI_JINJA_MAX_OUTPUT) {
         vm->failed = true;
         return false;
     }
-    if (!oai_buf_append(vm->out, s, len)) {
+    if (!oai_tbuf_append(vm->out, s, len, true)) {
+        vm->failed = true;
+        return false;
+    }
+    return true;
+}
+
+static bool vm_emit_jv_str(j_vm *vm, jv_str s) {
+    if (s.len == 0U) return true;
+    if (vm->out->text.len + s.len > OAI_JINJA_MAX_OUTPUT) {
+        vm->failed = true;
+        return false;
+    }
+    if (!oai_tbuf_append_spans(vm->out, s.ptr, s.len, s.spans, s.num_spans, s.trusted)) {
         vm->failed = true;
         return false;
     }
@@ -579,7 +713,9 @@ static jv parse_string_lit(j_expr *e) {
         return jv_fail(e->vm);
     }
     e->pos++;
-    return jv_from_buf_consume(&e->vm->arena, &tmp);
+    jv res = jv_str_copy_t(&e->vm->arena, tmp.data ? tmp.data : "", tmp.len, true);
+    oai_buf_free(&tmp);
+    return res;
 }
 
 typedef struct {
@@ -646,7 +782,7 @@ static jv str_strip_impl(j_arena *a, jv s, const char *chars, size_t clen, bool 
         if (!hit) break;
         en--;
     }
-    return jv_str_view(s.u.s.ptr + st, en - st);
+    return jv_str_slice_t(a, s.u.s, st, en - st);
 }
 
 static jv str_case_impl(j_arena *a, jv s, int mode) {
@@ -670,7 +806,9 @@ static jv str_case_impl(j_arena *a, jv s, int mode) {
             }
         }
     }
-    return jv_str_view(dst, s.u.s.len);
+    jv res = s;
+    res.u.s.ptr = dst;
+    return res;
 }
 
 static jv str_replace_impl(j_arena *a, jv s, jv old_s, jv new_s) {
@@ -678,22 +816,36 @@ static jv str_replace_impl(j_arena *a, jv s, jv old_s, jv new_s) {
     if (old_s.kind != JV_STR) old_s = jv_to_str(a, old_s);
     if (new_s.kind != JV_STR) new_s = jv_to_str(a, new_s);
     if (old_s.u.s.len == 0U) return s;
-    oai_buf tmp;
-    oai_buf_init(&tmp);
+    oai_tbuf tmp;
+    oai_tbuf_init(&tmp);
     size_t pos = 0U;
+    size_t run_start = 0U;
     while (pos < s.u.s.len) {
         if (pos + old_s.u.s.len <= s.u.s.len &&
             memcmp(s.u.s.ptr + pos, old_s.u.s.ptr, old_s.u.s.len) == 0) {
-            if (!oai_buf_append(&tmp, new_s.u.s.ptr, new_s.u.s.len)) break;
+            if (pos > run_start) {
+                jv seg = jv_str_slice_t(a, s.u.s, run_start, pos - run_start);
+                if (!oai_tbuf_append_spans(&tmp, seg.u.s.ptr, seg.u.s.len, seg.u.s.spans,
+                                           seg.u.s.num_spans, seg.u.s.trusted)) {
+                    break;
+                }
+            }
+            if (!oai_tbuf_append_spans(&tmp, new_s.u.s.ptr, new_s.u.s.len, new_s.u.s.spans,
+                                       new_s.u.s.num_spans, new_s.u.s.trusted)) {
+                break;
+            }
             pos += old_s.u.s.len;
+            run_start = pos;
         } else {
-            if (!oai_buf_append(&tmp, s.u.s.ptr + pos, 1U)) break;
             pos++;
         }
     }
-    jv res = jv_str_copy(a, tmp.data ? tmp.data : "", tmp.len);
-    oai_buf_free(&tmp);
-    return res;
+    if (pos > run_start) {
+        jv seg = jv_str_slice_t(a, s.u.s, run_start, pos - run_start);
+        (void)oai_tbuf_append_spans(&tmp, seg.u.s.ptr, seg.u.s.len, seg.u.s.spans,
+                                    seg.u.s.num_spans, seg.u.s.trusted);
+    }
+    return jv_str_from_tbuf_consume(a, &tmp);
 }
 
 static bool eval_str_common_op(j_arena *a, jv val, const char *op, size_t ol,
@@ -735,7 +887,9 @@ static jv eval_method(j_vm *vm, jv obj, const char *m, size_t ml, const j_call_a
                     while (p < obj.u.s.len && is_jspace(obj.u.s.ptr[p])) p++;
                     size_t st = p;
                     while (p < obj.u.s.len && !is_jspace(obj.u.s.ptr[p])) p++;
-                    if (p > st) jv_list_push(&vm->arena, res, jv_str_view(obj.u.s.ptr + st, p - st));
+                    if (p > st) {
+                        jv_list_push(&vm->arena, res, jv_str_slice_t(&vm->arena, obj.u.s, st, p - st));
+                    }
                 }
             } else {
                 jv sep = jv_to_str(&vm->arena, args->pos_args[0]);
@@ -745,14 +899,16 @@ static jv eval_method(j_vm *vm, jv obj, const char *m, size_t ml, const j_call_a
                     size_t p = 0U, st = 0U;
                     while (p + sep.u.s.len <= obj.u.s.len) {
                         if (memcmp(obj.u.s.ptr + p, sep.u.s.ptr, sep.u.s.len) == 0) {
-                            jv_list_push(&vm->arena, res, jv_str_view(obj.u.s.ptr + st, p - st));
+                            jv_list_push(&vm->arena, res,
+                                         jv_str_slice_t(&vm->arena, obj.u.s, st, p - st));
                             p += sep.u.s.len;
                             st = p;
                         } else {
                             p++;
                         }
                     }
-                    jv_list_push(&vm->arena, res, jv_str_view(obj.u.s.ptr + st, obj.u.s.len - st));
+                    jv_list_push(&vm->arena, res,
+                                 jv_str_slice_t(&vm->arena, obj.u.s, st, obj.u.s.len - st));
                 }
             }
             return (jv){.kind = JV_LIST, .u.list = res};
@@ -770,7 +926,8 @@ static jv eval_method(j_vm *vm, jv obj, const char *m, size_t ml, const j_call_a
         if (dmode >= 0) {
             jv_list *res = jv_list_new(&vm->arena, obj.u.dict ? obj.u.dict->len : 0U);
             for (size_t i = 0U; res && obj.u.dict && i < obj.u.dict->len; ++i) {
-                jv kv_k = jv_str_view(obj.u.dict->entries[i].key, obj.u.dict->entries[i].key_len);
+                jv kv_k = jv_str_view_t(obj.u.dict->entries[i].key, obj.u.dict->entries[i].key_len,
+                                        obj.u.dict->entries[i].key_trusted);
                 jv kv_v = obj.u.dict->entries[i].val;
                 if (dmode == 0) jv_list_push(&vm->arena, res, kv_k);
                 else if (dmode == 1) jv_list_push(&vm->arena, res, kv_v);
@@ -812,7 +969,7 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
             return val.u.list->items[is_last ? (val.u.list->len - 1U) : 0U];
         }
         if (val.kind == JV_STR && val.u.s.len > 0U) {
-            return jv_str_view(val.u.s.ptr + (is_last ? (val.u.s.len - 1U) : 0U), 1U);
+            return jv_str_slice_t(&vm->arena, val.u.s, is_last ? (val.u.s.len - 1U) : 0U, 1U);
         }
         return jv_undef();
     }
@@ -822,26 +979,39 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
             for (size_t i = val.u.list->len; rev && i > 0U; --i) {
                 jv_list_push(&vm->arena, rev, val.u.list->items[i - 1U]);
             }
-            return (jv){.kind = JV_LIST, .u.list = rev};
+            return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = rev};
+        }
+        if (val.kind == JV_STR) {
+            oai_tbuf tmp;
+            oai_tbuf_init(&tmp);
+            for (size_t i = val.u.s.len; i > 0U; --i) {
+                oai_tbuf_append(&tmp, val.u.s.ptr + i - 1U, 1U,
+                                jv_str_byte_trusted(val.u.s, i - 1U));
+            }
+            return jv_str_from_tbuf_consume(&vm->arena, &tmp);
         }
         return val;
     }
     if (eq_s(f, fl, "join") && val.kind == JV_LIST) {
         jv sep = (args->n_pos >= 1U) ? jv_to_str(&vm->arena, args->pos_args[0]) : jv_str_view("", 0U);
-        oai_buf tmp;
-        oai_buf_init(&tmp);
+        oai_tbuf tmp;
+        oai_tbuf_init(&tmp);
         for (size_t i = 0U; val.u.list && i < val.u.list->len; ++i) {
-            if (i > 0U && sep.u.s.len > 0U) oai_buf_append(&tmp, sep.u.s.ptr, sep.u.s.len);
+            if (i > 0U && sep.u.s.len > 0U) {
+                oai_tbuf_append_spans(&tmp, sep.u.s.ptr, sep.u.s.len, sep.u.s.spans,
+                                      sep.u.s.num_spans, sep.u.s.trusted);
+            }
             jv s = jv_to_str(&vm->arena, val.u.list->items[i]);
-            oai_buf_append(&tmp, s.u.s.ptr, s.u.s.len);
+            oai_tbuf_append_spans(&tmp, s.u.s.ptr, s.u.s.len, s.u.s.spans, s.u.s.num_spans,
+                                  s.u.s.trusted);
         }
-        return jv_from_buf_consume(&vm->arena, &tmp);
+        return jv_str_from_tbuf_consume(&vm->arena, &tmp);
     }
     if (eq_s(f, fl, "tojson")) {
-        oai_buf tmp;
-        oai_buf_init(&tmp);
+        oai_tbuf tmp;
+        oai_tbuf_init(&tmp);
         bool ok = jv_to_json(val, &tmp, 0U);
-        jv res = ok ? jv_from_buf_consume(&vm->arena, &tmp) : (oai_buf_free(&tmp), jv_fail(vm));
+        jv res = ok ? jv_str_from_tbuf_consume(&vm->arena, &tmp) : (oai_tbuf_free(&tmp), jv_fail(vm));
         return res;
     }
     return jv_fail(vm);
@@ -890,7 +1060,9 @@ static jv parse_primary(j_expr *e) {
             jv kv_v = parse_expr(e);
             if (e->vm->failed) return jv_none();
             jv ks = jv_to_str(&e->vm->arena, kv_k);
-            if (!jv_dict_set(&e->vm->arena, d, ks.u.s.ptr, ks.u.s.len, kv_v)) return jv_fail(e->vm);
+            if (!jv_dict_set_t(&e->vm->arena, d, ks.u.s.ptr, ks.u.s.len, !ks.untrusted, kv_v)) {
+                return jv_fail(e->vm);
+            }
         }
         return (st == 0) ? (jv){.kind = JV_DICT, .u.dict = d} : jv_none();
     }
@@ -978,18 +1150,21 @@ static jv eval_slice(j_vm *vm, jv obj, bool has_st, int64_t st, bool has_en, int
         }
         return (jv){.kind = JV_LIST, .u.list = out};
     }
-    oai_buf tmp;
-    oai_buf_init(&tmp);
+    if (step == 1 && a <= b) {
+        return jv_str_slice_t(&vm->arena, obj.u.s, (size_t)a, (size_t)(b - a));
+    }
+    oai_tbuf tmp;
+    oai_tbuf_init(&tmp);
     for (int64_t i = a; (step > 0 ? i < b : i > b); i += step) {
         if (!vm_tick(vm)) {
-            oai_buf_free(&tmp);
+            oai_tbuf_free(&tmp);
             return jv_none();
         }
-        if (i >= 0 && i < n) oai_buf_append(&tmp, obj.u.s.ptr + i, 1U);
+        if (i >= 0 && i < n) {
+            oai_tbuf_append(&tmp, obj.u.s.ptr + i, 1U, jv_str_byte_trusted(obj.u.s, (size_t)i));
+        }
     }
-    jv res = jv_str_copy(&vm->arena, tmp.data ? tmp.data : "", tmp.len);
-    oai_buf_free(&tmp);
-    return res;
+    return jv_str_from_tbuf_consume(&vm->arena, &tmp);
 }
 
 static jv parse_postfix(j_expr *e) {
@@ -1077,7 +1252,7 @@ static jv parse_postfix(j_expr *e) {
                     int64_t idx = key_v.u.i;
                     if (idx < 0) idx += (int64_t)v.u.s.len;
                     v = (idx >= 0 && (size_t)idx < v.u.s.len)
-                            ? jv_str_view(v.u.s.ptr + idx, 1U)
+                            ? jv_str_slice_t(&e->vm->arena, v.u.s, (size_t)idx, 1U)
                             : jv_undef();
                 } else {
                     v = jv_undef();
@@ -1144,12 +1319,23 @@ static jv parse_mul(j_expr *e) {
 static jv concat_strings(j_arena *a, jv lhs, jv rhs) {
     jv ls = jv_to_str(a, lhs);
     jv rs = jv_to_str(a, rhs);
-    char *buf = (char *)j_alloc(a, ls.u.s.len + rs.u.s.len + 1U);
-    if (!buf) return jv_none();
-    if (ls.u.s.len > 0U) memcpy(buf, ls.u.s.ptr, ls.u.s.len);
-    if (rs.u.s.len > 0U) memcpy(buf + ls.u.s.len, rs.u.s.ptr, rs.u.s.len);
-    buf[ls.u.s.len + rs.u.s.len] = '\0';
-    return jv_str_view(buf, ls.u.s.len + rs.u.s.len);
+    if (ls.u.s.len == 0U) return rs;
+    if (rs.u.s.len == 0U) return ls;
+    if (!ls.u.s.spans && !rs.u.s.spans && ls.u.s.trusted == rs.u.s.trusted) {
+        char *buf = (char *)j_alloc(a, ls.u.s.len + rs.u.s.len + 1U);
+        if (!buf) return jv_none();
+        memcpy(buf, ls.u.s.ptr, ls.u.s.len);
+        memcpy(buf + ls.u.s.len, rs.u.s.ptr, rs.u.s.len);
+        buf[ls.u.s.len + rs.u.s.len] = '\0';
+        return jv_str_view_t(buf, ls.u.s.len + rs.u.s.len, ls.u.s.trusted);
+    }
+    oai_tbuf tmp;
+    oai_tbuf_init(&tmp);
+    oai_tbuf_append_spans(&tmp, ls.u.s.ptr, ls.u.s.len, ls.u.s.spans, ls.u.s.num_spans,
+                          ls.u.s.trusted);
+    oai_tbuf_append_spans(&tmp, rs.u.s.ptr, rs.u.s.len, rs.u.s.spans, rs.u.s.num_spans,
+                          rs.u.s.trusted);
+    return jv_str_from_tbuf_consume(a, &tmp);
 }
 
 static jv parse_add(j_expr *e) {
@@ -1488,10 +1674,11 @@ static bool exec_for(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
         jv item = jv_none();
         if (iter_val.kind == JV_LIST) item = iter_val.u.list->items[idx];
         else if (iter_val.kind == JV_DICT) {
-            item = jv_str_view(iter_val.u.dict->entries[idx].key,
-                               iter_val.u.dict->entries[idx].key_len);
+            item = jv_str_view_t(iter_val.u.dict->entries[idx].key,
+                                 iter_val.u.dict->entries[idx].key_len,
+                                 iter_val.u.dict->entries[idx].key_trusted);
         } else if (iter_val.kind == JV_STR) {
-            item = jv_str_view(iter_val.u.s.ptr + idx, 1U);
+            item = jv_str_slice_t(&vm->arena, iter_val.u.s, idx, 1U);
         }
 
         if (v2) {
@@ -1546,12 +1733,12 @@ static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end
         if (!vm_tick(vm)) { ok = false; break; }
         const j_tpl_tok *t = &toks[i];
         if (t->kind == JTOK_TEXT) {
-            ok = vm_emit(vm, t->ptr, t->len);
+            ok = vm_emit_trusted(vm, t->ptr, t->len);
         } else if (t->kind == JTOK_EXPR) {
             jv v = eval_expr_str(vm, t->ptr, t->len);
             if (vm->failed) { ok = false; break; }
             jv s = jv_to_str(&vm->arena, v);
-            ok = vm_emit(vm, s.u.s.ptr, s.u.s.len);
+            ok = vm_emit_jv_str(vm, s.u.s);
         } else if (stmt_kw_is(t, "if")) {
             ok = exec_if(vm, toks, end, &i);
         } else if (stmt_kw_is(t, "for")) {
@@ -1599,9 +1786,9 @@ void oai_jinja_free(oai_jinja_prog *prog) {
 
 bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, size_t num_msgs,
                     bool add_generation_prompt, bool enable_thinking, const char *bos_token,
-                    const char *eos_token, oai_buf *out) {
+                    const char *eos_token, oai_tbuf *out) {
     if (!prog || !out) return false;
-    oai_buf_clear(out);
+    oai_tbuf_clear(out);
 
     j_vm vm;
     memset(&vm, 0, sizeof(vm));
@@ -1609,7 +1796,7 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, si
 
     if (!vm_push_scope(&vm)) {
         j_arena_free(&vm.arena);
-        oai_buf_clear(out);
+        oai_tbuf_clear(out);
         return false;
     }
 
@@ -1620,24 +1807,27 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, si
             vm.failed = true;
             break;
         }
-        jv_dict_set(&vm.arena, md, "role", 4U, jv_str_view(msgs[i].role, strlen(msgs[i].role)));
-        jv_dict_set(&vm.arena, md, "content", 7U,
-                    jv_str_view(msgs[i].content ? msgs[i].content : "", msgs[i].content_len));
-        jv_list_push(&vm.arena, msg_list, (jv){.kind = JV_DICT, .u.dict = md});
+        /* All values coming from the client request are marked untrusted. */
+        jv_dict_set_t(&vm.arena, md, "role", 4U, false,
+                      jv_str_view_t(msgs[i].role, strlen(msgs[i].role), false));
+        jv_dict_set_t(&vm.arena, md, "content", 7U, false,
+                      jv_str_view_t(msgs[i].content ? msgs[i].content : "", msgs[i].content_len,
+                                    false));
+        jv_list_push(&vm.arena, msg_list, (jv){.kind = JV_DICT, .untrusted = true, .u.dict = md});
     }
-    vm_set_var(&vm, "messages", 8U, (jv){.kind = JV_LIST, .u.list = msg_list});
+    vm_set_var(&vm, "messages", 8U, (jv){.kind = JV_LIST, .untrusted = true, .u.list = msg_list});
     vm_set_var(&vm, "add_generation_prompt", 21U, jv_bool(add_generation_prompt));
     vm_set_var(&vm, "enable_thinking", 15U, jv_bool(enable_thinking));
     vm_set_var(&vm, "bos_token", 9U,
-               jv_str_view(bos_token ? bos_token : "", bos_token ? strlen(bos_token) : 0U));
+               jv_str_view_t(bos_token ? bos_token : "", bos_token ? strlen(bos_token) : 0U, true));
     vm_set_var(&vm, "eos_token", 9U,
-               jv_str_view(eos_token ? eos_token : "", eos_token ? strlen(eos_token) : 0U));
+               jv_str_view_t(eos_token ? eos_token : "", eos_token ? strlen(eos_token) : 0U, true));
 
     bool ok =
         !vm.failed && exec_range(&vm, prog->toks, 0U, prog->n_toks) && !vm.failed && !vm.arena.oom;
     j_arena_free(&vm.arena);
     if (!ok) {
-        oai_buf_clear(out);
+        oai_tbuf_clear(out);
         return false;
     }
     return true;

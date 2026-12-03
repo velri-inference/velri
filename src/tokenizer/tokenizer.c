@@ -1604,6 +1604,7 @@ typedef struct {
     size_t out_cap;
     size_t count;
     bool prepend_prefix;
+    bool parse_special;
 
     char *work_buf;
     size_t work_cap;
@@ -1676,6 +1677,10 @@ static velri_rc bpe_try_push_pair(encode_ctx *ec, uint32_t left, int32_t right) 
     if (!merge_lookup(ec->tok, ec->nodes[left].id, ec->nodes[right].id, &rank, &mid)) {
         return VELRI_RC_OK;
     }
+    if (!ec->parse_special && mid >= 0 && (uint32_t)mid < ec->tok->vocab_cap &&
+        (ec->tok->pieces[mid].is_added || ec->tok->pieces[mid].is_special)) {
+        return VELRI_RC_OK;
+    }
     return bpe_heap_push(ec, (bpe_heap_item){
                                  .rank = rank,
                                  .left = left,
@@ -1746,9 +1751,11 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
         wlen = piece_len;
     }
 
-    /* Fast path: whole transformed piece is already a single vocab entry! */
+    /* Fast path: whole transformed piece is already a single vocab entry!
+     * When `parse_special` is false, never emit an added/special token via fast path. */
     int32_t whole = vocab_lookup(t, ec->work_buf, wlen);
-    if (whole >= 0) {
+    if (whole >= 0 &&
+        (ec->parse_special || (!t->pieces[whole].is_added && !t->pieces[whole].is_special))) {
         return emit_tok(ec, whole);
     }
 
@@ -1765,6 +1772,10 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
         size_t slen = velri_tok_utf8_char_len((uint8_t)ec->work_buf[pos]);
         if (pos + slen > wlen) slen = 1U;
         int32_t sid = vocab_lookup(t, ec->work_buf + pos, slen);
+        if (sid >= 0 && !ec->parse_special &&
+            (t->pieces[sid].is_added || t->pieces[sid].is_special)) {
+            sid = -1;
+        }
         if (sid < 0 && t->byte_fallback) {
             for (size_t b = 0U; b < slen; ++b) {
                 char hex[8];
@@ -1838,33 +1849,41 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
     return VELRI_RC_OK;
 }
 
-velri_rc velri_tokenizer_encode(const velri_tokenizer *tok, const char *text, size_t text_len,
-                                bool add_bos, int32_t *out_ids, size_t out_cap, size_t *out_len) {
-    if (!tok || !out_len || (text_len > 0U && !text)) {
+velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t text_len,
+                        uint32_t flags, int32_t *out_ids, size_t out_cap, size_t *out_len) {
+    const uint32_t valid_flags = VELRI_TOKENIZE_ADD_BOS | VELRI_TOKENIZE_PARSE_SPECIAL |
+                                 VELRI_TOKENIZE_NO_PREFIX_SPACE;
+    if (!tok || !out_len || (text_len > 0U && !text) || (flags & ~valid_flags) != 0U) {
         return VELRI_RC_ERR_INVALID;
     }
     *out_len = 0U;
+
+    const bool add_bos = (flags & VELRI_TOKENIZE_ADD_BOS) != 0U;
+    const bool parse_special = (flags & VELRI_TOKENIZE_PARSE_SPECIAL) != 0U;
+    const bool no_prefix_space = (flags & VELRI_TOKENIZE_NO_PREFIX_SPACE) != 0U;
 
     encode_ctx ec = {
         .tok = tok,
         .out_ids = out_ids,
         .out_cap = out_cap,
         .count = 0U,
-        .prepend_prefix = tok->add_prefix_space,
+        .prepend_prefix = tok->add_prefix_space && !no_prefix_space,
+        .parse_special = parse_special,
     };
 
     if (add_bos && tok->bos_id >= 0) {
         emit_tok(&ec, tok->bos_id);
     }
 
-    /* Split around added/special tokens via 256-bucket first-byte index (longest match first). */
+    /* Split around added/special tokens via 256-bucket first-byte index (longest match first)
+     * ONLY when `VELRI_TOKENIZE_PARSE_SPECIAL` is set. */
     size_t pos = 0U;
     velri_rc rc = VELRI_RC_OK;
     while (pos < text_len && rc == VELRI_RC_OK) {
         size_t next_hit = text_len;
         const velri_tok_added *hit_tok = nullptr;
 
-        if (tok->num_added > 0U) {
+        if (parse_special && tok->num_added > 0U) {
             for (size_t p = pos; p < text_len; ++p) {
                 uint32_t idx = tok->added_head[(uint8_t)text[p]];
                 while (idx != UINT32_MAX) {

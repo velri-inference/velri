@@ -975,8 +975,8 @@ static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
     snprintf(stats.method, sizeof(stats.method), "%s", job->method);
     snprintf(stats.endpoint, sizeof(stats.endpoint), "%s", job->endpoint);
 
-    oai_buf prompt_buf;
-    oai_buf_init(&prompt_buf);
+    oai_tbuf prompt_buf;
+    oai_tbuf_init(&prompt_buf);
     int err_status = 500;
     const char *err_type = "server_error";
     const char *err_msg = "out of memory";
@@ -1021,33 +1021,31 @@ static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
     } else {
         int32_t bos = velri_tokenizer_bos_id(srv->tok);
         add_bos = (bos >= 0 && !velri_tokenizer_is_eos(srv->tok, bos));
-        if (!oai_buf_append(&prompt_buf, job->greq.prompt ? job->greq.prompt : "",
-                            job->greq.prompt_len)) {
+        if (!oai_tbuf_append(&prompt_buf, job->greq.prompt ? job->greq.prompt : "",
+                             job->greq.prompt_len, true)) {
             goto fail_err;
         }
     }
 
     uint32_t max_ctx = srv->max_ctx;
-    size_t est_cap = prompt_buf.len + 1U;
+    size_t est_cap = prompt_buf.text.len + 1U;
     if (est_cap > (size_t)max_ctx) est_cap = (size_t)max_ctx;
     if (est_cap == 0U) est_cap = 1U;
     job->prompt_ids = (int32_t *)malloc(est_cap * sizeof(int32_t));
     if (!job->prompt_ids) goto fail_err;
 
     size_t prompt_tok_count = 0U;
-    velri_rc trc = velri_tokenizer_encode(srv->tok, prompt_buf.data ? prompt_buf.data : "",
-                                          prompt_buf.len, add_bos, job->prompt_ids, est_cap,
-                                          &prompt_tok_count);
+    velri_rc trc = oai_encode_trusted_prompt(srv->tok, &prompt_buf, add_bos, job->prompt_ids,
+                                             est_cap, &prompt_tok_count);
     if (trc == VELRI_RC_ERR_OVERFLOW && prompt_tok_count <= (size_t)max_ctx &&
         prompt_tok_count > est_cap) {
         int32_t *grown = (int32_t *)realloc(job->prompt_ids, prompt_tok_count * sizeof(int32_t));
         if (!grown) goto fail_err;
         job->prompt_ids = grown;
-        trc = velri_tokenizer_encode(srv->tok, prompt_buf.data ? prompt_buf.data : "",
-                                     prompt_buf.len, add_bos, job->prompt_ids, prompt_tok_count,
-                                     &prompt_tok_count);
+        trc = oai_encode_trusted_prompt(srv->tok, &prompt_buf, add_bos, job->prompt_ids,
+                                        prompt_tok_count, &prompt_tok_count);
     }
-    oai_buf_free(&prompt_buf);
+    oai_tbuf_free(&prompt_buf);
 
     if (trc == VELRI_RC_ERR_OVERFLOW || prompt_tok_count > (size_t)max_ctx) {
         snprintf(emsg, sizeof(emsg), "prompt length (%zu) exceeds context window (%u)",
@@ -1117,7 +1115,7 @@ static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
     return;
 
 fail_err:
-    oai_buf_free(&prompt_buf);
+    oai_tbuf_free(&prompt_buf);
     stats.http_status = err_status;
     snprintf(stats.finish_reason, sizeof(stats.finish_reason), "%s", err_reason);
     bool ka_ok = send_oai_error(job->sock, err_status, err_type, err_msg, err_ka) && err_ka;

@@ -521,10 +521,19 @@ int32_t velri_tokenizer_eos_id(const velri_tokenizer *tok);
 bool velri_tokenizer_is_eos(const velri_tokenizer *tok, int32_t token_id);
 const char *velri_tokenizer_chat_template(const velri_tokenizer *tok);
 
+typedef enum {
+    VELRI_TOKENIZE_NONE = 0U,
+    VELRI_TOKENIZE_ADD_BOS = 1U << 0,
+    VELRI_TOKENIZE_PARSE_SPECIAL = 1U << 1,
+    VELRI_TOKENIZE_NO_PREFIX_SPACE = 1U << 2
+} velri_tokenize_flags;
+
 /* Two-call sizing: if `out_ids == nullptr` or `out_cap < needed`, writes required count to
- * `*out_len` and returns `VELRI_RC_ERR_OVERFLOW` (or `VELRI_RC_OK` when `out_ids == nullptr`). */
-velri_rc velri_tokenizer_encode(const velri_tokenizer *tok, const char *text, size_t text_len,
-                                bool add_bos, int32_t *out_ids, size_t out_cap, size_t *out_len);
+ * `*out_len` and returns `VELRI_RC_ERR_OVERFLOW` (or `VELRI_RC_OK` when `out_ids == nullptr`).
+ * When `VELRI_TOKENIZE_PARSE_SPECIAL` is unset in `flags`, added and special token strings inside
+ * `text` are never matched as special/added tokens and are BPE-encoded as literal text. */
+velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t text_len,
+                        uint32_t flags, int32_t *out_ids, size_t out_cap, size_t *out_len);
 
 /* Two-call sizing: writes decoded UTF-8 bytes (excluding NUL) and NUL-terminates `out_text`
  * whenever `out_cap > *out_len`. Returns `VELRI_RC_ERR_OVERFLOW` if `out_cap <= *out_len`. */

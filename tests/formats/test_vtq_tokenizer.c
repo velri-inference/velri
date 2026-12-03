@@ -740,18 +740,41 @@ static void test_tokenizer_edge_cases(void) {
 
     const char *text = "<|begin_of_text|>hello world!";
     size_t needed = 0U;
-    CHECK_RC(velri_tokenizer_encode(tok, text, strlen(text), false, nullptr, 0U, &needed), "size encode");
+    CHECK_RC(velri_tokenize(tok, text, strlen(text), VELRI_TOKENIZE_PARSE_SPECIAL, nullptr, 0U,
+                            &needed),
+             "size encode");
     CHECK(needed == 4U, "encoded len == 4 (<|begin_of_text|>, hello, ' world', !)");
 
     int32_t small[2];
     size_t got = 0U;
-    CHECK(velri_tokenizer_encode(tok, text, strlen(text), false, small, 2U, &got) == VELRI_RC_ERR_OVERFLOW,
+    CHECK(velri_tokenize(tok, text, strlen(text), VELRI_TOKENIZE_PARSE_SPECIAL, small, 2U, &got) ==
+              VELRI_RC_ERR_OVERFLOW,
           "small encode overflows cleanly");
     CHECK(got == 4U, "overflow reports required count");
 
     int32_t ids[8];
-    CHECK_RC(velri_tokenizer_encode(tok, text, strlen(text), false, ids, 8U, &got), "encode full");
+    CHECK_RC(velri_tokenize(tok, text, strlen(text), VELRI_TOKENIZE_PARSE_SPECIAL, ids, 8U, &got),
+             "encode full");
     CHECK(ids[0] == 18 && ids[1] == 7 && ids[2] == 16 && ids[3] == 17, "exact merged IDs");
+
+    /* Invalid flags rejected cleanly. */
+    CHECK(velri_tokenize(tok, text, strlen(text), 1U << 15, ids, 8U, &got) == VELRI_RC_ERR_INVALID,
+          "unknown tokenize flags rejected");
+
+    /* Without PARSE_SPECIAL, <|begin_of_text|> must NOT become special token 18! */
+    int32_t lit_ids[32];
+    size_t lit_n = 0U;
+    CHECK_RC(velri_tokenize(tok, text, strlen(text), VELRI_TOKENIZE_NONE, lit_ids, 32U, &lit_n),
+             "encode without parse_special");
+    for (size_t k = 0U; k < lit_n; ++k) {
+        CHECK(lit_ids[k] != 18, "without PARSE_SPECIAL, <|begin_of_text|> is never emitted as id 18");
+    }
+
+    /* ADD_BOS flag prepends BOS even without PARSE_SPECIAL. */
+    size_t bos_n = 0U;
+    CHECK_RC(velri_tokenize(tok, "hello", 5U, VELRI_TOKENIZE_ADD_BOS, lit_ids, 32U, &bos_n),
+             "encode with ADD_BOS");
+    CHECK(bos_n == 2U && lit_ids[0] == 18 && lit_ids[1] == 7, "ADD_BOS prepends bos_id");
 
     char out[64];
     size_t dlen = 0U;
@@ -800,8 +823,15 @@ static void test_tokenizer_edge_cases(void) {
         CHECK_RC(velri_tokenizer_load_from_json(mj, strlen(mj), &mtok, err, sizeof(err)), "load meta tok");
         int32_t mids[4];
         size_t mlen = 0U;
-        CHECK_RC(velri_tokenizer_encode(mtok, "hi", 2U, false, mids, 4U, &mlen), "encode meta hi");
+        CHECK_RC(velri_tokenize(mtok, "hi", 2U, VELRI_TOKENIZE_NONE, mids, 4U, &mlen),
+                 "encode meta hi");
         CHECK(mlen == 1U && mids[0] == 4, "Metaspace prepend_scheme=always prepends ▁ -> ▁hi (id 4)");
+        CHECK_RC(velri_tokenize(mtok, "hi", 2U, VELRI_TOKENIZE_NO_PREFIX_SPACE, mids, 4U, &mlen),
+                 "encode meta hi no prefix space");
+        CHECK(mlen == 1U && mids[0] == 5,
+              "NO_PREFIX_SPACE suppresses dummy ▁ on continuation span -> hi (id 5)");
+        CHECK_RC(velri_tokenize(mtok, "hi", 2U, VELRI_TOKENIZE_NONE, mids, 4U, &mlen),
+                 "re-encode meta hi");
         /* Metaspace decode strips dummy leading space on full decode and is_first=true streaming,
          * while preserving leading space for subsequent streamed pieces (is_first=false). */
         char mout[32];
@@ -840,10 +870,19 @@ static void test_tokenizer_edge_cases(void) {
         int32_t uids[16];
         size_t ulen = 0U;
         const char *usrc = "<|s|>sys<|s|>?abab";
-        CHECK_RC(velri_tokenizer_encode(utok, usrc, strlen(usrc), false, uids, 16U, &ulen),
+        CHECK_RC(velri_tokenize(utok, usrc, strlen(usrc), VELRI_TOKENIZE_PARSE_SPECIAL, uids, 16U,
+                                &ulen),
                  "encode unk+added");
         CHECK(ulen == 4U && uids[0] == 7 && uids[1] == 6 && uids[2] == 0 && uids[3] == 4,
               "added_tokens longest-first + unk_id + BPE merge");
+        /* Without PARSE_SPECIAL, neither id 6 (<|s|>) nor id 7 (<|s|>sys) may be emitted. */
+        size_t ulen_lit = 0U;
+        CHECK_RC(velri_tokenize(utok, "<|s|>sys", 8U, VELRI_TOKENIZE_NONE, uids, 16U, &ulen_lit),
+                 "encode added literal");
+        for (size_t k = 0U; k < ulen_lit; ++k) {
+            CHECK(uids[k] != 6 && uids[k] != 7,
+                  "without PARSE_SPECIAL, added tokens never match via scanner or fast path");
+        }
 
         /* 32 KB single-piece Metaspace stress test: O(N^2) would do ~2e8 ops, heap is instant! */
         enum { STRESS_BYTES = 32768 };
@@ -856,8 +895,8 @@ static void test_tokenizer_edge_cases(void) {
         }
         big_in[STRESS_BYTES] = '\0';
         size_t big_n = 0U;
-        CHECK_RC(velri_tokenizer_encode(utok, big_in, STRESS_BYTES, false, big_out, STRESS_BYTES,
-                                        &big_n),
+        CHECK_RC(velri_tokenize(utok, big_in, STRESS_BYTES, VELRI_TOKENIZE_NONE, big_out,
+                                STRESS_BYTES, &big_n),
                  "32KB single-piece Metaspace BPE encode");
         CHECK(big_n == STRESS_BYTES / 4U, "32KB 'ab'*16384 merges to 8192 'abab' tokens");
         bool all_abab = true;
@@ -882,7 +921,8 @@ static void test_tokenizer_edge_cases(void) {
             "}";
         CHECK_RC(velri_tokenizer_load_from_json(mj_no, strlen(mj_no), &mtok, err, sizeof(err)),
                  "load meta no-prefix tok");
-        CHECK_RC(velri_tokenizer_encode(mtok, "hi", 2U, false, mids, 4U, &mlen), "encode meta no-prefix");
+        CHECK_RC(velri_tokenize(mtok, "hi", 2U, VELRI_TOKENIZE_NONE, mids, 4U, &mlen),
+                 "encode meta no-prefix");
         CHECK(mlen == 1U && mids[0] == 5, "Metaspace add_prefix_space=false encodes hi (id 5)");
         velri_tokenizer_destroy(mtok);
 
@@ -908,7 +948,7 @@ static void test_tokenizer_edge_cases(void) {
                  "load SentencePiece null-pretok tokenizer");
         int32_t spids[8];
         size_t splen = 0U;
-        CHECK_RC(velri_tokenizer_encode(sptok, "hi yo", 5U, false, spids, 8U, &splen),
+        CHECK_RC(velri_tokenize(sptok, "hi yo", 5U, VELRI_TOKENIZE_NONE, spids, 8U, &splen),
                  "encode SentencePiece");
         CHECK(splen == 2U && spids[0] == 4 && spids[1] == 5,
               "SentencePiece pre_tokenizer=null + normalizer encodes 'hi yo' -> [▁hi, ▁yo]");
@@ -963,13 +1003,16 @@ static void test_tokenizer_edge_cases(void) {
                  "load deepseek digits pretok");
         int32_t nids[8];
         size_t nlen = 0U;
-        CHECK_RC(velri_tokenizer_encode(qw_tok, "2026", 4U, false, nids, 8U, &nlen), "qwen digits");
+        CHECK_RC(velri_tokenize(qw_tok, "2026", 4U, VELRI_TOKENIZE_NONE, nids, 8U, &nlen),
+                 "qwen digits");
         CHECK(nlen == 4U && nids[0] == 0 && nids[1] == 1 && nids[2] == 0 && nids[3] == 2,
               "Qwen2/3 single-digit regex keeps '2026' as 4 single digits");
-        CHECK_RC(velri_tokenizer_encode(l3tok, "2026", 4U, false, nids, 8U, &nlen), "llama3 digits");
+        CHECK_RC(velri_tokenize(l3tok, "2026", 4U, VELRI_TOKENIZE_NONE, nids, 8U, &nlen),
+                 "llama3 digits");
         CHECK(nlen == 2U && nids[0] == 4 && nids[1] == 2,
               "Llama-3 3-digit regex merges '2026' as ['202', '6']");
-        CHECK_RC(velri_tokenizer_encode(dstok, "2026", 4U, false, nids, 8U, &nlen), "deepseek digits");
+        CHECK_RC(velri_tokenize(dstok, "2026", 4U, VELRI_TOKENIZE_NONE, nids, 8U, &nlen),
+                 "deepseek digits");
         CHECK(nlen == 4U && nids[0] == 0 && nids[1] == 1 && nids[2] == 0 && nids[3] == 2,
               "DeepSeek Digits(individual_digits=true) splits '2026' into 4 single digits");
         velri_tokenizer_destroy(qw_tok);
@@ -1560,7 +1603,8 @@ static void test_typed_tokenizer_source(void) {
     const char *sample = "<|begin_of_text|>hello world!<|endoftext|>";
     int32_t tids[16];
     size_t tlen = 0U;
-    CHECK_RC(velri_tokenizer_encode(ttok, sample, strlen(sample), false, tids, 16U, &tlen),
+    CHECK_RC(velri_tokenize(ttok, sample, strlen(sample), VELRI_TOKENIZE_PARSE_SPECIAL, tids, 16U,
+                            &tlen),
              "encode typed");
     CHECK(tlen == 5U && tids[0] == 20 && tids[1] == 7 && tids[2] == 17 && tids[3] == 18 &&
               tids[4] == 19,
@@ -1605,7 +1649,7 @@ static void test_typed_tokenizer_source(void) {
     velri_tokenizer *mtok = nullptr;
     CHECK_RC(velri_tokenizer_build_from_source(&msrc, &mtok, err, sizeof(err)),
              "build typed metaspace tok");
-    CHECK_RC(velri_tokenizer_encode(mtok, "ab @tag?", 8U, false, tids, 16U, &tlen),
+    CHECK_RC(velri_tokenize(mtok, "ab @tag?", 8U, VELRI_TOKENIZE_PARSE_SPECIAL, tids, 16U, &tlen),
              "encode typed metaspace");
     CHECK(tlen == 3U && tids[0] == 5 && tids[1] == 6 && tids[2] == 0,
           "typed metaspace + added(lstrip) + unk_id exact");
@@ -1665,7 +1709,8 @@ static void test_typed_tokenizer_source(void) {
 
         /* Explicit rank: b+c (rank 1) beats a+b (rank 10) -> [a=0, bc=4]. */
         CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)), "build bc-first");
-        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen), "enc abc bc-first");
+        CHECK_RC(velri_tokenize(rtok, "abc", 3U, VELRI_TOKENIZE_NONE, rids, 8U, &rlen),
+                 "enc abc bc-first");
         CHECK(rlen == 2U && rids[0] == 0 && rids[1] == 4,
               "explicit merge rank: b+c (1) < a+b (10) yields [a, bc]");
 
@@ -1680,11 +1725,14 @@ static void test_typed_tokenizer_source(void) {
         CHECK_RC(velri_tokenizer_load_from_json(hf_abc_json, strlen(hf_abc_json), &hftok, err,
                                                 sizeof(err)),
                  "load hf abc json");
-        CHECK_RC(velri_tokenizer_encode(hftok, "abc", 3U, false, hfids, 8U, &hflen), "enc hf abc");
+        CHECK_RC(velri_tokenize(hftok, "abc", 3U, VELRI_TOKENIZE_NONE, hfids, 8U, &hflen),
+                 "enc hf abc");
         CHECK(hflen == rlen && memcmp(hfids, rids, rlen * sizeof(int32_t)) == 0,
               "typed explicit-rank BPE matches equivalent HF tokenizer.json on OOV merge");
-        CHECK_RC(velri_tokenizer_encode(rtok, "abcb", 4U, false, rids, 8U, &rlen), "enc typed abcb");
-        CHECK_RC(velri_tokenizer_encode(hftok, "abcb", 4U, false, hfids, 8U, &hflen), "enc hf abcb");
+        CHECK_RC(velri_tokenize(rtok, "abcb", 4U, VELRI_TOKENIZE_NONE, rids, 8U, &rlen),
+                 "enc typed abcb");
+        CHECK_RC(velri_tokenize(hftok, "abcb", 4U, VELRI_TOKENIZE_NONE, hfids, 8U, &hflen),
+                 "enc hf abcb");
         CHECK(rlen == 3U && rids[0] == 0 && rids[1] == 4 && rids[2] == 1 && hflen == rlen &&
                   memcmp(hfids, rids, rlen * sizeof(int32_t)) == 0,
               "typed and HF BPE match on multi-step OOV piece abcb");
@@ -1694,7 +1742,8 @@ static void test_typed_tokenizer_source(void) {
         /* Swapped ranks: a+b (rank 1) beats b+c (rank 10) -> [ab=3, c=2]. */
         rsrc.merges = merges_ab_first;
         CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)), "build ab-first");
-        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen), "enc abc ab-first");
+        CHECK_RC(velri_tokenize(rtok, "abc", 3U, VELRI_TOKENIZE_NONE, rids, 8U, &rlen),
+                 "enc abc ab-first");
         CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
               "swapping explicit merge ranks changes token IDs from [0,4] to [3,2]");
         velri_tokenizer_destroy(rtok);
@@ -1704,7 +1753,7 @@ static void test_typed_tokenizer_source(void) {
         rsrc.num_merges = sizeof(merges_dup_lower_second) / sizeof(merges_dup_lower_second[0]);
         CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)),
                  "build dup lower-second");
-        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen),
+        CHECK_RC(velri_tokenize(rtok, "abc", 3U, VELRI_TOKENIZE_NONE, rids, 8U, &rlen),
                  "enc abc dup lower-second");
         CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
               "merge_insert keeps minimum rank (1 < 5) when lower rank appears second");
@@ -1714,7 +1763,7 @@ static void test_typed_tokenizer_source(void) {
         rsrc.num_merges = sizeof(merges_dup_lower_first) / sizeof(merges_dup_lower_first[0]);
         CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)),
                  "build dup lower-first");
-        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen),
+        CHECK_RC(velri_tokenize(rtok, "abc", 3U, VELRI_TOKENIZE_NONE, rids, 8U, &rlen),
                  "enc abc dup lower-first");
         CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
               "merge_insert keeps minimum rank (1 < 5) when lower rank appears first");
@@ -1726,7 +1775,7 @@ static void test_typed_tokenizer_source(void) {
         rsrc.has_explicit_merge_ranks = false;
         CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)),
                  "build implicit order");
-        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen),
+        CHECK_RC(velri_tokenize(rtok, "abc", 3U, VELRI_TOKENIZE_NONE, rids, 8U, &rlen),
                  "enc abc implicit order");
         CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
               "implicit merge ranks follow array index order");

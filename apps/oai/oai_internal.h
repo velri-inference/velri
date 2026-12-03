@@ -37,6 +37,29 @@ bool oai_buf_append_cstr(oai_buf *b, const char *s);
 bool oai_buf_appendf(oai_buf *b, const char *fmt, ...);
 bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n);
 
+/* ---- Trust-Annotated Byte Buffer (Special-Token Safety) ---- */
+
+typedef struct {
+    size_t len;
+    bool trusted;
+} oai_trust_span;
+
+typedef struct {
+    oai_buf text;
+    oai_trust_span *spans;
+    size_t num_spans;
+    size_t cap_spans;
+} oai_tbuf;
+
+void oai_tbuf_init(oai_tbuf *tb);
+void oai_tbuf_free(oai_tbuf *tb);
+void oai_tbuf_clear(oai_tbuf *tb);
+bool oai_tbuf_append(oai_tbuf *tb, const char *s, size_t n, bool trusted);
+bool oai_tbuf_append_cstr(oai_tbuf *tb, const char *s, bool trusted);
+bool oai_tbuf_append_spans(oai_tbuf *tb, const char *s, size_t n, const oai_trust_span *spans,
+                           size_t num_spans, bool uniform_trusted);
+bool oai_tbuf_append_json_str(oai_tbuf *tb, const char *s, size_t n, bool trusted);
+
 /* ---- Portable Sockets, Clock & Threading (`oai_net.c`) ---- */
 
 typedef intptr_t oai_socket;
@@ -140,9 +163,14 @@ typedef struct oai_jinja_prog oai_jinja_prog;
 bool oai_chat_template_valid(const char *name);
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
                             const oai_jinja_prog *compiled_tpl, bool enable_thinking,
-                            const oai_chat_message *msgs, size_t num_msgs, oai_buf *out_prompt,
+                            const oai_chat_message *msgs, size_t num_msgs, oai_tbuf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
                             uint32_t *io_num_stops, bool *out_add_bos);
+
+/* Encode a trust-annotated prompt span-by-span: trusted spans with VELRI_TOKENIZE_PARSE_SPECIAL,
+ * untrusted spans without it. Uses two-call sizing matching `velri_tokenize`. */
+velri_rc oai_encode_trusted_prompt(const velri_tokenizer *tok, const oai_tbuf *prompt, bool add_bos,
+                                   int32_t *out_ids, size_t out_cap, size_t *out_len);
 
 /* Return largest prefix length <= `len` ending on a complete UTF-8 codepoint boundary. */
 size_t oai_utf8_complete_prefix(const char *s, size_t len);

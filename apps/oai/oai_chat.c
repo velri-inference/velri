@@ -90,10 +90,10 @@ static void append_family_stops_from_tpl(const char *tpl, const char *eos_str,
 
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
                             const oai_jinja_prog *compiled_tpl, bool enable_thinking,
-                            const oai_chat_message *msgs, size_t num_msgs, oai_buf *out_prompt,
+                            const oai_chat_message *msgs, size_t num_msgs, oai_tbuf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
                             uint32_t *io_num_stops, bool *out_add_bos) {
-    oai_buf_clear(out_prompt);
+    oai_tbuf_clear(out_prompt);
     int32_t bos = tok ? velri_tokenizer_bos_id(tok) : -1;
     int32_t eos = tok ? velri_tokenizer_eos_id(tok) : -1;
     if (out_add_bos) {
@@ -122,12 +122,12 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
         }
         bool ok = oai_jinja_eval(compiled_tpl, msgs, num_msgs, true, enable_thinking, bos_str,
                                  eos_str, out_prompt);
-        if (!ok || out_prompt->len == 0U) {
-            oai_buf_clear(out_prompt);
+        if (!ok || out_prompt->text.len == 0U) {
+            oai_tbuf_clear(out_prompt);
             return false;
         }
-        if (out_add_bos && *out_add_bos && blen > 0U && out_prompt->len >= blen &&
-            memcmp(out_prompt->data, bos_str, blen) == 0) {
+        if (out_add_bos && *out_add_bos && blen > 0U && out_prompt->text.len >= blen &&
+            memcmp(out_prompt->text.data, bos_str, blen) == 0) {
             *out_add_bos = false;
         }
         append_family_stops_from_tpl(tpl, eos_str, extra_stops, io_num_stops);
@@ -176,24 +176,28 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
             const char *role = (sp->asst_alias && strcmp(msgs[i].role, "assistant") == 0)
                                    ? sp->asst_alias
                                    : msgs[i].role;
-            if (!oai_buf_append_cstr(out_prompt, sp->role_pre) ||
-                !oai_buf_append_cstr(out_prompt, role) ||
-                !oai_buf_append_cstr(out_prompt, sp->role_post)) {
+            bool role_trusted = (fam == CHAT_FAM_PHI3 || fam == CHAT_FAM_ZEPHYR) &&
+                                (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0 ||
+                                 strcmp(role, "user") == 0 || strcmp(role, "assistant") == 0 ||
+                                 strcmp(role, "tool") == 0);
+            if (!oai_tbuf_append_cstr(out_prompt, sp->role_pre, true) ||
+                !oai_tbuf_append_cstr(out_prompt, role, role_trusted) ||
+                !oai_tbuf_append_cstr(out_prompt, sp->role_post, true)) {
                 return false;
             }
             if (sys && !sys_emitted && strcmp(role, "user") == 0) {
-                if (!oai_buf_append(out_prompt, sys->content, sys->content_len) ||
-                    !oai_buf_append_cstr(out_prompt, "\n\n")) {
+                if (!oai_tbuf_append(out_prompt, sys->content, sys->content_len, false) ||
+                    !oai_tbuf_append_cstr(out_prompt, "\n\n", true)) {
                     return false;
                 }
                 sys_emitted = true;
             }
-            if (!oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                !oai_buf_append_cstr(out_prompt, sp->turn_end)) {
+            if (!oai_tbuf_append(out_prompt, msgs[i].content, msgs[i].content_len, false) ||
+                !oai_tbuf_append_cstr(out_prompt, sp->turn_end, true)) {
                 return false;
             }
         }
-        if (!oai_buf_append_cstr(out_prompt, sp->gen_prompt)) return false;
+        if (!oai_tbuf_append_cstr(out_prompt, sp->gen_prompt, true)) return false;
         for (size_t k = 0U; k < 2U; ++k) {
             if (sp->stops[k]) append_extra_stop(extra_stops, io_num_stops, sp->stops[k]);
         }
@@ -211,31 +215,31 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
         bool sys_emitted = false;
         for (size_t i = start; i < num_msgs; ++i) {
             if (strcmp(msgs[i].role, "assistant") == 0) {
-                if ((is_l2 && !oai_buf_append_cstr(out_prompt, " ")) ||
-                    !oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                    !oai_buf_append_cstr(out_prompt, is_l2 ? " </s><s>" : "</s>")) {
+                if ((is_l2 && !oai_tbuf_append_cstr(out_prompt, " ", true)) ||
+                    !oai_tbuf_append(out_prompt, msgs[i].content, msgs[i].content_len, false) ||
+                    !oai_tbuf_append_cstr(out_prompt, is_l2 ? " </s><s>" : "</s>", true)) {
                     return false;
                 }
             } else {
-                if (!oai_buf_append_cstr(out_prompt, "[INST] ")) return false;
+                if (!oai_tbuf_append_cstr(out_prompt, "[INST] ", true)) return false;
                 if (sys && !sys_emitted) {
-                    if ((is_l2 && !oai_buf_append_cstr(out_prompt, "<<SYS>>\n")) ||
-                        !oai_buf_append(out_prompt, sys->content, sys->content_len) ||
-                        !oai_buf_append_cstr(out_prompt, is_l2 ? "\n<</SYS>>\n\n" : "\n\n")) {
+                    if ((is_l2 && !oai_tbuf_append_cstr(out_prompt, "<<SYS>>\n", true)) ||
+                        !oai_tbuf_append(out_prompt, sys->content, sys->content_len, false) ||
+                        !oai_tbuf_append_cstr(out_prompt, is_l2 ? "\n<</SYS>>\n\n" : "\n\n", true)) {
                         return false;
                     }
                     sys_emitted = true;
                 }
-                if (!oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                    !oai_buf_append_cstr(out_prompt, " [/INST]")) {
+                if (!oai_tbuf_append(out_prompt, msgs[i].content, msgs[i].content_len, false) ||
+                    !oai_tbuf_append_cstr(out_prompt, " [/INST]", true)) {
                     return false;
                 }
             }
         }
         if (is_l2 && sys && !sys_emitted) {
-            if (!oai_buf_append_cstr(out_prompt, "[INST] <<SYS>>\n") ||
-                !oai_buf_append(out_prompt, sys->content, sys->content_len) ||
-                !oai_buf_append_cstr(out_prompt, "\n<</SYS>>\n\n [/INST]")) {
+            if (!oai_tbuf_append_cstr(out_prompt, "[INST] <<SYS>>\n", true) ||
+                !oai_tbuf_append(out_prompt, sys->content, sys->content_len, false) ||
+                !oai_tbuf_append_cstr(out_prompt, "\n<</SYS>>\n\n [/INST]", true)) {
                 return false;
             }
         }
@@ -250,21 +254,23 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
             "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
         for (size_t i = 0U; i < num_msgs; ++i) {
             if (strcmp(msgs[i].role, "system") == 0) {
-                if (!oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len)) return false;
+                if (!oai_tbuf_append(out_prompt, msgs[i].content, msgs[i].content_len, false)) {
+                    return false;
+                }
             } else if (strcmp(msgs[i].role, "assistant") == 0) {
-                if (!oai_buf_append_cstr(out_prompt, k_ds_asst) ||
-                    !oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-                    !oai_buf_append_cstr(out_prompt, k_ds_eos)) {
+                if (!oai_tbuf_append_cstr(out_prompt, k_ds_asst, true) ||
+                    !oai_tbuf_append(out_prompt, msgs[i].content, msgs[i].content_len, false) ||
+                    !oai_tbuf_append_cstr(out_prompt, k_ds_eos, true)) {
                     return false;
                 }
             } else {
-                if (!oai_buf_append_cstr(out_prompt, k_ds_user) ||
-                    !oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len)) {
+                if (!oai_tbuf_append_cstr(out_prompt, k_ds_user, true) ||
+                    !oai_tbuf_append(out_prompt, msgs[i].content, msgs[i].content_len, false)) {
                     return false;
                 }
             }
         }
-        if (!oai_buf_append_cstr(out_prompt, k_ds_asst)) return false;
+        if (!oai_tbuf_append_cstr(out_prompt, k_ds_asst, true)) return false;
         append_extra_stop(extra_stops, io_num_stops, k_ds_eos);
         return true;
     }
@@ -272,24 +278,109 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
     /* Base / template-less models (e.g. GPT-2): single user message passes cleanly as text;
      * multi-turn conversations use clean `Role: ...` turns. */
     if (num_msgs == 1U && strcmp(msgs[0].role, "user") == 0) {
-        return oai_buf_append(out_prompt, msgs[0].content, msgs[0].content_len);
+        return oai_tbuf_append(out_prompt, msgs[0].content, msgs[0].content_len, false);
     }
     for (size_t i = 0U; i < num_msgs; ++i) {
         const char *label = "User";
         if (strcmp(msgs[i].role, "system") == 0) label = "System";
         else if (strcmp(msgs[i].role, "assistant") == 0) label = "Assistant";
-        if (!oai_buf_append_cstr(out_prompt, label) ||
-            !oai_buf_append_cstr(out_prompt, ": ") ||
-            !oai_buf_append(out_prompt, msgs[i].content, msgs[i].content_len) ||
-            !oai_buf_append_cstr(out_prompt, "\n")) {
+        if (!oai_tbuf_append_cstr(out_prompt, label, true) ||
+            !oai_tbuf_append_cstr(out_prompt, ": ", true) ||
+            !oai_tbuf_append(out_prompt, msgs[i].content, msgs[i].content_len, false) ||
+            !oai_tbuf_append_cstr(out_prompt, "\n", true)) {
             return false;
         }
     }
-    if (!oai_buf_append_cstr(out_prompt, "Assistant:")) {
+    if (!oai_tbuf_append_cstr(out_prompt, "Assistant:", true)) {
         return false;
     }
     append_extra_stop(extra_stops, io_num_stops, "\nUser:");
     return true;
+}
+
+velri_rc oai_encode_trusted_prompt(const velri_tokenizer *tok, const oai_tbuf *prompt, bool add_bos,
+                                   int32_t *out_ids, size_t out_cap, size_t *out_len) {
+    if (!tok || !prompt || !out_len) return VELRI_RC_ERR_INVALID;
+    *out_len = 0U;
+
+    size_t total = 0U;
+    bool overflowed = false;
+    bool saw_normal_text = false;
+
+    if (add_bos && velri_tokenizer_bos_id(tok) >= 0) {
+        if (out_ids && total < out_cap) {
+            out_ids[total] = velri_tokenizer_bos_id(tok);
+        } else if (out_ids) {
+            overflowed = true;
+        }
+        total++;
+    }
+
+    const char *base = prompt->text.data ? prompt->text.data : "";
+    size_t off = 0U;
+    for (size_t i = 0U; i < prompt->num_spans; ++i) {
+        size_t slen = prompt->spans[i].len;
+        if (off + slen > prompt->text.len) slen = prompt->text.len - off;
+        if (slen == 0U) continue;
+
+        uint32_t flags = prompt->spans[i].trusted ? VELRI_TOKENIZE_PARSE_SPECIAL : VELRI_TOKENIZE_NONE;
+        if (saw_normal_text) flags |= VELRI_TOKENIZE_NO_PREFIX_SPACE;
+
+        int32_t *dst = (out_ids && !overflowed && total < out_cap) ? (out_ids + total) : nullptr;
+        size_t rem = (out_ids && !overflowed && total < out_cap) ? (out_cap - total) : 0U;
+        size_t span_n = 0U;
+        velri_rc rc = velri_tokenize(tok, base + off, slen, flags, dst, rem, &span_n);
+        if (rc == VELRI_RC_ERR_OVERFLOW) {
+            overflowed = true;
+        } else if (rc != VELRI_RC_OK) {
+            return rc;
+        }
+
+        if (!saw_normal_text) {
+            if (!prompt->spans[i].trusted) {
+                saw_normal_text = true;
+            } else if (dst && !overflowed && span_n > 0U) {
+                /* Check if any emitted token in this trusted span decoded to non-special text. */
+                char tmp[16];
+                for (size_t k = 0U; k < span_n; ++k) {
+                    size_t dl = 0U;
+                    velri_rc drc = velri_tokenizer_decode_piece(tok, dst[k], true, false, tmp,
+                                                                sizeof(tmp), &dl);
+                    if ((drc == VELRI_RC_OK || drc == VELRI_RC_ERR_OVERFLOW) && dl > 0U) {
+                        saw_normal_text = true;
+                        break;
+                    }
+                }
+            } else if (!dst && span_n > 0U) {
+                /* Sizing pass without output buffer: check with a tiny stack encode if small. */
+                int32_t probe[16];
+                size_t pn = 0U;
+                velri_rc prc = velri_tokenize(tok, base + off, slen, flags, probe, 16U, &pn);
+                size_t check_n = (pn < 16U) ? pn : 16U;
+                if (prc == VELRI_RC_OK || prc == VELRI_RC_ERR_OVERFLOW) {
+                    char tmp[16];
+                    for (size_t k = 0U; k < check_n; ++k) {
+                        size_t dl = 0U;
+                        velri_rc drc = velri_tokenizer_decode_piece(tok, probe[k], true, false, tmp,
+                                                                    sizeof(tmp), &dl);
+                        if ((drc == VELRI_RC_OK || drc == VELRI_RC_ERR_OVERFLOW) && dl > 0U) {
+                            saw_normal_text = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        total += span_n;
+        off += slen;
+    }
+
+    *out_len = total;
+    if (out_ids && (overflowed || total > out_cap)) {
+        return VELRI_RC_ERR_OVERFLOW;
+    }
+    return VELRI_RC_OK;
 }
 
 size_t oai_utf8_complete_prefix(const char *s, size_t len) {

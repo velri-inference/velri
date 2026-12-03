@@ -24,6 +24,6 @@ void oai_jinja_free(oai_jinja_prog *prog);
 
 bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, size_t num_msgs,
                     bool add_generation_prompt, bool enable_thinking, const char *bos_token,
-                    const char *eos_token, oai_buf *out);
+                    const char *eos_token, oai_tbuf *out);
 
 #endif /* VELRI_OAI_JINJA_H */

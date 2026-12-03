@@ -103,6 +103,95 @@ bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n) {
     return b && velri_json_write_str(s, n, oai_buf_json_sink, b);
 }
 
+/* ---- Trust-Annotated Byte Buffer ---- */
+
+void oai_tbuf_init(oai_tbuf *tb) {
+    oai_buf_init(&tb->text);
+    tb->spans = nullptr;
+    tb->num_spans = 0U;
+    tb->cap_spans = 0U;
+}
+
+void oai_tbuf_free(oai_tbuf *tb) {
+    if (!tb) return;
+    oai_buf_free(&tb->text);
+    free(tb->spans);
+    tb->spans = nullptr;
+    tb->num_spans = 0U;
+    tb->cap_spans = 0U;
+}
+
+void oai_tbuf_clear(oai_tbuf *tb) {
+    if (!tb) return;
+    oai_buf_clear(&tb->text);
+    tb->num_spans = 0U;
+}
+
+bool oai_tbuf_append(oai_tbuf *tb, const char *s, size_t n, bool trusted) {
+    if (!tb) return false;
+    if (n == 0U) {
+        return oai_buf_append(&tb->text, "", 0U);
+    }
+    if (!oai_buf_append(&tb->text, s, n)) return false;
+    if (tb->num_spans > 0U && tb->spans[tb->num_spans - 1U].trusted == trusted) {
+        tb->spans[tb->num_spans - 1U].len += n;
+        return true;
+    }
+    if (tb->num_spans == tb->cap_spans) {
+        size_t nc = tb->cap_spans ? tb->cap_spans * 2U : 16U;
+        oai_trust_span *ns = (oai_trust_span *)realloc(tb->spans, nc * sizeof(*ns));
+        if (!ns) {
+            tb->text.len -= n;
+            tb->text.data[tb->text.len] = '\0';
+            return false;
+        }
+        tb->spans = ns;
+        tb->cap_spans = nc;
+    }
+    tb->spans[tb->num_spans++] = (oai_trust_span){.len = n, .trusted = trusted};
+    return true;
+}
+
+bool oai_tbuf_append_cstr(oai_tbuf *tb, const char *s, bool trusted) {
+    return oai_tbuf_append(tb, s, s ? strlen(s) : 0U, trusted);
+}
+
+bool oai_tbuf_append_spans(oai_tbuf *tb, const char *s, size_t n, const oai_trust_span *spans,
+                           size_t num_spans, bool uniform_trusted) {
+    if (!tb) return false;
+    if (n == 0U) return oai_buf_append(&tb->text, "", 0U);
+    if (!spans || num_spans == 0U) {
+        return oai_tbuf_append(tb, s, n, uniform_trusted);
+    }
+    size_t off = 0U;
+    for (size_t i = 0U; i < num_spans && off < n; ++i) {
+        size_t take = spans[i].len;
+        if (take > n - off) take = n - off;
+        if (!oai_tbuf_append(tb, s + off, take, spans[i].trusted)) return false;
+        off += take;
+    }
+    if (off < n) {
+        return oai_tbuf_append(tb, s + off, n - off, uniform_trusted);
+    }
+    return true;
+}
+
+typedef struct {
+    oai_tbuf *tb;
+    bool trusted;
+} oai_tbuf_json_ctx;
+
+static bool oai_tbuf_json_sink(void *ctx, const char *data, size_t len) {
+    oai_tbuf_json_ctx *jc = (oai_tbuf_json_ctx *)ctx;
+    return oai_tbuf_append(jc->tb, data, len, jc->trusted);
+}
+
+bool oai_tbuf_append_json_str(oai_tbuf *tb, const char *s, size_t n, bool trusted) {
+    if (!tb) return false;
+    oai_tbuf_json_ctx jc = {.tb = tb, .trusted = trusted};
+    return velri_json_write_str(s, n, oai_tbuf_json_sink, &jc);
+}
+
 /* ---- Streaming JSON Helpers (delegating to `<velri/json.h>`) ---- */
 
 static void j_set_err(velri_json_reader *r, const char *msg) {
