@@ -134,7 +134,7 @@ static bool decode_next_unit(const char *s, size_t len, size_t *pos, char out[4]
 }
 
 /* Validate RFC 3629 multi-byte UTF-8 sequence starting at `p[0]` (lead >= 0x80); returns 0 on error. */
-size_t velri_json_valid_utf8_len(const unsigned char *p, size_t avail) {
+static size_t velri_json_valid_utf8_len(const unsigned char *p, size_t avail) {
     if (!p || avail == 0U) return 0U;
     unsigned char c = p[0];
     if (c < 0x80U) return 1U;
