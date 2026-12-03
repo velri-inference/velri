@@ -139,7 +139,6 @@ typedef struct {
     bool prefill_transfers_host_weight;
     velri_device_id last_decode_dev;
     velri_device_id last_prefill_dev;
-    bool has_last_devices;
     char err_msg[VELRI_CFG_ERR_MAX];
 } velri_placement_builder_adapter;
 

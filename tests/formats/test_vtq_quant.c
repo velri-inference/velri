@@ -1514,6 +1514,27 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
         }
     }
 
+    /* 2c. Mandatory consumer query contract (W1):
+     * attach_builder MUST reject nullptr opts or nullptr opts->query_consumers with INVALID. */
+    {
+        velri_graph *cg = nullptr;
+        velri_builder *cb = nullptr;
+        CHECK_OK(velri_graph_create(&cg), "create graph for W1 attach_builder check");
+        CHECK_OK(velri_b_create(cg, nullptr, 0U, 0U, nullptr, nullptr, &cb),
+                 "create builder for W1 attach_builder check");
+        velri_format_builder_ctx bctx;
+        memset(&bctx, 0, sizeof(bctx));
+        CHECK(velri_vtq_attach_builder(model->format_reader, ectx->vl_ctx, cb, nullptr, &bctx) ==
+                  VELRI_RC_ERR_INVALID,
+              "attach_builder rejects nullptr opts with INVALID");
+        const velri_format_attach_opts null_q_opts = {0};
+        CHECK(velri_vtq_attach_builder(model->format_reader, ectx->vl_ctx, cb, &null_q_opts,
+                                       &bctx) == VELRI_RC_ERR_INVALID,
+              "attach_builder rejects nullptr opts->query_consumers with INVALID");
+        velri_b_destroy(cb);
+        velri_graph_destroy(cg);
+    }
+
     CHECK_RC(velri_model_destroy(fb_model), "destroy synth trellis fb_model");
     CHECK_RC(velri_model_destroy(model), "destroy synth trellis model");
     CHECK_RC(velri_ctx_destroy(fb_ctx), "destroy fallback ctx");

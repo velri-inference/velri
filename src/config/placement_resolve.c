@@ -401,7 +401,6 @@ velri_status velri_placement_builder_cb(const char *scope_path, int32_t layer_id
     }
     ad->last_decode_dev = res.compute_dev;
     ad->last_prefill_dev = res.prefill_dev;
-    ad->has_last_devices = true;
     if (out_store) {
         *out_store = res.store_dev;
     }

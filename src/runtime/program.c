@@ -231,24 +231,19 @@ static velri_status program_query_weight_consumers(velri_builder *b, bool is_gat
                                                    void *user,
                                                    velri_format_weight_consumers *out) {
     const program_format_consumers *fc = (const program_format_consumers *)user;
-    if (!b || !fc || !out) {
+    if (!b || !fc || !fc->ad || !out) {
         return VELRI_ERR_INVALID;
     }
     memset(out, 0, sizeof(*out));
-    velri_device_id cur_dev = 0U;
-    velri_status st = velri_b_resolve_devices(b, nullptr, &cur_dev);
+    velri_status st = velri_b_resolve_devices(b, nullptr, nullptr);
     if (st != VELRI_OK) {
         return st;
     }
     uint64_t scope_mask = 0U;
     bool force_fb = false;
-    if (fc->ad && fc->ad->has_last_devices) {
-        add_consumer_dev(fc->ad->last_decode_dev, &scope_mask, &force_fb);
-        if (fc->can_prefill) {
-            add_consumer_dev(fc->ad->last_prefill_dev, &scope_mask, &force_fb);
-        }
-    } else {
-        add_consumer_dev(cur_dev, &scope_mask, &force_fb);
+    add_consumer_dev(fc->ad->last_decode_dev, &scope_mask, &force_fb);
+    if (fc->can_prefill) {
+        add_consumer_dev(fc->ad->last_prefill_dev, &scope_mask, &force_fb);
     }
     if (is_gather) {
         out->gather_consumers = scope_mask;

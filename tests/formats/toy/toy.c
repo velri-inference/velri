@@ -821,7 +821,9 @@ static bool toy_custom_gather_cb(velri_builder *b, const char *logical_weight_na
 static velri_rc toy_attach_builder(const velri_format_reader *reader, velri_context *vl_ctx,
                                    velri_builder *b, const velri_format_attach_opts *opts,
                                    velri_format_builder_ctx *bctx) {
-    if (!reader || !vl_ctx || !b || !bctx) return VELRI_RC_ERR_INVALID;
+    if (!reader || !vl_ctx || !b || !opts || !opts->query_consumers || !bctx) {
+        return VELRI_RC_ERR_INVALID;
+    }
     if (!reader->has_quantized) return VELRI_RC_OK;
 
     /* Register custom ops with ZERO execution providers and probe every device so the
@@ -836,7 +838,7 @@ static velri_rc toy_attach_builder(const velri_format_reader *reader, velri_cont
         return velri_format_rc_from_status(reg_st);
     }
 
-    const uint64_t disabled_mask = opts ? opts->disabled_provider_mask : 0U;
+    const uint64_t disabled_mask = opts->disabled_provider_mask;
     uint32_t ndev = velri_context_device_count(vl_ctx);
     if (ndev > 64U) ndev = 64U;
     for (uint32_t d = 0U; d < ndev; ++d) {
