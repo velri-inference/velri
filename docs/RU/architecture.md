@@ -36,9 +36,9 @@ flowchart TD
 | Velri: `src/blocks/` | Есть | Внутренние переиспользуемые блоки (`norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`), именованный `velri_manifest`, построитель размещения (`velri_model_builder`), расчёт KV-кэша и хуки форматов поверх `velri_lib/*` |
 | Velri: `src/models/`, `src/config/`, `src/formats/`, `src/tokenizer/` | Есть | Автообнаруживаемые адаптеры семейств (`gpt2`, `llama`), каскадный JSON-конфиг, автообнаруживаемые плагины форматов весов (`src/formats/<name>/`), BPE-токенизатор на типизированном источнике |
 | Velri: `src/runtime/` | Есть (база) | Единый и двухплановый рантайм без дублирования памяти, сеансы, чанковый prefill, семплирование без аллокаций |
-| Velri: `apps/` | Есть | CLI (`velri serve`, `velri inspect`) и OpenAI-совместимый HTTP/SSE-сервер (`apps/oai/`) |
+| Velri: `apps/` | План | Токенизация, чат-шаблоны, CLI (`inspect`, `run`, `chat`, `bench`) и опциональный HTTP/SSE-сервер |
 | Velri: `tests/integration/` | Есть | Проверка подключения публичного C API и CMake-пакета `VelriLib` |
-| `velri-lib/` | Есть | Тензоры, граф, `builder.h` + генераторы регионов (`velri_region_sdpa`), планировщик памяти, Slang AOT-кернелы, бэкенды CPU/Vulkan, `velri_pool` ([подробнее](../../velri-lib/docs/RU/architecture.md)) |
+| `velri-lib/` | Частично есть | Тензоры, граф, `builder.h` + генераторы регионов (`velri_region_sdpa`), планировщик памяти, Slang AOT-кернелы, бэкенды CPU/Vulkan, `velri_pool` ([подробнее](../../velri-lib/docs/RU/architecture.md)) |
 
 Общие блоки не ветвятся по имени семейства модели и не содержат кода конкретных устройств (AVX-инструкций, вызовов Vulkan или пула потоков). Движок и библиотека не заводят конкурирующих пулов CPU: единый пул принадлежит контексту `velri-lib`.
 

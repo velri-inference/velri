@@ -36,9 +36,9 @@ flowchart TD
 | Velri: `src/blocks/` | Implemented | Engine-internal reusable blocks (`norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`), named `velri_manifest`, placement builder (`velri_model_builder`), KV-cache sizing, and format hooks over `velri_lib/*` |
 | Velri: `src/models/`, `src/config/`, `src/formats/`, `src/tokenizer/` | Implemented | Auto-discovered family adapters (`gpt2`, `llama`), cascading JSON placement, auto-discovered plug-in weight formats (`src/formats/<name>/`), typed-source BPE tokenizer |
 | Velri: `src/runtime/` | Implemented (core) | Dual-plan zero-duplication runtime, sessions, chunked prefill, zero-alloc deterministic sampling |
-| Velri: `apps/` | Implemented | CLI (`velri serve`, `velri inspect`) and OpenAI-compatible HTTP/SSE server (`apps/oai/`) |
+| Velri: `apps/` | Planned | Tokenization, chat templates, CLI (`inspect`, `run`, `chat`, `bench`), and optional HTTP/SSE server |
 | Velri: `tests/integration/` | Implemented | Public C API consumer check and installed `VelriLib` package test |
-| `velri-lib/` | Implemented | Tensors, graph IR, `builder.h` + region emitters (`velri_region_sdpa`), liveness planner, Slang AOT kernels, CPU/Vulkan backends, `velri_pool` ([details](../../velri-lib/docs/EN/architecture.md)) |
+| `velri-lib/` | Partially implemented | Tensors, graph IR, `builder.h` + region emitters (`velri_region_sdpa`), liveness planner, Slang AOT kernels, CPU/Vulkan backends, `velri_pool` ([details](../../velri-lib/docs/EN/architecture.md)) |
 
 Shared blocks never branch on model-family names and contain zero device-specific code (no AVX intrinsics, Vulkan calls, or thread pools). The engine and library never create competing CPU thread pools: one shared pool belongs to the `velri-lib` context.
 
