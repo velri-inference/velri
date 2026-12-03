@@ -528,6 +528,117 @@ class TestCheckArchitecture(unittest.TestCase):
                 arch.check_velri_engine_boundaries(errors, root)
                 self.assertTrue(any(expected_tag in e for e in errors), errors)
 
+    def test_velri_lib_model_leak_all_generic_dirs_tests_and_tools(self) -> None:
+        # Rule 5a: VELRI_LIB_MODEL_LEAK_PATTERNS apply to all velri-lib generic dirs
+        # (src/{platform,core,ops,graph,plan,runtime,math}), tests, and tools — matching
+        # code identifiers, not English prose.
+        violation_cases = (
+            ("velri-lib/src/platform/p.c", "typedef struct velri_manifest { int n; } velri_manifest;\n", "p.c"),
+            ("velri-lib/src/core/core.c", "void f(void) { velri_block_mlp(); }\n", None),
+            ("velri-lib/src/ops/o.c", "void f(void) { velri_layer_pre_norm(); }\n", "o.c"),
+            ("velri-lib/src/graph/g.c", "void f(void) { velri_b_push_scope(); }\n", "g.c"),
+            ("velri-lib/src/plan/pl.c", "typedef int (*velri_placement_resolve_fn)(void *u);\n", "pl.c"),
+            ("velri-lib/src/runtime/r.c", "typedef int (*velri_custom_linear_fn)(void *u);\n", "r.c"),
+            ("velri-lib/src/math/slang/numeric.slang", "float velri_block_helper(float x) { return x; }\n", None),
+            ("velri-lib/tests/t.c", "void f(velri_model_builder *mb) { (void)mb; }\n", None),
+            ("velri-lib/tools/bench.c", "void f(void) { velri_b_weight_shared(); }\n", None),
+        )
+        for rel_file, body, extra_cmake_src in violation_cases:
+            with self.subTest(file=rel_file), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                if extra_cmake_src is not None:
+                    _write(root / "velri-lib" / "CMakeLists.txt", f"set(SRCS core.c {extra_cmake_src})\n")
+                _write(root / rel_file, body)
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(any("[lib-model-leak]" in e and rel_file in e for e in errors), errors)
+
+        # Clean tree with English prose ("CMake manifest", "out of scope", "scope for") in
+        # comments, string literals, and docs must pass cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root / "velri-lib" / "src" / "core" / "core.c",
+                '/* CMake manifest; out of scope for core; block and layer prose */\n'
+                'const char *msg(void) { return "CMake manifest out of scope for velri_block_mlp"; }\n',
+            )
+            _write(
+                root / "velri-lib" / "tests" / "t.c",
+                '// CMake manifest and scope for test helpers\nint main(void) { return 0; }\n',
+            )
+            _write(
+                root / "velri-lib" / "docs" / "EN" / "kernels.md",
+                "CMake manifest and scope for kernel authoring; out of scope.\n",
+            )
+            errors = []
+            arch.check_velri_lib_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+    def test_velri_lib_src_subdir_allowlist(self) -> None:
+        # Rule 5b: reject any velri-lib/src/* subdirectory outside
+        # {platform,core,ops,graph,plan,runtime,math,backend}.
+        for bad_dir in ("blocks", "layers", "models", "extras"):
+            with self.subTest(bad_dir=bad_dir), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                (root / "velri-lib" / "src" / bad_dir).mkdir(parents=True, exist_ok=True)
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(
+                    any("[forbidden-lib-layer]" in e and bad_dir in e for e in errors), errors
+                )
+
+        # Clean tree with all 8 allowed velri-lib/src/* subdirectories passes.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            for allowed in arch.ALLOWED_VELRI_LIB_SRC_DIRS:
+                (root / "velri-lib" / "src" / allowed).mkdir(parents=True, exist_ok=True)
+            errors = []
+            arch.check_velri_lib_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+    def test_velri_lib_builder_and_region_forbid_char_params(self) -> None:
+        # Rule 5c: no char-typed parameter (char *, const char *, char name[], etc.)
+        # in any velri_b_\w+( / velri_region_\w+( declaration under velri-lib/include/velri_lib/.
+        bad_decls = (
+            "velri_tensor velri_b_weight(velri_builder *b, const char *name, int dtype);\n",
+            "velri_tensor velri_b_foo(velri_builder *b, char *name);\n",
+            "velri_tensor velri_b_bar(velri_builder *b, char const *tag, int x);\n",
+            "velri_tensor velri_b_baz(velri_builder *b, char name[]);\n",
+            "velri_tensor velri_b_qux(velri_builder *b, const char name[64]);\n",
+            "velri_tensor velri_b_ch(velri_builder *b, char c);\n",
+            "velri_tensor velri_b_cb(velri_builder *b, int (*fn)(const char *s));\n",
+            "velri_tensor velri_region_sdpa(\n    velri_builder *b,\n    const char *label);\n",
+            "velri_tensor velri_region_custom(velri_builder *b, char *name);\n",
+            "velri_tensor velri_region_arr(velri_builder *b, char tag[]);\n",
+        )
+        for decl in bad_decls:
+            with self.subTest(decl=decl.strip()), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / "velri-lib" / "include" / "velri_lib" / "builder.h", decl)
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(any("[lib-model-leak]" in e for e in errors), errors)
+
+        # Clean tree: numeric logical_id, identifiers containing "char" as substring,
+        # and comments mentioning const char * must pass cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root / "velri-lib" / "include" / "velri_lib" / "builder.h",
+                "/* Previously took const char *name; now uses uint64_t logical_id. */\n"
+                "velri_tensor velri_b_weight(velri_builder *b, uint64_t logical_id, size_t char_count);\n"
+                "velri_tensor velri_region_sdpa(velri_builder *b, /* const char *old */ int mode);\n",
+            )
+            errors = []
+            arch.check_velri_lib_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
     def test_real_repo_passes(self) -> None:
         errors: list[str] = []
         arch.check_velri_lib_boundaries(errors, REPO_ROOT)
