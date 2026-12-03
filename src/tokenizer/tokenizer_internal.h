@@ -10,8 +10,6 @@
 typedef struct {
     uint32_t offset;
     uint32_t len;
-    float score;
-    velri_tok_token_type type;
     bool valid;
     bool is_special;
     bool is_added;
@@ -65,7 +63,6 @@ struct velri_tokenizer {
 
     int32_t unk_id;
     int32_t bos_id;
-    int32_t pad_id;
     int32_t eos_ids[VELRI_TOK_MAX_EOS_IDS];
     uint32_t num_eos_ids;
     char *chat_template;

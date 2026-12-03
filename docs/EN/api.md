@@ -56,7 +56,7 @@ The caller can bind weights directly from an immutable, read-only file mapping a
 ## 4. Tokenizers and Chat Templates
 
 Tokenization and chat formatting are adapters above the compute core and are verified independently:
-- container formats supply tokenizer definitions through a format-agnostic typed `velri_tokenizer_source` (vocab + scores/ranks, merges, token types, special token IDs, pre-tokenizer/decoder mode, chat template); HuggingFace `tokenizer.json` is parsed into the same typed source so JSON and binary formats share one tokenizer builder;
+- container formats supply tokenizer definitions through a format-agnostic typed `velri_tokenizer_source` (vocab entries with added/special/strip flags, explicit BPE merges, special token IDs, pre-tokenizer/decoder mode, chat template; BPE requires explicit merges and does not use token scores/ranks); HuggingFace `tokenizer.json` is parsed into the same typed source so JSON and binary formats share one tokenizer builder;
 - tokenizers are tested for exact `token IDs`, special tokens, Unicode normalization, byte fallback, and streaming detokenization;
 - chat templates are verified separately; an unsupported template is never silently approximated (only via explicit user opt-in);
 - model metadata separates text, `reasoning`, and `tool call` output events.

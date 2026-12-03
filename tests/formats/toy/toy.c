@@ -258,12 +258,8 @@ static velri_rc toy_parse_tokenizer(struct velri_format_reader *rd, char *err_ms
     if (!rd->tok_vocab) return VELRI_RC_ERR_NOMEM;
     for (uint32_t i = 0U; i < th.num_vocab; ++i) {
         int32_t id = 0;
-        float score = 0.0f;
-        uint32_t rank = 0U, type = 0U, flags = 0U, tlen = 0U;
+        uint32_t flags = 0U, tlen = 0U;
         if (!read_bytes_checked(sec, lim, &pos, &id, sizeof(id)) ||
-            !read_bytes_checked(sec, lim, &pos, &score, sizeof(score)) ||
-            !read_bytes_checked(sec, lim, &pos, &rank, sizeof(rank)) ||
-            !read_bytes_checked(sec, lim, &pos, &type, sizeof(type)) ||
             !read_bytes_checked(sec, lim, &pos, &flags, sizeof(flags)) ||
             !read_bytes_checked(sec, lim, &pos, &tlen, sizeof(tlen)) || tlen > lim - pos) {
             velri_set_errf(err_msg, err_cap, "toy: truncated tokenizer vocab entry %u", i);
@@ -273,9 +269,6 @@ static velri_rc toy_parse_tokenizer(struct velri_format_reader *rd, char *err_ms
             .id = id,
             .text = tlen > 0U ? (const char *)(sec + pos) : "",
             .len = tlen,
-            .score = score,
-            .rank = rank,
-            .type = (velri_tok_token_type)type,
             .flags = flags,
         };
         pos += tlen;
@@ -326,7 +319,6 @@ static velri_rc toy_parse_tokenizer(struct velri_format_reader *rd, char *err_ms
         .byte_fallback = (th.flags & TOY_TOK_FLAG_BYTE_FALLBACK) != 0U,
         .bos_id = th.bos_id,
         .unk_id = th.unk_id,
-        .pad_id = th.pad_id,
         .eos_ids = th.num_eos_ids > 0U ? rd->tok_eos_ids : nullptr,
         .num_eos_ids = th.num_eos_ids,
         .chat_template = chat_tmpl,

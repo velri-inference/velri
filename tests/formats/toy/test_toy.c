@@ -190,7 +190,6 @@ static void write_toy_file(const char *path, const toy_file_header *hdr_in,
                    (tok_src->byte_fallback ? TOY_TOK_FLAG_BYTE_FALLBACK : 0U);
         th.bos_id = tok_src->bos_id;
         th.unk_id = tok_src->unk_id;
-        th.pad_id = tok_src->pad_id;
         th.num_eos_ids = tok_src->num_eos_ids;
         for (uint32_t i = 0U; i < tok_src->num_eos_ids; ++i) th.eos_ids[i] = tok_src->eos_ids[i];
         if (tok_src->metaspace_repl && tok_src->metaspace_repl_len > 0U) {
@@ -206,12 +205,8 @@ static void write_toy_file(const char *path, const toy_file_header *hdr_in,
         }
         for (size_t i = 0U; i < tok_src->num_vocab; ++i) {
             const velri_tok_vocab_entry *v = &tok_src->vocab[i];
-            uint32_t type = (uint32_t)v->type;
             uint32_t tlen = (uint32_t)v->len;
             CHECK(fwrite(&v->id, 1U, sizeof(v->id), f) == sizeof(v->id) &&
-                      fwrite(&v->score, 1U, sizeof(v->score), f) == sizeof(v->score) &&
-                      fwrite(&v->rank, 1U, sizeof(v->rank), f) == sizeof(v->rank) &&
-                      fwrite(&type, 1U, sizeof(type), f) == sizeof(type) &&
                       fwrite(&v->flags, 1U, sizeof(v->flags), f) == sizeof(v->flags) &&
                       fwrite(&tlen, 1U, sizeof(tlen), f) == sizeof(tlen),
                   "write vocab entry");
@@ -287,26 +282,26 @@ static void write_toy_file(const char *path, const toy_file_header *hdr_in,
 /* ---- Shared Mini Tokenizer Definition (Typed Source vs Equivalent HF JSON) ---- */
 
 static const velri_tok_vocab_entry k_toy_vocab[] = {
-    {0, "h", 1U, 0.0f, 0U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {1, "e", 1U, 0.0f, 1U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {2, "l", 1U, 0.0f, 2U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {3, "o", 1U, 0.0f, 3U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {4, "he", 2U, -1.0f, 4U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {5, "hel", 3U, -2.0f, 5U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {6, "hell", 4U, -3.0f, 6U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {7, "hello", 5U, -4.0f, 7U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {8, "\xC4\xA0", 2U, 0.0f, 8U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {9, "w", 1U, 0.0f, 9U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {10, "r", 1U, 0.0f, 10U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {11, "d", 1U, 0.0f, 11U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {12, "wo", 2U, -1.5f, 12U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {13, "wor", 3U, -2.5f, 13U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {14, "worl", 4U, -3.5f, 14U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {15, "world", 5U, -4.5f, 15U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {16, "\xC4\xA0world", 7U, -5.0f, 16U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {17, "!", 1U, 0.0f, 17U, VELRI_TOK_TYPE_NORMAL, 0U},
-    {18, "<|begin_of_text|>", 17U, 0.0f, 18U, VELRI_TOK_TYPE_CONTROL, 0U},
-    {19, "<|endoftext|>", 13U, 0.0f, 19U, VELRI_TOK_TYPE_CONTROL, 0U},
+    {0, "h", 1U, 0U},
+    {1, "e", 1U, 0U},
+    {2, "l", 1U, 0U},
+    {3, "o", 1U, 0U},
+    {4, "he", 2U, 0U},
+    {5, "hel", 3U, 0U},
+    {6, "hell", 4U, 0U},
+    {7, "hello", 5U, 0U},
+    {8, "\xC4\xA0", 2U, 0U},
+    {9, "w", 1U, 0U},
+    {10, "r", 1U, 0U},
+    {11, "d", 1U, 0U},
+    {12, "wo", 2U, 0U},
+    {13, "wor", 3U, 0U},
+    {14, "worl", 4U, 0U},
+    {15, "world", 5U, 0U},
+    {16, "\xC4\xA0world", 7U, 0U},
+    {17, "!", 1U, 0U},
+    {18, "<|begin_of_text|>", 17U, VELRI_TOK_FLAG_ADDED | VELRI_TOK_FLAG_SPECIAL},
+    {19, "<|endoftext|>", 13U, VELRI_TOK_FLAG_ADDED | VELRI_TOK_FLAG_SPECIAL},
 };
 
 static const velri_tok_merge_entry k_toy_merges[] = {
@@ -347,7 +342,6 @@ static velri_tokenizer_source make_toy_tok_source(void) {
         .dec_mode = VELRI_DEC_BYTELEVEL,
         .bos_id = 18,
         .unk_id = -1,
-        .pad_id = -1,
         .eos_ids = k_toy_eos,
         .num_eos_ids = 2U,
         .chat_template = k_toy_chat_tmpl,
