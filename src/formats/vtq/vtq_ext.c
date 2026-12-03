@@ -686,6 +686,8 @@ typedef struct {
     velri_ext_op_id gather_op_id;
     uint64_t linear_provider_mask; /* Bit d => device d natively supports trellis_op_id */
     uint64_t gather_provider_mask; /* Bit d => device d natively supports gather_op_id */
+    velri_format_query_consumers_fn query_consumers;
+    void *query_consumers_user;
 } vtq_builder_attach_state;
 
 static_assert(sizeof(vtq_builder_attach_state) <= sizeof(velri_format_builder_ctx),
@@ -884,6 +886,39 @@ static velri_tensor vtq_apply_forward_rot(velri_builder *b, velri_tensor x_f32, 
     return VELRI_TENSOR_NONE;
 }
 
+static bool vtq_consumers_have_providers(const vtq_builder_attach_state *st, velri_builder *b,
+                                         bool is_gather, bool is_tied, bool *out_use_provider) {
+    velri_format_weight_consumers c = {0};
+    if (st->query_consumers) {
+        if (st->query_consumers(b, is_gather, is_tied, st->query_consumers_user, &c) != VELRI_OK) {
+            return false;
+        }
+    } else {
+        velri_device_id compute_dev = 0U;
+        if (velri_b_resolve_devices(b, nullptr, &compute_dev) != VELRI_OK) {
+            return false;
+        }
+        if (compute_dev >= 64U) {
+            c.force_fallback = true;
+        } else {
+            uint64_t bit = UINT64_C(1) << compute_dev;
+            if (is_gather) {
+                c.gather_consumers = bit;
+            } else {
+                c.linear_consumers = bit;
+            }
+        }
+    }
+    if (c.force_fallback || (c.linear_consumers | c.gather_consumers) == 0U) {
+        *out_use_provider = false;
+        return true;
+    }
+    bool lin_ok = ((c.linear_consumers & st->linear_provider_mask) == c.linear_consumers);
+    bool gat_ok = ((c.gather_consumers & st->gather_provider_mask) == c.gather_consumers);
+    *out_use_provider = lin_ok && gat_ok;
+    return true;
+}
+
 static bool vtq_custom_linear_cb(velri_builder *b, const char *logical_weight_name,
                                  const char *bias_name_or_null, velri_tensor x_f32,
                                  velri_tensor out_or_none, size_t out_dim, bool is_tied,
@@ -908,12 +943,10 @@ static bool vtq_custom_linear_cb(velri_builder *b, const char *logical_weight_na
         return true;
     }
 
-    velri_device_id compute_dev = 0U;
-    if (velri_b_resolve_devices(b, nullptr, &compute_dev) != VELRI_OK) {
+    bool use_provider = false;
+    if (!vtq_consumers_have_providers(&st, b, false, is_tied, &use_provider)) {
         return true;
     }
-    bool use_provider = (compute_dev < 64U) &&
-                        ((st.linear_provider_mask & (UINT64_C(1) << compute_dev)) != 0U);
 
     velri_tensor w_bias = VELRI_TENSOR_NONE;
     if (bias_name_or_null) {
@@ -1002,12 +1035,10 @@ static bool vtq_custom_gather_cb(velri_builder *b, const char *logical_weight_na
         return true;
     }
 
-    velri_device_id compute_dev = 0U;
-    if (velri_b_resolve_devices(b, nullptr, &compute_dev) != VELRI_OK) {
+    bool use_provider = false;
+    if (!vtq_consumers_have_providers(&st, b, true, true, &use_provider)) {
         return true;
     }
-    bool use_provider = (compute_dev < 64U) &&
-                        ((st.gather_provider_mask & (UINT64_C(1) << compute_dev)) != 0U);
 
     velri_tensor w_suh = VELRI_TENSOR_NONE;
     velri_tensor out_rot = VELRI_TENSOR_NONE;
@@ -1135,6 +1166,8 @@ velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_conte
         .gather_op_id = gather_id,
         .linear_provider_mask = linear_mask,
         .gather_provider_mask = gather_mask,
+        .query_consumers = opts ? opts->query_consumers : nullptr,
+        .query_consumers_user = opts ? opts->query_consumers_user : nullptr,
     };
     memcpy(bctx->storage, &state, sizeof(state));
     velri_b_set_custom_linear(b, vtq_custom_linear_cb, bctx->storage);

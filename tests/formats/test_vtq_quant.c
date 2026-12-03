@@ -1353,6 +1353,167 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
         CHECK_RC(velri_program_destroy(fb_prog), "destroy fb_prog");
     }
 
+    /* 2b. Dual-plan & tied-weight provider-asymmetry parity (Y1):
+     * Before Y1, prefill (provider disabled) + decode (provider enabled) declared mismatched
+     * WEIGHT sets on the shared store device and failed velri_program_prepare with INVALID. */
+    if (dev_cnt >= 2U) {
+        uint32_t cpu_dev = UINT32_MAX, vk_dev = UINT32_MAX;
+        for (uint32_t d = 0U; d < dev_cnt; ++d) {
+            velri_device_info di;
+            CHECK_RC(velri_ctx_device_info(ectx, d, &di), "query device info");
+            if (cpu_dev == UINT32_MAX && di.is_host_memory) cpu_dev = d;
+            if (vk_dev == UINT32_MAX && !di.is_host_memory) vk_dev = d;
+        }
+        if (cpu_dev != UINT32_MAX && vk_dev != UINT32_MAX) {
+            /* Capture CPU provider baseline logits for comparison. */
+            const char *base_pl = "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
+            velri_program_options base_opts = {
+                .placement_json = base_pl,
+                .placement_json_len = strlen(base_pl),
+                .max_ctx = 16U,
+                .prefill_chunk_size = 8U,
+            };
+            velri_program *base_prog = nullptr;
+            CHECK_RC(velri_program_prepare(ectx, model, &base_opts, &base_prog), "base prog");
+            velri_session *base_sess = nullptr;
+            CHECK_RC(velri_session_create(base_prog, nullptr, &base_sess), "base sess");
+            velri_step_result base_pre = {0}, base_dec = {0};
+            CHECK_RC(velri_session_step(base_sess, toks, 4U, &greedy, nullptr, &base_pre),
+                     "base prefill");
+            float base_pre_logits[VOCAB];
+            memcpy(base_pre_logits, base_pre.logits, sizeof(base_pre_logits));
+            int32_t base_pre_tok = base_pre.sampled_token;
+            CHECK_RC(velri_session_reset(base_sess), "base reset");
+            for (int t = 0; t < 4; ++t) {
+                CHECK_RC(velri_session_step(base_sess, &toks[t], 1U, &greedy, nullptr, &base_dec),
+                         "base decode");
+            }
+            float base_dec_logits[VOCAB];
+            memcpy(base_dec_logits, base_dec.logits, sizeof(base_dec_logits));
+            int32_t base_dec_tok = base_dec.sampled_token;
+            CHECK_RC(velri_session_destroy(base_sess), "destroy base sess");
+            CHECK_RC(velri_program_destroy(base_prog), "destroy base prog");
+
+            /* Asymmetric context: Vulkan lacks VTQ providers while CPU has native providers. */
+            velri_ctx *asym_ctx = nullptr;
+            CHECK_RC(velri_ctx_create(nullptr, &asym_ctx), "create asym_ctx");
+            asym_ctx->custom_provider_disable_mask = (UINT64_C(1) << vk_dev);
+            velri_model *asym_model = nullptr;
+            CHECK_RC(velri_model_load_file(asym_ctx, vpath, &asym_model), "load asym_model");
+
+            /* Case A: Dual-plan whole model (prefill=vulkan:0 [no provider], decode=cpu:0 [provider]),
+             * tested on both `store: ram:0` (Finding 1 scenario) and `store: vram:0`. */
+            const char *dual_pls[2] = {
+                "{\"model\":{\"store\":\"vram:0\",\"compute\":\"cpu:0\","
+                "\"prefill-compute\":\"vulkan:0\"}}",
+                "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+                "\"prefill-compute\":\"vulkan:0\"}}",
+            };
+            const char *dual_labels[2] = {"vram:0", "ram:0"};
+            for (int di_idx = 0; di_idx < 2; ++di_idx) {
+                velri_program_options dual_opts = {
+                    .placement_json = dual_pls[di_idx],
+                    .placement_json_len = strlen(dual_pls[di_idx]),
+                    .max_ctx = 16U,
+                    .prefill_chunk_size = 8U,
+                };
+                velri_program *dp = nullptr;
+                CHECK_RC(velri_program_prepare(asym_ctx, asym_model, &dual_opts, &dp),
+                         "dual-plan asymmetric prefill(no-prov)/decode(prov) prepare");
+                CHECK(dp->has_distinct_prefill, "dual-plan has distinct prefill plan");
+                CHECK(velri_manifest_find_weight(&dp->decode_manifest,
+                                                 "model.layers.0.self_attn.q_proj.vtq.deq") !=
+                              nullptr &&
+                          velri_manifest_find_weight(&dp->prefill_manifest,
+                                                     "model.layers.0.self_attn.q_proj.vtq.deq") !=
+                              nullptr,
+                      "both decode and prefill plans choose .vtq.deq uniformly");
+                velri_batch_engine *beng = nullptr;
+                CHECK_RC(velri_batch_engine_create(dp, nullptr, &beng),
+                         "batch engine shares weights with asymmetric dual-plan");
+                CHECK_RC(velri_batch_engine_destroy(beng), "destroy batch engine");
+
+                velri_session *ds = nullptr;
+                CHECK_RC(velri_session_create(dp, nullptr, &ds), "create dual-plan session");
+                velri_step_result dpre = {0}, ddec = {0};
+                CHECK_RC(velri_session_step(ds, toks, 4U, &greedy, nullptr, &dpre),
+                         "dual-plan prefill");
+                CHECK(dpre.last_step_allocs == 0U, "dual-plan prefill 0 allocs");
+                CHECK(dpre.sampled_token == base_pre_tok, "dual-plan prefill greedy token matches");
+                float max_pre_e = 0.0f;
+                for (int v = 0; v < VOCAB; ++v) {
+                    CHECK(isfinite(dpre.logits[v]), "dual-plan prefill logits finite");
+                    float e = fabsf(dpre.logits[v] - base_pre_logits[v]);
+                    if (e > max_pre_e) max_pre_e = e;
+                }
+                CHECK(max_pre_e < 1e-4f, "dual-plan prefill logits match baseline");
+
+                CHECK_RC(velri_session_reset(ds), "dual-plan reset");
+                for (int t = 0; t < 4; ++t) {
+                    CHECK_RC(velri_session_step(ds, &toks[t], 1U, &greedy, nullptr, &ddec),
+                             "dual-plan decode");
+                    CHECK(ddec.last_step_allocs == 0U, "dual-plan decode 0 allocs");
+                }
+                CHECK(ddec.sampled_token == base_dec_tok, "dual-plan decode greedy token matches");
+                float max_dec_e = 0.0f;
+                for (int v = 0; v < VOCAB; ++v) {
+                    float e = fabsf(ddec.logits[v] - base_dec_logits[v]);
+                    if (e > max_dec_e) max_dec_e = e;
+                }
+                CHECK(max_dec_e < 1e-4f, "dual-plan decode logits match baseline");
+                printf("  [OK] VTQ dual-plan asymmetric parity [store=%s prefill=vulkan(no-prov)/decode=cpu(prov)]: prefill_err=%.3e decode_err=%.3e\n",
+                       dual_labels[di_idx], max_pre_e, max_dec_e);
+                CHECK_RC(velri_session_destroy(ds), "destroy dual-plan session");
+                CHECK_RC(velri_program_destroy(dp), "destroy dual-plan program");
+            }
+
+            /* Case B: Partial dual-plan (layer 0 prefill=vulkan [no prov], layer 1 all cpu [prov])
+             * Layer 0 falls back uniformly across both plans; layer 1 stays quantized on both! */
+            const char *hybrid_dual_pl =
+                "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+                "\"hidden-layers\":{\"0\":{\"prefill-compute\":\"vulkan:0\"}}}}";
+            velri_program_options hdual_opts = {
+                .placement_json = hybrid_dual_pl,
+                .placement_json_len = strlen(hybrid_dual_pl),
+                .max_ctx = 16U,
+                .prefill_chunk_size = 8U,
+            };
+            velri_program *hdp = nullptr;
+            CHECK_RC(velri_program_prepare(asym_ctx, asym_model, &hdual_opts, &hdp),
+                     "hybrid dual-plan asymmetric prepare");
+            CHECK(velri_manifest_find_weight(&hdp->decode_manifest,
+                                             "model.layers.0.self_attn.q_proj.vtq.deq") != nullptr &&
+                      velri_manifest_find_weight(&hdp->decode_manifest,
+                                                 "model.layers.1.self_attn.q_proj.vtq.data") != nullptr,
+                  "hybrid dual-plan: layer 0 uses fallback while CPU-only layer 1 stays quantized");
+            CHECK_RC(velri_program_destroy(hdp), "destroy hybrid dual-plan program");
+
+            /* Case C: Tied embed_tokens (cpu:0, prov) + lm_head (vulkan:0, no prov):
+             * strictly ONE representation (.vtq.deq) shared across both scopes. */
+            const char *tied_asym_pl =
+                "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+                "\"lm-head\":{\"store\":\"ram:0\",\"compute\":\"vulkan:0\"}}}";
+            velri_program_options tied_opts = {
+                .placement_json = tied_asym_pl,
+                .placement_json_len = strlen(tied_asym_pl),
+                .max_ctx = 16U,
+                .prefill_chunk_size = 8U,
+            };
+            velri_program *tp = nullptr;
+            CHECK_RC(velri_program_prepare(asym_ctx, asym_model, &tied_opts, &tp),
+                     "tied embed/lm_head asymmetric prepare");
+            CHECK(velri_manifest_find_weight(&tp->decode_manifest,
+                                             "model.embed_tokens.vtq.deq") != nullptr &&
+                      velri_manifest_find_weight(&tp->decode_manifest,
+                                                 "model.embed_tokens.vtq.data") == nullptr,
+                  "tied weight uses single .vtq.deq representation when lm_head lacks provider");
+            CHECK_RC(velri_program_destroy(tp), "destroy tied asymmetric program");
+
+            CHECK_RC(velri_model_destroy(asym_model), "destroy asym_model");
+            CHECK_RC(velri_ctx_destroy(asym_ctx), "destroy asym_ctx");
+        }
+    }
+
     CHECK_RC(velri_model_destroy(fb_model), "destroy synth trellis fb_model");
     CHECK_RC(velri_model_destroy(model), "destroy synth trellis model");
     CHECK_RC(velri_ctx_destroy(fb_ctx), "destroy fallback ctx");
