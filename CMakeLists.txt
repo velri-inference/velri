@@ -233,60 +233,74 @@ if(BUILD_TESTING)
     add_test(NAME check_architecture_unit
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/test_check_architecture.py")
 
-    add_executable(test_velri_lib tests/integration/velri_lib.c)
-    target_link_libraries(test_velri_lib PRIVATE VelriLib::velri)
-    velri_strict_target(test_velri_lib)
-    add_test(NAME velri_lib_integration COMMAND test_velri_lib)
-
-    add_executable(test_gpt2_blocks tests/models/test_gpt2_blocks.c)
-    target_include_directories(test_gpt2_blocks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(test_gpt2_blocks PRIVATE velri_engine VelriLib::velri)
-    velri_strict_target(test_gpt2_blocks)
-    add_test(NAME gpt2_blocks COMMAND test_gpt2_blocks)
-
     add_executable(test_platform_os tests/platform/test_platform_os.c)
     target_include_directories(test_platform_os PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_platform_os PRIVATE velri_engine VelriLib::velri)
     velri_strict_target(test_platform_os)
     add_test(NAME platform_os COMMAND test_platform_os)
 
-    add_executable(test_config_placement tests/config/test_config_placement.c)
-    target_include_directories(test_config_placement PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(test_config_placement PRIVATE velri_engine VelriLib::velri)
-    target_compile_definitions(test_config_placement PRIVATE
-        VELRI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-    )
-    velri_strict_target(test_config_placement)
-    add_test(NAME config_placement COMMAND test_config_placement)
+    if("cpu" IN_LIST VELRI_LIB_BACKENDS)
+        add_executable(test_velri_lib tests/integration/velri_lib.c)
+        target_link_libraries(test_velri_lib PRIVATE VelriLib::velri)
+        velri_strict_target(test_velri_lib)
+        add_test(NAME velri_lib_integration COMMAND test_velri_lib)
 
-    add_executable(test_engine_runtime tests/runtime/test_engine_runtime.c)
-    target_include_directories(test_engine_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(test_engine_runtime PRIVATE velri_engine)
-    target_compile_definitions(test_engine_runtime PRIVATE
-        VELRI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-    )
-    velri_strict_target(test_engine_runtime)
-    add_test(NAME engine_runtime COMMAND test_engine_runtime)
+        add_executable(test_gpt2_blocks tests/models/test_gpt2_blocks.c)
+        target_include_directories(test_gpt2_blocks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(test_gpt2_blocks PRIVATE velri_engine VelriLib::velri)
+        velri_strict_target(test_gpt2_blocks)
+        add_test(NAME gpt2_blocks COMMAND test_gpt2_blocks)
 
-    add_executable(test_vtq_tokenizer tests/formats/test_vtq_tokenizer.c)
-    target_include_directories(test_vtq_tokenizer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(test_vtq_tokenizer PRIVATE velri_engine)
-    velri_strict_target(test_vtq_tokenizer)
-    add_test(NAME vtq_tokenizer COMMAND test_vtq_tokenizer)
+        add_executable(test_config_placement tests/config/test_config_placement.c)
+        target_include_directories(test_config_placement PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(test_config_placement PRIVATE velri_engine VelriLib::velri)
+        target_compile_definitions(test_config_placement PRIVATE
+            VELRI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        velri_strict_target(test_config_placement)
+        add_test(NAME config_placement COMMAND test_config_placement)
 
-    add_executable(test_vtq_quant tests/formats/test_vtq_quant.c)
-    target_include_directories(test_vtq_quant PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(test_vtq_quant PRIVATE velri_engine VelriLib::velri)
-    velri_strict_target(test_vtq_quant)
-    add_test(NAME vtq_quant COMMAND test_vtq_quant)
+        add_executable(test_engine_runtime tests/runtime/test_engine_runtime.c)
+        target_include_directories(test_engine_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(test_engine_runtime PRIVATE velri_engine)
+        target_compile_definitions(test_engine_runtime PRIVATE
+            VELRI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        velri_strict_target(test_engine_runtime)
+        add_test(NAME engine_runtime COMMAND test_engine_runtime)
 
-    if(VELRI_BUILD_APPS)
-        add_executable(test_oai_server tests/apps/test_oai_server.c)
-        target_link_libraries(test_oai_server PRIVATE velri_oai velri_engine)
-        if(WIN32)
-            target_link_libraries(test_oai_server PRIVATE ws2_32)
+        add_executable(test_vtq_tokenizer tests/formats/test_vtq_tokenizer.c)
+        target_include_directories(test_vtq_tokenizer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(test_vtq_tokenizer PRIVATE velri_engine)
+        velri_strict_target(test_vtq_tokenizer)
+        add_test(NAME vtq_tokenizer COMMAND test_vtq_tokenizer)
+
+        add_executable(test_vtq_quant tests/formats/test_vtq_quant.c)
+        target_include_directories(test_vtq_quant PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(test_vtq_quant PRIVATE velri_engine VelriLib::velri)
+        velri_strict_target(test_vtq_quant)
+        add_test(NAME vtq_quant COMMAND test_vtq_quant)
+
+        if(VELRI_TEST_SANITIZER_ENV)
+            set_tests_properties(
+                velri_lib_integration
+                gpt2_blocks
+                config_placement
+                engine_runtime
+                vtq_tokenizer
+                vtq_quant
+                PROPERTIES ENVIRONMENT "${VELRI_TEST_SANITIZER_ENV}"
+            )
         endif()
-        velri_strict_target(test_oai_server)
-        add_test(NAME oai_server COMMAND test_oai_server)
+
+        if(VELRI_BUILD_APPS)
+            add_executable(test_oai_server tests/apps/test_oai_server.c)
+            target_link_libraries(test_oai_server PRIVATE velri_oai velri_engine)
+            if(WIN32)
+                target_link_libraries(test_oai_server PRIVATE ws2_32)
+            endif()
+            velri_strict_target(test_oai_server)
+            add_test(NAME oai_server COMMAND test_oai_server)
+        endif()
     endif()
 endif()
