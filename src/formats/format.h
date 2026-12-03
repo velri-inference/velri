@@ -171,15 +171,15 @@ typedef velri_status (*velri_format_query_consumers_fn)(
     velri_builder *b, bool is_gather, bool is_tied, void *user,
     velri_format_weight_consumers *out_consumers);
 
-/* Optional per-program options passed to `velri_format_vtable.attach_builder`. */
+/* Per-program options passed to `velri_format_vtable.attach_builder` (mandatory). */
 typedef struct {
     /* Bitmask of compute device IDs whose custom-op providers are suppressed for this
      * context/program (0 = all devices allowed; bit `d` suppresses device `d`). */
     uint64_t disabled_provider_mask;
-    /* Optional per-weight consumer query callback returning all compute devices consuming
+    /* Mandatory per-weight consumer query callback returning all compute devices consuming
      * the weight across every plan sharing weights (decode + prefill + batch + tied scopes).
-     * When nullptr, the plugin queries the current scope's single device via
-     * `velri_b_resolve_devices()`. */
+     * `attach_builder` MUST return `VELRI_RC_ERR_INVALID` when `opts` or
+     * `opts->query_consumers` is nullptr. */
     velri_format_query_consumers_fn query_consumers;
     void *query_consumers_user;
 } velri_format_attach_opts;
@@ -215,12 +215,14 @@ typedef struct velri_format_vtable {
                           velri_format_tensor_desc *out_desc, const void **out_data);
     velri_rc (*read_metadata)(const velri_format_reader *reader, velri_format_metadata *out_meta);
     /* Optional format-specific graph builder / custom-op plugin attachment (may be nullptr).
-     * Every format emitting `VELRI_OP_CUSTOM` MUST provide a pure-MatOp fallback (probing
-     * device support via `velri_format_device_supports_graph()` and enforcing the
-     * One-Representation-Per-Weight Rule across all consumer devices reported by
-     * `opts->query_consumers`) paired with `materialize_weight` so any backend or dual-plan
-     * placement runs the model without returning `UNSUPPORTED` or layout-mismatch `INVALID`
-     * merely because a provider is absent on some consumer device. */
+     * `opts` and `opts->query_consumers` are mandatory (`attach_builder` MUST return
+     * `VELRI_RC_ERR_INVALID` if either is nullptr). Every format emitting `VELRI_OP_CUSTOM` MUST
+     * provide a pure-MatOp fallback (probing device support via
+     * `velri_format_device_supports_graph()` and enforcing the One-Representation-Per-Weight Rule
+     * across all consumer devices reported by `opts->query_consumers`) paired with
+     * `materialize_weight` so any backend or dual-plan placement runs the model without returning
+     * `UNSUPPORTED` or layout-mismatch `INVALID` merely because a provider is absent on some
+     * consumer device. */
     velri_rc (*attach_builder)(const velri_format_reader *reader, velri_context *vl_ctx,
                                velri_builder *b, const velri_format_attach_opts *opts,
                                velri_format_builder_ctx *bctx);

@@ -888,26 +888,15 @@ static velri_tensor vtq_apply_forward_rot(velri_builder *b, velri_tensor x_f32, 
 
 static bool vtq_consumers_have_providers(const vtq_builder_attach_state *st, velri_builder *b,
                                          bool is_gather, bool is_tied, bool *out_use_provider) {
+    if (!st->query_consumers) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return false;
+    }
     velri_format_weight_consumers c = {0};
-    if (st->query_consumers) {
-        if (st->query_consumers(b, is_gather, is_tied, st->query_consumers_user, &c) != VELRI_OK) {
-            return false;
-        }
-    } else {
-        velri_device_id compute_dev = 0U;
-        if (velri_b_resolve_devices(b, nullptr, &compute_dev) != VELRI_OK) {
-            return false;
-        }
-        if (compute_dev >= 64U) {
-            c.force_fallback = true;
-        } else {
-            uint64_t bit = UINT64_C(1) << compute_dev;
-            if (is_gather) {
-                c.gather_consumers = bit;
-            } else {
-                c.linear_consumers = bit;
-            }
-        }
+    velri_status qst = st->query_consumers(b, is_gather, is_tied, st->query_consumers_user, &c);
+    if (qst != VELRI_OK) {
+        velri_b_set_error(b, qst);
+        return false;
     }
     if (c.force_fallback || (c.linear_consumers | c.gather_consumers) == 0U) {
         *out_use_provider = false;
@@ -1121,7 +1110,7 @@ static bool vtq_custom_gather_cb(velri_builder *b, const char *logical_weight_na
 velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_context *vl_ctx,
                                   velri_builder *b, const velri_format_attach_opts *opts,
                                   velri_format_builder_ctx *bctx) {
-    if (!reader || !vl_ctx || !b || !bctx) {
+    if (!reader || !vl_ctx || !b || !opts || !opts->query_consumers || !bctx) {
         return VELRI_RC_ERR_INVALID;
     }
     if (reader->num_codecs == 0U) {
@@ -1137,7 +1126,7 @@ velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_conte
         return velri_format_rc_from_status(st);
     }
 
-    const uint64_t disabled_mask = opts ? opts->disabled_provider_mask : 0U;
+    const uint64_t disabled_mask = opts->disabled_provider_mask;
     uint64_t linear_mask = 0U;
     uint64_t gather_mask = 0U;
     uint32_t ndev = velri_context_device_count(vl_ctx);
@@ -1166,8 +1155,8 @@ velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_conte
         .gather_op_id = gather_id,
         .linear_provider_mask = linear_mask,
         .gather_provider_mask = gather_mask,
-        .query_consumers = opts ? opts->query_consumers : nullptr,
-        .query_consumers_user = opts ? opts->query_consumers_user : nullptr,
+        .query_consumers = opts->query_consumers,
+        .query_consumers_user = opts->query_consumers_user,
     };
     memcpy(bctx->storage, &state, sizeof(state));
     velri_b_set_custom_linear(b, vtq_custom_linear_cb, bctx->storage);
