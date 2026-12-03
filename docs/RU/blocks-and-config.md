@@ -12,10 +12,10 @@
 
 | Уровень | Примеры | Что задаётся |
 | :--- | :--- | :--- |
-| **Операция** (`velri-lib`, `graph.h`) | `Linear`, `BatchedLinear`, `RMSNorm`, `LayerNorm`, `RoPE`, `Attention`, `GDN`, `FWHT` | Формула, формы/типы входов и выходов, чтения/записи состояния |
-| **Переиспользуемый блок и общий слой** (`velri-lib`, `blocks.h`) | `velri_builder`, `velri_manifest`, `norm`, `linear`, `embedding`, `attention_core`/`dense`/`latent`, `mlp`, `lm_head`, общий `pre_norm` | Подграфы без привязки к имени семейства и без хардкода скоупов конфига |
-| **Движковые хелперы слоёв** (`Velri`, `src/model/layers.{h,c}`) | `velri_model_params`, `velri_pre_norm_layer_desc`, `velri_lm_head_desc`, скоупы размещения (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`) | Привязка метаданных модели и JSON-скоупов размещения к блокам `velri-lib` |
-| **Архитектура** (`Velri`, `src/model/arch/`) | `GPT-2`, `Llama`, `Qwen3.5`, `Qwen3.8-Flash-Next`, `Gemma 4` | Полная схема слоёв, сопоставление весов, дополнительные ветви (`PLE`, `MTP`, энкодеры) |
+| **Операция, построитель и генераторы регионов** (`velri-lib`, `graph.h` / `builder.h`) | `velri_builder`, `velri_b_set_devices`, MatOps (`Linear`, `BatchedLinear`, `RMSNorm`, `LayerNorm`, `RoPE`, `Gather`, `FWHT`, `QuantizeRow`), `velri_region_sdpa` | Формула, числовые `logical_id` хранилищ, формы/типы входов и выходов, чтения/записи состояния и эталонные подграфы регионов для слияния |
+| **Движковые блоки и построитель модели** (`Velri`, `src/blocks/blocks.h`) | `velri_model_builder`, `velri_manifest`, хуки форматов, расчёт KV-кэша, `norm`, `linear`, `embedding`, `attention_core`/`dense`/`latent`, `mlp`, `lm_head`, общий `pre_norm` | Внутренние для движка подграфы без привязки к имени семейства и к бэкендам, собранные поверх публичных MatOps и генераторов регионов `velri-lib` |
+| **Движковые хелперы слоёв** (`Velri`, `src/models/layers.{h,c}`) | `velri_model_params`, `velri_pre_norm_layer_desc`, `velri_lm_head_desc`, скоупы размещения (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`) | Привязка метаданных модели и JSON-скоупов размещения к блокам движка |
+| **Архитектура** (`Velri`, `src/models/arch/`) | `GPT-2`, `Llama`, `Qwen3.5`, `Qwen3.8-Flash-Next`, `Gemma 4` | Полная схема слоёв, сопоставление весов, дополнительные ветви (`PLE`, `MTP`, энкодеры) |
 
 Повторное использование блока означает повторное использование **описания вычислений**: веса и состояние не становятся общими автоматически — совместное владение всегда объявляется явно.
 

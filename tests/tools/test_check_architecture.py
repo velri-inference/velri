@@ -49,7 +49,7 @@ def _make_clean_repo(root: Path) -> None:
 
     _write(root / "CMakeLists.txt", "add_library(velri_engine src/runtime/eng.c)\n")
     _write(root / "include" / "velri" / "velri.h", "int velri_api(void);\n")
-    for mod in ("platform", "util", "json", "config", "formats", "models", "runtime"):
+    for mod in ("platform", "util", "json", "blocks", "config", "formats", "models", "runtime"):
         (root / "src" / mod).mkdir(parents=True, exist_ok=True)
     _write(root / "src" / "runtime" / "eng.c", '#include "velri/velri.h"\nint velri_api(void) { return 0; }\n')
     _write(root / "apps" / "cli" / "main.c", '#include "velri/velri.h"\nint main(void) { return velri_api(); }\n')
@@ -131,19 +131,20 @@ class TestCheckArchitecture(unittest.TestCase):
             self.assertTrue(any("[cross-backend]" in e for e in errors), errors)
 
     def test_app_boundary_violation_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            _make_clean_repo(root)
-            _write(root / "apps" / "cli" / "main.c", '#include "velri_lib/velri_lib.h"\n')
-            errors: list[str] = []
-            arch.check_velri_engine_boundaries(errors, root)
-            self.assertTrue(any("[app-boundary]" in e for e in errors), errors)
+        for inc in ("velri_lib/velri_lib.h", "blocks/blocks.h"):
+            with self.subTest(inc=inc), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / "apps" / "cli" / "main.c", f'#include "{inc}"\n')
+                errors: list[str] = []
+                arch.check_velri_engine_boundaries(errors, root)
+                self.assertTrue(any("[app-boundary]" in e for e in errors), errors)
 
     def test_backend_private_core_include_rejected(self) -> None:
         for inc in (
             "core_internal.h",
             "util_internal.h",
-            "blocks_internal.h",
+            "builder_internal.h",
             "../../core/core_internal.h",
             "../ops/ops_internal.h",
             "../../plan/plan_internal.h",
@@ -217,7 +218,7 @@ class TestCheckArchitecture(unittest.TestCase):
             ("include/velri/velri.h", '#include "velri_lib/backend_vulkan_ext.h"\n'),
             ("src/runtime/eng.c", '#include "velri_lib/backend_cpu_ext.h"\n'),
             ("src/runtime/eng.c", '#include "util_internal.h"\n'),
-            ("src/runtime/eng.c", '#include "blocks_internal.h"\n'),
+            ("src/runtime/eng.c", '#include "builder_internal.h"\n'),
             ("src/runtime/eng.c", '#include "runtime_internal.h"\n'),
             ("src/runtime/eng.c", '#include "../../velri-lib/src/core/core_internal.h"\n'),
             ("src/runtime/eng.c", '#include "../../core/core_internal.h"\n'),
@@ -451,6 +452,81 @@ class TestCheckArchitecture(unittest.TestCase):
             errors = []
             arch.check_velri_engine_boundaries(errors, root)
             self.assertTrue(any("[test-in-engine]" in e and "test_leak.c" in e for e in errors), errors)
+
+    def test_velri_lib_forbids_blocks_layers_and_model_api(self) -> None:
+        for rel_path in (
+            "velri-lib/src/blocks/mlp.c",
+            "velri-lib/src/layers/pre_norm.c",
+            "velri-lib/include/velri_lib/blocks.h",
+        ):
+            with self.subTest(path=rel_path), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / rel_path, "/* forbidden */\n")
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(any("[forbidden-lib-layer]" in e for e in errors), errors)
+
+        bad_header_snippets = (
+            "velri_tensor velri_b_weight(velri_builder *b, const char *name, int dtype);\n",
+            "velri_tensor velri_b_state_ex(\n    velri_builder *b,\n    const char *name,\n    int dtype);\n",
+            "typedef struct velri_manifest { int n; } velri_manifest;\n",
+            "velri_tensor velri_block_mlp(velri_builder *b, velri_tensor x);\n",
+            "velri_tensor velri_layer_pre_norm(velri_builder *b, velri_tensor x);\n",
+            "void velri_b_push_scope(velri_builder *b, const char *seg);\n",
+            "typedef int (*velri_placement_resolve_fn)(void *u);\n",
+            "typedef int (*velri_custom_linear_fn)(void *u);\n",
+        )
+        for snippet in bad_header_snippets:
+            with self.subTest(snippet=snippet.strip()), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / "velri-lib" / "include" / "velri_lib" / "builder.h", snippet)
+                errors = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(any("[lib-model-leak]" in e for e in errors), errors)
+
+    def test_engine_blocks_boundaries(self) -> None:
+        # Engine blocks may include own headers, C stdlib, and public velri_lib/* headers.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "CMakeLists.txt", "add_library(velri_engine src/runtime/eng.c src/blocks/b.c)\n")
+            _write(
+                root / "src" / "blocks" / "b.c",
+                '#include "blocks/blocks.h"\n#include <velri_lib/velri_lib.h>\n#include <stdint.h>\nint ok(void) { return 0; }\n',
+            )
+            errors: list[str] = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+        # Engine blocks must reject backend names.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "CMakeLists.txt", "add_library(velri_engine src/runtime/eng.c src/blocks/b.c)\n")
+            _write(root / "src" / "blocks" / "b.c", 'const char *bad(void) { return "vulkan"; }\n')
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertTrue(any("[engine-leak]" in e for e in errors), errors)
+
+        # Engine blocks must reject private velri-lib headers and non-blocks engine headers.
+        bad_includes = (
+            ('#include "builder_internal.h"\n', "[engine-private-inc]"),
+            ('#include <velri_lib/backend_cpu_ext.h>\n', "[engine-private-inc]"),
+            ('#include "models/layers.h"\n', "[blocks-boundary]"),
+            ('#include "velri/velri.h"\n', "[blocks-boundary]"),
+            ('#include <velri/velri.h>\n', "[blocks-boundary]"),
+        )
+        for inc_line, expected_tag in bad_includes:
+            with self.subTest(inc=inc_line.strip()), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / "CMakeLists.txt", "add_library(velri_engine src/runtime/eng.c src/blocks/b.c)\n")
+                _write(root / "src" / "blocks" / "b.c", inc_line)
+                errors = []
+                arch.check_velri_engine_boundaries(errors, root)
+                self.assertTrue(any(expected_tag in e for e in errors), errors)
 
     def test_real_repo_passes(self) -> None:
         errors: list[str] = []
