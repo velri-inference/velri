@@ -2,26 +2,11 @@
 #include "platform/os.h"
 #include "util/errf.h"
 
-#include <string.h>
-
 typedef const velri_format_vtable *(*velri_format_getter_fn)(void);
 
 static const velri_format_getter_fn k_builtin_formats[] = {
     velri_format_vtq_vtable,
 };
-
-const velri_format_vtable *velri_format_find(const char *name) {
-    if (!name || name[0] == '\0') {
-        return nullptr;
-    }
-    for (size_t i = 0U; i < sizeof(k_builtin_formats) / sizeof(k_builtin_formats[0]); ++i) {
-        const velri_format_vtable *vt = k_builtin_formats[i]();
-        if (vt && vt->name && strcmp(vt->name, name) == 0) {
-            return vt;
-        }
-    }
-    return nullptr;
-}
 
 const velri_format_vtable *velri_format_probe(const uint8_t *magic, size_t magic_len) {
     if (!magic || magic_len == 0U) {
@@ -71,8 +56,4 @@ velri_rc velri_format_probe_file(const char *path, const velri_format_vtable **o
     }
     *out_vt = vt;
     return VELRI_RC_OK;
-}
-
-uint32_t velri_format_count(void) {
-    return (uint32_t)(sizeof(k_builtin_formats) / sizeof(k_builtin_formats[0]));
 }

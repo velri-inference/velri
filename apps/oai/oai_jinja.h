@@ -26,8 +26,4 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, si
                     bool add_generation_prompt, bool enable_thinking, const char *bos_token,
                     const char *eos_token, oai_buf *out);
 
-bool oai_jinja_render(const char *tpl, size_t tpl_len, const oai_chat_message *msgs,
-                      size_t num_msgs, bool add_generation_prompt, bool enable_thinking,
-                      const char *bos_token, const char *eos_token, oai_buf *out);
-
 #endif /* VELRI_OAI_JINJA_H */

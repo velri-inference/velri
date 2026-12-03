@@ -108,7 +108,6 @@ struct velri_oai_server {
     char model_id[256];
     char chat_template[64];
     oai_jinja_prog *compiled_tpl;
-    bool compiled_tpl_failed;
     bool enable_thinking;
     int64_t created_ts;
 
@@ -165,7 +164,7 @@ struct velri_oai_server {
 
 static uint64_t next_random_seed(velri_oai_server *srv) {
     uint64_t n = atomic_fetch_add_explicit(&srv->rng_nonce, 1ULL, memory_order_relaxed) + 1ULL;
-    uint64_t x = oai_monotonic_ns() ^ ((uint64_t)oai_unix_time_sec() << 21U) ^
+    uint64_t x = velri_monotonic_ns() ^ ((uint64_t)oai_unix_time_sec() << 21U) ^
                  (n * UINT64_C(0x9E3779B97F4A7C15));
     x ^= x >> 30U;
     x *= UINT64_C(0xBF58476D1CE4E5B9);
@@ -822,9 +821,9 @@ static bool run_generation_job(velri_oai_server *srv, uint32_t slot_idx, oai_gen
     const int32_t *delta_ids = job->prompt_ids + cached_tokens;
 
     velri_step_result sres;
-    uint64_t t_pre0 = oai_monotonic_ns();
+    uint64_t t_pre0 = velri_monotonic_ns();
     velri_rc rc = velri_session_step(sess, delta_ids, delta_n, &step_samp, cancel, &sres);
-    uint64_t t_pre1 = oai_monotonic_ns();
+    uint64_t t_pre1 = velri_monotonic_ns();
 
     stats.prefill_ms = (double)(t_pre1 - t_pre0) * 1e-6;
     stats.ttft_ms = stats.prefill_ms;
@@ -871,9 +870,9 @@ static bool run_generation_job(velri_oai_server *srv, uint32_t slot_idx, oai_gen
                 snprintf(finish_reason, sizeof(finish_reason), "cancelled");
                 break;
             }
-            uint64_t td0 = oai_monotonic_ns();
+            uint64_t td0 = velri_monotonic_ns();
             rc = velri_session_step(sess, &next_tok, 1U, &step_samp, cancel, &sres);
-            uint64_t td1 = oai_monotonic_ns();
+            uint64_t td1 = velri_monotonic_ns();
             if (rc != VELRI_RC_OK) {
                 if (rc == VELRI_RC_ERR_CANCELLED) {
                     client_gone = true;
@@ -916,7 +915,7 @@ cleanup_slot:
     oai_mutex_unlock(srv->slot_mtx);
 
 report:
-    stats.total_ms = (double)(oai_monotonic_ns() - job->t_req_start) * 1e-6;
+    stats.total_ms = (double)(velri_monotonic_ns() - job->t_req_start) * 1e-6;
     if (srv->on_request) {
         srv->on_request(srv->on_request_ctx, &stats);
     }
@@ -954,7 +953,7 @@ static oai_conn *conn_acquire(velri_oai_server *srv, oai_socket sock, uint32_t r
             c->content_length = 0U;
             c->keep_alive = true;
             c->reqs_served = reqs_served;
-            c->last_activity_ns = oai_monotonic_ns();
+            c->last_activity_ns = velri_monotonic_ns();
             oai_buf_clear(&c->raw);
             oai_buf_clear(&c->body);
             memset(&c->cp, 0, sizeof(c->cp));
@@ -1013,9 +1012,9 @@ static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
     bool add_bos = false;
     if (job->is_chat) {
         if (!oai_format_chat_prompt(srv->tok, srv->chat_template, srv->compiled_tpl,
-                                    srv->compiled_tpl_failed, srv->enable_thinking,
-                                    job->greq.messages, job->greq.num_messages, &prompt_buf,
-                                    job->greq.stops, &job->greq.num_stops, &add_bos)) {
+                                    srv->enable_thinking, job->greq.messages,
+                                    job->greq.num_messages, &prompt_buf, job->greq.stops,
+                                    &job->greq.num_stops, &add_bos)) {
             err_msg = "failed formatting chat prompt";
             goto fail_err;
         }
@@ -1122,7 +1121,7 @@ fail_err:
     stats.http_status = err_status;
     snprintf(stats.finish_reason, sizeof(stats.finish_reason), "%s", err_reason);
     bool ka_ok = send_oai_error(job->sock, err_status, err_type, err_msg, err_ka) && err_ka;
-    stats.total_ms = (double)(oai_monotonic_ns() - job->t_req_start) * 1e-6;
+    stats.total_ms = (double)(velri_monotonic_ns() - job->t_req_start) * 1e-6;
     if (srv->on_request) {
         srv->on_request(srv->on_request_ctx, &stats);
     }
@@ -1168,7 +1167,7 @@ static void prep_worker_thread_main(void *raw) {
 static int dispatch_generation_from_conn(velri_oai_server *srv, oai_conn *c, bool is_chat,
                                          bool *out_keep_alive) {
     *out_keep_alive = false;
-    uint64_t t_req_start = oai_monotonic_ns();
+    uint64_t t_req_start = velri_monotonic_ns();
     uint64_t req_id =
         atomic_fetch_add_explicit(&srv->next_req_id, 1ULL, memory_order_relaxed) + 1ULL;
 
@@ -1231,7 +1230,7 @@ fail_err:
     stats.http_status = err_status;
     snprintf(stats.finish_reason, sizeof(stats.finish_reason), "%s", err_reason);
     *out_keep_alive = send_oai_error(c->sock, err_status, err_type, err_msg, err_ka) && err_ka;
-    stats.total_ms = (double)(oai_monotonic_ns() - t_req_start) * 1e-6;
+    stats.total_ms = (double)(velri_monotonic_ns() - t_req_start) * 1e-6;
     if (srv->on_request) {
         srv->on_request(srv->on_request_ctx, &stats);
     }
@@ -1312,7 +1311,7 @@ static bool dispatch_http_request(velri_oai_server *srv, oai_conn *c) {
         c->path[0] = '\0';
         oai_buf_clear(&c->body);
         memset(&c->cp, 0, sizeof(c->cp));
-        c->last_activity_ns = oai_monotonic_ns();
+        c->last_activity_ns = velri_monotonic_ns();
         return true;
     }
 
@@ -1509,7 +1508,7 @@ static void handle_conn_readable(velri_oai_server *srv, oai_conn *c) {
     for (;;) {
         ptrdiff_t n = oai_net_recv_nb(c->sock, tmp, sizeof(tmp));
         if (n > 0) {
-            c->last_activity_ns = oai_monotonic_ns();
+            c->last_activity_ns = velri_monotonic_ns();
             if (c->raw.len + (size_t)n >
                 (size_t)OAI_MAX_HEADER_BYTES + (size_t)OAI_MAX_BODY_BYTES) {
                 (void)send_oai_error(c->sock, 413, "invalid_request_error",
@@ -1688,7 +1687,7 @@ static void reactor_thread_main(void *raw) {
         }
 
         /* 4. Reap idle Keep-Alive and Slowloris connections past timeout. */
-        uint64_t now_ns = oai_monotonic_ns();
+        uint64_t now_ns = velri_monotonic_ns();
         uint64_t idle_limit_ns = (uint64_t)OAI_KEEPALIVE_TIMEOUT_MS * UINT64_C(1000000);
         for (uint32_t i = 0U; i < OAI_MAX_CONNS; ++i) {
             if (srv->conns[i].in_use && now_ns - srv->conns[i].last_activity_ns >= idle_limit_ns) {
@@ -1846,7 +1845,7 @@ static void batch_finalize_slot(velri_oai_server *srv, uint32_t slot_idx, oai_ac
     slot->peer_dead = false;
     oai_mutex_unlock(srv->slot_mtx);
 
-    a->stats.total_ms = (double)(oai_monotonic_ns() - job->t_req_start) * 1e-6;
+    a->stats.total_ms = (double)(velri_monotonic_ns() - job->t_req_start) * 1e-6;
     if (srv->on_request) {
         srv->on_request(srv->on_request_ctx, &a->stats);
     }
@@ -2022,16 +2021,16 @@ static void batch_scheduler_thread_main(void *raw) {
         if (n_batch == 0U) continue;
 
         /* 4. Execute ONE shared-weight forward step across all `n_batch` sequences. */
-        uint64_t t0 = oai_monotonic_ns();
+        uint64_t t0 = velri_monotonic_ns();
         velri_rc brc = velri_batch_step(srv->batch_eng, step_in, n_batch, nullptr, step_out,
                                         nullptr);
-        uint64_t step_ns = oai_monotonic_ns() - t0;
+        uint64_t step_ns = velri_monotonic_ns() - t0;
 
         if (brc == VELRI_RC_ERR_NOMEM && n_batch > 1U) {
             /* Graceful overcommit recovery: step single sequence so it finishes and frees blocks. */
-            t0 = oai_monotonic_ns();
+            t0 = velri_monotonic_ns();
             brc = velri_batch_step(srv->batch_eng, step_in, 1U, nullptr, step_out, nullptr);
-            step_ns = oai_monotonic_ns() - t0;
+            step_ns = velri_monotonic_ns() - t0;
             if (brc == VELRI_RC_OK) {
                 n_batch = 1U;
             }
@@ -2146,7 +2145,6 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
         const char *raw_tpl = velri_tokenizer_chat_template(tok);
         if (raw_tpl && raw_tpl[0]) {
             srv->compiled_tpl = oai_jinja_compile(raw_tpl, strlen(raw_tpl));
-            srv->compiled_tpl_failed = (srv->compiled_tpl == nullptr);
         }
     }
     srv->created_ts = oai_unix_time_sec();
@@ -2197,13 +2195,11 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
     /* When concurrency > 1, prefer a shared paged KV block pool + continuous batching engine
      * (0 KV blocks held by idle slots, shared weight reads across active requests). */
     if (conc > 1U) {
-        velri_batch_options bopts = {
-            .max_batch_seqs = conc,
-            .max_batch_tokens = 0U,
-            .kv_block_size = (srv->max_ctx <= 256U) ? 4U : 16U,
-            .num_kv_blocks = 0U,
-        };
-        velri_rc brc = velri_batch_engine_create(prog, &bopts, &srv->batch_eng);
+        velri_batch_options bopts;
+        velri_rc brc = velri_oai_batch_options(prog, conc, &bopts);
+        if (brc == VELRI_RC_OK) {
+            brc = velri_batch_engine_create(prog, &bopts, &srv->batch_eng);
+        }
         if (brc == VELRI_RC_OK) {
             if (!oai_cond_create(&srv->batch_cv)) {
                 velri_oai_server_destroy(srv);
@@ -2478,6 +2474,29 @@ const char *velri_oai_server_model_id(const velri_oai_server *srv) {
 
 uint32_t velri_oai_server_concurrency(const velri_oai_server *srv) {
     return srv ? srv->concurrency : 0U;
+}
+
+velri_rc velri_oai_batch_options(const velri_program *prog, uint32_t concurrency,
+                                 velri_batch_options *out_opts) {
+    if (!prog || !out_opts || concurrency == 0U || concurrency > (uint32_t)OAI_MAX_CONCURRENCY) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    velri_program_mem_report mrep;
+    memset(&mrep, 0, sizeof(mrep));
+    velri_rc rc = velri_program_memory_report(prog, &mrep);
+    if (rc != VELRI_RC_OK) {
+        return rc;
+    }
+    if (mrep.max_ctx == 0U) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_opts = (velri_batch_options){
+        .max_batch_seqs = concurrency,
+        .max_batch_tokens = 0U,
+        .kv_block_size = (mrep.max_ctx <= 256U) ? 4U : 16U,
+        .num_kv_blocks = 0U,
+    };
+    return VELRI_RC_OK;
 }
 
 velri_rc velri_oai_server_memory_report(const velri_oai_server *srv,
