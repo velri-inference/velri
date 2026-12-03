@@ -4,7 +4,7 @@
 
 This document defines the target public **C23 engine API** (`include/velri/`) and planned applications built on top of it. Internal computation, backends, and graphs belong to `velri-lib` ([velri-lib/docs/EN/architecture.md](../../velri-lib/docs/EN/architecture.md)); `Velri` owns models, sessions, and generation.
 
-**Status:** the public C23 engine API ([`include/velri/velri.h`](../../include/velri/velri.h), [`include/velri/json.h`](../../include/velri/json.h)), runtime (`src/runtime/{context,model,program,session,batch,sampler}.c`), `.vtq` v2 loader (`velri_model_load_file`), BPE tokenizer (`velri_tokenizer_load_from_file`), chat-template configuration (`velri_config_get_server`), UNIX CLI (`velri inspect` / `velri serve`), and OpenAI-compatible HTTP/SSE server (`apps/oai/`) are implemented and verified.
+**Status:** the public C23 engine API ([`include/velri/velri.h`](../../include/velri/velri.h), [`include/velri/json.h`](../../include/velri/json.h)), runtime (`src/runtime/{context,model,program,session,batch,sampler}.c`), plug-in weight format registry (`velri_model_load_file`, with `.vtq` v2 built in), typed-source BPE tokenizer (`velri_tokenizer_load_from_file`, `velri_tokenizer_load_from_model`), chat-template configuration (`velri_config_get_server`), UNIX CLI (`velri inspect` / `velri serve`), and OpenAI-compatible HTTP/SSE server (`apps/oai/`) are implemented and verified.
 
 ---
 
@@ -56,6 +56,7 @@ The caller can bind weights directly from an immutable, read-only file mapping a
 ## 4. Tokenizers and Chat Templates
 
 Tokenization and chat formatting are adapters above the compute core and are verified independently:
+- container formats supply tokenizer definitions through a format-agnostic typed `velri_tokenizer_source` (vocab + scores/ranks, merges, token types, special token IDs, pre-tokenizer/decoder mode, chat template); HuggingFace `tokenizer.json` is parsed into the same typed source so JSON and binary formats share one tokenizer builder;
 - tokenizers are tested for exact `token IDs`, special tokens, Unicode normalization, byte fallback, and streaming detokenization;
 - chat templates are verified separately; an unsupported template is never silently approximated (only via explicit user opt-in);
 - model metadata separates text, `reasoning`, and `tool call` output events.

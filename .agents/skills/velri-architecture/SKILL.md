@@ -33,7 +33,11 @@ description: >-
 ## 3. How to Add a New Atomic Block or Model
 - **Atomic block (`velri-lib/src/blocks/`):** compose purely from `velri_b_*` MatOps builders. If a backend can profitably fuse the subgraph (like `Attention`), wrap the MatOp sequence with `velri_graph_add_region` — the block MUST still execute identically when `prepare_region` returns `VELRI_ERR_UNSUPPORTED`.
 - **Model architecture (`src/models/arch/<family>.c`):** add one C file implementing `build_graph` using `velri-lib` blocks; CMake auto-discovers it into `arch_registry`.
-- **Weight format (`src/formats/<fmt>.c`):** implement `velri_format_vtable` (`probe`, `open`, `read_desc`, `find_tensor`, `close`) and register in `format_registry.c`.
+- **Weight format (`src/formats/<name>/`):** a format is ONE self-contained directory (or `tests/formats/<name>/` for test-only formats) with **zero edits outside that directory**:
+  1. **Auto-discovery:** export `const velri_format_vtable *velri_format_<name>_vtable(void)` (`probe`, `open`, `read_desc`, `find_tensor`, `close`, plus optional `canonical_name`, `tensor_count`, `tensor_at`, `read_metadata`, `stream_tensor`, `attach_builder`, `materialize_weight`). CMake discovers `src/formats/*/` into generated `formats.h`, includes optional `format.cmake` (for per-format SPIR-V/ISA rules; otherwise auto-globs `*.c`), and includes optional `tests.cmake` when `BUILD_TESTING=ON`.
+  2. **Canonical HF tensor names:** map native container names to canonical HuggingFace names (`model.layers.N.self_attn.q_proj.weight`, etc.) inside the format so architectures and `detect_from_tensors` remain format-agnostic (see contract in `src/formats/format.h`).
+  3. **Typed metadata & tokenizer source:** return a typed `velri_model_desc` from `read_desc` and supply a typed `velri_tokenizer_source` via `velri_format_metadata.tokenizer_source` (zero JSON required; HF `tokenizer.json` is parsed into the same typed source).
+  4. **Mandatory pure-MatOp fallback for `VELRI_OP_CUSTOM`:** probe per-device provider support via `velri_format_device_supports_graph`; use the provider when present and fall back to pure MatOps (`LINEAR` / `GATHER` / `FWHT`) + `materialize_weight` otherwise so every model runs on every backend without `UNSUPPORTED`.
 
 ## 4. Mandatory Verification Commands
 - Architecture check: `python3 tools/check_architecture.py` (also runs in `ctest`).

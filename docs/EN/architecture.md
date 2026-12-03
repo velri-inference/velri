@@ -4,7 +4,7 @@
 
 **Velri** owns the model and inference layer: loading model files and weights, composing architectures from reusable blocks, resolving placement rules, and managing sessions and generation. All computation, kernel launch graphs, and device backends live inside **`velri-lib/`** ([velri-lib/docs/EN/architecture.md](../../velri-lib/docs/EN/architecture.md)).
 
-**Status:** `VelriLib::velri` (CPU Slang AOT + opt-in Vulkan 1.3 with DAG barrier elision, persistent captured decode graphs, FlashDecoding Split-KV, and shared cross-plan WEIGHT/STATE arenas), streaming C23 JSON + cascading placement (`src/format/json.{h,c}`, `src/config/placement.{h,c}`), engine layer/architecture composition (`src/model/`: GPT-2, Llama/Qwen2), and the public C23 engine runtime (`include/velri/velri.h`, `src/runtime/`) are implemented and tested. `.vtq` weight loading, tokenizers, and CLI/HTTP apps follow in [roadmap.md](roadmap.md).
+**Status:** `VelriLib::velri` (CPU Slang AOT + opt-in Vulkan 1.3 with DAG barrier elision, persistent captured decode graphs, FlashDecoding Split-KV, and shared cross-plan WEIGHT/STATE arenas), streaming C23 JSON + cascading placement (`src/json/json.c`, `src/config/placement.{h,c}`), plug-in weight formats (`src/formats/<name>/`, starting with `.vtq` v2), typed-source BPE tokenizer (`src/tokenizer/`), engine layer/architecture composition (`src/models/`: GPT-2, Llama/Qwen2), public C23 engine runtime (`include/velri/velri.h`, `src/runtime/`), and UNIX CLI / OpenAI HTTP server (`apps/`) are implemented and tested. Further model families and tooling follow in [roadmap.md](roadmap.md).
 
 ---
 
@@ -33,13 +33,22 @@ flowchart TD
 | Project / Directory | Status | Responsibility |
 | :--- | :--- | :--- |
 | Velri: `include/velri/` | Implemented | Public C23 engine API (`Context`, `Model`, `Program`, `Session`, `Cancel`) |
-| Velri: `src/model/`, `src/config/`, `src/format/` | Active (in progress) | Family adapters (`gpt2`, `llama`), engine layer helpers, cascading JSON placement, streaming JSON scanner, weight format readers |
+| Velri: `src/models/`, `src/config/`, `src/formats/`, `src/tokenizer/` | Implemented | Auto-discovered family adapters (`gpt2`, `llama`), cascading JSON placement, auto-discovered plug-in weight formats (`src/formats/<name>/`), typed-source BPE tokenizer |
 | Velri: `src/runtime/` | Implemented (core) | Dual-plan zero-duplication runtime, sessions, chunked prefill, zero-alloc deterministic sampling |
 | Velri: `apps/` | Planned | Tokenization, chat templates, CLI (`inspect`, `run`, `chat`, `bench`), and optional HTTP/SSE server |
 | Velri: `tests/integration/` | Implemented | Public C API consumer check and installed `VelriLib` package test |
 | `velri-lib/` | Partially implemented | Tensors, graph, Slang AOT kernels, CPU/Vulkan backends, `velri_pool` ([details](../../velri-lib/docs/EN/architecture.md)) |
 
 Shared blocks never branch on model-family names and contain zero device-specific code (no AVX intrinsics, Vulkan calls, or thread pools). The engine and library never create competing CPU thread pools: one shared pool belongs to the `velri-lib` context.
+
+### Weight Format Plug-In Contract (`src/formats/<name>/`)
+
+Adding a new weight container format (for example GGUF or safetensors) requires adding **one self-contained directory** `src/formats/<name>/` (or `tests/formats/<name>/` for test-only formats) with zero edits anywhere else in the engine:
+
+1. **CMake auto-discovery:** CMake scans `src/formats/*/` (and `tests/formats/*/` when `BUILD_TESTING=ON`), generates `formats.h` registering `velri_format_<name>_vtable()`, includes an optional per-format `format.cmake` for custom kernel/shader build rules (otherwise auto-globbing `*.c`), and includes an optional `tests.cmake`.
+2. **Canonical HuggingFace tensor names:** model architectures (`src/models/arch/`) stay format-agnostic and address weights by canonical HuggingFace names (`model.layers.N.self_attn.q_proj.weight`, etc.). Each format maps its native tensor names to canonical names internally (`canonical_name`, `find_tensor`, `tensor_at`, `detect_from_tensors`; documented in `src/formats/format.h`).
+3. **Typed metadata and typed tokenizer source:** formats populate a typed `velri_model_desc` in `read_desc` and can pass a typed `velri_tokenizer_source` (vocab + scores/ranks, merges, token types, special token IDs, pre-tokenizer/decoder kind, chat template) via `velri_format_metadata.tokenizer_source` with zero JSON. HuggingFace `tokenizer.json` parsing is implemented as one producer of `velri_tokenizer_source`.
+4. **Mandatory pure-MatOp fallback for `VELRI_OP_CUSTOM`:** quantized formats that emit `VELRI_OP_CUSTOM` ops probe per-device provider availability (`velri_format_device_supports_graph`) and MUST provide a pure-MatOp fallback (`LINEAR` / `GATHER` / `FWHT`, dequantizing at load/bind time via `materialize_weight`) whenever a backend has no provider. Missing a custom provider never causes `VELRI_RC_ERR_UNSUPPORTED`.
 
 ---
 
