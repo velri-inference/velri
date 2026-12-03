@@ -124,32 +124,6 @@ cleanup:
     return (velri_mb_status(mb) == VELRI_OK) ? state : VELRI_TENSOR_NONE;
 }
 
-velri_tensor velri_block_attention_core(velri_model_builder *mb, velri_tensor q, velri_tensor k_in,
-                                        velri_tensor v_in, velri_tensor k_cache,
-                                        velri_tensor v_cache,
-                                        const velri_attention_core_spec *spec) {
-    if (velri_mb_status(mb) != VELRI_OK) {
-        return VELRI_TENSOR_NONE;
-    }
-    if (!spec) {
-        velri_mb_set_error(mb, VELRI_ERR_INVALID);
-        return VELRI_TENSOR_NONE;
-    }
-    const velri_sdpa_params params = {
-        .n_heads = spec->n_heads,
-        .n_kv_heads = spec->n_kv_heads,
-        .head_dim_k = spec->head_dim_k,
-        .head_dim_v = spec->head_dim_v,
-        .sliding_window = spec->sliding_window,
-        .max_ctx = spec->max_ctx,
-        .scale = spec->scale,
-        .causal = spec->causal,
-        .ring_kv = spec->ring_kv,
-        .inplace_q = spec->inplace_q,
-    };
-    return velri_region_sdpa(velri_mb_compute(mb), q, k_in, v_in, k_cache, v_cache, &params);
-}
-
 velri_tensor velri_block_latent_attention(velri_model_builder *mb, velri_tensor x,
                                           velri_tensor h_lat, const char *prefix,
                                           const velri_attention_spec *spec) {
@@ -249,7 +223,7 @@ velri_tensor velri_block_latent_attention(velri_model_builder *mb, velri_tensor 
         goto cleanup;
     }
 
-    const velri_attention_core_spec core = {
+    const velri_sdpa_params sdpa = {
         .n_heads = spec->n_heads,
         .n_kv_heads = 1U,
         .head_dim_k = d_lat,
@@ -262,7 +236,7 @@ velri_tensor velri_block_latent_attention(velri_model_builder *mb, velri_tensor 
         .inplace_q = true,
     };
     velri_tensor h_bar =
-        velri_block_attention_core(mb, q_abs, h_lat, h_lat, h_cache, h_cache, &core);
+        velri_region_sdpa(velri_mb_compute(mb), q_abs, h_lat, h_lat, h_cache, h_cache, &sdpa);
 
     velri_tensor attn =
         velri_b_batched_linear(velri_mb_compute(mb), h_bar, w_v, b_v, spec->n_heads,
@@ -389,7 +363,7 @@ velri_tensor velri_block_dense_attention(velri_model_builder *mb, velri_tensor x
         goto cleanup;
     }
 
-    const velri_attention_core_spec core = {
+    const velri_sdpa_params sdpa = {
         .n_heads = spec->n_heads,
         .n_kv_heads = spec->n_kv_heads,
         .head_dim_k = spec->head_dim,
@@ -400,7 +374,7 @@ velri_tensor velri_block_dense_attention(velri_model_builder *mb, velri_tensor x
         .causal = spec->causal,
         .ring_kv = ring_kv,
     };
-    velri_tensor attn = velri_block_attention_core(mb, q, k, v, k_cache, v_cache, &core);
+    velri_tensor attn = velri_region_sdpa(velri_mb_compute(mb), q, k, v, k_cache, v_cache, &sdpa);
     out = velri_block_linear(mb, attn, prefix, spec->o_name, spec->dtype, d_model, spec->o_bias);
 
 cleanup:
