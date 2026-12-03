@@ -3,6 +3,7 @@
 #endif
 
 #include "formats/vtq/vtq_internal.h"
+#include "runtime/runtime_internal.h"
 #include "velri/velri.h"
 #include <velri_lib/velri_lib.h>
 
@@ -1199,9 +1200,17 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
     qtest_write_vtq(vpath, footer, &list);
 
     velri_ctx *ectx = nullptr;
-    CHECK_RC(velri_ctx_create(nullptr, &ectx), "create engine ctx for fallback parity");
+    velri_ctx *fb_ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ectx), "create engine ctx for provider path");
+    CHECK_RC(velri_ctx_create(nullptr, &fb_ctx), "create isolated engine ctx for fallback path");
+    /* Disable custom providers on `fb_ctx` ONLY before preparing `ectx` programs, proving
+     * per-context isolation (no process-global state leak between contexts). */
+    fb_ctx->custom_provider_disable_mask = ~UINT64_C(0);
     velri_model *model = nullptr;
-    CHECK_RC(velri_model_load_file(ectx, vpath, &model), "load synth trellis vtq");
+    velri_model *fb_model = nullptr;
+    CHECK_RC(velri_model_load_file(ectx, vpath, &model), "load synth trellis vtq (provider ctx)");
+    CHECK_RC(velri_model_load_file(fb_ctx, vpath, &fb_model),
+             "load synth trellis vtq (fallback ctx)");
 
     const char *placements[3] = {
         "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}",
@@ -1223,10 +1232,12 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
             .prefill_chunk_size = 8U,
         };
 
-        /* 1. Native provider path */
-        velri_format_set_custom_providers_enabled(true);
+        /* 1. Native provider path on `ectx` (unaffected by `fb_ctx->custom_provider_disable_mask`) */
         velri_program *prov_prog = nullptr;
         CHECK_RC(velri_program_prepare(ectx, model, &popts, &prov_prog), "prepare provider");
+        CHECK(velri_manifest_find_weight(&prov_prog->decode_manifest,
+                                         "model.layers.0.self_attn.q_proj.vtq.data") != nullptr,
+              "provider ctx keeps native quantized weights despite fb_ctx disable mask");
         velri_session *prov_sess = nullptr;
         CHECK_RC(velri_session_create(prov_prog, nullptr, &prov_sess), "session provider");
         velri_step_result prov_pre = {0}, prov_dec = {0};
@@ -1247,16 +1258,19 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
         CHECK_RC(velri_session_destroy(prov_sess), "destroy prov_sess");
         CHECK_RC(velri_program_destroy(prov_prog), "destroy prov_prog");
 
-        /* 2. Provider lookup disabled -> pure-MatOp fallback path (dry-run + live run) */
-        velri_format_set_custom_providers_enabled(false);
+        /* 2. Provider lookup disabled on `fb_ctx` -> pure-MatOp fallback path (dry-run + live) */
         velri_program_options dry_opts = popts;
         dry_opts.dry_run = true;
         velri_program *dry_prog = nullptr;
-        CHECK_RC(velri_program_prepare(ectx, model, &dry_opts, &dry_prog), "dry-run fallback");
+        CHECK_RC(velri_program_prepare(fb_ctx, fb_model, &dry_opts, &dry_prog),
+                 "dry-run fallback");
         CHECK_RC(velri_program_destroy(dry_prog), "destroy dry_prog");
 
         velri_program *fb_prog = nullptr;
-        CHECK_RC(velri_program_prepare(ectx, model, &popts, &fb_prog), "prepare fallback");
+        CHECK_RC(velri_program_prepare(fb_ctx, fb_model, &popts, &fb_prog), "prepare fallback");
+        CHECK(velri_manifest_find_weight(&fb_prog->decode_manifest,
+                                         "model.layers.0.self_attn.q_proj.vtq.deq") != nullptr,
+              "fallback ctx selects pure-MatOp .vtq.deq weights");
         velri_session *fb_sess = nullptr;
         CHECK_RC(velri_session_create(fb_prog, nullptr, &fb_sess), "session fallback");
         velri_step_result fb_pre = {0}, fb_dec = {0};
@@ -1291,10 +1305,11 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
 
         CHECK_RC(velri_session_destroy(fb_sess), "destroy fb_sess");
         CHECK_RC(velri_program_destroy(fb_prog), "destroy fb_prog");
-        velri_format_set_custom_providers_enabled(true);
     }
 
+    CHECK_RC(velri_model_destroy(fb_model), "destroy synth trellis fb_model");
     CHECK_RC(velri_model_destroy(model), "destroy synth trellis model");
+    CHECK_RC(velri_ctx_destroy(fb_ctx), "destroy fallback ctx");
     CHECK_RC(velri_ctx_destroy(ectx), "destroy engine ctx");
     remove(vpath);
     for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);

@@ -854,8 +854,6 @@ int main(void) {
     const uint8_t magic[4] = {VELRI_TOY_MAGIC_0, VELRI_TOY_MAGIC_1, VELRI_TOY_MAGIC_2,
                               VELRI_TOY_MAGIC_3};
     CHECK(velri_format_probe(magic, sizeof(magic)) == toy_vt, "magic-byte probe selects toy");
-    CHECK(velri_format_custom_providers_enabled(),
-          "custom provider lookup stays enabled (toy registers 0 providers)");
 
     char canon[VELRI_FORMAT_TENSOR_NAME_MAX];
     CHECK_RC(velri_format_canonical_name(toy_vt, nullptr, "blk.3.attn_q", canon, sizeof(canon)),
