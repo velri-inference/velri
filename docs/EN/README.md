@@ -21,7 +21,7 @@ Computation, kernel launch graphs, and device backends live in **`velri-lib/`** 
 ### Velri Engine (`docs/EN/`)
 | Document | Contents |
 | :--- | :--- |
-| [Architecture & Stack](architecture.md) | Engine pipeline, `velri-lib` boundary, build instructions, and dependencies (C23, Slang AOT, Vulkan, VMA, zero-dep JSON) |
+| [Architecture & Stack](architecture.md) | Engine pipeline, `velri-lib` boundary, build instructions, and dependencies (C23, Slang AOT, Vulkan, zero-dep JSON) |
 | [Blocks & Configuration](blocks-and-config.md) | Model composition from reusable blocks, K/V roles, and target JSON placement schema |
 | [Public C API & Server](api.md) | `Context`, `Model`, `Program`, `Session`, errors/cancellation, UNIX CLI (`serve`/`inspect`), and OpenAI-compatible HTTP/SSE server (`velri_oai`) |
 | [Performance Methodology](performance.md) | How we measure speed (TFLOPS/TOPS, GB/s), ceiling references, and comparison tables |

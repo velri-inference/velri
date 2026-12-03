@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 enum {
-    OAI_MAX_CONCURRENCY = 64U,
+    OAI_MAX_CONCURRENCY = VELRI_SERVER_MAX_CONCURRENT_REQUESTS,
     OAI_MAX_CONNS = 256U,
     OAI_MAX_CLIENT_STOPS = 8U,
     OAI_MAX_STOPS = 12U, /* Up to 8 client stops + 4 reserved chat-template stops */
@@ -15,7 +15,7 @@ enum {
     OAI_MAX_HEADER_BYTES = 64U * 1024U,
     OAI_MAX_BODY_BYTES = 16U * 1024U * 1024U,
     OAI_DEFAULT_MAX_TOKENS = 256U,
-    OAI_RECV_TIMEOUT_MS = 30000,
+    OAI_SEND_STALL_TIMEOUT_MS = 30000,
     OAI_KEEPALIVE_TIMEOUT_MS = 15000,
     OAI_KEEPALIVE_MAX_REQS = 128U
 };
@@ -66,7 +66,7 @@ bool oai_net_listen(const char *host, uint16_t port, oai_socket *out_sock,
                     uint16_t *out_bound_port, char *err_msg, size_t err_cap);
 /* Accept one pending client without blocking. Returns 1 if accepted, 0 if would-block, -1 on error. */
 int oai_net_accept_nb(oai_socket listen_sock, oai_socket *out_client);
-void oai_net_configure_client(oai_socket sock, int recv_timeout_ms);
+void oai_net_configure_client(oai_socket sock);
 bool oai_net_set_nonblock(oai_socket sock, bool nonblock);
 /* Non-blocking recv: returns >0 bytes, 0 on orderly EOF, -1 on EAGAIN/would-block, -2 on error. */
 ptrdiff_t oai_net_recv_nb(oai_socket sock, void *dst, size_t cap);
@@ -83,7 +83,6 @@ oai_socket oai_wakeup_poll_fd(const oai_wakeup *w);
 void oai_wakeup_signal(oai_wakeup *w);
 void oai_wakeup_drain(oai_wakeup *w);
 
-uint64_t oai_monotonic_ns(void);
 int64_t oai_unix_time_sec(void);
 
 bool oai_thread_spawn(oai_thread **out_t, oai_thread_fn fn, void *arg);
@@ -117,14 +116,9 @@ typedef struct {
     size_t cap_messages;
 
     velri_sampling_params sampling;
-    bool has_temperature;
-    bool has_top_p;
-    bool has_top_k;
-    bool has_min_p;
     bool has_seed;
 
     uint32_t max_tokens;
-    bool has_max_tokens;
     bool stream;
     bool include_usage;
 
@@ -141,8 +135,11 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
 
 /* ---- Chat Formatting, UTF-8 Streaming & Stop Matching (`oai_chat.c`) ---- */
 
+typedef struct oai_jinja_prog oai_jinja_prog;
+
 bool oai_chat_template_valid(const char *name);
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
+                            const oai_jinja_prog *compiled_tpl, bool enable_thinking,
                             const oai_chat_message *msgs, size_t num_msgs, oai_buf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
                             uint32_t *io_num_stops, bool *out_add_bos);

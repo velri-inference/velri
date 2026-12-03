@@ -30,10 +30,6 @@ static velri_rc parse_hf_config(const velri_hf_config *raw, velri_model_desc *d,
 }
 
 static velri_rc validate_desc(velri_model_desc *norm, char *err_buf, size_t err_cap) {
-    if (norm->attn_logit_softcap > 0.0f || norm->final_logit_softcap > 0.0f) {
-        snprintf(err_buf, err_cap, "logit softcapping is not yet supported");
-        return VELRI_RC_ERR_UNSUPPORTED;
-    }
     return velri_arch_validate_rope_desc(norm, err_buf, err_cap);
 }
 
@@ -41,6 +37,7 @@ static const velri_arch_policy arch_policy = {
     .has_auto_rope = true,
     .hf_model_types = k_llama_hf_types,
     .parse_hf_config = parse_hf_config,
+    .detect_from_tensors = velri_arch_detect_rms_pre_norm_tensors,
     .validate_desc = validate_desc,
 };
 

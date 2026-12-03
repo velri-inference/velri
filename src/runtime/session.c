@@ -13,8 +13,8 @@ static void session_cleanup_partial(velri_session *sess) {
         velri_slot_destroy(sess->decode_slot);
     }
     velri_sampler_destroy(&sess->sampler);
-    velri_rt_aligned_free(sess->token_ids_buf);
-    velri_rt_aligned_free(sess->logits_buf);
+    velri_os_aligned_free(sess->token_ids_buf);
+    velri_os_aligned_free(sess->logits_buf);
     free(sess->committed_tokens);
     free(sess);
 }
@@ -178,8 +178,8 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     atomic_init(&sess->needs_reset, false);
     atomic_init(&sess->in_step, false);
 
-    sess->token_ids_buf = (int32_t *)velri_rt_aligned_alloc(64U, sess->token_ids_bytes);
-    sess->logits_buf = (float *)velri_rt_aligned_alloc(64U, sess->logits_bytes);
+    sess->token_ids_buf = (int32_t *)velri_os_aligned_alloc(64U, sess->token_ids_bytes);
+    sess->logits_buf = (float *)velri_os_aligned_alloc(64U, sess->logits_bytes);
     sess->committed_tokens = (int32_t *)calloc((size_t)sess->max_ctx, sizeof(int32_t));
     if (!sess->token_ids_buf || !sess->logits_buf || !sess->committed_tokens) {
         velri_rt_ctx_set_error(prog->ctx, "session_create: out of memory allocating IO buffers");
@@ -189,12 +189,8 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     memset(sess->token_ids_buf, 0, sess->token_ids_bytes);
     memset(sess->logits_buf, 0, sess->logits_bytes);
 
-    uint64_t seed = 0x56454C52495F3031ULL; /* Deterministic default ("VELRI_01") */
-    if (opts && opts->has_prng_seed) {
-        seed = opts->prng_seed;
-    } else if (prog->has_default_seed) {
-        seed = prog->default_seed;
-    }
+    uint64_t seed =
+        velri_rt_default_seed(prog, opts && opts->has_prng_seed, opts ? opts->prng_seed : 0ULL);
     fail_rc = velri_sampler_init(&sess->sampler, prog->vocab_size, seed);
     if (fail_rc != VELRI_RC_OK) {
         velri_rt_ctx_set_error(prog->ctx, "session_create: sampler init failed");
@@ -304,14 +300,13 @@ velri_rc velri_session_step(velri_session *sess, const int32_t *token_ids, uint3
     }
 
     int32_t sampled = -1;
-    bool skipped_logits = false;
+    bool skipped_logits = (sampling != nullptr && sampling->skip_logits);
     if (sampling) {
         if (want_gpu_argmax && gpu_argmax >= 0) {
             if (sampling->reseed) {
                 sess->sampler.rng_state = sampling->seed;
             }
             sampled = gpu_argmax;
-            skipped_logits = true;
         } else {
             rc = velri_sampler_sample(&sess->sampler, sess->logits_buf, sampling, &sampled);
             if (rc != VELRI_RC_OK) {

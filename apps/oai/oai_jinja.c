@@ -1572,23 +1572,40 @@ static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end
     return ok;
 }
 
-bool oai_jinja_render(const char *tpl, size_t tpl_len, const oai_chat_message *msgs,
-                      size_t num_msgs, bool add_generation_prompt, const char *bos_token,
-                      const char *eos_token, oai_buf *out) {
-    if (!tpl || tpl_len == 0U || !out) return false;
+struct oai_jinja_prog {
+    j_arena arena;
+    j_tpl_tok *toks;
+    size_t n_toks;
+};
+
+oai_jinja_prog *oai_jinja_compile(const char *tpl, size_t tpl_len) {
+    if (!tpl || tpl_len == 0U) return nullptr;
+    oai_jinja_prog *prog = (oai_jinja_prog *)calloc(1U, sizeof(*prog));
+    if (!prog) return nullptr;
+    char *copy = j_strdup_n(&prog->arena, tpl, tpl_len);
+    if (!copy || !tokenize_template(&prog->arena, copy, tpl_len, &prog->toks, &prog->n_toks) ||
+        prog->arena.oom) {
+        oai_jinja_free(prog);
+        return nullptr;
+    }
+    return prog;
+}
+
+void oai_jinja_free(oai_jinja_prog *prog) {
+    if (!prog) return;
+    j_arena_free(&prog->arena);
+    free(prog);
+}
+
+bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, size_t num_msgs,
+                    bool add_generation_prompt, bool enable_thinking, const char *bos_token,
+                    const char *eos_token, oai_buf *out) {
+    if (!prog || !out) return false;
     oai_buf_clear(out);
 
     j_vm vm;
     memset(&vm, 0, sizeof(vm));
     vm.out = out;
-
-    j_tpl_tok *toks = nullptr;
-    size_t n_toks = 0U;
-    if (!tokenize_template(&vm.arena, tpl, tpl_len, &toks, &n_toks)) {
-        j_arena_free(&vm.arena);
-        oai_buf_clear(out);
-        return false;
-    }
 
     if (!vm_push_scope(&vm)) {
         j_arena_free(&vm.arena);
@@ -1610,13 +1627,14 @@ bool oai_jinja_render(const char *tpl, size_t tpl_len, const oai_chat_message *m
     }
     vm_set_var(&vm, "messages", 8U, (jv){.kind = JV_LIST, .u.list = msg_list});
     vm_set_var(&vm, "add_generation_prompt", 21U, jv_bool(add_generation_prompt));
-    vm_set_var(&vm, "enable_thinking", 15U, jv_bool(true));
+    vm_set_var(&vm, "enable_thinking", 15U, jv_bool(enable_thinking));
     vm_set_var(&vm, "bos_token", 9U,
                jv_str_view(bos_token ? bos_token : "", bos_token ? strlen(bos_token) : 0U));
     vm_set_var(&vm, "eos_token", 9U,
                jv_str_view(eos_token ? eos_token : "", eos_token ? strlen(eos_token) : 0U));
 
-    bool ok = !vm.failed && exec_range(&vm, toks, 0U, n_toks) && !vm.failed && !vm.arena.oom;
+    bool ok =
+        !vm.failed && exec_range(&vm, prog->toks, 0U, prog->n_toks) && !vm.failed && !vm.arena.oom;
     j_arena_free(&vm.arena);
     if (!ok) {
         oai_buf_clear(out);

@@ -5,6 +5,7 @@
 #include "oai_internal.h"
 #include "oai_jinja.h"
 #include "velri_oai.h"
+#include <velri/json.h>
 #include <velri/velri.h>
 
 #include <ctype.h>
@@ -12,11 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <process.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -53,6 +56,53 @@ typedef int test_sock_t;
 #define TEST_INVALID_SOCK (-1)
 static void test_close_sock(test_sock_t s) { close(s); }
 #endif
+
+static void make_temp_vtq_path(char *dst, size_t dst_cap, const char *tag) {
+    const char *tdir = nullptr;
+#if defined(_WIN32)
+    tdir = getenv("TEMP");
+    if (!tdir || !tdir[0]) tdir = getenv("TMP");
+    if (!tdir || !tdir[0]) tdir = ".";
+    unsigned long pid = (unsigned long)_getpid();
+    char sep = '\\';
+#else
+    tdir = getenv("TMPDIR");
+    if (!tdir || !tdir[0]) tdir = "/tmp";
+    unsigned long pid = (unsigned long)getpid();
+    char sep = '/';
+#endif
+    size_t tlen = strlen(tdir);
+    bool has_sep = (tlen > 0U && (tdir[tlen - 1U] == '/' || tdir[tlen - 1U] == '\\'));
+    int n = has_sep ? snprintf(dst, dst_cap, "%svelri_test_oai_%s_%lu.vtq", tdir, tag, pid)
+                    : snprintf(dst, dst_cap, "%s%cvelri_test_oai_%s_%lu.vtq", tdir, sep, tag, pid);
+    CHECK(n > 0 && (size_t)n < dst_cap, "format temp vtq path");
+}
+
+static bool test_file_json_sink(void *ctx, const char *data, size_t len) {
+    FILE *out = (FILE *)ctx;
+    return len == 0U || fwrite(data, 1U, len, out) == len;
+}
+
+static bool test_fail_json_sink(void *ctx, const char *data, size_t len) {
+    (void)ctx;
+    (void)data;
+    (void)len;
+    return false;
+}
+
+static bool test_jinja_render(const char *tpl, size_t tpl_len, const oai_chat_message *msgs,
+                              size_t num_msgs, bool add_generation_prompt, bool enable_thinking,
+                              const char *bos_token, const char *eos_token, oai_buf *out) {
+    oai_jinja_prog *prog = oai_jinja_compile(tpl, tpl_len);
+    if (!prog) {
+        oai_buf_clear(out);
+        return false;
+    }
+    bool ok = oai_jinja_eval(prog, msgs, num_msgs, add_generation_prompt, enable_thinking,
+                             bos_token, eos_token, out);
+    oai_jinja_free(prog);
+    return ok;
+}
 
 static test_sock_t http_connect(uint16_t port) {
     test_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
@@ -198,45 +248,80 @@ static void test_req_cb(void *user, const velri_oai_request_stats *st) {
 }
 
 static void test_server_config_parser(void) {
-    const char *j_def = "{\"model\":{\"path\":\"models/test.vtq\"}}";
     velri_server_config sc;
-    char err[256] = {0};
-    CHECK_RC(velri_config_parse_server(j_def, strlen(j_def), &sc, err, sizeof(err)),
-             "parse default server cfg");
+    CHECK_RC(velri_config_get_server(nullptr, &sc), "null cfg returns canonical defaults");
     CHECK(strcmp(sc.host, "127.0.0.1") == 0 && sc.port == 8080U &&
-              sc.max_concurrent_requests == 1U && strcmp(sc.model_path, "models/test.vtq") == 0,
+              sc.max_concurrent_requests == 1U && sc.chat_template[0] == '\0' && sc.enable_thinking,
+          "canonical server defaults");
+
+    const char *j_def = "{\"model\":{\"path\":\"models/test.vtq\"}}";
+    velri_config *cfg = nullptr;
+    char err[256] = {0};
+    CHECK_RC(velri_config_parse(j_def, strlen(j_def), &cfg, err, sizeof(err)),
+             "parse default server cfg");
+    CHECK_RC(velri_config_get_server(cfg, &sc), "get default server cfg");
+    velri_config_destroy(cfg);
+    CHECK(strcmp(sc.host, "127.0.0.1") == 0 && sc.port == 8080U &&
+              sc.max_concurrent_requests == 1U && strcmp(sc.model_path, "models/test.vtq") == 0 &&
+              sc.enable_thinking,
           "default server config fields");
 
     const char *j_custom =
         "{\"model\":{\"path\":\"m.vtq\"},"
+        "\"chat-template\":{\"name\":\"chatml\",\"kwargs\":{\"enable_thinking\":false}},"
         "\"server\":{\"host\":\"0.0.0.0\",\"port\":9091,\"max-concurrent-requests\":4}}";
-    CHECK_RC(velri_config_parse_server(j_custom, strlen(j_custom), &sc, err, sizeof(err)),
+    CHECK_RC(velri_config_parse(j_custom, strlen(j_custom), &cfg, err, sizeof(err)),
              "parse custom server cfg");
-    CHECK(strcmp(sc.host, "0.0.0.0") == 0 && sc.port == 9091U && sc.max_concurrent_requests == 4U,
-          "custom server config fields");
+    CHECK_RC(velri_config_get_server(cfg, &sc), "get custom server cfg");
+    velri_config_destroy(cfg);
+    CHECK(strcmp(sc.host, "0.0.0.0") == 0 && sc.port == 9091U && sc.max_concurrent_requests == 4U &&
+              strcmp(sc.chat_template, "chatml") == 0 && !sc.enable_thinking,
+          "custom server + chat-template config fields");
 
     const char *j_bad = "{\"model\":{\"path\":\"m.vtq\"},\"server\":{\"port\":70000}}";
-    CHECK(velri_config_parse_server(j_bad, strlen(j_bad), &sc, err, sizeof(err)) != VELRI_RC_OK,
+    CHECK(velri_config_parse(j_bad, strlen(j_bad), &cfg, err, sizeof(err)) != VELRI_RC_OK,
           "reject out-of-range port");
 
-    /* Verify shared UTF-8-sanitizing JSON string writer and monotonic clock helper. */
-    uint64_t t0 = velri_oai_monotonic_ns();
+    const char *j_conc =
+        "{\"model\":{\"path\":\"m.vtq\"},\"server\":{\"max-concurrent-requests\":65}}";
+    CHECK(velri_config_parse(j_conc, strlen(j_conc), &cfg, err, sizeof(err)) == VELRI_RC_ERR_INVALID,
+          "reject concurrency > 64 at config parse time");
+
+    /* Verify public version string, UTF-8-sanitizing JSON writer, and monotonic clock helper. */
+    const char *ver = velri_version_string();
+    CHECK(ver != nullptr && ver[0] != '\0' && strchr(ver, '.') != nullptr,
+          "velri_version_string returns non-empty semantic version");
+    uint64_t t0 = velri_monotonic_ns();
     FILE *tf = tmpfile();
     CHECK(tf != nullptr, "tmpfile for json str");
     if (tf) {
-        const char bad_utf8[] = {'a', '"', '\n', (char)0xFF, 'b', '\0'};
-        velri_oai_fput_json_str(tf, bad_utf8);
+        const char bad_utf8[] = {'a', '"', '\n', 0x01, (char)0xFF, 'b'};
+        CHECK(velri_json_write_str(bad_utf8, sizeof(bad_utf8), test_file_json_sink, tf),
+              "velri_json_write_str succeeds with FILE* sink");
         rewind(tf);
         char buf[64] = {0};
         size_t rn = fread(buf, 1U, sizeof(buf) - 1U, tf);
         fclose(tf);
-        const char expect[] = "\"a\\\"\\n\xEF\xBF\xBD" "b\"";
+        const char expect[] = "\"a\\\"\\n\\u0001\xEF\xBF\xBD" "b\"";
         CHECK(rn == strlen(expect) && memcmp(buf, expect, rn) == 0,
-              "velri_oai_fput_json_str escapes ASCII and replaces invalid UTF-8 with U+FFFD");
+              "velri_json_write_str escapes ASCII/control and replaces invalid UTF-8 with U+FFFD");
+
+        oai_buf ob;
+        oai_buf_init(&ob);
+        CHECK(oai_buf_append_json_str(&ob, bad_utf8, sizeof(bad_utf8)),
+              "oai_buf_append_json_str delegates to velri_json_write_str");
+        CHECK(ob.len == strlen(expect) && memcmp(ob.data, expect, ob.len) == 0,
+              "oai_buf_append_json_str matches FILE* sink byte-for-byte");
+        oai_buf_free(&ob);
+
+        CHECK(!velri_json_write_str("x", 1U, test_fail_json_sink, nullptr),
+              "velri_json_write_str propagates sink failure");
+        CHECK(!velri_json_write_str(nullptr, 1U, test_file_json_sink, nullptr),
+              "velri_json_write_str rejects null data with non-zero len");
     }
-    uint64_t t1 = velri_oai_monotonic_ns();
-    CHECK(t1 >= t0, "velri_oai_monotonic_ns is non-decreasing");
-    printf("  [PASS] velri_config_parse_server defaults, overrides, and validation\n");
+    uint64_t t1 = velri_monotonic_ns();
+    CHECK(t1 >= t0, "velri_monotonic_ns is non-decreasing");
+    printf("  [PASS] velri_config_get_server defaults, chat-template, overrides, and validation\n");
 }
 
 static float *alloc_det(size_t n, uint32_t seed, float bias) {
@@ -286,8 +371,8 @@ static void test_chat_templates(void) {
         char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN];
         uint32_t nstops = 0U;
         bool add_bos = false;
-        CHECK(oai_format_chat_prompt(nullptr, cases[i].tpl, msgs, 2U, &out, stops, &nstops,
-                                     &add_bos),
+        CHECK(oai_format_chat_prompt(nullptr, cases[i].tpl, nullptr, true, msgs, 2U, &out,
+                                     stops, &nstops, &add_bos),
               cases[i].tpl);
         CHECK(out.data && strstr(out.data, cases[i].must_contain) != nullptr, cases[i].tpl);
         bool saw_stop = false;
@@ -321,11 +406,19 @@ static void test_chat_templates(void) {
             "{{- '<|im_end|>\n' -}}"
             "{%- endfor -%}"
             "{%- if add_generation_prompt -%}<|im_start|>assistant\n{% if enable_thinking %}<think>\n{% endif %}{%- endif -%}";
-        CHECK(oai_jinja_render(qwen3_tpl, strlen(qwen3_tpl), jmsgs, 4U, true, "", "<|im_end|>", &out),
-              "jinja qwen3 render");
+        oai_jinja_prog *q3_prog = oai_jinja_compile(qwen3_tpl, strlen(qwen3_tpl));
+        CHECK(q3_prog != nullptr, "compile qwen3 jinja template once");
+        CHECK(oai_jinja_eval(q3_prog, jmsgs, 4U, true, true, "", "<|im_end|>", &out),
+              "jinja qwen3 eval (enable_thinking=true)");
         CHECK(out.data && strstr(out.data, "<|im_start|>assistant\nHello<|im_end|>\n") != nullptr &&
                   strstr(out.data, "<|im_start|>assistant\n<think>\n") != nullptr,
-              "jinja qwen3 strips prior think and emits generation prompt");
+              "jinja qwen3 strips prior think and emits <think> when enable_thinking=true");
+        CHECK(oai_jinja_eval(q3_prog, jmsgs, 4U, true, false, "", "<|im_end|>", &out),
+              "jinja qwen3 eval (enable_thinking=false)");
+        CHECK(out.data && strstr(out.data, "<|im_start|>assistant\nHello<|im_end|>\n") != nullptr &&
+                  strstr(out.data, "<think>\n") == nullptr,
+              "jinja qwen3 omits <think> when enable_thinking=false");
+        oai_jinja_free(q3_prog);
 
         /* 2. Llama-3.1 with bos_token & trim. */
         const char *l3_tpl =
@@ -334,8 +427,8 @@ static void test_chat_templates(void) {
             "{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + (message['content'] | trim) + '<|eot_id|>' }}"
             "{%- endfor %}"
             "{%- if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}";
-        CHECK(oai_jinja_render(l3_tpl, strlen(l3_tpl), jmsgs, 2U, true, "<|begin_of_text|>",
-                               "<|eot_id|>", &out),
+        CHECK(test_jinja_render(l3_tpl, strlen(l3_tpl), jmsgs, 2U, true, true, "<|begin_of_text|>",
+                                "<|eot_id|>", &out),
               "jinja llama3.1 render");
         CHECK(out.data &&
                   strcmp(out.data,
@@ -361,7 +454,8 @@ static void test_chat_templates(void) {
             "{{- message['content'] | trim + '<end_of_turn>\n' }}"
             "{%- endfor %}"
             "{%- if add_generation_prompt %}<start_of_turn>model\n{% endif %}";
-        CHECK(oai_jinja_render(gemma_tpl, strlen(gemma_tpl), jmsgs, 2U, true, "<bos>", "<eos>", &out),
+        CHECK(test_jinja_render(gemma_tpl, strlen(gemma_tpl), jmsgs, 2U, true, true, "<bos>",
+                                "<eos>", &out),
               "jinja gemma3 render");
         CHECK(out.data &&
                   strcmp(out.data,
@@ -378,7 +472,8 @@ static void test_chat_templates(void) {
             "{%- elif m.role == 'user' %}[INST] {{ ns.sys }}{{ m.content | trim }} [/INST]{% set ns.sys = '' %}"
             "{%- elif m.role == 'assistant' %} {{ m.content }}{{ eos_token }}"
             "{%- endif %}{%- endfor %}";
-        CHECK(oai_jinja_render(mistral_tpl, strlen(mistral_tpl), jmsgs, 4U, true, "<s>", "</s>", &out),
+        CHECK(test_jinja_render(mistral_tpl, strlen(mistral_tpl), jmsgs, 4U, true, true, "<s>",
+                                "</s>", &out),
               "jinja mistral v3 render");
         CHECK(out.data &&
                   strstr(out.data, "<s>[INST] Be concise.\n\nHi! [/INST] <think>ok</think>Hello</s>[INST] 2+2? [/INST]") != nullptr,
@@ -396,7 +491,8 @@ static void test_chat_templates(void) {
             "{%- elif message['role'] == 'assistant' %}<|Assistant|>{{ message['content'].split('</think>')[-1] }}{{ eos_token }}"
             "{%- endif %}{%- endfor %}"
             "{%- if add_generation_prompt %}<|Assistant|><think>\n{% endif %}";
-        CHECK(oai_jinja_render(ds_tpl, strlen(ds_tpl), jmsgs, 4U, true, "<|bos|>", "<|eos|>", &out),
+        CHECK(test_jinja_render(ds_tpl, strlen(ds_tpl), jmsgs, 4U, true, true, "<|bos|>", "<|eos|>",
+                                &out),
               "jinja deepseek-r1 render");
         CHECK(out.data &&
                   strcmp(out.data,
@@ -407,7 +503,7 @@ static void test_chat_templates(void) {
         /* 5. DoS safety limits: step overflow and deep nesting must fail cleanly without leaking. */
         const char *dos_steps =
             "{% for i in range(1000) %}{% for j in range(1000) %}x{% endfor %}{% endfor %}";
-        CHECK(!oai_jinja_render(dos_steps, strlen(dos_steps), jmsgs, 1U, true, "", "", &out),
+        CHECK(!test_jinja_render(dos_steps, strlen(dos_steps), jmsgs, 1U, true, true, "", "", &out),
               "jinja step-limit DoS rejected cleanly");
 
         oai_buf deep_tpl;
@@ -415,9 +511,60 @@ static void test_chat_templates(void) {
         for (int k = 0; k < 40; ++k) oai_buf_append_cstr(&deep_tpl, "{% if true %}");
         oai_buf_append_cstr(&deep_tpl, "ok");
         for (int k = 0; k < 40; ++k) oai_buf_append_cstr(&deep_tpl, "{% endif %}");
-        CHECK(!oai_jinja_render(deep_tpl.data, deep_tpl.len, jmsgs, 1U, true, "", "", &out),
+        CHECK(!test_jinja_render(deep_tpl.data, deep_tpl.len, jmsgs, 1U, true, true, "", "", &out),
               "jinja depth-limit DoS rejected cleanly");
         oai_buf_free(&deep_tpl);
+
+        /* 6. Auto mode must NOT silently fall back to a guessed family when Jinja fails. */
+        const char *vtq_footer =
+            "{\"tokenizer\":{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"a\":0,\"<|im_start|>\":1,\"<|im_end|>\":2},\"merges\":[]}},"
+            "\"chat_template\":\"<|im_start|>{% for i in range(1000) %}"
+            "{% for j in range(1000) %}x{% endfor %}{% endfor %}\",\"tensors\":{}}";
+        char tmp_vtq[512];
+        make_temp_vtq_path(tmp_vtq, sizeof(tmp_vtq), "broken_tpl");
+        FILE *vf = fopen(tmp_vtq, "wb");
+        CHECK(vf != nullptr, "create temp vtq for broken jinja template test");
+        uint8_t hdr[64] = {0};
+        const uint64_t flen = (uint64_t)strlen(vtq_footer);
+        memcpy(hdr, "VTQ\0", 4U);
+        hdr[4] = 2U; /* version 2 LE */
+        uint64_t hdr_off = 64ULL;
+        uint64_t data_off = 64ULL;
+        memcpy(hdr + 8U, &hdr_off, 8U);
+        memcpy(hdr + 16U, &flen, 8U);
+        memcpy(hdr + 24U, &data_off, 8U);
+        CHECK(fwrite(hdr, 1U, 64U, vf) == 64U && fwrite(vtq_footer, 1U, (size_t)flen, vf) == flen,
+              "write temp vtq");
+        fclose(vf);
+        velri_tokenizer *broken_tok = nullptr;
+        char terr[128] = {0};
+        CHECK(velri_tokenizer_load_from_file(tmp_vtq, &broken_tok, terr, sizeof(terr)) ==
+                  VELRI_RC_OK,
+              "load tokenizer with failing jinja template");
+        remove(tmp_vtq);
+        const char *btpl = velri_tokenizer_chat_template(broken_tok);
+        CHECK(btpl != nullptr, "broken tokenizer carries embedded chat_template");
+        oai_jinja_prog *bprog = oai_jinja_compile(btpl, strlen(btpl));
+        CHECK(bprog != nullptr, "step-overflow template compiles before runtime rejection");
+        char bstop_buf[OAI_MAX_STOPS][OAI_MAX_STOP_LEN] = {0};
+        uint32_t bstops = 0U;
+        bool badd_bos = false;
+        CHECK(!oai_format_chat_prompt(broken_tok, "auto", bprog, true, jmsgs, 1U, &out,
+                                      bstop_buf, &bstops, &badd_bos),
+              "auto mode returns error when model Jinja template fails at eval (no silent family fallback)");
+        CHECK(out.len == 0U, "failed auto render leaves output buffer empty");
+        oai_jinja_free(bprog);
+        CHECK(!oai_format_chat_prompt(broken_tok, "auto", nullptr, true, jmsgs, 1U, &out,
+                                      bstop_buf, &bstops, &badd_bos),
+              "auto mode returns error when compiled_tpl is null (compile failure)");
+        CHECK(out.len == 0U, "failed auto compile leaves output buffer empty");
+        /* Explicit family override still works even if model template is broken. */
+        CHECK(oai_format_chat_prompt(broken_tok, "chatml", nullptr, true, jmsgs, 1U, &out,
+                                     bstop_buf, &bstops, &badd_bos) &&
+                  out.len > 0U,
+              "explicit family override still formats prompt");
+        velri_tokenizer_destroy(broken_tok);
     }
 
     oai_buf_free(&out);
@@ -672,6 +819,18 @@ static void test_wave7a_hardening(velri_program *prog, const velri_tokenizer *to
             CHECK_RC(velri_session_destroy(rs), "destroy w7b ref");
         }
 
+        velri_batch_options bopts;
+        CHECK(velri_oai_batch_options(prog, 0U, &bopts) == VELRI_RC_ERR_INVALID &&
+                  velri_oai_batch_options(prog, VELRI_SERVER_MAX_CONCURRENT_REQUESTS + 1U,
+                                          &bopts) == VELRI_RC_ERR_INVALID,
+              "velri_oai_batch_options rejects out-of-range concurrency");
+        CHECK_RC(velri_oai_batch_options(prog, 4U, &bopts), "velri_oai_batch_options(4)");
+        CHECK(bopts.max_batch_seqs == 4U && bopts.kv_block_size == 4U,
+              "velri_oai_batch_options selects block size 4 for max_ctx <= 256");
+        velri_program_mem_report plan_bmr;
+        CHECK_RC(velri_program_batch_memory_report(prog, &bopts, &plan_bmr),
+                 "program batch memory report with canonical server options");
+
         velri_oai_config bcfg = {
             .host = "127.0.0.1",
             .port = 0U,
@@ -680,6 +839,12 @@ static void test_wave7a_hardening(velri_program *prog, const velri_tokenizer *to
         };
         velri_oai_server *bsrv = nullptr;
         CHECK_RC(velri_oai_server_create(prog, tok, &bcfg, &bsrv, err, sizeof(err)), "create w7b");
+        velri_program_mem_report srv_bmr;
+        bool uses_batch = false;
+        CHECK_RC(velri_oai_server_memory_report(bsrv, &srv_bmr, &uses_batch),
+                 "server batch memory report");
+        CHECK(uses_batch && srv_bmr.total_physical_bytes == plan_bmr.total_physical_bytes,
+              "CLI inspect report using velri_oai_batch_options matches live server batch memory");
         CHECK_RC(velri_oai_server_start(bsrv, err, sizeof(err)), "start w7b");
         uint16_t bport = velri_oai_server_bound_port(bsrv);
 
@@ -760,6 +925,9 @@ int main(void) {
         .tie_word_embeddings = true,
         .weight_type = VELRI_TYPE_F32,
         .qkv_bias = true,
+        .o_bias = true,
+        .mlp_bias = true,
+        .fused_qkv = true,
     };
     velri_model *model = nullptr;
     CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "create model");
@@ -825,6 +993,18 @@ int main(void) {
              "load tokenizer");
 
     test_req_rec rrec = {0};
+    velri_oai_config ocfg_bad = {
+        .host = "127.0.0.1",
+        .port = 0U,
+        .max_concurrent_requests = VELRI_SERVER_MAX_CONCURRENT_REQUESTS + 1U,
+        .model_id = "test-gpt2",
+    };
+    velri_oai_server *srv_bad = nullptr;
+    CHECK(velri_oai_server_create(prog, tok, &ocfg_bad, &srv_bad, err, sizeof(err)) ==
+                  VELRI_RC_ERR_INVALID &&
+              srv_bad == nullptr,
+          "oai_server_create rejects concurrency > 64 instead of clamping");
+
     velri_oai_config ocfg = {
         .host = "127.0.0.1",
         .port = 0U, /* OS ephemeral port */
@@ -835,6 +1015,12 @@ int main(void) {
     };
     velri_oai_server *srv = nullptr;
     CHECK_RC(velri_oai_server_create(prog, tok, &ocfg, &srv, err, sizeof(err)), "oai create");
+    velri_program_mem_report srv_mr;
+    bool srv_uses_batch = false;
+    CHECK_RC(velri_oai_server_memory_report(srv, &srv_mr, &srv_uses_batch),
+             "oai server memory report");
+    CHECK(srv_uses_batch && srv_mr.total_physical_bytes > 0U,
+          "concurrency=2 server reports shared paged-KV batch engine memory");
     CHECK_RC(velri_oai_server_start(srv, err, sizeof(err)), "oai start");
     uint16_t port = velri_oai_server_bound_port(srv);
     CHECK(port > 0U, "ephemeral port assigned");
@@ -1184,6 +1370,117 @@ int main(void) {
         free(resp);
         velri_oai_server_destroy(u_srv);
         velri_tokenizer_destroy(u_tok);
+
+        /* 13c. Compiled Jinja template cache + `disable_thinking` end-to-end + split CRLFCRLF scan. */
+        {
+            const char *vtq_footer =
+                "{\"tokenizer\":{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+                "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,"
+                "\"hello\":7,\"\\u0120\":8,\"w\":9,\"r\":10,\"d\":11,\"a\":12,"
+                "\"<think>\":13,\"!\":14,\"<|endoftext|>\":15},"
+                "\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
+                "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true},"
+                "{\"id\":13,\"content\":\"<think>\",\"special\":true}],"
+                "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}},"
+                "\"chat_template\":\"{% for m in messages %}{{ m.content }}{% endfor %}"
+                "{% if enable_thinking %}<think>{% endif %}\",\"tensors\":{}}";
+            char tmp_vtq[512];
+            make_temp_vtq_path(tmp_vtq, sizeof(tmp_vtq), "think_tpl");
+            FILE *vf = fopen(tmp_vtq, "wb");
+            CHECK(vf != nullptr, "create temp vtq for thinking test");
+            uint8_t hdr[64] = {0};
+            const uint64_t flen = (uint64_t)strlen(vtq_footer);
+            memcpy(hdr, "VTQ\0", 4U);
+            hdr[4] = 2U;
+            uint64_t off64 = 64ULL;
+            memcpy(hdr + 8U, &off64, 8U);
+            memcpy(hdr + 16U, &flen, 8U);
+            memcpy(hdr + 24U, &off64, 8U);
+            CHECK(fwrite(hdr, 1U, 64U, vf) == 64U &&
+                      fwrite(vtq_footer, 1U, (size_t)flen, vf) == flen,
+                  "write temp think vtq");
+            fclose(vf);
+            velri_tokenizer *th_tok = nullptr;
+            CHECK_RC(velri_tokenizer_load_from_file(tmp_vtq, &th_tok, err, sizeof(err)),
+                     "load think tok");
+            remove(tmp_vtq);
+
+            const char *cb =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],"
+                "\"max_tokens\":1,\"temperature\":0.0}";
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(cb), cb);
+
+            /* Thinking enabled (default): "hello<think>" -> 2 prompt tokens. */
+            velri_oai_server *s_on = nullptr;
+            velri_oai_config cfg_on = {.host = "127.0.0.1", .port = 0U,
+                                       .max_concurrent_requests = 1U, .model_id = "th-on"};
+            CHECK_RC(velri_oai_server_create(uprog, th_tok, &cfg_on, &s_on, err, sizeof(err)),
+                     "create think-on srv");
+            CHECK_RC(velri_oai_server_start(s_on, err, sizeof(err)), "start think-on srv");
+            resp = http_roundtrip(velri_oai_server_bound_port(s_on), req_buf, &rlen);
+            CHECK(strstr(resp, "200 OK") && strstr(resp, "\"prompt_tokens\":2"),
+                  "enable_thinking=true emits <think> token (2 prompt tokens)");
+            free(resp);
+            velri_oai_server_destroy(s_on);
+
+            /* Thinking disabled: "hello" -> 1 prompt token; also send headers in split chunks. */
+            velri_oai_server *s_off = nullptr;
+            velri_oai_config cfg_off = {.host = "127.0.0.1", .port = 0U,
+                                        .max_concurrent_requests = 1U, .model_id = "th-off",
+                                        .disable_thinking = true};
+            CHECK_RC(velri_oai_server_create(uprog, th_tok, &cfg_off, &s_off, err, sizeof(err)),
+                     "create think-off srv");
+            CHECK_RC(velri_oai_server_start(s_off, err, sizeof(err)), "start think-off srv");
+            uint16_t off_port = velri_oai_server_bound_port(s_off);
+#if defined(_WIN32)
+            SOCKET ss = socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(ss != INVALID_SOCKET, "split hdr socket");
+#else
+            int ss = socket(AF_INET, SOCK_STREAM, 0);
+            CHECK(ss >= 0, "split hdr socket");
+#endif
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(off_port);
+            CHECK(inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr) == 1, "inet_pton split");
+            CHECK(connect(ss, (struct sockaddr *)&sa, sizeof(sa)) == 0, "connect split");
+            const char *sep = strstr(req_buf, "\r\n\r\n");
+            CHECK(sep != nullptr, "find header sep");
+            size_t part1 = (size_t)(sep - req_buf) + 2U; /* Split right between \r\n and \r\n */
+            size_t total = strlen(req_buf);
+            CHECK(send(ss, req_buf, part1, 0) == (ptrdiff_t)part1, "send split part1");
+#if defined(_WIN32)
+            Sleep(10);
+#else
+            {
+                struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
+                (void)nanosleep(&ts, nullptr);
+            }
+#endif
+            CHECK(send(ss, req_buf + part1, total - part1, 0) == (ptrdiff_t)(total - part1),
+                  "send split part2");
+            char sbuf[4096] = {0};
+            size_t sgot = 0U;
+            while (sgot + 1U < sizeof(sbuf)) {
+                ptrdiff_t n = recv(ss, sbuf + sgot, sizeof(sbuf) - 1U - sgot, 0);
+                if (n <= 0) break;
+                sgot += (size_t)n;
+                if (strstr(sbuf, "\"usage\"")) break;
+            }
+#if defined(_WIN32)
+            closesocket(ss);
+#else
+            close(ss);
+#endif
+            CHECK(strstr(sbuf, "200 OK") && strstr(sbuf, "\"prompt_tokens\":1"),
+                  "disable_thinking=true omits <think> (1 prompt token) with split CRLFCRLF headers");
+            velri_oai_server_destroy(s_off);
+            velri_tokenizer_destroy(th_tok);
+        }
 
         CHECK_RC(velri_program_destroy(uprog), "destroy uprog");
         CHECK_RC(velri_model_destroy(umodel), "destroy umodel");

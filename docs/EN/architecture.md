@@ -73,7 +73,7 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 ## 3. Languages, Tooling, and Dependencies
 
 ### Languages and standards
-- **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — public headers (`include/velri/`, `include/velri_lib/`), internal backend contract, and core runtime code.
+- **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — public headers (`include/velri/`, `include/velri_lib/`), internal backend contract, engine runtime, apps, and backends (`LANGUAGES C`).
 - **Khronos Slang** — unified language for optimized GPU and CPU compute kernels ([velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md)).
 - **Build tools:** CMake 3.21+, Ninja, **Clang 18+** or **GCC 14+**, and **Khronos Slang (`slangc`)** (required at build time). With a compatible Clang, the primary **`slangc -target llvm-ir` → `Clang`** pipeline lowers target-neutral IR without OS/CPU triple hardcoding (covering **Linux** x86-64 / AArch64 / RISC-V 64 / RVV, **Windows** x86-64 / ARM64, **Android** `arm64-v8a` / `x86_64`, and **macOS**); for GCC and older Clang, `AUTO` automatically falls back to `slangc -target host-object-code` (x86-64, AArch64). See [velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md).
 
@@ -83,12 +83,12 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 
 | Task | Tool / Library | Status | Where Used |
 | :--- | :--- | :--- | :--- |
-| Kernel compilation (GPU & CPU) | [Khronos Slang](https://github.com/shader-slang/slang) (`slangc`, Apache-2.0 WITH LLVM-exception) | Required (AOT) | **Build time only (AOT):** `.slang` → CPU `.o` (and SPIR-V with `-DVELRI_ENABLE_VULKAN=ON`) |
+| Kernel compilation (GPU & CPU) | [Khronos Slang](https://github.com/shader-slang/slang) (`slangc`, Apache-2.0 WITH LLVM-exception) | Required (AOT) | **Build time only (AOT):** `.slang` → CPU `.o` (and SPIR-V when `vulkan` is in `-DVELRI_BACKENDS`) |
 | SPIR-V validation | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) (`spirv-val`, Apache-2.0) | Active | **Build / CI only:** validate `.spv` against target Vulkan environment |
 | Vulkan declarations | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) (Apache-2.0/MIT) | Active | Only when Vulkan backend is enabled in `velri-lib` |
 | Vulkan loader | [volk](https://github.com/zeux/volk) (MIT, C) | Planned | Internal Vulkan layer in `velri-lib`; per-device dispatch tables |
 | GPU memory allocator | [VMA](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) (MIT, C++/C API) | Planned | Internal to Vulkan backend (`velri-lib` planner owns lifetimes) |
-| JSON parsing (config & metadata) | Built-in zero-dependency C23 streaming scanner (`src/format/json.{h,c}`) | Active | Load time only (config & `.vtq` footer); 0 B heap allocs, zero JSON on hot paths |
+| JSON parsing (config & metadata) | Built-in zero-dependency C23 streaming scanner (`include/velri/json.h`, `src/json/json.c`) | Active | Load time & server requests; 0 B heap allocs, zero JSON on hot paths |
 | C unit tests & fixtures | [Unity](https://github.com/ThrowTheSwitch/Unity) (MIT) + CTest + Python | Planned / CTest active | Automated tests and independent numerical fixture generation |
 
 CPU-only builds never require the Vulkan SDK; disabled backends add zero headers or libraries.

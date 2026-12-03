@@ -268,8 +268,8 @@ static void batch_engine_cleanup(velri_batch_engine *eng) {
     }
     velri_manifest_destroy(&eng->manifest);
     velri_sampler_destroy(&eng->sampler);
-    velri_rt_aligned_free(eng->token_ids_buf);
-    velri_rt_aligned_free(eng->logits_buf);
+    velri_os_aligned_free(eng->token_ids_buf);
+    velri_os_aligned_free(eng->logits_buf);
     free(eng->blocks);
     free(eng->ht_slots);
     free(eng->seqs);
@@ -282,22 +282,17 @@ static void batch_engine_cleanup(velri_batch_engine *eng) {
 
 /* ---- Public Paged Batch Engine API ---- */
 
-velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_options *opts,
-                                   velri_batch_engine **out_eng) {
-    if (!out_eng) {
-        return VELRI_RC_ERR_INVALID;
-    }
-    *out_eng = nullptr;
-    if (!prog) {
-        return VELRI_RC_ERR_INVALID;
-    }
-    velri_rt_ctx_clear_tls_error(prog->ctx);
-    if (prog->dry_run) {
-        velri_rt_ctx_set_error(prog->ctx,
-                               "batch_engine_create: cannot create batch engine from dry-run program");
-        return VELRI_RC_ERR_INVALID;
-    }
+typedef struct {
+    uint32_t max_seqs;
+    uint32_t blk_sz;
+    uint32_t max_tokens;
+    uint32_t blks_per_ctx;
+    uint32_t num_blocks;
+    uint32_t kv_cap_rows;
+} batch_geometry;
 
+static velri_rc resolve_batch_geometry(velri_program *prog, const velri_batch_options *opts,
+                                       const char *fn_name, batch_geometry *out) {
     uint32_t max_seqs =
         (opts && opts->max_batch_seqs > 0U) ? opts->max_batch_seqs : BATCH_DEFAULT_MAX_SEQS;
     if (max_seqs > BATCH_MAX_SEQS_CAP) {
@@ -308,7 +303,7 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
     if (blk_sz < BATCH_MIN_BLOCK_SIZE || blk_sz > BATCH_MAX_BLOCK_SIZE ||
         (blk_sz & (blk_sz - 1U)) != 0U) {
         velri_rt_ctx_set_error(prog->ctx,
-                               "batch_engine_create: kv_block_size (%u) must be power of 2 in 4..64",
+                               "%s: kv_block_size (%u) must be power of 2 in 4..64", fn_name,
                                blk_sz);
         return VELRI_RC_ERR_INVALID;
     }
@@ -334,19 +329,58 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
             num_blocks = blks_per_ctx * max_seqs;
         } else {
             uint32_t cap_blks = BATCH_AUTO_POOL_MAX_ROWS / blk_sz;
-            uint32_t two_ctx = (blks_per_ctx <= UINT32_MAX / 2U) ? (blks_per_ctx * 2U) : blks_per_ctx;
+            uint32_t two_ctx =
+                (blks_per_ctx <= UINT32_MAX / 2U) ? (blks_per_ctx * 2U) : blks_per_ctx;
             num_blocks = (cap_blks > two_ctx) ? cap_blks : two_ctx;
         }
     }
     if (num_blocks == 0U || (uint64_t)num_blocks * (uint64_t)blk_sz > (uint64_t)UINT32_MAX) {
-        velri_rt_ctx_set_error(prog->ctx, "batch_engine_create: invalid num_kv_blocks (%u)",
-                               num_blocks);
+        velri_rt_ctx_set_error(prog->ctx, "%s: invalid num_kv_blocks (%u)", fn_name, num_blocks);
         return VELRI_RC_ERR_OVERFLOW;
     }
     uint32_t kv_cap_rows = num_blocks * blk_sz;
     if (max_tokens > kv_cap_rows) {
         max_tokens = kv_cap_rows;
     }
+
+    *out = (batch_geometry){
+        .max_seqs = max_seqs,
+        .blk_sz = blk_sz,
+        .max_tokens = max_tokens,
+        .blks_per_ctx = blks_per_ctx,
+        .num_blocks = num_blocks,
+        .kv_cap_rows = kv_cap_rows,
+    };
+    return VELRI_RC_OK;
+}
+
+velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_options *opts,
+                                   velri_batch_engine **out_eng) {
+    if (!out_eng) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_eng = nullptr;
+    if (!prog) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    velri_rt_ctx_clear_tls_error(prog->ctx);
+    if (prog->dry_run) {
+        velri_rt_ctx_set_error(prog->ctx,
+                               "batch_engine_create: cannot create batch engine from dry-run program");
+        return VELRI_RC_ERR_INVALID;
+    }
+
+    batch_geometry geom;
+    velri_rc grc = resolve_batch_geometry(prog, opts, "batch_engine_create", &geom);
+    if (grc != VELRI_RC_OK) {
+        return grc;
+    }
+    uint32_t max_seqs = geom.max_seqs;
+    uint32_t blk_sz = geom.blk_sz;
+    uint32_t max_tokens = geom.max_tokens;
+    uint32_t blks_per_ctx = geom.blks_per_ctx;
+    uint32_t num_blocks = geom.num_blocks;
+    uint32_t kv_cap_rows = geom.kv_cap_rows;
 
     if (!velri_rt_try_acquire_child(&prog->live_sessions)) {
         velri_rt_ctx_set_error(prog->ctx, "batch_engine_create: program is being destroyed");
@@ -397,8 +431,8 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
     eng->step_block_table =
         (uint32_t *)malloc((size_t)eng->step_block_table_cap * sizeof(uint32_t));
     eng->prev_num_blocks = (uint32_t *)calloc((size_t)max_seqs, sizeof(uint32_t));
-    eng->token_ids_buf = (int32_t *)velri_rt_aligned_alloc(64U, eng->token_ids_bytes);
-    eng->logits_buf = (float *)velri_rt_aligned_alloc(64U, eng->logits_bytes);
+    eng->token_ids_buf = (int32_t *)velri_os_aligned_alloc(64U, eng->token_ids_bytes);
+    eng->logits_buf = (float *)velri_os_aligned_alloc(64U, eng->logits_bytes);
     if (!eng->blocks || !eng->ht_slots || !eng->seqs || !eng->seq_blocks_arena || !eng->step_seqs ||
         !eng->step_block_table || !eng->prev_num_blocks || !eng->token_ids_buf ||
         !eng->logits_buf) {
@@ -419,15 +453,14 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
         eng->seqs[s].blocks = eng->seq_blocks_arena + (size_t)s * (size_t)blks_per_ctx;
     }
 
-    fail_rc = velri_sampler_init(&eng->sampler, prog->vocab_size,
-                                 prog->has_default_seed ? prog->default_seed
-                                                        : UINT64_C(0x56454C52495F3031));
+    /* `eng->sampler` holds shared candidate scratch; per-sequence `rng_state` is loaded per sample. */
+    fail_rc = velri_sampler_init(&eng->sampler, prog->vocab_size, 0ULL);
     if (fail_rc != VELRI_RC_OK) {
         goto fail;
     }
 
-    fail_rc = velri_rt_program_build_batch_plan(prog, max_tokens, kv_cap_rows, &eng->manifest,
-                                                &eng->plan);
+    fail_rc = velri_rt_program_build_batch_plan(prog, max_tokens, kv_cap_rows, false,
+                                                &eng->manifest, &eng->plan);
     if (fail_rc != VELRI_RC_OK) {
         goto fail;
     }
@@ -485,8 +518,40 @@ velri_rc velri_batch_engine_stats(const velri_batch_engine *eng,
     return VELRI_RC_OK;
 }
 
+velri_rc velri_batch_engine_memory_report(const velri_batch_engine *eng,
+                                          velri_program_mem_report *out_report) {
+    if (!eng || !out_report) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    return velri_rt_fill_batch_memory_report(eng->prog, eng->plan, out_report);
+}
+
+velri_rc velri_program_batch_memory_report(velri_program *prog, const velri_batch_options *opts,
+                                           velri_program_mem_report *out_report) {
+    if (!prog || !out_report) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    velri_rt_ctx_clear_tls_error(prog->ctx);
+    batch_geometry geom;
+    velri_rc rc = resolve_batch_geometry(prog, opts, "program_batch_memory_report", &geom);
+    if (rc != VELRI_RC_OK) {
+        return rc;
+    }
+    velri_manifest manifest;
+    velri_plan *plan = nullptr;
+    rc = velri_rt_program_build_batch_plan(prog, geom.max_tokens, geom.kv_cap_rows, true, &manifest,
+                                           &plan);
+    if (rc != VELRI_RC_OK) {
+        return rc;
+    }
+    rc = velri_rt_fill_batch_memory_report(prog, plan, out_report);
+    velri_plan_destroy(plan);
+    velri_manifest_destroy(&manifest);
+    return rc;
+}
+
 velri_rc velri_batch_seq_alloc(velri_batch_engine *eng, const int32_t *prompt_ids,
-                               uint32_t num_prompt_tokens, uint64_t prng_seed,
+                               uint32_t num_prompt_tokens, bool has_prng_seed, uint64_t prng_seed,
                                uint32_t *out_seq_id, uint32_t *out_cached_tokens) {
     if (!eng || !out_seq_id || (num_prompt_tokens > 0U && !prompt_ids)) {
         return VELRI_RC_ERR_INVALID;
@@ -512,7 +577,7 @@ velri_rc velri_batch_seq_alloc(velri_batch_engine *eng, const int32_t *prompt_id
     s->num_blocks = 0U;
     s->last_full_hash = 0ULL;
     s->tail_len = 0U;
-    s->rng_state = prng_seed ? prng_seed : UINT64_C(0x56454C52495F3031);
+    s->rng_state = velri_rt_default_seed(eng->prog, has_prng_seed, prng_seed);
 
     /* Match longest full-block prefix in the shared LRU cache (leave >= 1 prompt token uncached
      * so forward evaluation produces fresh logits for the final prompt token). */
@@ -578,7 +643,7 @@ velri_rc velri_batch_step(velri_batch_engine *eng, const velri_batch_seq_step_in
     /* 1. Pure pre-accept validation & physical block capacity check (0 mutations on failure). */
     uint32_t total_tokens = 0U;
     uint32_t total_new_blocks = 0U;
-    bool any_want_logits = false;
+    bool any_need_outputs = false;
     for (uint32_t k = 0U; k < num_seqs; ++k) {
         uint32_t sid = inputs[k].seq_id;
         if (sid >= eng->max_batch_seqs || !eng->seqs[sid].active || !inputs[k].token_ids ||
@@ -590,7 +655,7 @@ velri_rc velri_batch_step(velri_batch_engine *eng, const velri_batch_seq_step_in
                 return VELRI_RC_ERR_INVALID;
             }
         }
-        if (inputs[k].want_logits && inputs[k].sampling) {
+        if (inputs[k].sampling) {
             velri_rc src = velri_sampler_validate_params(inputs[k].sampling);
             if (src != VELRI_RC_OK) {
                 return src;
@@ -614,8 +679,8 @@ velri_rc velri_batch_step(velri_batch_engine *eng, const velri_batch_seq_step_in
             total_new_blocks += (need_blks - s->num_blocks);
         }
         total_tokens += inputs[k].num_tokens;
-        if (inputs[k].want_logits) {
-            any_want_logits = true;
+        if (inputs[k].want_logits || inputs[k].sampling != nullptr) {
+            any_need_outputs = true;
         }
     }
 
@@ -666,10 +731,15 @@ velri_rc velri_batch_step(velri_batch_engine *eng, const velri_batch_seq_step_in
     }
 
     /* 3. Execute ONE ragged forward pass over all `num_seqs` sequences sharing model weights! */
+    int32_t gpu_argmax = -1;
+    bool want_gpu_argmax = (num_seqs == 1U && total_tokens == 1U && inputs[0].sampling != nullptr &&
+                            inputs[0].sampling->temperature == 0.0f &&
+                            inputs[0].sampling->skip_logits);
     velri_step_params sp = {
         .seq_len_override = (size_t)total_tokens,
         .has_seq_len = true,
-        .skip_outputs = !any_want_logits,
+        .skip_outputs = !any_need_outputs,
+        .output_argmax_out = want_gpu_argmax ? &gpu_argmax : nullptr,
         .seqs = eng->step_seqs,
         .num_seqs = num_seqs,
         .block_table = eng->step_block_table,
@@ -731,17 +801,30 @@ velri_rc velri_batch_step(velri_batch_engine *eng, const velri_batch_seq_step_in
         outputs[k].sampled_token = -1;
         outputs[k].logits = nullptr;
 
-        if (inputs[k].want_logits) {
-            uint32_t last_row = eng->step_seqs[k].token_offset + eng->step_seqs[k].seq_len - 1U;
-            const float *row_logits = eng->logits_buf + (size_t)last_row * (size_t)eng->vocab_size;
-            outputs[k].logits = row_logits;
-            if (inputs[k].sampling) {
-                eng->sampler.rng_state = s->rng_state;
-                velri_rc src = velri_sampler_sample(&eng->sampler, row_logits, inputs[k].sampling,
-                                                    &outputs[k].sampled_token);
-                s->rng_state = eng->sampler.rng_state;
-                if (src != VELRI_RC_OK) {
-                    return src;
+        bool expose_logits =
+            inputs[k].want_logits && !(inputs[k].sampling && inputs[k].sampling->skip_logits);
+        if (inputs[k].want_logits || inputs[k].sampling != nullptr) {
+            if (k == 0U && want_gpu_argmax && gpu_argmax >= 0) {
+                if (inputs[0].sampling->reseed) {
+                    s->rng_state = inputs[0].sampling->seed;
+                }
+                outputs[0].sampled_token = gpu_argmax;
+                outputs[0].logits = nullptr;
+            } else {
+                uint32_t last_row =
+                    eng->step_seqs[k].token_offset + eng->step_seqs[k].seq_len - 1U;
+                const float *row_logits =
+                    eng->logits_buf + (size_t)last_row * (size_t)eng->vocab_size;
+                outputs[k].logits = expose_logits ? row_logits : nullptr;
+                if (inputs[k].sampling) {
+                    eng->sampler.rng_state = s->rng_state;
+                    velri_rc src = velri_sampler_sample(&eng->sampler, row_logits,
+                                                        inputs[k].sampling,
+                                                        &outputs[k].sampled_token);
+                    s->rng_state = eng->sampler.rng_state;
+                    if (src != VELRI_RC_OK) {
+                        return src;
+                    }
                 }
             }
         }

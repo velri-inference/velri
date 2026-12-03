@@ -13,7 +13,6 @@ typedef struct {
 } cfg_enum_entry;
 
 static const cfg_enum_entry k_attn_mech_table[] = {
-    {"flash-attention", VELRI_ATTN_MECH_FLASH},
     {"latent-kv", VELRI_ATTN_MECH_LATENT_KV},
     {"auto", VELRI_ATTN_MECH_AUTO},
 };
@@ -56,13 +55,13 @@ void velri_cfg_join_label4(char *dst, size_t cap, const char *a, const char *b, 
 velri_status velri_cfg_decode_cstr_buf(velri_json_str s, char *dst, size_t dst_cap,
                                        const char *path, char *err_msg, size_t err_cap) {
     size_t len = 0U;
-    velri_status st = velri_json_str_decode(s, dst, dst_cap, &len);
+    velri_status st = velri_cfg_st_from_rc(velri_json_str_decode(s, dst, dst_cap, &len));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: string exceeds maximum length", path);
+        velri_set_errf(err_msg, err_cap, "%s: string exceeds maximum length", path);
         return st;
     }
     if (memchr(dst, '\0', len) != nullptr) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: embedded NUL character not allowed", path);
+        velri_set_errf(err_msg, err_cap, "%s: embedded NUL character not allowed", path);
         return VELRI_ERR_INVALID;
     }
     return VELRI_OK;
@@ -71,26 +70,35 @@ velri_status velri_cfg_decode_cstr_buf(velri_json_str s, char *dst, size_t dst_c
 velri_status velri_cfg_read_cstr_buf(velri_json_reader *r, char *dst, size_t dst_cap,
                                      const char *path, char *err_msg, size_t err_cap) {
     velri_json_str s;
-    velri_status st = velri_json_read_string(r, &s);
+    velri_status st = velri_cfg_st_from_rc(velri_json_read_string(r, &s));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", path, r->err_msg);
+        velri_set_errf(err_msg, err_cap, "%s: %s", path, r->err_msg);
         return st;
     }
     return velri_cfg_decode_cstr_buf(s, dst, dst_cap, path, err_msg, err_cap);
 }
 
-static velri_status read_enum_str(velri_json_reader *r, const cfg_enum_entry *table,
-                                  size_t count, int *out_value, const char *path, char *err_msg,
-                                  size_t err_cap) {
+static velri_status read_attn_mech(velri_json_reader *r, velri_attn_mechanism *out_value,
+                                   char *err_msg, size_t err_cap) {
     char buf[48];
-    velri_status st = velri_cfg_read_cstr_buf(r, buf, sizeof(buf), path, err_msg, err_cap);
+    velri_status st =
+        velri_cfg_read_cstr_buf(r, buf, sizeof(buf), "attention-mechanism", err_msg, err_cap);
     if (st != VELRI_OK) {
         return st;
     }
-    if (!lookup_enum_str(table, count, buf, out_value)) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: unsupported value '%s'", path, buf);
+    if (strcmp(buf, "flash-attention") == 0) {
+        velri_set_errf(
+            err_msg, err_cap,
+            "attention-mechanism: 'flash-attention' is not yet implemented as a distinct option; "
+            "omit or use 'auto' or 'latent-kv'");
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    int v = VELRI_ATTN_MECH_AUTO;
+    if (!lookup_enum_str(k_attn_mech_table, VELRI_CFG_ARRAY_COUNT(k_attn_mech_table), buf, &v)) {
+        velri_set_errf(err_msg, err_cap, "attention-mechanism: unsupported value '%s'", buf);
         return VELRI_ERR_INVALID;
     }
+    *out_value = (velri_attn_mechanism)v;
     return VELRI_OK;
 }
 
@@ -98,7 +106,7 @@ velri_status velri_cfg_fail_unknown_key(velri_json_str key, const char *prefix, 
                                         size_t err_cap) {
     char kbuf[64] = {0};
     size_t len = 0U;
-    if (velri_json_str_decode(key, kbuf, sizeof(kbuf), &len) != VELRI_OK ||
+    if (velri_json_str_decode(key, kbuf, sizeof(kbuf), &len) != VELRI_RC_OK ||
         memchr(kbuf, '\0', len) != nullptr) {
         size_t n = (key.len < 60U) ? key.len : 60U;
         for (size_t i = 0U; i < n; ++i) {
@@ -112,9 +120,9 @@ velri_status velri_cfg_fail_unknown_key(velri_json_str key, const char *prefix, 
         kbuf[n] = '\0';
     }
     if (prefix && prefix[0] != '\0') {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: unknown key '%s'", prefix, kbuf);
+        velri_set_errf(err_msg, err_cap, "%s: unknown key '%s'", prefix, kbuf);
     } else {
-        velri_cfg_set_errf(err_msg, err_cap, "unknown top-level config key '%s'", kbuf);
+        velri_set_errf(err_msg, err_cap, "unknown top-level config key '%s'", kbuf);
     }
     return VELRI_ERR_INVALID;
 }
@@ -122,7 +130,7 @@ velri_status velri_cfg_fail_unknown_key(velri_json_str key, const char *prefix, 
 bool velri_cfg_check_dup(uint32_t *seen, uint32_t bit, const char *obj, const char *key,
                          char *err_msg, size_t err_cap) {
     if ((*seen & bit) != 0U) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: duplicate '%s'", obj, key);
+        velri_set_errf(err_msg, err_cap, "%s: duplicate '%s'", obj, key);
         return false;
     }
     *seen |= bit;
@@ -172,18 +180,18 @@ static velri_status read_u32_range(velri_json_reader *r, uint32_t *out, uint32_t
                                    uint32_t max_v, const char *path, char *err_msg,
                                    size_t err_cap) {
     uint64_t v = 0U;
-    velri_status st = velri_json_read_u64(r, &v);
+    velri_status st = velri_cfg_st_from_rc(velri_json_read_u64(r, &v));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", path, r->err_msg);
+        velri_set_errf(err_msg, err_cap, "%s: %s", path, r->err_msg);
         return st;
     }
     if (v > (uint64_t)UINT32_MAX) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: value exceeds uint32 range", path);
+        velri_set_errf(err_msg, err_cap, "%s: value exceeds uint32 range", path);
         return VELRI_ERR_OVERFLOW;
     }
     uint32_t u = (uint32_t)v;
     if (u < min_v || u > max_v) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: value %u out of range %u..%u", path, u, min_v,
+        velri_set_errf(err_msg, err_cap, "%s: value %u out of range %u..%u", path, u, min_v,
                            max_v);
         return VELRI_ERR_INVALID;
     }
@@ -194,13 +202,13 @@ static velri_status read_u32_range(velri_json_reader *r, uint32_t *out, uint32_t
 static velri_status read_sampling_float(velri_json_reader *r, float *out, bool (*valid)(double),
                                         const char *path, char *err_msg, size_t err_cap) {
     double v = 0.0;
-    velri_status st = velri_json_read_f64(r, &v);
+    velri_status st = velri_cfg_st_from_rc(velri_json_read_f64(r, &v));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", path, r->err_msg);
+        velri_set_errf(err_msg, err_cap, "%s: %s", path, r->err_msg);
         return st;
     }
     if (!valid(v)) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: expected finite float in range", path);
+        velri_set_errf(err_msg, err_cap, "%s: expected finite float in range", path);
         return VELRI_ERR_INVALID;
     }
     *out = (float)v;
@@ -221,15 +229,16 @@ static velri_status parse_u32_object(velri_json_reader *r, const char *obj_name,
                                      const u32_obj_field *fields, uint32_t n_fields, char *err_msg,
                                      size_t err_cap) {
     velri_json_iter it;
-    velri_status st = velri_json_begin_object(r, &it);
+    velri_status st = velri_cfg_st_from_rc(velri_json_begin_object(r, &it));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", obj_name, r->err_msg);
+        velri_set_errf(err_msg, err_cap, "%s: %s", obj_name, r->err_msg);
         return st;
     }
     uint32_t seen = 0U;
     bool more = false;
     velri_json_str key;
-    while ((st = velri_json_next_member(r, &it, &key, &more)) == VELRI_OK && more) {
+    while ((st = velri_cfg_st_from_rc(velri_json_next_member(r, &it, &key, &more))) == VELRI_OK &&
+           more) {
         bool hit = false;
         for (uint32_t i = 0U; i < n_fields; ++i) {
             if (velri_json_str_eq(key, fields[i].key)) {
@@ -244,7 +253,7 @@ static velri_status parse_u32_object(velri_json_reader *r, const char *obj_name,
         }
         if (!hit) {
             if (strcmp(obj_name, "context") == 0 && velri_json_str_eq(key, "max-seq-len")) {
-                velri_cfg_set_errf(
+                velri_set_errf(
                     err_msg, err_cap,
                     "context.max-seq-len was renamed to context.prefill-chunk-size");
                 return VELRI_ERR_INVALID;
@@ -256,7 +265,7 @@ static velri_status parse_u32_object(velri_json_reader *r, const char *obj_name,
         }
     }
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", obj_name, r->err_msg);
+        velri_set_errf(err_msg, err_cap, "%s: %s", obj_name, r->err_msg);
     }
     return st;
 }
@@ -269,15 +278,16 @@ static velri_status parse_server_object(velri_json_reader *r, velri_engine_confi
         SRV_SEEN_MAX_CONC = 1U << 2,
     };
     velri_json_iter it;
-    velri_status st = velri_json_begin_object(r, &it);
+    velri_status st = velri_cfg_st_from_rc(velri_json_begin_object(r, &it));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "server: %s", r->err_msg);
+        velri_set_errf(err_msg, err_cap, "server: %s", r->err_msg);
         return st;
     }
     uint32_t seen = 0U;
     bool more = false;
     velri_json_str key;
-    while ((st = velri_json_next_member(r, &it, &key, &more)) == VELRI_OK && more) {
+    while ((st = velri_cfg_st_from_rc(velri_json_next_member(r, &it, &key, &more))) == VELRI_OK &&
+           more) {
         if (velri_json_str_eq(key, "host")) {
             if (!velri_cfg_check_dup(&seen, SRV_SEEN_HOST, "server", "host", err_msg, err_cap)) {
                 return VELRI_ERR_INVALID;
@@ -285,7 +295,7 @@ static velri_status parse_server_object(velri_json_reader *r, velri_engine_confi
             st = velri_cfg_read_cstr_buf(r, cfg->server_host, sizeof(cfg->server_host),
                                          "server.host", err_msg, err_cap);
             if (st == VELRI_OK && cfg->server_host[0] == '\0') {
-                velri_cfg_set_errf(err_msg, err_cap, "server.host: must not be empty");
+                velri_set_errf(err_msg, err_cap, "server.host: must not be empty");
                 return VELRI_ERR_INVALID;
             }
         } else if (velri_json_str_eq(key, "port")) {
@@ -302,7 +312,8 @@ static velri_status parse_server_object(velri_json_reader *r, velri_engine_confi
                                      err_msg, err_cap)) {
                 return VELRI_ERR_INVALID;
             }
-            st = read_u32_range(r, &cfg->server_max_concurrent_requests, 1U, UINT32_MAX,
+            st = read_u32_range(r, &cfg->server_max_concurrent_requests, 1U,
+                                (uint32_t)VELRI_SERVER_MAX_CONCURRENT_REQUESTS,
                                 "server.max-concurrent-requests", err_msg, err_cap);
         } else {
             return velri_cfg_fail_unknown_key(key, "server", err_msg, err_cap);
@@ -312,7 +323,91 @@ static velri_status parse_server_object(velri_json_reader *r, velri_engine_confi
         }
     }
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "server: %s", r->err_msg);
+        velri_set_errf(err_msg, err_cap, "server: %s", r->err_msg);
+    }
+    return st;
+}
+
+static velri_status parse_chat_template_kwargs(velri_json_reader *r, velri_engine_config *cfg,
+                                               char *err_msg, size_t err_cap) {
+    enum { KW_SEEN_ENABLE_THINKING = 1U << 0 };
+    velri_json_iter it;
+    velri_status st = velri_cfg_st_from_rc(velri_json_begin_object(r, &it));
+    if (st != VELRI_OK) {
+        velri_set_errf(err_msg, err_cap, "chat-template.kwargs: %s", r->err_msg);
+        return st;
+    }
+    uint32_t seen = 0U;
+    bool more = false;
+    velri_json_str key;
+    while ((st = velri_cfg_st_from_rc(velri_json_next_member(r, &it, &key, &more))) == VELRI_OK &&
+           more) {
+        if (velri_json_str_eq(key, "enable_thinking")) {
+            if (!velri_cfg_check_dup(&seen, KW_SEEN_ENABLE_THINKING, "chat-template.kwargs",
+                                     "enable_thinking", err_msg, err_cap)) {
+                return VELRI_ERR_INVALID;
+            }
+            st = velri_cfg_st_from_rc(
+                velri_json_read_bool(r, &cfg->chat_template_enable_thinking));
+            if (st != VELRI_OK) {
+                velri_set_errf(err_msg, err_cap, "chat-template.kwargs.enable_thinking: %s",
+                               r->err_msg);
+                return st;
+            }
+        } else {
+            return velri_cfg_fail_unknown_key(key, "chat-template.kwargs", err_msg, err_cap);
+        }
+    }
+    if (st != VELRI_OK) {
+        velri_set_errf(err_msg, err_cap, "chat-template.kwargs: %s", r->err_msg);
+    }
+    return st;
+}
+
+static velri_status parse_chat_template_object(velri_json_reader *r, velri_engine_config *cfg,
+                                               char *err_msg, size_t err_cap) {
+    enum {
+        CT_SEEN_NAME = 1U << 0,
+        CT_SEEN_KWARGS = 1U << 1,
+    };
+    velri_json_iter it;
+    velri_status st = velri_cfg_st_from_rc(velri_json_begin_object(r, &it));
+    if (st != VELRI_OK) {
+        velri_set_errf(err_msg, err_cap, "chat-template: %s", r->err_msg);
+        return st;
+    }
+    uint32_t seen = 0U;
+    bool more = false;
+    velri_json_str key;
+    while ((st = velri_cfg_st_from_rc(velri_json_next_member(r, &it, &key, &more))) == VELRI_OK &&
+           more) {
+        if (velri_json_str_eq(key, "name")) {
+            if (!velri_cfg_check_dup(&seen, CT_SEEN_NAME, "chat-template", "name", err_msg,
+                                     err_cap)) {
+                return VELRI_ERR_INVALID;
+            }
+            st = velri_cfg_read_cstr_buf(r, cfg->chat_template_name,
+                                         sizeof(cfg->chat_template_name), "chat-template.name",
+                                         err_msg, err_cap);
+            if (st == VELRI_OK && cfg->chat_template_name[0] == '\0') {
+                velri_set_errf(err_msg, err_cap, "chat-template.name: must not be empty");
+                return VELRI_ERR_INVALID;
+            }
+        } else if (velri_json_str_eq(key, "kwargs")) {
+            if (!velri_cfg_check_dup(&seen, CT_SEEN_KWARGS, "chat-template", "kwargs", err_msg,
+                                     err_cap)) {
+                return VELRI_ERR_INVALID;
+            }
+            st = parse_chat_template_kwargs(r, cfg, err_msg, err_cap);
+        } else {
+            return velri_cfg_fail_unknown_key(key, "chat-template", err_msg, err_cap);
+        }
+        if (st != VELRI_OK) {
+            return st;
+        }
+    }
+    if (st != VELRI_OK) {
+        velri_set_errf(err_msg, err_cap, "chat-template: %s", r->err_msg);
     }
     return st;
 }
@@ -327,15 +422,16 @@ velri_status velri_cfg_parse_sampling(velri_json_reader *r, velri_sampling_confi
         SAMP_SEEN_SEED = 1U << 4,
     };
     velri_json_iter it;
-    velri_status st = velri_json_begin_object(r, &it);
+    velri_status st = velri_cfg_st_from_rc(velri_json_begin_object(r, &it));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "model.sampling: %s", r->err_msg);
+        velri_set_errf(err_msg, err_cap, "model.sampling: %s", r->err_msg);
         return st;
     }
     uint32_t seen = 0U;
     bool more = false;
     velri_json_str key;
-    while ((st = velri_json_next_member(r, &it, &key, &more)) == VELRI_OK && more) {
+    while ((st = velri_cfg_st_from_rc(velri_json_next_member(r, &it, &key, &more))) == VELRI_OK &&
+           more) {
         if (velri_json_str_eq(key, "temperature")) {
             if (!velri_cfg_check_dup(&seen, SAMP_SEEN_TEMP, "model.sampling", "temperature",
                                      err_msg, err_cap)) {
@@ -369,9 +465,9 @@ velri_status velri_cfg_parse_sampling(velri_json_reader *r, velri_sampling_confi
                                      err_cap)) {
                 return VELRI_ERR_INVALID;
             }
-            st = velri_json_read_u64(r, &out->seed);
+            st = velri_cfg_st_from_rc(velri_json_read_u64(r, &out->seed));
             if (st != VELRI_OK) {
-                velri_cfg_set_errf(err_msg, err_cap, "model.sampling.seed: %s", r->err_msg);
+                velri_set_errf(err_msg, err_cap, "model.sampling.seed: %s", r->err_msg);
             } else {
                 out->has_seed = true;
             }
@@ -383,7 +479,7 @@ velri_status velri_cfg_parse_sampling(velri_json_reader *r, velri_sampling_confi
         }
     }
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "model.sampling: %s", r->err_msg);
+        velri_set_errf(err_msg, err_cap, "model.sampling: %s", r->err_msg);
     }
     return st;
 }
@@ -413,9 +509,9 @@ static velri_status parse_single_backend_section(velri_json_reader *r, const cha
     velri_cfg_join_label4(section_path, sizeof(section_path), "backends.", bname, nullptr, nullptr);
 
     velri_json_iter it;
-    velri_status st = velri_json_begin_object(r, &it);
+    velri_status st = velri_cfg_st_from_rc(velri_json_begin_object(r, &it));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", section_path, r->err_msg);
+        velri_set_errf(err_msg, err_cap, "%s: %s", section_path, r->err_msg);
         return st;
     }
 
@@ -424,24 +520,25 @@ static velri_status parse_single_backend_section(velri_json_reader *r, const cha
     uint32_t num_seen_keys = 0U;
     bool more = false;
     velri_json_str key;
-    while ((st = velri_json_next_member(r, &it, &key, &more)) == VELRI_OK && more) {
+    while ((st = velri_cfg_st_from_rc(velri_json_next_member(r, &it, &key, &more))) == VELRI_OK &&
+           more) {
         char kbuf[VELRI_CFG_OPT_KEY_MAX];
         st = velri_cfg_decode_cstr_buf(key, kbuf, sizeof(kbuf), section_path, err_msg, err_cap);
         if (st != VELRI_OK) {
             return st;
         }
         if (kbuf[0] == '\0') {
-            velri_cfg_set_errf(err_msg, err_cap, "%s: empty option key not allowed", section_path);
+            velri_set_errf(err_msg, err_cap, "%s: empty option key not allowed", section_path);
             return VELRI_ERR_INVALID;
         }
         for (uint32_t i = 0U; i < num_seen_keys; ++i) {
             if (strcmp(seen_keys[i], kbuf) == 0) {
-                velri_cfg_set_errf(err_msg, err_cap, "%s: duplicate '%s'", section_path, kbuf);
+                velri_set_errf(err_msg, err_cap, "%s: duplicate '%s'", section_path, kbuf);
                 return VELRI_ERR_INVALID;
             }
         }
         if (num_seen_keys >= (uint32_t)VELRI_CFG_ARRAY_COUNT(seen_keys)) {
-            velri_cfg_set_errf(err_msg, err_cap, "%s: too many options in section", section_path);
+            velri_set_errf(err_msg, err_cap, "%s: too many options in section", section_path);
             return VELRI_ERR_OVERFLOW;
         }
         snprintf(seen_keys[num_seen_keys++], sizeof(seen_keys[0]), "%s", kbuf);
@@ -455,21 +552,21 @@ static velri_status parse_single_backend_section(velri_json_reader *r, const cha
             st = velri_cfg_read_cstr_buf(r, vbuf, sizeof(vbuf), opt_path, err_msg, err_cap);
         } else if (vt == VELRI_JSON_BOOL) {
             bool bv = false;
-            st = velri_json_read_bool(r, &bv);
+            st = velri_cfg_st_from_rc(velri_json_read_bool(r, &bv));
             if (st != VELRI_OK) {
-                velri_cfg_set_errf(err_msg, err_cap, "%s: %s", opt_path, r->err_msg);
+                velri_set_errf(err_msg, err_cap, "%s: %s", opt_path, r->err_msg);
             } else {
                 snprintf(vbuf, sizeof(vbuf), "%s", bv ? "true" : "false");
             }
         } else if (vt == VELRI_JSON_NUMBER) {
             size_t start = r->pos;
-            st = velri_json_skip(r);
+            st = velri_cfg_st_from_rc(velri_json_skip(r));
             if (st != VELRI_OK) {
-                velri_cfg_set_errf(err_msg, err_cap, "%s: %s", opt_path, r->err_msg);
+                velri_set_errf(err_msg, err_cap, "%s: %s", opt_path, r->err_msg);
             } else {
                 size_t nlen = r->pos - start;
                 if (nlen == 0U || nlen >= sizeof(vbuf)) {
-                    velri_cfg_set_errf(err_msg, err_cap, "%s: numeric option exceeds maximum length",
+                    velri_set_errf(err_msg, err_cap, "%s: numeric option exceeds maximum length",
                                        opt_path);
                     return VELRI_ERR_OVERFLOW;
                 }
@@ -478,14 +575,14 @@ static velri_status parse_single_backend_section(velri_json_reader *r, const cha
             }
         } else if (!is_builtin && (vt == VELRI_JSON_OBJECT || vt == VELRI_JSON_ARRAY ||
                                    vt == VELRI_JSON_NULL)) {
-            st = velri_json_skip(r);
+            st = velri_cfg_st_from_rc(velri_json_skip(r));
             if (st != VELRI_OK) {
-                velri_cfg_set_errf(err_msg, err_cap, "%s: %s", opt_path, r->err_msg);
+                velri_set_errf(err_msg, err_cap, "%s: %s", opt_path, r->err_msg);
                 return st;
             }
             continue;
         } else {
-            velri_cfg_set_errf(err_msg, err_cap, "%s: expected scalar option value", opt_path);
+            velri_set_errf(err_msg, err_cap, "%s: expected scalar option value", opt_path);
             return VELRI_ERR_INVALID;
         }
         if (st != VELRI_OK) {
@@ -497,7 +594,7 @@ static velri_status parse_single_backend_section(velri_json_reader *r, const cha
             velri_status vst = velri_backend_validate_option(bname, kbuf, vbuf, opt_err,
                                                              sizeof(opt_err));
             if (vst != VELRI_OK) {
-                velri_cfg_set_errf(err_msg, err_cap, "%s",
+                velri_set_errf(err_msg, err_cap, "%s",
                                    opt_err[0] ? opt_err : "invalid backend option");
                 return vst;
             }
@@ -508,7 +605,7 @@ static velri_status parse_single_backend_section(velri_json_reader *r, const cha
         }
     }
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s: %s", section_path, r->err_msg);
+        velri_set_errf(err_msg, err_cap, "%s: %s", section_path, r->err_msg);
     }
     return st;
 }
@@ -516,9 +613,9 @@ static velri_status parse_single_backend_section(velri_json_reader *r, const cha
 static velri_status parse_backends_object(velri_json_reader *r, velri_engine_config *cfg,
                                           char *err_msg, size_t err_cap) {
     velri_json_iter it;
-    velri_status st = velri_json_begin_object(r, &it);
+    velri_status st = velri_cfg_st_from_rc(velri_json_begin_object(r, &it));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "backends: %s", r->err_msg);
+        velri_set_errf(err_msg, err_cap, "backends: %s", r->err_msg);
         return st;
     }
 
@@ -526,25 +623,26 @@ static velri_status parse_backends_object(velri_json_reader *r, velri_engine_con
     uint32_t num_seen = 0U;
     bool more = false;
     velri_json_str key;
-    while ((st = velri_json_next_member(r, &it, &key, &more)) == VELRI_OK && more) {
+    while ((st = velri_cfg_st_from_rc(velri_json_next_member(r, &it, &key, &more))) == VELRI_OK &&
+           more) {
         char bname[VELRI_CFG_BACKEND_NAME_MAX];
         st = velri_cfg_decode_cstr_buf(key, bname, sizeof(bname), "backends", err_msg, err_cap);
         if (st != VELRI_OK) {
             return st;
         }
         if (!velri_cfg_is_valid_ident(bname, strlen(bname))) {
-            velri_cfg_set_errf(err_msg, err_cap, "backends: invalid backend section name '%s'",
+            velri_set_errf(err_msg, err_cap, "backends: invalid backend section name '%s'",
                                bname);
             return VELRI_ERR_INVALID;
         }
         for (uint32_t i = 0U; i < num_seen; ++i) {
             if (strcmp(seen_names[i], bname) == 0) {
-                velri_cfg_set_errf(err_msg, err_cap, "backends: duplicate '%s'", bname);
+                velri_set_errf(err_msg, err_cap, "backends: duplicate '%s'", bname);
                 return VELRI_ERR_INVALID;
             }
         }
         if (num_seen >= (uint32_t)VELRI_CFG_ARRAY_COUNT(seen_names)) {
-            velri_cfg_set_errf(err_msg, err_cap, "backends: too many backend sections");
+            velri_set_errf(err_msg, err_cap, "backends: too many backend sections");
             return VELRI_ERR_OVERFLOW;
         }
         snprintf(seen_names[num_seen++], sizeof(seen_names[0]), "%s", bname);
@@ -555,7 +653,7 @@ static velri_status parse_backends_object(velri_json_reader *r, velri_engine_con
         }
     }
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "backends: %s", r->err_msg);
+        velri_set_errf(err_msg, err_cap, "backends: %s", r->err_msg);
     }
     return st;
 }
@@ -568,6 +666,7 @@ void velri_engine_config_init(velri_engine_config *cfg) {
     }
     memset(cfg, 0, sizeof(*cfg));
     cfg->sampling.top_p = 1.0f;
+    cfg->chat_template_enable_thinking = true;
     snprintf(cfg->server_host, sizeof(cfg->server_host), "127.0.0.1");
     cfg->server_port = 8080U;
     cfg->server_max_concurrent_requests = 1U;
@@ -692,7 +791,7 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
         err_msg[0] = '\0';
     }
     if (!json_data || !out_cfg) {
-        velri_cfg_set_errf(err_msg, err_cap, "invalid arguments to velri_engine_config_parse");
+        velri_set_errf(err_msg, err_cap, "invalid arguments to velri_engine_config_parse");
         return VELRI_ERR_INVALID;
     }
 
@@ -702,9 +801,9 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
     velri_json_init(&r, json_data, json_len);
 
     velri_json_iter it;
-    velri_status st = velri_json_begin_object(&r, &it);
+    velri_status st = velri_cfg_st_from_rc(velri_json_begin_object(&r, &it));
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s", r.err_msg);
+        velri_set_errf(err_msg, err_cap, "%s", r.err_msg);
         velri_engine_config_destroy(&tmp);
         return st;
     }
@@ -725,7 +824,8 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
     uint32_t seen_top = 0U;
     bool more = false;
     velri_json_str key;
-    while ((st = velri_json_next_member(&r, &it, &key, &more)) == VELRI_OK && more) {
+    while ((st = velri_cfg_st_from_rc(velri_json_next_member(&r, &it, &key, &more))) == VELRI_OK &&
+           more) {
         if (velri_json_str_eq(key, "model")) {
             if (!velri_cfg_check_dup(&seen_top, TOP_SEEN_MODEL, "root", "model", err_msg, err_cap)) {
                 st = VELRI_ERR_INVALID;
@@ -736,15 +836,8 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
             if (!velri_cfg_check_dup(&seen_top, TOP_SEEN_CHAT_TEMPLATE, "root", "chat-template",
                                      err_msg, err_cap)) {
                 st = VELRI_ERR_INVALID;
-            } else if (velri_json_peek(&r) != VELRI_JSON_OBJECT) {
-                velri_cfg_set_errf(err_msg, err_cap, "chat-template: expected JSON object");
-                st = VELRI_ERR_INVALID;
             } else {
-                tmp.has_chat_template = true;
-                st = velri_json_skip(&r);
-                if (st != VELRI_OK) {
-                    velri_cfg_set_errf(err_msg, err_cap, "chat-template: %s", r.err_msg);
-                }
+                st = parse_chat_template_object(&r, &tmp, err_msg, err_cap);
             }
         } else if (velri_json_str_eq(key, "context")) {
             if (!velri_cfg_check_dup(&seen_top, TOP_SEEN_CONTEXT, "root", "context", err_msg,
@@ -761,6 +854,14 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
             } else {
                 st = parse_u32_object(&r, "kv-quantization", kvq_fields,
                                       VELRI_CFG_ARRAY_COUNT(kvq_fields), err_msg, err_cap);
+                if (st == VELRI_OK && (tmp.kv_k_bits != 0U || tmp.kv_v_bits != 0U) &&
+                    (tmp.kv_k_bits != 16U || tmp.kv_v_bits != 16U)) {
+                    velri_set_errf(
+                        err_msg, err_cap,
+                        "kv-quantization: requires k-bits=16 and v-bits=16 (got %u, %u)",
+                        tmp.kv_k_bits, tmp.kv_v_bits);
+                    st = VELRI_ERR_UNSUPPORTED;
+                }
             }
         } else if (velri_json_str_eq(key, "backends")) {
             if (!velri_cfg_check_dup(&seen_top, TOP_SEEN_BACKENDS, "root", "backends", err_msg,
@@ -788,12 +889,7 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
                                      err_msg, err_cap)) {
                 st = VELRI_ERR_INVALID;
             } else {
-                int mech = VELRI_ATTN_MECH_AUTO;
-                st = read_enum_str(&r, k_attn_mech_table, VELRI_CFG_ARRAY_COUNT(k_attn_mech_table),
-                                   &mech, "attention-mechanism", err_msg, err_cap);
-                if (st == VELRI_OK) {
-                    tmp.attn_mechanism = (velri_attn_mechanism)mech;
-                }
+                st = read_attn_mech(&r, &tmp.attn_mechanism, err_msg, err_cap);
             }
         } else {
             st = velri_cfg_fail_unknown_key(key, nullptr, err_msg, err_cap);
@@ -804,15 +900,15 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
     }
 
     if (st == VELRI_OK) {
-        st = velri_json_finish(&r);
+        st = velri_cfg_st_from_rc(velri_json_finish(&r));
     }
     if (st != VELRI_OK) {
-        velri_cfg_set_errf(err_msg, err_cap, "%s", r.err_msg);
+        velri_set_errf(err_msg, err_cap, "%s", r.err_msg);
         velri_engine_config_destroy(&tmp);
         return st;
     }
     if (require_model && (seen_top & TOP_SEEN_MODEL) == 0U) {
-        velri_cfg_set_errf(err_msg, err_cap, "missing required top-level 'model' object");
+        velri_set_errf(err_msg, err_cap, "missing required top-level 'model' object");
         velri_engine_config_destroy(&tmp);
         return VELRI_ERR_INVALID;
     }

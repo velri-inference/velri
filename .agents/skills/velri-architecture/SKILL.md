@@ -10,10 +10,10 @@ description: >-
 
 ## 1. Layer Boundaries
 1. **Velri Apps (`apps/`):** depend ONLY on `include/velri/velri.h`.
-2. **Velri Engine (`src/{json,config,formats,models,runtime}/`):** depends ONLY on `velri-lib/include/velri_lib/`. Never hardcodes `"cpu"` / `"vulkan"` or backend-specific config structs.
+2. **Velri Engine (`src/{json,config,formats,models,runtime}/`):** depends ONLY on `velri-lib/include/velri_lib/`. Never hardcodes `"cpu"` / `"vulkan"` or backend-specific config structs. Exception: format plugins under `src/formats/` may include optional brick extension headers (`<velri_lib/backend_*_ext.h>`) strictly inside a matching `#if ... __has_include(<same header>)` guard so deleting any backend brick leaves zero broken includes.
 3. **Velri-lib Blocks (`velri-lib/src/{blocks,layers}/`):** 100% backend-agnostic atomic blocks built solely from `ops/` MatOps (+ optional semantic region tags).
 4. **Velri-lib Core (`velri-lib/src/{platform,core,ops,graph,plan,runtime}/`):** device-agnostic Graph IR, MatOp validator, Backend Registry, Planner (runs optional backend region lowering *before* liveness scratch allocation), and Executor.
-5. **Velri-lib Backends (`velri-lib/src/backend/<name>/`):** self-contained Lego bricks implementing `velri_backend_vtable` (Contract v3).
+5. **Velri-lib Backends (`velri-lib/src/backend/<name>/`):** self-contained Lego bricks implementing `velri_backend_vtable` (Contract v4).
 6. **Velri-lib Shared Math (`velri-lib/src/math/slang/`):** hardware-agnostic Slang math building blocks.
 
 ## 2. How to Add a New Backend Brick (e.g. `metal`, `cuda`, `webgpu`)
@@ -28,7 +28,7 @@ description: >-
    - `kernels/` — required pure MatOp `.slang` (or native) kernels importing `velri-lib/src/math/slang/`, plus optional `kernels/fused/` for subgraph fusions (FlashAttention/Split-KV SDPA, fused decode projections).
 2. Enable it with `-DVELRI_BACKENDS="cpu;<name>"` (or `-DVELRI_BACKENDS="<name>"`).
 3. **Zero edits required** in `velri-lib/src/core/`, `ops/`, `graph/`, `blocks/`, `plan/`, `runtime/`, or upper `Velri/`.
-4. Implement the ~15 pure MatOps first: every atomic block (`Attention`, `MLP`, `Norm`, `PreNormLayer`) and every model will immediately run end-to-end. Add `prepare_region` / fusion optimizations in `lowering.c` afterward.
+4. Implement the 15 pure MatOps first (plus optional `VELRI_OP_CUSTOM` extension provider support via `ext_op.h`, which core treats as an opaque node): every atomic block (`Attention`, `MLP`, `Norm`, `PreNormLayer`) and every model will immediately run end-to-end. Add `prepare_region` / fusion optimizations in `lowering.c` afterward.
 
 ## 3. How to Add a New Atomic Block or Model
 - **Atomic block (`velri-lib/src/blocks/`):** compose purely from `velri_b_*` MatOps builders. If a backend can profitably fuse the subgraph (like `Attention`), wrap the MatOp sequence with `velri_graph_add_region` — the block MUST still execute identically when `prepare_region` returns `VELRI_ERR_UNSUPPORTED`.

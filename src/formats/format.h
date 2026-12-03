@@ -20,8 +20,7 @@
 enum {
     VELRI_FORMAT_NAME_MAX = 32,
     VELRI_FORMAT_TENSOR_NAME_MAX = 128,
-    VELRI_FORMAT_MAX_RANK = 4,
-    VELRI_FORMAT_MAX_REGISTERED = 16
+    VELRI_FORMAT_MAX_RANK = 4
 };
 
 typedef struct velri_format_reader velri_format_reader;
@@ -105,14 +104,10 @@ typedef struct velri_format_vtable {
     void (*stream_end)(void *stream);
 } velri_format_vtable;
 
-velri_rc velri_format_register(const velri_format_vtable *vtable);
-velri_rc velri_format_unregister(const char *name);
-const velri_format_vtable *velri_format_find(const char *name);
 const velri_format_vtable *velri_format_probe(const uint8_t *magic, size_t magic_len);
-uint32_t velri_format_count(void);
+velri_rc velri_format_probe_file(const char *path, const velri_format_vtable **out_vt,
+                                 char *err_msg, size_t err_cap);
 
-/* Idempotently register built-in container formats (`.vtq`). */
-void velri_formats_register_builtin(void);
 const velri_format_vtable *velri_format_vtq_vtable(void);
 
 #endif /* VELRI_FORMATS_FORMAT_H */

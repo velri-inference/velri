@@ -75,7 +75,7 @@ struct velri_program {
     bool has_distinct_prefill;
     bool dry_run;
     bool latent_kv;
-    bool allow_cpu_fallback;
+    bool allow_host_fallback;
     velri_manifest prefill_manifest;
     velri_plan *prefill_plan;
 
@@ -145,21 +145,28 @@ static inline bool velri_rt_try_acquire_exclusive(_Atomic uint32_t *counter) {
                                                    memory_order_acq_rel, memory_order_acquire);
 }
 
-static inline void *velri_rt_aligned_alloc(size_t align, size_t bytes) {
-    return velri_sys_aligned_alloc(align, bytes);
-}
-
-static inline void velri_rt_aligned_free(void *ptr) { velri_sys_aligned_free(ptr); }
-
 static inline size_t velri_rt_sat_add_size(size_t a, size_t b) {
     return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
+}
+
+static inline uint64_t velri_rt_default_seed(const velri_program *prog, bool has_seed,
+                                             uint64_t seed) {
+    if (has_seed) {
+        return seed;
+    }
+    if (prog && prog->has_default_seed) {
+        return prog->default_seed;
+    }
+    return UINT64_C(0x56454C52495F3031); /* Deterministic default ("VELRI_01") */
 }
 
 /* Cross-TU runtime helpers (defined in context.c, weights.c, and program.c). */
 velri_rc velri_rt_rc_from_vl(velri_status st);
 velri_rc velri_rt_program_build_batch_plan(velri_program *prog, uint32_t max_batch_tokens,
-                                           uint32_t kv_cache_capacity, velri_manifest *out_manifest,
-                                           velri_plan **out_plan);
+                                           uint32_t kv_cache_capacity, bool force_dry_run,
+                                           velri_manifest *out_manifest, velri_plan **out_plan);
+velri_rc velri_rt_fill_batch_memory_report(const velri_program *prog, const velri_plan *batch_plan,
+                                           velri_program_mem_report *out_report);
 velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
                                         const velri_cfg_backend_option *req_opts,
                                         uint32_t num_req_opts, char *err_msg, size_t err_cap);

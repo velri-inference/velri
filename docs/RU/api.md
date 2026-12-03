@@ -4,7 +4,7 @@
 
 Этот документ описывает целевой публичный **C23 API движка Velri** (`include/velri/`) и планируемые приложения поверх него. Внутренние вычисления, бэкенды и графы принадлежат `velri-lib` ([velri-lib/docs/RU/architecture.md](../../velri-lib/docs/RU/architecture.md)); `Velri` предоставляет уровень моделей, сеансов и генерации.
 
-**Статус:** базовый публичный C23 API движка ([`include/velri/velri.h`](../../include/velri/velri.h)) и рантайм (`src/runtime/{context,model,program,session,sampler}.c`) — включая `Context`, `Model`, единый и двухплановый `Program` без дублирования памяти, `Session`, отмену и семплирование без аллокаций — реализованы и покрыты тестом `engine_runtime`. Загрузчик `.vtq`, токенизатор, чат-шаблоны и CLI/HTTP-приложения запланированы далее.
+**Статус:** публичный C23 API движка ([`include/velri/velri.h`](../../include/velri/velri.h), [`include/velri/json.h`](../../include/velri/json.h)), рантайм (`src/runtime/{context,model,program,session,batch,sampler}.c`), загрузчик `.vtq` v2 (`velri_model_load_file`), BPE-токенизатор (`velri_tokenizer_load_from_file`), настройки чат-шаблонов (`velri_config_get_server`), UNIX-CLI (`velri inspect` / `velri serve`) и OpenAI-совместимый HTTP/SSE-сервер (`apps/oai/`) реализованы и покрыты тестами.
 
 ---
 

@@ -5,7 +5,7 @@ A Linux Release benchmark build with `-DVELRI_BUILD_BENCHMARKS=ON -DVELRI_BUILD_
 ```sh
 for trial in 1 2 3; do
     VELRI_TRACE_FILE="avx2-$trial.trace" VELRI_TRACE_RUN=3 taskset -c 0-15 \
-        build/profile_session cpu 16 --isa avx2 --weights model.w8 --warmups 2 --runs 1
+        build/profile_session cpu 16 --isa avx2 --weights model.vtq --warmups 2 --runs 1
 done
 python3 tools/profile/summarize.py avx2 avx2-{1,2,3}.trace > avx2.csv
 ```

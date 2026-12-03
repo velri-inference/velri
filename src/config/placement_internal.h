@@ -3,13 +3,24 @@
 
 #include "config/placement.h"
 #include "config/placement_scopes.h"
-#include "json/json.h"
 #include "util/errf.h"
+
+#include <velri/json.h>
 
 #define VELRI_CFG_ARRAY_COUNT(arr) (sizeof(arr) / sizeof((arr)[0]))
 
+static inline velri_status velri_cfg_st_from_rc(velri_rc rc) {
+    switch (rc) {
+    case VELRI_RC_OK:              return VELRI_OK;
+    case VELRI_RC_ERR_OVERFLOW:    return VELRI_ERR_OVERFLOW;
+    case VELRI_RC_ERR_UNSUPPORTED: return VELRI_ERR_UNSUPPORTED;
+    case VELRI_RC_ERR_NOMEM:       return VELRI_ERR_NOMEM;
+    case VELRI_RC_ERR_NOT_FOUND:   return VELRI_ERR_NOT_FOUND;
+    default:                       return VELRI_ERR_INVALID;
+    }
+}
+
 /* Shared helpers in config_parse.c */
-#define velri_cfg_set_errf velri_set_errf
 void velri_cfg_join_label4(char *dst, size_t cap, const char *a, const char *b, const char *c,
                            const char *d);
 velri_status velri_cfg_decode_cstr_buf(velri_json_str s, char *dst, size_t dst_cap,

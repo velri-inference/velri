@@ -29,25 +29,25 @@ static int g_failures = 0;
     } while (0)
 
 static void test_aligned_alloc(void) {
-    void *p64 = velri_sys_aligned_alloc(64U, 100U);
+    void *p64 = velri_os_aligned_alloc(64U, 100U);
     EXPECT(p64 != nullptr, "aligned_alloc(64, 100)");
     EXPECT(((uintptr_t)p64 & 63U) == 0U, "64-byte alignment");
     memset(p64, 0xA5, 100U);
-    velri_sys_aligned_free(p64);
+    velri_os_aligned_free(p64);
 
-    void *p0 = velri_sys_aligned_alloc(64U, 0U);
+    void *p0 = velri_os_aligned_alloc(64U, 0U);
     EXPECT(p0 != nullptr, "aligned_alloc(64, 0)");
-    velri_sys_aligned_free(p0);
+    velri_os_aligned_free(p0);
 
-    EXPECT(velri_sys_aligned_alloc(48U, 64U) == nullptr, "reject non-power-of-two align");
-    EXPECT(velri_sys_aligned_alloc(64U, SIZE_MAX) == nullptr, "reject size overflow");
-    velri_sys_aligned_free(nullptr);
+    EXPECT(velri_os_aligned_alloc(48U, 64U) == nullptr, "reject non-power-of-two align");
+    EXPECT(velri_os_aligned_alloc(64U, SIZE_MAX) == nullptr, "reject size overflow");
+    velri_os_aligned_free(nullptr);
 }
 
 static void test_system_queries_and_cpu(void) {
     size_t ps = velri_sys_page_size();
     EXPECT(ps >= 4096U && (ps & (ps - 1U)) == 0U, "valid power-of-two page size");
-    velri_sys_cpu_relax();
+    velri_os_cpu_relax();
 
     EXPECT(strcmp(velri_sys_path_basename("/a/b/model.vtq"), "model.vtq") == 0,
            "POSIX basename");
@@ -209,7 +209,7 @@ typedef struct {
 
 static void pread_worker(void *raw) {
     pread_worker_arg *a = (pread_worker_arg *)raw;
-    uint8_t *buf = (uint8_t *)velri_sys_aligned_alloc(a->align, a->len);
+    uint8_t *buf = (uint8_t *)velri_os_aligned_alloc(a->align, a->len);
     if (!buf) {
         a->ok = false;
         return;
@@ -218,41 +218,41 @@ static void pread_worker(void *raw) {
     velri_sys_io_status st = velri_sys_file_pread(a->file, a->offset, buf, a->len, &got);
     a->ok = (st == VELRI_SYS_IO_OK && got == a->len &&
              memcmp(buf, a->expected + a->offset, a->len) == 0);
-    velri_sys_aligned_free(buf);
+    velri_os_aligned_free(buf);
 }
 
 typedef struct {
-    velri_sys_mutex *mtx;
-    velri_sys_cond *cv;
+    velri_os_mutex *mtx;
+    velri_os_cond *cv;
     int value;
     bool ready;
 } sync_handoff;
 
 static void producer_thread(void *raw) {
     sync_handoff *h = (sync_handoff *)raw;
-    velri_sys_mutex_lock(h->mtx);
+    velri_os_mutex_lock(h->mtx);
     h->value = 42;
     h->ready = true;
-    velri_sys_cond_signal(h->cv);
-    velri_sys_mutex_unlock(h->mtx);
+    velri_os_cond_signal(h->cv);
+    velri_os_mutex_unlock(h->mtx);
 }
 
 static void test_file_pread_and_threads(void) {
     /* 1) Mutex + Condvar + Thread handoff */
     sync_handoff h = {0};
-    EXPECT(velri_sys_mutex_create(&h.mtx), "mutex create");
-    EXPECT(velri_sys_cond_create(&h.cv), "cond create");
-    velri_sys_thread *pt = nullptr;
-    EXPECT(velri_sys_thread_spawn(&pt, producer_thread, &h), "spawn producer thread");
-    velri_sys_mutex_lock(h.mtx);
+    EXPECT(velri_os_mutex_create(&h.mtx), "mutex create");
+    EXPECT(velri_os_cond_create(&h.cv), "cond create");
+    velri_os_thread *pt = nullptr;
+    EXPECT(velri_os_thread_spawn(&pt, producer_thread, &h), "spawn producer thread");
+    velri_os_mutex_lock(h.mtx);
     while (!h.ready) {
-        velri_sys_cond_wait(h.cv, h.mtx);
+        velri_os_cond_wait(h.cv, h.mtx);
     }
     int got_val = h.value;
-    velri_sys_mutex_unlock(h.mtx);
-    velri_sys_thread_join(pt);
-    velri_sys_cond_destroy(h.cv);
-    velri_sys_mutex_destroy(h.mtx);
+    velri_os_mutex_unlock(h.mtx);
+    velri_os_thread_join(pt);
+    velri_os_cond_destroy(h.cv);
+    velri_os_mutex_destroy(h.mtx);
     EXPECT(got_val == 42, "condvar handoff value == 42");
 
     /* 2) Concurrent pread (both buffered and direct_io=true) + unaligned EOF direct read */
@@ -278,7 +278,7 @@ static void test_file_pread_and_threads(void) {
         if (st == VELRI_SYS_IO_OK && sf) {
             EXPECT(velri_sys_file_size(sf) == (uint64_t)total, "velri_sys_file_size");
             pread_worker_arg args[4];
-            velri_sys_thread *threads[4] = {nullptr};
+            velri_os_thread *threads[4] = {nullptr};
             for (int t = 0; t < 4; ++t) {
                 args[t] = (pread_worker_arg){
                     .file = sf,
@@ -288,16 +288,16 @@ static void test_file_pread_and_threads(void) {
                     .align = ps,
                     .ok = false,
                 };
-                EXPECT(velri_sys_thread_spawn(&threads[t], pread_worker, &args[t]),
+                EXPECT(velri_os_thread_spawn(&threads[t], pread_worker, &args[t]),
                        "spawn pread worker");
             }
             for (int t = 0; t < 4; ++t) {
-                velri_sys_thread_join(threads[t]);
+                velri_os_thread_join(threads[t]);
                 EXPECT(args[t].ok, "concurrent pread slice matched");
             }
 
             /* Aligned over-read at unaligned EOF (required for O_DIRECT tail blocks). */
-            uint8_t *tail_buf = (uint8_t *)velri_sys_aligned_alloc(ps, 2U * ps);
+            uint8_t *tail_buf = (uint8_t *)velri_os_aligned_alloc(ps, 2U * ps);
             EXPECT(tail_buf != nullptr, "alloc tail_buf");
             if (tail_buf) {
                 size_t tail_got = 0U;
@@ -310,7 +310,7 @@ static void test_file_pread_and_threads(void) {
                 EXPECT(tail_got == expect_tail &&
                            memcmp(tail_buf, pattern + tail_off, expect_tail) == 0,
                        "unaligned-EOF pread payload matches");
-                velri_sys_aligned_free(tail_buf);
+                velri_os_aligned_free(tail_buf);
             }
             velri_sys_file_close(sf);
         }
