@@ -1376,7 +1376,7 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
     /* 2b. Dual-plan & tied-weight provider-asymmetry parity (Y1):
      * Before Y1, prefill (provider disabled) + decode (provider enabled) declared mismatched
      * WEIGHT sets on the shared store device and failed velri_program_prepare with INVALID. */
-    if (dev_cnt >= 2U) {
+    {
         uint32_t cpu_dev = UINT32_MAX, vk_dev = UINT32_MAX;
         for (uint32_t d = 0U; d < dev_cnt; ++d) {
             velri_device_info di;
@@ -1531,6 +1531,9 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
 
             CHECK_RC(velri_model_destroy(asym_model), "destroy asym_model");
             CHECK_RC(velri_ctx_destroy(asym_ctx), "destroy asym_ctx");
+        } else {
+            printf("  [SKIP] VTQ dual-plan & tied-weight asymmetric parity (needs host + non-host device; found %u device(s))\n",
+                   dev_cnt);
         }
     }
 
