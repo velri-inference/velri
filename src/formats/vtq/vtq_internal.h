@@ -378,7 +378,7 @@ void vtq_trellis_gather_host_f32(const int32_t *ids, const uint8_t *w_data, cons
                                  uint32_t slice_cols, const vtq_trellis_codec_entry *codecs,
                                  float *y, uint32_t y_stride, uint32_t orig_m, uint32_t padded_k,
                                  uint32_t t_start, uint32_t t_end);
-#if VELRI_VTQ_X86_AVX2
+#if defined(VELRI_VTQ_X86_AVX2) && VELRI_VTQ_X86_AVX2
 void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
                                  const uint8_t *w_data, const float *bias, const void *d_row,
                                  bool d_row_f16, const int32_t *slices, uint32_t num_slices,
@@ -386,6 +386,8 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
                                  float *y, uint32_t y_stride, uint32_t rows, uint32_t orig_m,
                                  uint32_t padded_k, uint32_t bg_start, uint32_t bg_end);
 #endif
+
+const velri_format_vtable *velri_format_vtq_vtable(void);
 
 /* vtq_ext.c */
 velri_status velri_vtq_register_ext_ops(velri_context *vl_ctx, velri_ext_op_id *out_trellis_id);
