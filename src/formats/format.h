@@ -171,6 +171,9 @@ typedef velri_status (*velri_format_query_consumers_fn)(
     velri_builder *b, bool is_gather, bool is_tied, void *user,
     velri_format_weight_consumers *out_consumers);
 
+typedef velri_status (*velri_format_probe_graph_fn)(velri_context *vl_ctx,
+                                                    const velri_graph *probe_graph, void *user);
+
 /* Per-program options passed to `velri_format_vtable.attach_builder` (mandatory). */
 typedef struct {
     /* Bitmask of compute device IDs whose custom-op providers are suppressed for this
@@ -182,6 +185,10 @@ typedef struct {
      * `opts->query_consumers` is nullptr. */
     velri_format_query_consumers_fn query_consumers;
     void *query_consumers_user;
+    /* Optional per-device probe callback override (nullptr defaults to
+     * `velri_format_device_supports_graph`). */
+    velri_format_probe_graph_fn probe_graph;
+    void *probe_graph_user;
 } velri_format_attach_opts;
 
 /* Opaque stack-allocated scratch context passed to `attach_builder`. */
