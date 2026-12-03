@@ -392,6 +392,8 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
 #endif
 
 const velri_format_vtable *velri_format_vtq_vtable(void);
+void velri_vtq_release_host_pages(const velri_format_reader *reader, const void *data,
+                                  size_t bytes);
 
 /* vtq_ext.c */
 velri_status velri_vtq_register_ext_ops(velri_context *vl_ctx, velri_ext_op_id *out_trellis_id);

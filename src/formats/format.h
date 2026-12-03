@@ -236,9 +236,21 @@ typedef struct velri_format_vtable {
                                velri_format_builder_ctx *bctx);
     /* Optional on-demand weight materializer (may be nullptr). Invoked during program weight
      * binding for manifest weights declared by a format's pure-MatOp fallback that are not
-     * directly enumerated in `tensor_at()` (e.g. dequantizing a quantized weight to F32/F16).
+     * directly enumerated in `tensor_at()` (e.g. dequantizing a quantized weight to F32).
      * Writes exactly `dst_bytes` matching `(dst_dtype, rank, dims)` into `dst`, or returns
-     * `VELRI_RC_ERR_NOT_FOUND` if `name` is not a fallback weight owned by this format. */
+     * `VELRI_RC_ERR_NOT_FOUND` if `name` is not a fallback weight owned by this format.
+     *
+     * Memory Cost Contract:
+     *   - Fallback materialization expands each quantized weight into a dense F32 buffer
+     *     (4 B/element, e.g. `4 * out_dim * padded_k` bytes — roughly 8-16x the compressed
+     *     VTQ size) owned per prepared `velri_program` on every store device that holds it
+     *     (host `owned_host_weights` on RAM, or device weight arena on VRAM).
+     *   - For off-host store devices, prepare additionally allocates a transient host staging
+     *     buffer whose peak size equals the largest materialized tensor (freed before
+     *     `velri_program_prepare` returns).
+     *   - Formats implementing `release_host_pages` (e.g. VTQ) advise the OS to evict clean
+     *     quantized source mmap pages immediately after materialization; formats without
+     *     `release_host_pages` leave those quantized pages mapped until model teardown. */
     velri_rc (*materialize_weight)(const velri_format_reader *reader, const char *name,
                                    velri_dtype dst_dtype, uint32_t rank, const size_t *dims,
                                    void *dst, size_t dst_bytes);

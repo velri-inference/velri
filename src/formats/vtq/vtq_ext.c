@@ -1211,14 +1211,18 @@ velri_rc velri_vtq_materialize_weight(const velri_format_reader *reader, const c
     const void *w_data = nullptr;
     const void *d_row = nullptr;
     const void *slices = nullptr;
-    if (velri_vtq_find_tensor(reader, qi.data_name, nullptr, &w_data) != VELRI_RC_OK ||
-        velri_vtq_find_tensor(reader, qi.d_row_name, nullptr, &d_row) != VELRI_RC_OK ||
-        velri_vtq_find_tensor(reader, qi.slices_name, nullptr, &slices) != VELRI_RC_OK ||
+    velri_format_tensor_desc data_desc, drow_desc, slices_desc;
+    if (velri_vtq_find_tensor(reader, qi.data_name, &data_desc, &w_data) != VELRI_RC_OK ||
+        velri_vtq_find_tensor(reader, qi.d_row_name, &drow_desc, &d_row) != VELRI_RC_OK ||
+        velri_vtq_find_tensor(reader, qi.slices_name, &slices_desc, &slices) != VELRI_RC_OK ||
         !w_data || !d_row || !slices) {
         return VELRI_RC_ERR_NOT_FOUND;
     }
     vtq_trellis_dequant_host_f32((const uint8_t *)w_data, d_row, qi.d_row_dtype == VELRI_DTYPE_F16,
                                  (const int32_t *)slices, qi.num_slices, qi.slice_cols,
                                  reader->codecs, (float *)dst, (uint32_t)dims[0], qi.padded_k);
+    velri_vtq_release_host_pages(reader, w_data, data_desc.byte_size);
+    velri_vtq_release_host_pages(reader, d_row, drow_desc.byte_size);
+    velri_vtq_release_host_pages(reader, slices, slices_desc.byte_size);
     return VELRI_RC_OK;
 }
