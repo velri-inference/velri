@@ -682,33 +682,36 @@ typedef struct {
 static_assert(sizeof(toy_builder_state) <= sizeof(velri_format_builder_ctx),
               "toy_builder_state fits in velri_format_builder_ctx");
 
-static bool toy_add_probe_view(velri_graph *g, velri_device_id dev, velri_storage_kind kind,
-                               velri_dtype dt, uint32_t rank, const size_t *dims,
-                               velri_view_id *out_vid) {
+static velri_status toy_add_probe_view(velri_graph *g, velri_device_id dev,
+                                       velri_storage_kind kind, velri_dtype dt, uint32_t rank,
+                                       const size_t *dims, velri_view_id *out_vid) {
     size_t bytes = velri_dtype_bytes(dt);
     for (uint32_t d = 0U; d < rank; ++d) bytes *= dims[d];
     velri_storage_desc sd = {
         .kind = kind, .dtype = dt, .byte_size = bytes, .align = 64U, .device_id = dev,
     };
     velri_storage_id sid = VELRI_INVALID_ID;
-    if (velri_graph_add_storage(g, &sd, &sid) != VELRI_OK) return false;
+    velri_status st = velri_graph_add_storage(g, &sd, &sid);
+    if (st != VELRI_OK) return st;
     velri_tensor_view tv;
-    return velri_tensor_view_contiguous(sid, dt, rank, dims, 0U, &tv) == VELRI_OK &&
-           velri_graph_add_view(g, &tv, out_vid) == VELRI_OK;
+    st = velri_tensor_view_contiguous(sid, dt, rank, dims, 0U, &tv);
+    if (st != VELRI_OK) return st;
+    return velri_graph_add_view(g, &tv, out_vid);
 }
 
-static bool toy_probe_linear_provider(velri_context *vl_ctx, velri_ext_op_id op_id,
-                                      velri_device_id dev) {
+static velri_status toy_probe_linear_provider(velri_context *vl_ctx, velri_ext_op_id op_id,
+                                              velri_device_id dev) {
     velri_graph *g = nullptr;
-    if (velri_graph_create(&g) != VELRI_OK) return false;
+    velri_status st = velri_graph_create(&g);
+    if (st != VELRI_OK) return st;
     const size_t dx[2] = {1U, 16U};
     const size_t dw[1] = {toy_q8_row_bytes(16U, 16U)};
     const size_t dy[2] = {1U, 16U};
     velri_view_id vx, vw, vy;
-    bool ok = toy_add_probe_view(g, dev, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, 2U, dx, &vx) &&
-              toy_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 1U, dw, &vw) &&
-              toy_add_probe_view(g, dev, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 2U, dy, &vy);
-    if (ok) {
+    st = toy_add_probe_view(g, dev, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, 2U, dx, &vx);
+    if (st == VELRI_OK) st = toy_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 1U, dw, &vw);
+    if (st == VELRI_OK) st = toy_add_probe_view(g, dev, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 2U, dy, &vy);
+    if (st == VELRI_OK) {
         velri_op_desc op;
         memset(&op, 0, sizeof(op));
         op.kind = VELRI_OP_CUSTOM;
@@ -723,25 +726,26 @@ static bool toy_probe_linear_provider(velri_context *vl_ctx, velri_ext_op_id op_
         op.attr.custom.ext_op_id = op_id;
         op.attr.custom.params_size = (uint32_t)sizeof(p);
         memcpy(op.attr.custom.params, &p, sizeof(p));
-        ok = (velri_graph_add_op(g, &op, dev, nullptr) == VELRI_OK) &&
-             velri_format_device_supports_graph(vl_ctx, g);
+        st = velri_graph_add_op(g, &op, dev, nullptr);
+        if (st == VELRI_OK) st = velri_format_device_supports_graph(vl_ctx, g);
     }
     velri_graph_destroy(g);
-    return ok;
+    return st;
 }
 
-static bool toy_probe_gather_provider(velri_context *vl_ctx, velri_ext_op_id op_id,
-                                      velri_device_id dev) {
+static velri_status toy_probe_gather_provider(velri_context *vl_ctx, velri_ext_op_id op_id,
+                                              velri_device_id dev) {
     velri_graph *g = nullptr;
-    if (velri_graph_create(&g) != VELRI_OK) return false;
+    velri_status st = velri_graph_create(&g);
+    if (st != VELRI_OK) return st;
     const size_t dids[1] = {1U};
     const size_t dw[1] = {toy_q8_row_bytes(16U, 16U)};
     const size_t dy[2] = {1U, 16U};
     velri_view_id vids, vw, vy;
-    bool ok = toy_add_probe_view(g, dev, VELRI_STORAGE_INPUT, VELRI_DTYPE_I32, 1U, dids, &vids) &&
-              toy_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 1U, dw, &vw) &&
-              toy_add_probe_view(g, dev, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 2U, dy, &vy);
-    if (ok) {
+    st = toy_add_probe_view(g, dev, VELRI_STORAGE_INPUT, VELRI_DTYPE_I32, 1U, dids, &vids);
+    if (st == VELRI_OK) st = toy_add_probe_view(g, dev, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, 1U, dw, &vw);
+    if (st == VELRI_OK) st = toy_add_probe_view(g, dev, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 2U, dy, &vy);
+    if (st == VELRI_OK) {
         velri_op_desc op;
         memset(&op, 0, sizeof(op));
         op.kind = VELRI_OP_CUSTOM;
@@ -756,11 +760,11 @@ static bool toy_probe_gather_provider(velri_context *vl_ctx, velri_ext_op_id op_
         op.attr.custom.ext_op_id = op_id;
         op.attr.custom.params_size = (uint32_t)sizeof(p);
         memcpy(op.attr.custom.params, &p, sizeof(p));
-        ok = (velri_graph_add_op(g, &op, dev, nullptr) == VELRI_OK) &&
-             velri_format_device_supports_graph(vl_ctx, g);
+        st = velri_graph_add_op(g, &op, dev, nullptr);
+        if (st == VELRI_OK) st = velri_format_device_supports_graph(vl_ctx, g);
     }
     velri_graph_destroy(g);
-    return ok;
+    return st;
 }
 
 static velri_tensor toy_weight_or_shared(velri_builder *b, const char *name, velri_dtype dtype,
@@ -887,9 +891,12 @@ static velri_rc toy_attach_builder(const velri_format_reader *reader, velri_cont
     /* Register custom ops with ZERO execution providers so every backend uses the F4 fallback. */
     velri_ext_op_id lin_id = VELRI_EXT_OP_INVALID_ID;
     velri_ext_op_id gat_id = VELRI_EXT_OP_INVALID_ID;
-    if (velri_context_register_ext_op(vl_ctx, &k_toy_q8_linear_ext_op, &lin_id) != VELRI_OK ||
-        velri_context_register_ext_op(vl_ctx, &k_toy_q8_gather_ext_op, &gat_id) != VELRI_OK) {
-        return VELRI_RC_ERR_UNSUPPORTED;
+    velri_status reg_st = velri_context_register_ext_op(vl_ctx, &k_toy_q8_linear_ext_op, &lin_id);
+    if (reg_st == VELRI_OK) {
+        reg_st = velri_context_register_ext_op(vl_ctx, &k_toy_q8_gather_ext_op, &gat_id);
+    }
+    if (reg_st != VELRI_OK) {
+        return velri_format_rc_from_status(reg_st);
     }
 
     const uint64_t disabled_mask = opts ? opts->disabled_provider_mask : 0U;
@@ -899,8 +906,18 @@ static velri_rc toy_attach_builder(const velri_format_reader *reader, velri_cont
     if (ndev > 64U) ndev = 64U;
     for (uint32_t d = 0U; d < ndev; ++d) {
         if ((disabled_mask & (UINT64_C(1) << d)) != 0U) continue;
-        if (toy_probe_linear_provider(vl_ctx, lin_id, d)) lin_mask |= (UINT64_C(1) << d);
-        if (toy_probe_gather_provider(vl_ctx, gat_id, d)) gat_mask |= (UINT64_C(1) << d);
+        velri_status pst = toy_probe_linear_provider(vl_ctx, lin_id, d);
+        if (pst == VELRI_OK) {
+            lin_mask |= (UINT64_C(1) << d);
+        } else if (pst != VELRI_ERR_UNSUPPORTED) {
+            return velri_format_rc_from_status(pst);
+        }
+        pst = toy_probe_gather_provider(vl_ctx, gat_id, d);
+        if (pst == VELRI_OK) {
+            gat_mask |= (UINT64_C(1) << d);
+        } else if (pst != VELRI_ERR_UNSUPPORTED) {
+            return velri_format_rc_from_status(pst);
+        }
     }
 
     toy_builder_state st = {
