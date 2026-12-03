@@ -18,6 +18,21 @@ struct velri_model_builder {
     velri_builder *gb;
     velri_manifest *manifest; /* Optional; when non-null, IO & named entries are recorded */
 
+    velri_device_id default_store_dev;
+    velri_device_id default_compute_dev;
+    velri_device_id cur_store_dev;
+    velri_device_id cur_compute_dev;
+    velri_placement_resolve_fn resolve_fn;
+    void *resolve_user;
+
+    const char *scopes[VELRI_BUILDER_MAX_SCOPE_DEPTH];
+    uint32_t scope_depth;
+    uint32_t skipped_scope_pushes;
+    int32_t current_layer;
+    int32_t layer_stack[VELRI_BUILDER_MAX_SCOPE_DEPTH];
+    uint32_t layer_depth;
+    uint32_t skipped_layer_pushes;
+
     velri_custom_linear_fn custom_linear_fn;
     void *custom_linear_user;
     velri_custom_gather_fn custom_gather_fn;
