@@ -1614,7 +1614,126 @@ static void test_typed_tokenizer_source(void) {
     CHECK(strcmp(dec, "ab@tag") == 0, "non-special added token preserved on skip_special=true");
     velri_tokenizer_destroy(mtok);
 
-    /* 3. Negative validation checks on malformed typed source. */
+    /* 3. Out-of-vocab competing merges: explicit rank swap, implicit array-order fallback,
+     *    duplicate-pair minimum-rank retention, and HF tokenizer.json parity. */
+    {
+        const velri_tok_vocab_entry m3_vocab[] = {
+            {0, "a", 1U, 0U},
+            {1, "b", 1U, 0U},
+            {2, "c", 1U, 0U},
+            {3, "ab", 2U, 0U},
+            {4, "bc", 2U, 0U},
+        };
+        /* "abc" is intentionally NOT in m3_vocab so BPE merges must execute (no fast path). */
+        const velri_tok_merge_entry merges_bc_first[] = {
+            {"a", 1U, "b", 1U, 10U},
+            {"b", 1U, "c", 1U, 1U},
+        };
+        const velri_tok_merge_entry merges_ab_first[] = {
+            {"a", 1U, "b", 1U, 1U},
+            {"b", 1U, "c", 1U, 10U},
+        };
+        const velri_tok_merge_entry merges_dup_lower_second[] = {
+            {"a", 1U, "b", 1U, 20U},
+            {"b", 1U, "c", 1U, 5U},
+            {"a", 1U, "b", 1U, 1U},
+        };
+        const velri_tok_merge_entry merges_dup_lower_first[] = {
+            {"a", 1U, "b", 1U, 1U},
+            {"b", 1U, "c", 1U, 5U},
+            {"a", 1U, "b", 1U, 20U},
+        };
+        const velri_tok_merge_entry merges_implicit_order[] = {
+            {"a", 1U, "b", 1U, 99U}, /* rank ignored when has_explicit_merge_ranks == false */
+            {"b", 1U, "c", 1U, 0U},
+        };
+
+        velri_tokenizer_source rsrc = {
+            .vocab = m3_vocab,
+            .num_vocab = sizeof(m3_vocab) / sizeof(m3_vocab[0]),
+            .merges = merges_bc_first,
+            .num_merges = sizeof(merges_bc_first) / sizeof(merges_bc_first[0]),
+            .has_explicit_merge_ranks = true,
+            .pretok_mode = VELRI_PRETOK_NONE,
+            .dec_mode = VELRI_DEC_RAW,
+            .bos_id = -1,
+            .unk_id = -1,
+        };
+        velri_tokenizer *rtok = nullptr;
+        int32_t rids[8];
+        size_t rlen = 0U;
+
+        /* Explicit rank: b+c (rank 1) beats a+b (rank 10) -> [a=0, bc=4]. */
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)), "build bc-first");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen), "enc abc bc-first");
+        CHECK(rlen == 2U && rids[0] == 0 && rids[1] == 4,
+              "explicit merge rank: b+c (1) < a+b (10) yields [a, bc]");
+
+        /* Compare against equivalent HF tokenizer.json (merges ordered ["b c", "a b"]). */
+        const char *hf_abc_json =
+            "{\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"ab\":3,\"bc\":4},"
+            "\"merges\":[\"b c\",\"a b\"]}}";
+        velri_tokenizer *hftok = nullptr;
+        int32_t hfids[8];
+        size_t hflen = 0U;
+        CHECK_RC(velri_tokenizer_load_from_json(hf_abc_json, strlen(hf_abc_json), &hftok, err,
+                                                sizeof(err)),
+                 "load hf abc json");
+        CHECK_RC(velri_tokenizer_encode(hftok, "abc", 3U, false, hfids, 8U, &hflen), "enc hf abc");
+        CHECK(hflen == rlen && memcmp(hfids, rids, rlen * sizeof(int32_t)) == 0,
+              "typed explicit-rank BPE matches equivalent HF tokenizer.json on OOV merge");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abcb", 4U, false, rids, 8U, &rlen), "enc typed abcb");
+        CHECK_RC(velri_tokenizer_encode(hftok, "abcb", 4U, false, hfids, 8U, &hflen), "enc hf abcb");
+        CHECK(rlen == 3U && rids[0] == 0 && rids[1] == 4 && rids[2] == 1 && hflen == rlen &&
+                  memcmp(hfids, rids, rlen * sizeof(int32_t)) == 0,
+              "typed and HF BPE match on multi-step OOV piece abcb");
+        velri_tokenizer_destroy(hftok);
+        velri_tokenizer_destroy(rtok);
+
+        /* Swapped ranks: a+b (rank 1) beats b+c (rank 10) -> [ab=3, c=2]. */
+        rsrc.merges = merges_ab_first;
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)), "build ab-first");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen), "enc abc ab-first");
+        CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
+              "swapping explicit merge ranks changes token IDs from [0,4] to [3,2]");
+        velri_tokenizer_destroy(rtok);
+
+        /* Duplicate merge pair keeps MINIMUM rank regardless of insertion order. */
+        rsrc.merges = merges_dup_lower_second;
+        rsrc.num_merges = sizeof(merges_dup_lower_second) / sizeof(merges_dup_lower_second[0]);
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)),
+                 "build dup lower-second");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen),
+                 "enc abc dup lower-second");
+        CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
+              "merge_insert keeps minimum rank (1 < 5) when lower rank appears second");
+        velri_tokenizer_destroy(rtok);
+
+        rsrc.merges = merges_dup_lower_first;
+        rsrc.num_merges = sizeof(merges_dup_lower_first) / sizeof(merges_dup_lower_first[0]);
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)),
+                 "build dup lower-first");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen),
+                 "enc abc dup lower-first");
+        CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
+              "merge_insert keeps minimum rank (1 < 5) when lower rank appears first");
+        velri_tokenizer_destroy(rtok);
+
+        /* Implicit rank mode (has_explicit_merge_ranks == false) uses array index. */
+        rsrc.merges = merges_implicit_order;
+        rsrc.num_merges = sizeof(merges_implicit_order) / sizeof(merges_implicit_order[0]);
+        rsrc.has_explicit_merge_ranks = false;
+        CHECK_RC(velri_tokenizer_build_from_source(&rsrc, &rtok, err, sizeof(err)),
+                 "build implicit order");
+        CHECK_RC(velri_tokenizer_encode(rtok, "abc", 3U, false, rids, 8U, &rlen),
+                 "enc abc implicit order");
+        CHECK(rlen == 2U && rids[0] == 3 && rids[1] == 2,
+              "implicit merge ranks follow array index order");
+        velri_tokenizer_destroy(rtok);
+    }
+
+    /* 4. Negative validation checks on malformed typed source. */
     velri_tokenizer *bad = nullptr;
     velri_tokenizer_source empty_src = {.bos_id = -1, .unk_id = -1};
     CHECK(velri_tokenizer_build_from_source(&empty_src, &bad, err, sizeof(err)) ==

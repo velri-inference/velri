@@ -182,7 +182,13 @@ static void merge_insert(struct velri_tokenizer *t, int32_t left, int32_t right,
     uint32_t mask = t->merges_cap - 1U;
     uint32_t slot = (uint32_t)(hash_pair_u64(pair) & mask);
     while (t->merges[slot].merged_id_plus1 != 0U) {
-        if (t->merges[slot].pair == pair) return;
+        if (t->merges[slot].pair == pair) {
+            if (rank < t->merges[slot].rank) {
+                t->merges[slot].rank = rank;
+                t->merges[slot].merged_id_plus1 = (uint32_t)merged_id + 1U;
+            }
+            return;
+        }
         slot = (slot + 1U) & mask;
     }
     t->merges[slot] = (velri_tok_merge_slot){

@@ -480,6 +480,16 @@ static void verify_tokenizers_identical(const velri_model *toy_m, const velri_mo
               memcmp(tids, fids, tlen * sizeof(int32_t)) == 0,
           "toy and vtq tokenizers produce bit-identical token IDs");
 
+    /* Also verify an out-of-vocab piece ("hellow") exercising multi-step BPE merges. */
+    const char *oov = "hellow";
+    int32_t otids[8], ovids[8];
+    size_t otlen = 0U, ovlen = 0U;
+    CHECK_RC(velri_tokenizer_encode(tt, oov, strlen(oov), false, otids, 8U, &otlen), "enc oov toy");
+    CHECK_RC(velri_tokenizer_encode(vt, oov, strlen(oov), false, ovids, 8U, &ovlen), "enc oov vtq");
+    CHECK(otlen == 2U && otids[0] == 7 && otids[1] == 9 && ovlen == otlen &&
+              memcmp(otids, ovids, otlen * sizeof(int32_t)) == 0,
+          "toy and vtq BPE merges match on OOV piece 'hellow' -> [hello, w]");
+
     char tdec[64], vdec[64];
     size_t tdlen = 0U, vdlen = 0U;
     CHECK_RC(velri_tokenizer_decode(tt, tids, tlen, true, tdec, sizeof(tdec), &tdlen), "dec toy");
