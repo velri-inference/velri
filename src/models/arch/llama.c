@@ -41,6 +41,6 @@ static const velri_arch_policy arch_policy = {
     .validate_desc = validate_desc,
 };
 
-static velri_status build_graph(velri_builder *b, const velri_model_params *p) {
+static velri_status build_graph(velri_model_builder *b, const velri_model_params *p) {
     return velri_arch_build_rms_pre_norm_graph(b, p, false);
 }

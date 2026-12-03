@@ -2,7 +2,7 @@
 
 /* A model may initialize arch_policy in its source. C zero-initializes it otherwise. */
 static const velri_arch_policy arch_policy;
-static velri_status build_graph(velri_builder *b, const velri_model_params *params);
+static velri_status build_graph(velri_model_builder *b, const velri_model_params *params);
 
 #include "models/arch/@arch@.c"
 

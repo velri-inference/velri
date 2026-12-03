@@ -400,7 +400,7 @@ velri_status velri_vtq_register_ext_ops(velri_context *vl_ctx, velri_ext_op_id *
 velri_status velri_vtq_register_gather_ext_op(velri_context *vl_ctx,
                                               velri_ext_op_id *out_gather_id);
 velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_context *vl_ctx,
-                                  velri_builder *b, const velri_format_attach_opts *opts,
+                                  velri_model_builder *mb, const velri_format_attach_opts *opts,
                                   velri_format_builder_ctx *bctx);
 velri_rc velri_vtq_materialize_weight(const velri_format_reader *reader, const char *name,
                                       velri_dtype dst_dtype, uint32_t rank, const size_t *dims,
