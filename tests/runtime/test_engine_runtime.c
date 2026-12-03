@@ -2510,26 +2510,156 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
                      "t1 evicts LRU cached blocks and succeeds");
             CHECK_RC(velri_batch_seq_free(teng, t1), "free t1");
 
-            /* Verify explicit seed 0 and unset seed (inheriting program default) match session RNG. */
+            /* Verify config model.sampling.seed inheritance (has_prng_seed=false) and explicit
+             * seed 0 (has_prng_seed=true, prng_seed=0) match session RNG over >=8 tokens. */
             {
+                enum { SEED_TOKS = 10 };
                 const velri_sampling_params stoch = {.temperature = 1.0f, .top_p = 1.0f};
-                velri_session *s_zero = nullptr;
-                velri_session_options sopts0 = {.has_prng_seed = true, .prng_seed = 0ULL};
-                CHECK_RC(velri_session_create(prog, &sopts0, &s_zero), "session seed 0");
-                velri_step_result sr0;
-                CHECK_RC(velri_session_step(s_zero, pA, 4U, &stoch, nullptr, &sr0), "sess0 step");
+                const char *cfg_seeded =
+                    "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+                    "\"sampling\":{\"seed\":1337}},"
+                    "\"kv-quantization\":{\"k-bits\":16,\"v-bits\":16}}";
+                velri_program_options seeded_popts = {
+                    .max_ctx = CTX,
+                    .prefill_chunk_size = 32U,
+                    .placement_json = cfg_seeded,
+                    .placement_json_len = strlen(cfg_seeded),
+                };
+                velri_program *seeded_prog = nullptr;
+                CHECK_RC(velri_program_prepare(ctx, model, &seeded_popts, &seeded_prog),
+                         "prep seeded prog");
+                velri_batch_options seeded_bopts = {
+                    .max_batch_seqs = 2U, .max_batch_tokens = 16U, .kv_block_size = 4U, .num_kv_blocks = 8U,
+                };
+                velri_batch_engine *seng = nullptr;
+                CHECK_RC(velri_batch_engine_create(seeded_prog, &seeded_bopts, &seng),
+                         "create seeded batch eng");
 
-                uint32_t b0 = 0U, bc0 = 0U;
-                CHECK_RC(velri_batch_seq_alloc(teng, pA, 4U, true, 0ULL, &b0, &bc0),
-                         "batch seq explicit seed 0");
-                velri_batch_seq_step_in bi0 = {
-                    .seq_id = b0, .token_ids = pA, .num_tokens = 4U, .sampling = &stoch, .want_logits = true};
-                velri_batch_seq_step_out bo0;
-                CHECK_RC(velri_batch_step(teng, &bi0, 1U, nullptr, &bo0, nullptr), "batch0 step");
-                CHECK(bo0.sampled_token == sr0.sampled_token,
-                      "batch seq explicit seed 0 matches session seed 0");
-                CHECK_RC(velri_batch_seq_free(teng, b0), "free b0");
-                CHECK_RC(velri_session_destroy(s_zero), "destroy s_zero");
+                /* 1. has_prng_seed=false inherits model.sampling.seed (1337) for session & batch. */
+                int32_t sess_cfg[SEED_TOKS] = {0};
+                int32_t batch_cfg[SEED_TOKS] = {0};
+                {
+                    velri_session *sc = nullptr;
+                    velri_session_options sopts_unset = {.has_prng_seed = false, .prng_seed = 999999ULL};
+                    CHECK_RC(velri_session_create(seeded_prog, &sopts_unset, &sc),
+                             "session unset seed (seeded prog)");
+                    velri_step_result sr;
+                    CHECK_RC(velri_session_step(sc, pA, 4U, &stoch, nullptr, &sr), "sess cfg prefill");
+                    sess_cfg[0] = sr.sampled_token;
+                    for (int k = 1; k < SEED_TOKS; ++k) {
+                        CHECK_RC(velri_session_step(sc, &sess_cfg[k - 1], 1U, &stoch, nullptr, &sr),
+                                 "sess cfg decode");
+                        sess_cfg[k] = sr.sampled_token;
+                    }
+                    CHECK_RC(velri_session_destroy(sc), "destroy sess cfg");
+
+                    uint32_t bid = 0U, bc = 0U;
+                    CHECK_RC(velri_batch_seq_alloc(seng, pA, 4U, false, 888888ULL, &bid, &bc),
+                             "batch seq unset seed (seeded prog)");
+                    velri_batch_seq_step_in bi = {
+                        .seq_id = bid, .token_ids = pA + bc, .num_tokens = 4U - bc,
+                        .sampling = &stoch, .want_logits = true};
+                    velri_batch_seq_step_out bo;
+                    CHECK_RC(velri_batch_step(seng, &bi, 1U, nullptr, &bo, nullptr), "batch cfg prefill");
+                    batch_cfg[0] = bo.sampled_token;
+                    for (int k = 1; k < SEED_TOKS; ++k) {
+                        bi = (velri_batch_seq_step_in){
+                            .seq_id = bid, .token_ids = &batch_cfg[k - 1], .num_tokens = 1U,
+                            .sampling = &stoch, .want_logits = true};
+                        CHECK_RC(velri_batch_step(seng, &bi, 1U, nullptr, &bo, nullptr),
+                                 "batch cfg decode");
+                        batch_cfg[k] = bo.sampled_token;
+                    }
+                    CHECK_RC(velri_batch_seq_free(seng, bid), "free batch cfg");
+                    CHECK(memcmp(batch_cfg, sess_cfg, sizeof(batch_cfg)) == 0,
+                          "batch has_prng_seed=false matches session under model.sampling.seed (10 toks)");
+                }
+
+                /* 2. has_prng_seed=false under unseeded prog falls back identically AND differs from seed 1337. */
+                int32_t sess_fb[SEED_TOKS] = {0};
+                int32_t batch_fb[SEED_TOKS] = {0};
+                {
+                    velri_session *sf = nullptr;
+                    velri_session_options sopts_unset = {.has_prng_seed = false, .prng_seed = 777777ULL};
+                    CHECK_RC(velri_session_create(prog, &sopts_unset, &sf),
+                             "session unset seed (unseeded prog)");
+                    velri_step_result sr;
+                    CHECK_RC(velri_session_step(sf, pA, 4U, &stoch, nullptr, &sr), "sess fb prefill");
+                    sess_fb[0] = sr.sampled_token;
+                    for (int k = 1; k < SEED_TOKS; ++k) {
+                        CHECK_RC(velri_session_step(sf, &sess_fb[k - 1], 1U, &stoch, nullptr, &sr),
+                                 "sess fb decode");
+                        sess_fb[k] = sr.sampled_token;
+                    }
+                    CHECK_RC(velri_session_destroy(sf), "destroy sess fb");
+
+                    uint32_t bid = 0U, bc = 0U;
+                    CHECK_RC(velri_batch_seq_alloc(teng, pA, 4U, false, 666666ULL, &bid, &bc),
+                             "batch seq unset seed (unseeded prog)");
+                    velri_batch_seq_step_in bi = {
+                        .seq_id = bid, .token_ids = pA + bc, .num_tokens = 4U - bc,
+                        .sampling = &stoch, .want_logits = true};
+                    velri_batch_seq_step_out bo;
+                    CHECK_RC(velri_batch_step(teng, &bi, 1U, nullptr, &bo, nullptr), "batch fb prefill");
+                    batch_fb[0] = bo.sampled_token;
+                    for (int k = 1; k < SEED_TOKS; ++k) {
+                        bi = (velri_batch_seq_step_in){
+                            .seq_id = bid, .token_ids = &batch_fb[k - 1], .num_tokens = 1U,
+                            .sampling = &stoch, .want_logits = true};
+                        CHECK_RC(velri_batch_step(teng, &bi, 1U, nullptr, &bo, nullptr),
+                                 "batch fb decode");
+                        batch_fb[k] = bo.sampled_token;
+                    }
+                    CHECK_RC(velri_batch_seq_free(teng, bid), "free batch fb");
+                    CHECK(memcmp(batch_fb, sess_fb, sizeof(batch_fb)) == 0,
+                          "batch has_prng_seed=false matches session fallback seed (10 toks)");
+                    CHECK(memcmp(batch_cfg, sess_fb, sizeof(batch_cfg)) != 0,
+                          "model.sampling.seed produces distinct trajectory from fallback default seed");
+                }
+
+                /* 3. Explicit seed 0 (has_prng_seed=true, prng_seed=0) overrides config seed and matches session. */
+                int32_t sess_zero[SEED_TOKS] = {0};
+                int32_t batch_zero[SEED_TOKS] = {0};
+                {
+                    velri_session *s_zero = nullptr;
+                    velri_session_options sopts0 = {.has_prng_seed = true, .prng_seed = 0ULL};
+                    CHECK_RC(velri_session_create(seeded_prog, &sopts0, &s_zero), "session explicit seed 0");
+                    velri_step_result sr;
+                    CHECK_RC(velri_session_step(s_zero, pA, 4U, &stoch, nullptr, &sr), "sess0 prefill");
+                    sess_zero[0] = sr.sampled_token;
+                    for (int k = 1; k < SEED_TOKS; ++k) {
+                        CHECK_RC(velri_session_step(s_zero, &sess_zero[k - 1], 1U, &stoch, nullptr, &sr),
+                                 "sess0 decode");
+                        sess_zero[k] = sr.sampled_token;
+                    }
+                    CHECK_RC(velri_session_destroy(s_zero), "destroy s_zero");
+
+                    uint32_t b0 = 0U, bc0 = 0U;
+                    CHECK_RC(velri_batch_seq_alloc(seng, pA, 4U, true, 0ULL, &b0, &bc0),
+                             "batch seq explicit seed 0");
+                    velri_batch_seq_step_in bi0 = {
+                        .seq_id = b0, .token_ids = pA + bc0, .num_tokens = 4U - bc0,
+                        .sampling = &stoch, .want_logits = true};
+                    velri_batch_seq_step_out bo0;
+                    CHECK_RC(velri_batch_step(seng, &bi0, 1U, nullptr, &bo0, nullptr), "batch0 prefill");
+                    batch_zero[0] = bo0.sampled_token;
+                    for (int k = 1; k < SEED_TOKS; ++k) {
+                        bi0 = (velri_batch_seq_step_in){
+                            .seq_id = b0, .token_ids = &batch_zero[k - 1], .num_tokens = 1U,
+                            .sampling = &stoch, .want_logits = true};
+                        CHECK_RC(velri_batch_step(seng, &bi0, 1U, nullptr, &bo0, nullptr),
+                                 "batch0 decode");
+                        batch_zero[k] = bo0.sampled_token;
+                    }
+                    CHECK_RC(velri_batch_seq_free(seng, b0), "free b0");
+                    CHECK(memcmp(batch_zero, sess_zero, sizeof(batch_zero)) == 0,
+                          "batch explicit seed 0 matches session seed 0 (10 toks)");
+                    CHECK(memcmp(batch_zero, batch_cfg, sizeof(batch_zero)) != 0,
+                          "explicit seed 0 overrides model.sampling.seed");
+                }
+
+                CHECK_RC(velri_batch_engine_destroy(seng), "destroy seeded batch eng");
+                CHECK_RC(velri_program_destroy(seeded_prog), "destroy seeded prog");
             }
 
             CHECK_RC(velri_batch_engine_destroy(teng), "destroy tight eng");
