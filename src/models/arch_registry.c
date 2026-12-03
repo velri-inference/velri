@@ -74,11 +74,11 @@ void velri_arch_copy_hf_common(const velri_hf_config *raw, velri_model_desc *d) 
     d->final_logit_softcap = raw->final_logit_softcap;
 }
 
-velri_status velri_arch_build_rms_pre_norm_graph(velri_builder *b, const velri_model_params *p,
+velri_status velri_arch_build_rms_pre_norm_graph(velri_model_builder *b, const velri_model_params *p,
                                                  bool force_rms_unit_offset) {
     if (!p) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        return velri_b_status(b);
+        velri_mb_set_error(b, VELRI_ERR_INVALID);
+        return velri_mb_status(b);
     }
     const bool rms_unit = force_rms_unit_offset || p->rms_unit_offset;
     const velri_pre_norm_layer_desc layer_desc = {
@@ -120,7 +120,7 @@ velri_status velri_arch_build_rms_pre_norm_graph(velri_builder *b, const velri_m
     velri_tensor x = velri_layer_embedding(b, p, "model.embed_tokens.weight", nullptr);
     x = velri_layers_pre_norm_repeat(b, x, p, &layer_desc, !lm.full_seq_logits);
     (void)velri_layer_lm_head(b, x, p, &lm);
-    return velri_b_status(b);
+    return velri_mb_status(b);
 }
 
 void velri_arch_detect_rms_pre_norm_tensors(const velri_hf_config *raw,

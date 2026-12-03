@@ -1,9 +1,8 @@
 #ifndef VELRI_FORMATS_FORMAT_H
 #define VELRI_FORMATS_FORMAT_H
 
+#include "blocks/blocks.h"
 #include "velri/velri.h"
-
-#include <velri_lib/blocks.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -168,7 +167,7 @@ typedef struct {
 } velri_format_weight_consumers;
 
 typedef velri_status (*velri_format_query_consumers_fn)(
-    velri_builder *b, bool is_gather, bool is_tied, void *user,
+    velri_model_builder *mb, bool is_gather, bool is_tied, void *user,
     velri_format_weight_consumers *out_consumers);
 
 /* Per-program options passed to `velri_format_vtable.attach_builder` (mandatory). */
@@ -224,7 +223,7 @@ typedef struct velri_format_vtable {
      * `UNSUPPORTED` or layout-mismatch `INVALID` merely because a provider is absent on some
      * consumer device. */
     velri_rc (*attach_builder)(const velri_format_reader *reader, velri_context *vl_ctx,
-                               velri_builder *b, const velri_format_attach_opts *opts,
+                               velri_model_builder *mb, const velri_format_attach_opts *opts,
                                velri_format_builder_ctx *bctx);
     /* Optional on-demand weight materializer (may be nullptr). Invoked during program weight
      * binding for manifest weights declared by a format's pure-MatOp fallback that are not

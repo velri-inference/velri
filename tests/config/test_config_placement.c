@@ -434,16 +434,17 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
     {
         velri_graph *g = nullptr;
         CHECK_OK(velri_graph_create(&g), "checked-resolver builder graph");
-        velri_builder *b = nullptr;
-        CHECK_OK(velri_b_create(g, nullptr, cpu_dev, cpu_dev, failing_store_resolver, &cpu_dev, &b),
+        velri_model_builder *b = nullptr;
+        CHECK_OK(velri_mb_create(g, nullptr, cpu_dev, cpu_dev, failing_store_resolver, &cpu_dev,
+                                 &b),
                  "create builder");
         const size_t dims[] = {2U};
-        CHECK(velri_b_scratch(b, VELRI_DTYPE_F32, 1U, dims).valid,
+        CHECK(velri_b_scratch(velri_mb_compute(b), VELRI_DTYPE_F32, 1U, dims).valid,
               "compute-only scratch succeeds when only store fails");
-        CHECK(!velri_b_state(b, "kv", VELRI_DTYPE_F32, 1U, dims).valid &&
-                  velri_b_status(b) == VELRI_ERR_UNSUPPORTED,
+        CHECK(!velri_mb_state(b, "kv", VELRI_DTYPE_F32, 1U, dims).valid &&
+                  velri_mb_status(b) == VELRI_ERR_UNSUPPORTED,
               "failing store resolver aborts builder and retains status");
-        velri_b_destroy(b);
+        velri_mb_destroy(b);
         velri_graph_destroy(g);
     }
 
@@ -708,18 +709,18 @@ static bool run_json_gpt2(velri_context *ctx, const velri_placement_plan *pplan,
     velri_manifest manifest;
     velri_manifest_init(&manifest);
 
-    velri_builder *b = nullptr;
+    velri_model_builder *b = nullptr;
     velri_placement_builder_adapter ad = {
         .plan = pplan,
         .is_prefill = is_prefill,
     };
-    CHECK_OK(velri_b_create(g, &manifest, pplan->default_store_dev, pplan->default_compute_dev,
-                            velri_placement_builder_cb, &ad, &b),
+    CHECK_OK(velri_mb_create(g, &manifest, pplan->default_store_dev, pplan->default_compute_dev,
+                             velri_placement_builder_cb, &ad, &b),
              "create builder");
     const velri_arch_ops *ops = velri_arch_find(VELRI_ARCH_GPT2);
     CHECK(ops && ops->build_graph, "registered GPT-2 graph builder");
     CHECK_OK(ops->build_graph(b, meta), "build gpt2 from placement plan");
-    velri_b_destroy(b);
+    velri_mb_destroy(b);
 
     velri_plan *plan = nullptr;
     CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare gpt2");

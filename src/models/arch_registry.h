@@ -66,7 +66,7 @@ typedef struct {
     velri_arch arch;
     const char *name;
     const velri_arch_policy *policy;
-    velri_status (*build_graph)(velri_builder *b, const velri_model_params *params);
+    velri_status (*build_graph)(velri_model_builder *b, const velri_model_params *params);
 } velri_arch_ops;
 
 const velri_arch_ops *velri_arch_find(velri_arch arch);
@@ -79,7 +79,7 @@ velri_rc velri_arch_parse_hf_activation(const char *hidden_act, velri_activation
 velri_rc velri_arch_apply_hf_rotary(const velri_hf_config *raw, velri_model_desc *d, char *err_buf,
                                     size_t err_cap);
 velri_rc velri_arch_validate_rope_desc(velri_model_desc *norm, char *err_buf, size_t err_cap);
-velri_status velri_arch_build_rms_pre_norm_graph(velri_builder *b, const velri_model_params *p,
+velri_status velri_arch_build_rms_pre_norm_graph(velri_model_builder *b, const velri_model_params *p,
                                                  bool force_rms_unit_offset);
 void velri_arch_detect_rms_pre_norm_tensors(const velri_hf_config *raw,
                                             velri_arch_has_tensor_fn has_tensor,

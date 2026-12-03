@@ -1,7 +1,7 @@
 #ifndef VELRI_MODEL_LAYERS_H
 #define VELRI_MODEL_LAYERS_H
 
-#include <velri_lib/velri_lib.h>
+#include "blocks/blocks.h"
 
 /* Canonical synthetic/precomputed RoPE table weight names shared between layers & runtime. */
 #define VELRI_WEIGHT_ROPE_COS "model.rope.cos"
@@ -101,14 +101,14 @@ typedef struct {
     bool has_bias;
 } velri_lm_head_desc;
 
-velri_tensor velri_layer_embedding(velri_builder *b, const velri_model_params *p,
+velri_tensor velri_layer_embedding(velri_model_builder *b, const velri_model_params *p,
                                    const char *token_weight, const char *pos_weight);
 
-velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
+velri_tensor velri_layers_pre_norm_repeat(velri_model_builder *b, velri_tensor x,
                                           const velri_model_params *p,
                                           const velri_pre_norm_layer_desc *desc, bool last_row_only);
 
-velri_tensor velri_layer_lm_head(velri_builder *b, velri_tensor x, const velri_model_params *p,
+velri_tensor velri_layer_lm_head(velri_model_builder *b, velri_tensor x, const velri_model_params *p,
                                  const velri_lm_head_desc *desc);
 
 typedef struct {

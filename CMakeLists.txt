@@ -185,6 +185,13 @@ endif()
 add_library(velri_engine_support STATIC
     ${VELRI_ENGINE_PLATFORM_SRC}
     src/json/json.c
+    src/blocks/model_builder.c
+    src/blocks/norm.c
+    src/blocks/embedding.c
+    src/blocks/attention.c
+    src/blocks/mlp.c
+    src/blocks/lm_head.c
+    src/blocks/pre_norm.c
     src/config/inspect.c
     src/config/config_parse.c
     src/config/placement_rules.c
@@ -202,6 +209,9 @@ target_include_directories(velri_engine_support
 target_link_libraries(velri_engine_support PRIVATE VelriLib::velri)
 if(NOT WIN32)
     target_link_libraries(velri_engine_support PRIVATE Threads::Threads)
+endif()
+if(UNIX)
+    target_link_libraries(velri_engine_support PRIVATE m)
 endif()
 velri_strict_target(velri_engine_support)
 

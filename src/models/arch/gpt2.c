@@ -57,10 +57,10 @@ static const velri_lm_head_desc k_gpt2_lm_head = {
 /*
  * token_ids -> Embedding(wte + wpe) -> N x Pre-LN(Causal MHA + MLP) -> LMHead(ln_f, wte)
  */
-static velri_status build_graph(velri_builder *b, const velri_model_params *p) {
+static velri_status build_graph(velri_model_builder *b, const velri_model_params *p) {
     if (!p) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        return velri_b_status(b);
+        velri_mb_set_error(b, VELRI_ERR_INVALID);
+        return velri_mb_status(b);
     }
     const velri_pre_norm_layer_desc layer = {
         .norm_kind = VELRI_NORM_LAYER,
@@ -85,5 +85,5 @@ static velri_status build_graph(velri_builder *b, const velri_model_params *p) {
     velri_tensor x = velri_layer_embedding(b, p, "transformer.wte.weight", "transformer.wpe.weight");
     x = velri_layers_pre_norm_repeat(b, x, p, &layer, !k_gpt2_lm_head.full_seq_logits);
     (void)velri_layer_lm_head(b, x, p, &k_gpt2_lm_head);
-    return velri_b_status(b);
+    return velri_mb_status(b);
 }

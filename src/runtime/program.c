@@ -227,15 +227,15 @@ static void add_consumer_dev(velri_device_id dev, uint64_t *mask, bool *force_fa
     }
 }
 
-static velri_status program_query_weight_consumers(velri_builder *b, bool is_gather, bool is_tied,
-                                                   void *user,
+static velri_status program_query_weight_consumers(velri_model_builder *mb, bool is_gather,
+                                                   bool is_tied, void *user,
                                                    velri_format_weight_consumers *out) {
     const program_format_consumers *fc = (const program_format_consumers *)user;
-    if (!b || !fc || !fc->ad || !out) {
+    if (!mb || !fc || !fc->ad || !out) {
         return VELRI_ERR_INVALID;
     }
     memset(out, 0, sizeof(*out));
-    velri_status st = velri_b_resolve_devices(b, nullptr, nullptr);
+    velri_status st = velri_mb_resolve_devices(mb, nullptr, nullptr);
     if (st != VELRI_OK) {
         return st;
     }
@@ -280,9 +280,9 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
     velri_placement_builder_adapter ad = {.plan = &prog->placement, .is_prefill = is_prefill};
     velri_format_builder_ctx fmt_bctx;
     memset(&fmt_bctx, 0, sizeof(fmt_bctx));
-    velri_builder *b = nullptr;
-    st = velri_b_create(g, out_manifest, prog->placement.default_store_dev,
-                        prog->placement.default_compute_dev, velri_placement_builder_cb, &ad, &b);
+    velri_model_builder *b = nullptr;
+    st = velri_mb_create(g, out_manifest, prog->placement.default_store_dev,
+                         prog->placement.default_compute_dev, velri_placement_builder_cb, &ad, &b);
     if (st != VELRI_OK) {
         velri_rt_ctx_set_error(prog->ctx, "program_prepare: builder creation failed (%s)",
                                velri_rc_str(velri_rt_rc_from_vl(st)));
@@ -327,7 +327,7 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
         if (arc != VELRI_RC_OK) {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: format plugin attach failed (%s)",
                                    velri_rc_str(arc));
-            velri_b_destroy(b);
+            velri_mb_destroy(b);
             velri_graph_destroy(g);
             return arc;
         }
@@ -375,7 +375,7 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
 
     const char *phase = is_prefill ? "prefill" : "decode";
     st = m->arch_ops->build_graph(b, &mp);
-    velri_b_destroy(b);
+    velri_mb_destroy(b);
     if (st != VELRI_OK) {
         if (ad.err_msg[0] != '\0') {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: %s", ad.err_msg);

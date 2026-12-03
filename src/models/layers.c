@@ -4,17 +4,17 @@
 #include <math.h>
 #include <stdlib.h>
 
-velri_tensor velri_layer_embedding(velri_builder *b, const velri_model_params *p,
+velri_tensor velri_layer_embedding(velri_model_builder *b, const velri_model_params *p,
                                    const char *token_weight, const char *pos_weight) {
-    if (velri_b_status(b) != VELRI_OK) {
+    if (velri_mb_status(b) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
     if (!p) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
+        velri_mb_set_error(b, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
     }
     if (pos_weight != nullptr && p->max_ctx > p->max_position_embeddings) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
+        velri_mb_set_error(b, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
     }
     const velri_embedding_spec spec = {
@@ -31,18 +31,18 @@ velri_tensor velri_layer_embedding(velri_builder *b, const velri_model_params *p
     return velri_block_embedding(b, &spec);
 }
 
-velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
+velri_tensor velri_layers_pre_norm_repeat(velri_model_builder *b, velri_tensor x,
                                           const velri_model_params *p,
                                           const velri_pre_norm_layer_desc *desc, bool last_row_only) {
-    if (velri_b_status(b) != VELRI_OK) {
+    if (velri_mb_status(b) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
     if (!p || !desc || p->num_hidden_layers == 0U) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
+        velri_mb_set_error(b, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
     }
     if (desc->has_rope && p->latent_kv) {
-        velri_b_set_error(b, VELRI_ERR_UNSUPPORTED);
+        velri_mb_set_error(b, VELRI_ERR_UNSUPPORTED);
         return VELRI_TENSOR_NONE;
     }
 
@@ -130,20 +130,20 @@ velri_tensor velri_layers_pre_norm_repeat(velri_builder *b, velri_tensor x,
         spec.last_row_only = last_row_only && !p->full_seq_logits &&
                              i + 1U == p->num_hidden_layers && p->max_seq_len > 1U;
         x = velri_layer_pre_norm(b, x, desc->prefix, i, &spec);
-        if (velri_b_status(b) != VELRI_OK) {
+        if (velri_mb_status(b) != VELRI_OK) {
             return VELRI_TENSOR_NONE;
         }
     }
-    return (velri_b_status(b) == VELRI_OK) ? x : VELRI_TENSOR_NONE;
+    return (velri_mb_status(b) == VELRI_OK) ? x : VELRI_TENSOR_NONE;
 }
 
-velri_tensor velri_layer_lm_head(velri_builder *b, velri_tensor x, const velri_model_params *p,
+velri_tensor velri_layer_lm_head(velri_model_builder *b, velri_tensor x, const velri_model_params *p,
                                  const velri_lm_head_desc *desc) {
-    if (velri_b_status(b) != VELRI_OK) {
+    if (velri_mb_status(b) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
     if (!p || !desc) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
+        velri_mb_set_error(b, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
     }
     const velri_lm_head_spec spec = {

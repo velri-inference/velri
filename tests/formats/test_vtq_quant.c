@@ -1642,9 +1642,9 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
      * attach_builder MUST reject nullptr opts or nullptr opts->query_consumers with INVALID. */
     {
         velri_graph *cg = nullptr;
-        velri_builder *cb = nullptr;
+        velri_model_builder *cb = nullptr;
         CHECK_OK(velri_graph_create(&cg), "create graph for W1 attach_builder check");
-        CHECK_OK(velri_b_create(cg, nullptr, 0U, 0U, nullptr, nullptr, &cb),
+        CHECK_OK(velri_mb_create(cg, nullptr, 0U, 0U, nullptr, nullptr, &cb),
                  "create builder for W1 attach_builder check");
         velri_format_builder_ctx bctx;
         memset(&bctx, 0, sizeof(bctx));
@@ -1655,7 +1655,7 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
         CHECK(velri_vtq_attach_builder(model->format_reader, ectx->vl_ctx, cb, &null_q_opts,
                                        &bctx) == VELRI_RC_ERR_INVALID,
               "attach_builder rejects nullptr opts->query_consumers with INVALID");
-        velri_b_destroy(cb);
+        velri_mb_destroy(cb);
         velri_graph_destroy(cg);
     }
 
