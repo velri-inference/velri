@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 CHECKER_PATH = REPO_ROOT / "tools" / "check_architecture.py"
 
@@ -138,16 +140,131 @@ class TestCheckArchitecture(unittest.TestCase):
             self.assertTrue(any("[app-boundary]" in e for e in errors), errors)
 
     def test_backend_private_core_include_rejected(self) -> None:
+        for inc in (
+            "core_internal.h",
+            "util_internal.h",
+            "blocks_internal.h",
+            "../../core/core_internal.h",
+            "../ops/ops_internal.h",
+            "../../plan/plan_internal.h",
+            "../../runtime/runtime_internal.h",
+        ):
+            with self.subTest(inc=inc), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(
+                    root / "velri-lib" / "src" / "backend" / "alpha" / "backend.h",
+                    f'#include "{inc}"\n',
+                )
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(any("[backend-private-inc]" in e for e in errors), errors)
+
+    def test_backend_dynamic_core_internal_header_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "velri-lib" / "src" / "graph" / "graph_internal.h", "/* private */\n")
+            _write(
+                root / "velri-lib" / "src" / "backend" / "alpha" / "dispatch.c",
+                '#include "../../graph/graph_internal.h"\n',
+            )
+            errors: list[str] = []
+            arch.check_velri_lib_boundaries(errors, root)
+            self.assertTrue(any("[backend-private-inc]" in e for e in errors), errors)
+
+    def test_core_and_public_reject_backend_ext_headers(self) -> None:
+        targets = (
+            ("velri-lib/src/core/core.c", "velri_lib/backend_vulkan_ext.h"),
+            ("velri-lib/src/core/core.c", "velri_lib/backend_cpu_ext.h"),
+            ("velri-lib/include/velri_lib/velri_lib.h", "velri_lib/backend_alpha_ext.h"),
+        )
+        for rel_file, inc in targets:
+            with self.subTest(file=rel_file, inc=inc), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / rel_file, f'#include "{inc}"\n')
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(any("[illegal-include]" in e for e in errors), errors)
+
+    def test_cross_backend_ext_header_rejected_and_own_ext_allowed(self) -> None:
+        for inc in ("velri_lib/backend_beta_ext.h", "velri_lib/backend_vulkan_ext.h"):
+            with self.subTest(inc=inc), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(
+                    root / "velri-lib" / "src" / "backend" / "alpha" / "backend.h",
+                    f'#include "{inc}"\n',
+                )
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(any("[cross-backend]" in e for e in errors), errors)
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_clean_repo(root)
             _write(
                 root / "velri-lib" / "src" / "backend" / "alpha" / "backend.h",
-                '#include "core_internal.h"\n',
+                '#include "velri_lib/backend_alpha_ext.h"\n',
             )
-            errors: list[str] = []
+            errors = []
             arch.check_velri_lib_boundaries(errors, root)
-            self.assertTrue(any("[backend-private-inc]" in e for e in errors), errors)
+            self.assertEqual(errors, [])
+
+    def test_engine_generic_dirs_reject_backend_ext_and_core_private_headers(self) -> None:
+        cases = (
+            ("include/velri/velri.h", '#include "velri_lib/backend_vulkan_ext.h"\n'),
+            ("src/runtime/eng.c", '#include "velri_lib/backend_cpu_ext.h"\n'),
+            ("src/runtime/eng.c", '#include "util_internal.h"\n'),
+            ("src/runtime/eng.c", '#include "blocks_internal.h"\n'),
+            ("src/runtime/eng.c", '#include "runtime_internal.h"\n'),
+            ("src/runtime/eng.c", '#include "../../velri-lib/src/core/core_internal.h"\n'),
+            ("src/runtime/eng.c", '#include "../../core/core_internal.h"\n'),
+        )
+        for rel_file, body in cases:
+            with self.subTest(file=rel_file, body=body.strip()), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / rel_file, body)
+                errors: list[str] = []
+                arch.check_velri_engine_boundaries(errors, root)
+                self.assertTrue(any("[engine-private-inc]" in e for e in errors), errors)
+
+        # Engine's own src/runtime/runtime_internal.h remains allowed.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "src" / "runtime" / "eng.c", '#include "runtime/runtime_internal.h"\n')
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+        # Format-owned custom-op plugin may include backend_*_ext.h ONLY behind __has_include.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root / "CMakeLists.txt",
+                "add_library(velri_engine src/runtime/eng.c src/formats/fmt_ext.c)\n",
+            )
+            _write(
+                root / "src" / "formats" / "fmt_ext.c",
+                "#if __has_include(<velri_lib/backend_cpu_ext.h>)\n"
+                "#include <velri_lib/backend_cpu_ext.h>\n"
+                "#endif\n",
+            )
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+            _write(
+                root / "src" / "formats" / "fmt_ext.c",
+                "#include <velri_lib/backend_cpu_ext.h>\n",
+            )
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertTrue(any("[engine-private-inc]" in e for e in errors), errors)
 
     def test_real_repo_passes(self) -> None:
         errors: list[str] = []
