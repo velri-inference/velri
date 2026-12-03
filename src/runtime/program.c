@@ -237,8 +237,11 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
     }
     if (prog->model->format_vt && prog->model->format_reader &&
         prog->model->format_vt->attach_builder) {
+        const velri_format_attach_opts attach_opts = {
+            .disabled_provider_mask = prog->ctx->custom_provider_disable_mask,
+        };
         velri_rc arc = prog->model->format_vt->attach_builder(
-            prog->model->format_reader, prog->ctx->vl_ctx, b, &fmt_bctx);
+            prog->model->format_reader, prog->ctx->vl_ctx, b, &attach_opts, &fmt_bctx);
         if (arc != VELRI_RC_OK) {
             velri_rt_ctx_set_error(prog->ctx, "program_prepare: format plugin attach failed (%s)",
                                    velri_rc_str(arc));

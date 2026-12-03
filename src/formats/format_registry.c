@@ -3,10 +3,7 @@
 #include "platform/os.h"
 #include "util/errf.h"
 
-#include <stdatomic.h>
 #include <string.h>
-
-static atomic_bool g_custom_providers_enabled = true;
 
 const velri_format_vtable *velri_format_find(const char *name) {
     if (!name || name[0] == '\0') {
@@ -97,16 +94,8 @@ bool velri_format_has_tensor_cb(const void *ctx, const char *canonical_name) {
     return probe->vt->find_tensor(probe->reader, canonical_name, nullptr, nullptr) == VELRI_RC_OK;
 }
 
-void velri_format_set_custom_providers_enabled(bool enabled) {
-    atomic_store_explicit(&g_custom_providers_enabled, enabled, memory_order_release);
-}
-
-bool velri_format_custom_providers_enabled(void) {
-    return atomic_load_explicit(&g_custom_providers_enabled, memory_order_acquire);
-}
-
 bool velri_format_device_supports_graph(velri_context *vl_ctx, const velri_graph *probe_graph) {
-    if (!vl_ctx || !probe_graph || !velri_format_custom_providers_enabled()) {
+    if (!vl_ctx || !probe_graph) {
         return false;
     }
     const velri_plan_options popts = {

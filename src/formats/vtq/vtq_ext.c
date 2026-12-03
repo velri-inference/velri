@@ -730,9 +730,6 @@ static bool vtq_add_probe_view(velri_graph *g, velri_device_id dev, velri_storag
 
 static bool vtq_probe_trellis_linear(velri_context *vl_ctx, velri_ext_op_id trellis_id,
                                      velri_device_id dev) {
-    if (!velri_format_custom_providers_enabled()) {
-        return false;
-    }
     velri_graph *g = nullptr;
     if (velri_graph_create(&g) != VELRI_OK) {
         return false;
@@ -780,9 +777,6 @@ static bool vtq_probe_trellis_linear(velri_context *vl_ctx, velri_ext_op_id trel
 
 static bool vtq_probe_trellis_gather(velri_context *vl_ctx, velri_ext_op_id gather_id,
                                      velri_device_id dev) {
-    if (!velri_format_custom_providers_enabled()) {
-        return false;
-    }
     velri_graph *g = nullptr;
     if (velri_graph_create(&g) != VELRI_OK) {
         return false;
@@ -1086,7 +1080,8 @@ static bool vtq_custom_gather_cb(velri_builder *b, const char *logical_weight_na
 }
 
 velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_context *vl_ctx,
-                                  velri_builder *b, velri_format_builder_ctx *bctx) {
+                                  velri_builder *b, const velri_format_attach_opts *opts,
+                                  velri_format_builder_ctx *bctx) {
     if (!reader || !vl_ctx || !b || !bctx) {
         return VELRI_RC_ERR_INVALID;
     }
@@ -1103,11 +1098,15 @@ velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_conte
         return VELRI_RC_ERR_UNSUPPORTED;
     }
 
+    const uint64_t disabled_mask = opts ? opts->disabled_provider_mask : 0U;
     uint64_t linear_mask = 0U;
     uint64_t gather_mask = 0U;
     uint32_t ndev = velri_context_device_count(vl_ctx);
     if (ndev > 64U) ndev = 64U;
     for (uint32_t d = 0U; d < ndev; ++d) {
+        if ((disabled_mask & (UINT64_C(1) << d)) != 0U) {
+            continue;
+        }
         if (vtq_probe_trellis_linear(vl_ctx, trellis_id, d)) {
             linear_mask |= (UINT64_C(1) << d);
         }

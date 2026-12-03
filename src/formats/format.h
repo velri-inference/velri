@@ -160,6 +160,13 @@ typedef struct {
     bool has_unsupported_ring_weights;
 } velri_format_metadata;
 
+/* Optional per-program options passed to `velri_format_vtable.attach_builder`. */
+typedef struct {
+    /* Bitmask of compute device IDs whose custom-op providers are suppressed for this
+     * context/program (0 = all devices allowed; bit `d` suppresses device `d`). */
+    uint64_t disabled_provider_mask;
+} velri_format_attach_opts;
+
 /* Opaque stack-allocated scratch context passed to `attach_builder`. */
 typedef struct {
     alignas(8) uint8_t storage[64];
@@ -196,7 +203,8 @@ typedef struct velri_format_vtable {
      * paired with `materialize_weight` so any backend runs the model without returning
      * `UNSUPPORTED` merely because a provider is absent. */
     velri_rc (*attach_builder)(const velri_format_reader *reader, velri_context *vl_ctx,
-                               velri_builder *b, velri_format_builder_ctx *bctx);
+                               velri_builder *b, const velri_format_attach_opts *opts,
+                               velri_format_builder_ctx *bctx);
     /* Optional on-demand weight materializer (may be nullptr). Invoked during program weight
      * binding for manifest weights declared by a format's pure-MatOp fallback that are not
      * directly enumerated in `tensor_at()` (e.g. dequantizing a quantized weight to F32/F16).
@@ -244,11 +252,5 @@ bool velri_format_has_tensor_cb(const void *ctx, const char *canonical_name);
  * 0 B device allocations). Used by format plugins to select `VELRI_OP_CUSTOM` providers when
  * available on a device and pure-MatOp fallback otherwise. */
 bool velri_format_device_supports_graph(velri_context *vl_ctx, const velri_graph *probe_graph);
-
-/* Test-only toggle for `VELRI_OP_CUSTOM` provider lookup (default: true). Disabling forces
- * `velri_format_device_supports_graph()` to return false so pure-MatOp fallbacks can be tested
- * on backends that ship native providers. */
-void velri_format_set_custom_providers_enabled(bool enabled);
-bool velri_format_custom_providers_enabled(void);
 
 #endif /* VELRI_FORMATS_FORMAT_H */
