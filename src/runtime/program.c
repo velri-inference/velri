@@ -210,6 +210,65 @@ static velri_rc program_resolve_limits(velri_program *prog, const velri_program_
 
 /* ---- Graph Building & Plan Compilation ---- */
 
+typedef struct {
+    const velri_placement_builder_adapter *ad;
+    bool can_prefill;
+    bool tie_word_embeddings;
+    uint64_t tied_gather_consumers;
+    uint64_t tied_linear_consumers;
+    bool tied_force_fallback;
+} program_format_consumers;
+
+static void add_consumer_dev(velri_device_id dev, uint64_t *mask, bool *force_fallback) {
+    if (dev < 64U) {
+        *mask |= (UINT64_C(1) << dev);
+    } else {
+        *force_fallback = true;
+    }
+}
+
+static velri_status program_query_weight_consumers(velri_builder *b, bool is_gather, bool is_tied,
+                                                   void *user,
+                                                   velri_format_weight_consumers *out) {
+    const program_format_consumers *fc = (const program_format_consumers *)user;
+    if (!b || !fc || !out) {
+        return VELRI_ERR_INVALID;
+    }
+    memset(out, 0, sizeof(*out));
+    velri_device_id cur_dev = 0U;
+    velri_status st = velri_b_resolve_devices(b, nullptr, &cur_dev);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    uint64_t scope_mask = 0U;
+    bool force_fb = false;
+    if (fc->ad && fc->ad->has_last_devices) {
+        add_consumer_dev(fc->ad->last_decode_dev, &scope_mask, &force_fb);
+        if (fc->can_prefill) {
+            add_consumer_dev(fc->ad->last_prefill_dev, &scope_mask, &force_fb);
+        }
+    } else {
+        add_consumer_dev(cur_dev, &scope_mask, &force_fb);
+    }
+    if (is_gather) {
+        out->gather_consumers = scope_mask;
+        if (fc->tie_word_embeddings) {
+            out->gather_consumers |= fc->tied_gather_consumers;
+            out->linear_consumers = fc->tied_linear_consumers;
+            force_fb |= fc->tied_force_fallback;
+        }
+    } else {
+        out->linear_consumers = scope_mask;
+        if (is_tied && fc->tie_word_embeddings) {
+            out->linear_consumers |= fc->tied_linear_consumers;
+            out->gather_consumers = fc->tied_gather_consumers;
+            force_fb |= fc->tied_force_fallback;
+        }
+    }
+    out->force_fallback = force_fb;
+    return VELRI_OK;
+}
+
 static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uint32_t max_seq_len,
                                        uint32_t kv_cache_capacity, bool full_seq_logits,
                                        bool latent_kv, velri_manifest *out_manifest,
@@ -235,10 +294,38 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
         velri_graph_destroy(g);
         return velri_rt_rc_from_vl(st);
     }
+    program_format_consumers fmt_consumers = {
+        .ad = &ad,
+        .can_prefill = prog->max_ctx > 1U,
+        .tie_word_embeddings = prog->model->desc.tie_word_embeddings,
+    };
+    if (fmt_consumers.tie_word_embeddings) {
+        velri_resolved_placement res;
+        if (velri_placement_resolve(&prog->placement, VELRI_SCOPE_INPUT_LAYER, -1, &res, nullptr,
+                                    0U) == VELRI_OK) {
+            add_consumer_dev(res.compute_dev, &fmt_consumers.tied_gather_consumers,
+                             &fmt_consumers.tied_force_fallback);
+            if (fmt_consumers.can_prefill) {
+                add_consumer_dev(res.prefill_dev, &fmt_consumers.tied_gather_consumers,
+                                 &fmt_consumers.tied_force_fallback);
+            }
+        }
+        if (velri_placement_resolve(&prog->placement, VELRI_SCOPE_LM_HEAD, -1, &res, nullptr,
+                                    0U) == VELRI_OK) {
+            add_consumer_dev(res.compute_dev, &fmt_consumers.tied_linear_consumers,
+                             &fmt_consumers.tied_force_fallback);
+            if (fmt_consumers.can_prefill) {
+                add_consumer_dev(res.prefill_dev, &fmt_consumers.tied_linear_consumers,
+                                 &fmt_consumers.tied_force_fallback);
+            }
+        }
+    }
     if (prog->model->format_vt && prog->model->format_reader &&
         prog->model->format_vt->attach_builder) {
         const velri_format_attach_opts attach_opts = {
             .disabled_provider_mask = prog->ctx->custom_provider_disable_mask,
+            .query_consumers = program_query_weight_consumers,
+            .query_consumers_user = &fmt_consumers,
         };
         velri_rc arc = prog->model->format_vt->attach_builder(
             prog->model->format_reader, prog->ctx->vl_ctx, b, &attach_opts, &fmt_bctx);

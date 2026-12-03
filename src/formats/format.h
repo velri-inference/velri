@@ -160,11 +160,38 @@ typedef struct {
     bool has_unsupported_ring_weights;
 } velri_format_metadata;
 
+/* Consumer compute-device masks for the weight being emitted at the builder's current scope
+ * across ALL plans sharing weights in a program (decode, prefill, batch, plus tied scopes).
+ *
+ * One-Representation-Per-Weight Rule:
+ *   A logical weight MUST use ONE representation across every graph and every compute device
+ *   that consumes it. Format plugins may emit the native quantized `VELRI_OP_CUSTOM` path ONLY
+ *   when `!force_fallback` AND every device in `linear_consumers` supports the linear provider
+ *   AND every device in `gather_consumers` supports the gather provider. If any consumer device
+ *   lacks a required provider, every graph sharing that weight MUST uniformly emit the
+ *   pure-MatOp fallback so cross-plan weight sharing (`share_weights_from`) and tied-weight
+ *   sharing succeed with one consistent storage layout. */
+typedef struct {
+    uint64_t linear_consumers; /* Bit d => device d runs linear ops on this weight */
+    uint64_t gather_consumers; /* Bit d => device d runs gather ops on this weight */
+    bool force_fallback;       /* True if any consumer device ID >= 64 cannot fit in bitmasks */
+} velri_format_weight_consumers;
+
+typedef velri_status (*velri_format_query_consumers_fn)(
+    velri_builder *b, bool is_gather, bool is_tied, void *user,
+    velri_format_weight_consumers *out_consumers);
+
 /* Optional per-program options passed to `velri_format_vtable.attach_builder`. */
 typedef struct {
     /* Bitmask of compute device IDs whose custom-op providers are suppressed for this
      * context/program (0 = all devices allowed; bit `d` suppresses device `d`). */
     uint64_t disabled_provider_mask;
+    /* Optional per-weight consumer query callback returning all compute devices consuming
+     * the weight across every plan sharing weights (decode + prefill + batch + tied scopes).
+     * When nullptr, the plugin queries the current scope's single device via
+     * `velri_b_resolve_devices()`. */
+    velri_format_query_consumers_fn query_consumers;
+    void *query_consumers_user;
 } velri_format_attach_opts;
 
 /* Opaque stack-allocated scratch context passed to `attach_builder`. */
@@ -198,10 +225,12 @@ typedef struct velri_format_vtable {
                           velri_format_tensor_desc *out_desc, const void **out_data);
     velri_rc (*read_metadata)(const velri_format_reader *reader, velri_format_metadata *out_meta);
     /* Optional format-specific graph builder / custom-op plugin attachment (may be nullptr).
-     * Every format emitting `VELRI_OP_CUSTOM` MUST provide a pure-MatOp fallback (using
-     * `velri_format_device_supports_graph()` to select provider vs fallback per compute device)
-     * paired with `materialize_weight` so any backend runs the model without returning
-     * `UNSUPPORTED` merely because a provider is absent. */
+     * Every format emitting `VELRI_OP_CUSTOM` MUST provide a pure-MatOp fallback (probing
+     * device support via `velri_format_device_supports_graph()` and enforcing the
+     * One-Representation-Per-Weight Rule across all consumer devices reported by
+     * `opts->query_consumers`) paired with `materialize_weight` so any backend or dual-plan
+     * placement runs the model without returning `UNSUPPORTED` or layout-mismatch `INVALID`
+     * merely because a provider is absent on some consumer device. */
     velri_rc (*attach_builder)(const velri_format_reader *reader, velri_context *vl_ctx,
                                velri_builder *b, const velri_format_attach_opts *opts,
                                velri_format_builder_ctx *bctx);
