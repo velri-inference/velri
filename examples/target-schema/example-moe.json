@@ -71,5 +71,5 @@
     "io-threads": 4
   },
 
-  "attention-mechanism": "flash-attention"
+  "attention-mechanism": "auto"
 }
