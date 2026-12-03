@@ -51,15 +51,46 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
         }
         pushed_sub = true;
     }
-    velri_tensor h = velri_block_norm(mb, x, layer_pfx, spec->norm1_name, &spec->norm);
-    h = velri_block_attention(mb, h, layer_pfx, &spec->attn);
+    const bool attn_want_quant =
+        !spec->attn.latent_kv && spec->attn.dtype == VELRI_DTYPE_I8 && !mb->custom_linear_fn &&
+        x.dtype == VELRI_DTYPE_F32;
+    velri_tensor q_h = VELRI_TENSOR_NONE;
+    velri_tensor s_h = VELRI_TENSOR_NONE;
+    velri_tensor h = velri_blocks_norm_or_add_norm_quant(mb, x, layer_pfx, spec->norm1_name,
+                                                         &spec->norm, attn_want_quant, &q_h, &s_h);
+    if (velri_mb_status(mb) != VELRI_OK) {
+        goto cleanup;
+    }
+    if (attn_want_quant) {
+        velri_projection_input attn_in =
+            velri_blocks_projection_input_prequant(h, q_h, s_h, spec->attn.dtype);
+        h = velri_blocks_dense_attention_with_input(mb, attn_in, layer_pfx, &spec->attn);
+    } else {
+        h = velri_block_attention(mb, h, layer_pfx, &spec->attn);
+    }
     if (velri_mb_status(mb) == VELRI_OK && spec->post_attn_norm_name &&
         spec->post_attn_norm_name[0] != '\0') {
         h = velri_block_norm(mb, h, layer_pfx, spec->post_attn_norm_name, &spec->norm);
     }
-    x = velri_b_add_inplace(velri_mb_compute(mb), x, h);
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
+    }
+    velri_builder *add_gb = velri_mb_compute_raw(mb);
+    if (velri_mb_status(mb) != VELRI_OK) {
+        goto cleanup;
+    }
+    const bool can_defer_attn_add =
+        !spec->last_row_only && spec->norm.kind == VELRI_NORM_RMS && x.dtype == VELRI_DTYPE_F32 &&
+        h.dtype == VELRI_DTYPE_F32 && x.device_id == mb->cur_compute_dev &&
+        x.storage_id != h.storage_id && x.dims[0] == h.dims[0] && x.dims[1] == h.dims[1];
+    if (can_defer_attn_add) {
+        x.is_seq_dynamic = x.is_seq_dynamic || h.is_seq_dynamic;
+        velri_blocks_defer_add(mb, x, h, mb->cur_compute_dev);
+    } else {
+        x = velri_b_add_inplace(add_gb, x, h);
+        if (velri_mb_status(mb) != VELRI_OK) {
+            goto cleanup;
+        }
     }
     if (pushed_sub) {
         velri_mb_pop_scope(mb);
@@ -80,15 +111,45 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
         }
         pushed_sub = true;
     }
-    h = velri_block_norm(mb, x, layer_pfx, spec->norm2_name, &spec->norm);
-    h = velri_block_mlp(mb, h, layer_pfx, &spec->mlp);
+    const bool mlp_want_quant =
+        spec->mlp.dtype == VELRI_DTYPE_I8 && !mb->custom_linear_fn && x.dtype == VELRI_DTYPE_F32;
+    q_h = VELRI_TENSOR_NONE;
+    s_h = VELRI_TENSOR_NONE;
+    h = velri_blocks_norm_or_add_norm_quant(mb, x, layer_pfx, spec->norm2_name, &spec->norm,
+                                            mlp_want_quant, &q_h, &s_h);
+    if (velri_mb_status(mb) != VELRI_OK) {
+        goto cleanup;
+    }
+    if (mlp_want_quant) {
+        velri_projection_input mlp_in =
+            velri_blocks_projection_input_prequant(h, q_h, s_h, spec->mlp.dtype);
+        h = velri_blocks_mlp_with_input(mb, mlp_in, layer_pfx, &spec->mlp);
+    } else {
+        h = velri_block_mlp(mb, h, layer_pfx, &spec->mlp);
+    }
     if (velri_mb_status(mb) == VELRI_OK && spec->post_mlp_norm_name &&
         spec->post_mlp_norm_name[0] != '\0') {
         h = velri_block_norm(mb, h, layer_pfx, spec->post_mlp_norm_name, &spec->norm);
     }
-    x = velri_b_add_inplace(velri_mb_compute(mb), x, h);
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
+    }
+    add_gb = velri_mb_compute_raw(mb);
+    if (velri_mb_status(mb) != VELRI_OK) {
+        goto cleanup;
+    }
+    const bool can_defer_mlp_add =
+        spec->norm.kind == VELRI_NORM_RMS && x.dtype == VELRI_DTYPE_F32 &&
+        h.dtype == VELRI_DTYPE_F32 && x.device_id == mb->cur_compute_dev &&
+        x.storage_id != h.storage_id && x.dims[0] == h.dims[0] && x.dims[1] == h.dims[1];
+    if (can_defer_mlp_add) {
+        x.is_seq_dynamic = x.is_seq_dynamic || h.is_seq_dynamic;
+        velri_blocks_defer_add(mb, x, h, mb->cur_compute_dev);
+    } else {
+        x = velri_b_add_inplace(add_gb, x, h);
+        if (velri_mb_status(mb) != VELRI_OK) {
+            goto cleanup;
+        }
     }
     if (pushed_sub) {
         velri_mb_pop_scope(mb);
