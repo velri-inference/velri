@@ -104,11 +104,9 @@ typedef struct velri_format_vtable {
     void (*stream_end)(void *stream);
 } velri_format_vtable;
 
-const velri_format_vtable *velri_format_find(const char *name);
 const velri_format_vtable *velri_format_probe(const uint8_t *magic, size_t magic_len);
 velri_rc velri_format_probe_file(const char *path, const velri_format_vtable **out_vt,
                                  char *err_msg, size_t err_cap);
-uint32_t velri_format_count(void);
 
 const velri_format_vtable *velri_format_vtq_vtable(void);
 

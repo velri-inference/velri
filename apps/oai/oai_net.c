@@ -409,8 +409,6 @@ void oai_net_shutdown_close(oai_socket sock) {
     OAI_SOCK_CLOSE(OAI_TO_NSOCK(sock));
 }
 
-uint64_t oai_monotonic_ns(void) { return velri_monotonic_ns(); }
-
 int64_t oai_unix_time_sec(void) { return (int64_t)time(nullptr); }
 
 /* ---- Portable Thread / Mutex / Condvar ---- */

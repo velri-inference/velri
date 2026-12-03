@@ -95,66 +95,12 @@ bool oai_buf_appendf(oai_buf *b, const char *fmt, ...) {
     return true;
 }
 
+static bool oai_buf_json_sink(void *ctx, const char *data, size_t len) {
+    return oai_buf_append((oai_buf *)ctx, data, len);
+}
+
 bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n) {
-    static const char k_fffd[3] = {'\xEF', '\xBF', '\xBD'};
-    if (!oai_buf_append(b, "\"", 1U)) return false;
-    for (size_t i = 0U; i < n;) {
-        size_t run = i;
-        while (run < n) {
-            unsigned char ch = (unsigned char)s[run];
-            if (ch < 0x20U || ch >= 0x80U || ch == '"' || ch == '\\') break;
-            run++;
-        }
-        if (run > i) {
-            if (!oai_buf_append(b, s + i, run - i)) return false;
-            i = run;
-            continue;
-        }
-        unsigned char c = (unsigned char)s[i];
-        if (c < 0x80U) {
-            switch (c) {
-            case '"':
-                if (!oai_buf_append(b, "\\\"", 2U)) return false;
-                break;
-            case '\\':
-                if (!oai_buf_append(b, "\\\\", 2U)) return false;
-                break;
-            case '\b':
-                if (!oai_buf_append(b, "\\b", 2U)) return false;
-                break;
-            case '\f':
-                if (!oai_buf_append(b, "\\f", 2U)) return false;
-                break;
-            case '\n':
-                if (!oai_buf_append(b, "\\n", 2U)) return false;
-                break;
-            case '\r':
-                if (!oai_buf_append(b, "\\r", 2U)) return false;
-                break;
-            case '\t':
-                if (!oai_buf_append(b, "\\t", 2U)) return false;
-                break;
-            default: {
-                char esc[7];
-                snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
-                if (!oai_buf_append(b, esc, 6U)) return false;
-                break;
-            }
-            }
-            i++;
-        } else {
-            size_t ulen = velri_json_valid_utf8_len((const unsigned char *)(s + i), n - i);
-            if (ulen > 0U) {
-                if (!oai_buf_append(b, s + i, ulen)) return false;
-                i += ulen;
-            } else {
-                /* Replace any invalid/truncated UTF-8 byte sequence with U+FFFD (RFC 8259). */
-                if (!oai_buf_append(b, k_fffd, sizeof(k_fffd))) return false;
-                i++;
-            }
-        }
-    }
-    return oai_buf_append(b, "\"", 1U);
+    return b && velri_json_write_str(s, n, oai_buf_json_sink, b);
 }
 
 /* ---- Streaming JSON Helpers (delegating to `<velri/json.h>`) ---- */

@@ -157,21 +157,34 @@ static velri_rc program_resolve_limits(velri_program *prog, const velri_program_
             };
         }
 
-        uint32_t backend_chunk = 0U;
+        /* Preserve precedence: any explicit program-level `backends.<x>.prefill-chunk-size`
+         * beats every device's context/preferred chunk (taking min across explicit overrides),
+         * while keeping value parsing strictly inside each owning backend's `apply_program_options`. */
+        uint32_t explicit_chunk = 0U;
+        uint32_t preferred_chunk = 0U;
         for (uint32_t i = 0U; i < num_active; ++i) {
             velri_device_caps caps;
             if (velri_context_device_caps_with_options(prog->ctx->vl_ctx, active_devs[i], vl_opts,
                                                        n_opts, &caps) != VELRI_OK) {
                 continue;
             }
-            if (caps.preferred_prefill_chunk > 0U &&
-                (backend_chunk == 0U || caps.preferred_prefill_chunk < backend_chunk)) {
-                backend_chunk = caps.preferred_prefill_chunk;
+            if (caps.preferred_prefill_chunk == 0U) {
+                continue;
+            }
+            bool is_explicit = (velri_engine_config_find_backend_opt(
+                                    &prog->cfg, caps.backend_name, "prefill-chunk-size") != nullptr);
+            if (is_explicit) {
+                if (explicit_chunk == 0U || caps.preferred_prefill_chunk < explicit_chunk) {
+                    explicit_chunk = caps.preferred_prefill_chunk;
+                }
+            } else if (preferred_chunk == 0U || caps.preferred_prefill_chunk < preferred_chunk) {
+                preferred_chunk = caps.preferred_prefill_chunk;
             }
         }
         if (vl_opts != stack_opts) {
             free(vl_opts);
         }
+        uint32_t backend_chunk = (explicit_chunk > 0U) ? explicit_chunk : preferred_chunk;
         if (backend_chunk > 0U) {
             chunk = backend_chunk;
             if (prog->cfg.prefill_chunk_size > 0U && chunk > prog->cfg.prefill_chunk_size) {
