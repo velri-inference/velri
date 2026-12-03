@@ -159,8 +159,14 @@ typedef struct {
     bool has_seed;
 
     uint32_t max_tokens;
+    bool has_max_tokens;
+    bool has_max_completion_tokens;
     bool stream;
     bool include_usage;
+
+    bool has_reasoning_effort;
+    bool reasoning_effort_enable_thinking;
+    char reasoning_effort[16];
 
     char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN];
     uint32_t num_stops;
@@ -172,6 +178,32 @@ void oai_gen_request_free(oai_gen_request *req);
 bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
                            const velri_sampling_params *defaults, oai_gen_request *out_req,
                            char *err_msg, size_t err_cap);
+
+typedef struct {
+    char model[256];
+    bool has_model;
+    char *content;
+    size_t content_len;
+    bool add_special;
+    bool parse_special;
+    bool with_pieces;
+} oai_tokenize_request;
+
+void oai_tokenize_request_free(oai_tokenize_request *req);
+bool oai_parse_tokenize_request(const char *json, size_t json_len, oai_tokenize_request *out_req,
+                                char *err_msg, size_t err_cap);
+
+typedef struct {
+    char model[256];
+    bool has_model;
+    int32_t *tokens;
+    size_t num_tokens;
+    bool skip_special;
+} oai_detokenize_request;
+
+void oai_detokenize_request_free(oai_detokenize_request *req);
+bool oai_parse_detokenize_request(const char *json, size_t json_len, uint32_t vocab_size,
+                                  oai_detokenize_request *out_req, char *err_msg, size_t err_cap);
 
 /* ---- Chat Formatting, UTF-8 Streaming & Stop Matching (`oai_chat.c`) ---- */
 
@@ -188,6 +220,7 @@ typedef struct {
     size_t kwargs_json_len;
     bool add_generation_prompt;
     bool enable_thinking;
+    const char *reasoning_effort; /* optional: "none", "minimal", "low", "medium", "high" */
     const char *bos_token;
     const char *eos_token;
     int64_t now_unix_sec; /* 0 => current UTC time; !=0 => deterministic UTC timestamp */

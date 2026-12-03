@@ -3473,6 +3473,10 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, 
     }
     vm_set_var(&vm, "add_generation_prompt", 21U, jv_bool(inputs->add_generation_prompt));
     vm_set_var(&vm, "enable_thinking", 15U, jv_bool(inputs->enable_thinking));
+    if (inputs->reasoning_effort && inputs->reasoning_effort[0]) {
+        vm_set_var(&vm, "reasoning_effort", 16U,
+                   jv_str_view_t(inputs->reasoning_effort, strlen(inputs->reasoning_effort), false));
+    }
     vm_set_var(&vm, "bos_token", 9U,
                jv_str_view_t(inputs->bos_token ? inputs->bos_token : "",
                              inputs->bos_token ? strlen(inputs->bos_token) : 0U, true));

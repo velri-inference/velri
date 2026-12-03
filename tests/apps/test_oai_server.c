@@ -246,10 +246,16 @@ typedef struct {
     _Atomic uint32_t ok_gen_count;
     _Atomic uint32_t saw_prefill_speed;
     _Atomic uint32_t saw_decode_speed;
+    _Atomic int last_status;
+    _Atomic uint32_t err_finish_count;
 } test_req_rec;
 
 static void test_req_cb(void *user, const velri_oai_request_stats *st) {
     test_req_rec *r = (test_req_rec *)user;
+    atomic_store(&r->last_status, st->http_status);
+    if (strcmp(st->finish_reason, "error") == 0) {
+        atomic_fetch_add(&r->err_finish_count, 1U);
+    }
     atomic_fetch_add(&r->count, 1U);
     if (st->http_status == 200) {
         atomic_fetch_add(&r->ok_gen_count, 1U);
@@ -2423,7 +2429,228 @@ int main(void) {
                   "non-text content part returns HTTP 400");
             free(resp);
 
+            /* Per-request reasoning_effort maps to enable_thinking (none -> false, high -> true). */
+            const char *cb_re_none =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],"
+                "\"reasoning_effort\":\"none\",\"max_completion_tokens\":1,\"temperature\":0.0,"
+                "\"user\":\"u-1\",\"metadata\":{\"env\":\"test\"},\"store\":false,"
+                "\"parallel_tool_calls\":true}";
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(cb_re_none), cb_re_none);
+            resp = http_roundtrip(velri_oai_server_bound_port(s_on), req_buf, &rlen);
+            CHECK(strstr(resp, "200 OK") && strstr(resp, "\"prompt_tokens\":1") &&
+                      strstr(resp, "\"system_fingerprint\":\"fp_") != nullptr,
+                  "reasoning_effort=none disables thinking, max_completion_tokens & metadata/user/store/parallel_tool_calls accepted, system_fingerprint present");
+            free(resp);
+
+            /* Both max_tokens and max_completion_tokens -> 400; invalid metadata/store/reasoning_effort -> 400. */
+            const char *bad_p5[] = {
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":1,\"max_completion_tokens\":2}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"user\":123}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"metadata\":{\"k\":123}}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"store\":\"yes\"}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"parallel_tool_calls\":1}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"reasoning_effort\":\"extreme\"}",
+            };
+            for (size_t bi = 0U; bi < sizeof(bad_p5) / sizeof(bad_p5[0]); ++bi) {
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(bad_p5[bi]), bad_p5[bi]);
+                resp = http_roundtrip(velri_oai_server_bound_port(s_on), req_buf, &rlen);
+                CHECK(strstr(resp, "400 Bad Request") != nullptr, "invalid protocol-polish param -> 400");
+                free(resp);
+            }
+
+            /* max_completion_tokens on /v1/completions -> 400. */
+            const char *bad_cmpl_mct =
+                "{\"prompt\":\"hello\",\"max_completion_tokens\":2,\"temperature\":0.0}";
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(bad_cmpl_mct), bad_cmpl_mct);
+            resp = http_roundtrip(velri_oai_server_bound_port(s_on), req_buf, &rlen);
+            CHECK(strstr(resp, "400 Bad Request") != nullptr,
+                  "max_completion_tokens rejected on /v1/completions");
+            free(resp);
+
+            /* POST /tokenize & POST /detokenize (llama.cpp + vLLM bodies, add_special, with_pieces, 400/404/405). */
+            {
+                uint16_t tp = velri_oai_server_bound_port(s_on);
+                const char *tok_plain = "{\"content\":\"hello\",\"add_special\":false}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(tok_plain), tok_plain);
+                resp = http_roundtrip(tp, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") && strstr(resp, "\"tokens\":[7]") &&
+                          strstr(resp, "\"count\":1"),
+                      "POST /tokenize llama.cpp body");
+                free(resp);
+
+                const char *tok_pieces =
+                    "{\"prompt\":\"hello\",\"add_special_tokens\":true,\"with_pieces\":true}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(tok_pieces), tok_pieces);
+                resp = http_roundtrip(tp, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") && strstr(resp, "\"id\":15") &&
+                          strstr(resp, "\"piece\":\"<|endoftext|>\"") &&
+                          strstr(resp, "\"id\":7") && strstr(resp, "\"piece\":\"hello\""),
+                      "POST /v1/tokenize vLLM body + add_special_tokens + with_pieces");
+                free(resp);
+
+                const char *detok_b = "{\"tokens\":[7],\"skip_special_tokens\":true}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /detokenize HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(detok_b), detok_b);
+                resp = http_roundtrip(tp, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") && strstr(resp, "\"content\":\"hello\"") &&
+                          strstr(resp, "\"prompt\":\"hello\""),
+                      "POST /detokenize round-trip returns both content and prompt");
+                free(resp);
+
+                const char *detok_bad = "{\"tokens\":[999]}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/detokenize HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(detok_bad), detok_bad);
+                resp = http_roundtrip(tp, req_buf, &rlen);
+                CHECK(strstr(resp, "400 Bad Request") != nullptr,
+                      "POST /detokenize rejects out-of-range token id with 400");
+                free(resp);
+
+                resp = http_roundtrip(tp, "GET /tokenize HTTP/1.1\r\nHost: localhost\r\n\r\n", &rlen);
+                CHECK(strstr(resp, "405 Method Not Allowed") != nullptr, "GET /tokenize -> 405");
+                free(resp);
+            }
+
             velri_oai_server_destroy(s_on);
+
+            /* Template COMPILE error (unclosed tag) returns HTTP 400. */
+            {
+                const char *badc_footer =
+                    "{\"tokenizer\":{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+                    "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,"
+                    "\"hello\":7,\"<|endoftext|>\":15},\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
+                    "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true}],"
+                    "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}},"
+                    "\"chat_template\":\"{% if true \",\"tensors\":{}}";
+                char tmp_badc[512];
+                make_temp_vtq_path(tmp_badc, sizeof(tmp_badc), "badc_tpl");
+                FILE *bf = fopen(tmp_badc, "wb");
+                CHECK(bf != nullptr, "create temp badc vtq");
+                uint8_t bhdr[64] = {0};
+                const uint64_t bflen = (uint64_t)strlen(badc_footer);
+                memcpy(bhdr, "VTQ\0", 4U);
+                bhdr[4] = 2U;
+                memcpy(bhdr + 8U, &off64, 8U);
+                memcpy(bhdr + 16U, &bflen, 8U);
+                memcpy(bhdr + 24U, &off64, 8U);
+                CHECK(fwrite(bhdr, 1U, 64U, bf) == 64U &&
+                          fwrite(badc_footer, 1U, (size_t)bflen, bf) == bflen,
+                      "write temp badc vtq");
+                fclose(bf);
+                velri_tokenizer *btok = nullptr;
+                CHECK_RC(velri_tokenizer_load_from_file(tmp_badc, &btok, err, sizeof(err)),
+                         "load badc tok");
+                remove(tmp_badc);
+                velri_oai_server *bsrv = nullptr;
+                CHECK_RC(velri_oai_server_create(uprog, btok, &cfg_on, &bsrv, err, sizeof(err)),
+                         "create badc srv");
+                CHECK_RC(velri_oai_server_start(bsrv, err, sizeof(err)), "start badc srv");
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(cb), cb);
+                resp = http_roundtrip(velri_oai_server_bound_port(bsrv), req_buf, &rlen);
+                CHECK(strstr(resp, "400 Bad Request") && strstr(resp, "failed to compile"),
+                      "template compile error returns HTTP 400");
+                free(resp);
+                velri_oai_server_destroy(bsrv);
+                velri_tokenizer_destroy(btok);
+            }
+
+            /* Mid-stream SSE error handling: tokenizer emits out-of-vocab token id 20 (> VOCAB=16),
+             * causing velri_session_step prefill to fail cleanly AFTER SSE headers & initial role
+             * delta were already sent. Server must emit a JSON SSE error event with NO [DONE],
+             * record http_status=500 / finish_reason="error", and remain healthy afterward! */
+            {
+                const char *oob_tok_json =
+                    "{\"model\":{\"type\":\"BPE\",\"vocab\":{"
+                    "\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,\"hello\":7,"
+                    "\"z\":20,\"<|endoftext|>\":15},"
+                    "\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
+                    "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true}],"
+                    "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}}";
+                velri_tokenizer *otok = nullptr;
+                CHECK_RC(velri_tokenizer_load_from_json(oob_tok_json, strlen(oob_tok_json), &otok,
+                                                        err, sizeof(err)),
+                         "load oob tok");
+                test_req_rec oob_rec = {0};
+                velri_oai_config ocfg_err = {
+                    .host = "127.0.0.1",
+                    .port = 0U,
+                    .max_concurrent_requests = 1U,
+                    .model_id = "oob-model",
+                    .chat_template = "raw",
+                    .on_request = test_req_cb,
+                    .on_request_ctx = &oob_rec,
+                };
+                velri_oai_server *osrv = nullptr;
+                CHECK_RC(velri_oai_server_create(uprog, otok, &ocfg_err, &osrv, err, sizeof(err)),
+                         "create oob srv");
+                CHECK_RC(velri_oai_server_start(osrv, err, sizeof(err)), "start oob srv");
+                uint16_t op = velri_oai_server_bound_port(osrv);
+
+                const char *sse_err_body =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"z\"}],"
+                    "\"max_tokens\":2,\"temperature\":0.0,\"stream\":true}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(sse_err_body), sse_err_body);
+                resp = http_roundtrip(op, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") && strstr(resp, "text/event-stream") &&
+                          strstr(resp, "\"role\":\"assistant\"") &&
+                          strstr(resp, "data: {\"error\":{\"message\":") &&
+                          strstr(resp, "\"type\":\"server_error\"") &&
+                          strstr(resp, "data: [DONE]") == nullptr,
+                      "mid-stream SSE error emits JSON error event with no [DONE]");
+                free(resp);
+                for (int w = 0; w < 50 && atomic_load(&oob_rec.count) < 1U; ++w) {
+#if defined(_WIN32)
+                    Sleep(2);
+#else
+                    struct timespec ts = {.tv_sec = 0, .tv_nsec = 2000000L};
+                    (void)nanosleep(&ts, nullptr);
+#endif
+                }
+                CHECK(atomic_load(&oob_rec.last_status) == 500 &&
+                          atomic_load(&oob_rec.err_finish_count) == 1U,
+                      "mid-stream SSE error reports status=500 and finish_reason=error");
+
+                /* Server remains healthy for subsequent valid request! */
+                const char *ok_body =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],"
+                    "\"max_tokens\":1,\"temperature\":0.0,\"stream\":true}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(ok_body), ok_body);
+                resp = http_roundtrip(op, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") && strstr(resp, "\"system_fingerprint\":\"fp_") &&
+                          strstr(resp, "data: [DONE]") != nullptr,
+                      "server healthy after mid-stream SSE error + SSE chunks include system_fingerprint");
+                free(resp);
+
+                velri_oai_server_destroy(osrv);
+                velri_tokenizer_destroy(otok);
+            }
 
             /* raise_exception in chat template returns HTTP 400 with exact message. */
             {

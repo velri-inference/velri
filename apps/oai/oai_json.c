@@ -1077,11 +1077,92 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
             if (!parse_prompt_field(&r, &tmp)) goto fail;
         } else if (is_chat && velri_json_str_eq(key, "messages")) {
             if (!parse_messages_array(&r, &tmp)) goto fail;
-        } else if (velri_json_str_eq(key, "max_tokens") ||
-                   velri_json_str_eq(key, "max_completion_tokens")) {
-            if (!j_read_opt_u32(&r, 1, 1048576, &tmp.max_tokens,
-                                "max_tokens must be integer in 1..1048576")) {
+        } else if (velri_json_str_eq(key, "max_tokens")) {
+            if (!j_try_null(&r)) {
+                if (!j_read_opt_u32(&r, 1, 1048576, &tmp.max_tokens,
+                                    "max_tokens must be integer in 1..1048576")) {
+                    goto fail;
+                }
+                tmp.has_max_tokens = true;
+            }
+        } else if (velri_json_str_eq(key, "max_completion_tokens")) {
+            if (!j_try_null(&r)) {
+                if (!is_chat) {
+                    j_set_err(&r, "'max_completion_tokens' is only supported on /v1/chat/completions");
+                    goto fail;
+                }
+                if (!j_read_opt_u32(&r, 1, 1048576, &tmp.max_tokens,
+                                    "max_completion_tokens must be integer in 1..1048576")) {
+                    goto fail;
+                }
+                tmp.has_max_completion_tokens = true;
+            }
+        } else if (velri_json_str_eq(key, "user")) {
+            if (!j_try_null(&r)) {
+                velri_json_str us;
+                if (velri_json_read_string(&r, &us) != VELRI_RC_OK) {
+                    r.err_msg[0] = '\0';
+                    j_set_err(&r, "'user' must be a string or null");
+                    goto fail;
+                }
+            }
+        } else if (velri_json_str_eq(key, "metadata")) {
+            if (!j_try_null(&r)) {
+                velri_json_iter mit;
+                if (velri_json_begin_object(&r, &mit) != VELRI_RC_OK) {
+                    r.err_msg[0] = '\0';
+                    j_set_err(&r, "'metadata' must be a JSON object of strings or null");
+                    goto fail;
+                }
+                velri_json_str mk;
+                bool mm = false;
+                velri_rc mrc = VELRI_RC_OK;
+                while ((mrc = velri_json_next_member(&r, &mit, &mk, &mm)) == VELRI_RC_OK && mm) {
+                    velri_json_str mv;
+                    if (velri_json_read_string(&r, &mv) != VELRI_RC_OK) {
+                        r.err_msg[0] = '\0';
+                        j_set_err(&r, "'metadata' values must be strings");
+                        goto fail;
+                    }
+                }
+                if (mrc != VELRI_RC_OK) goto fail;
+            }
+        } else if (velri_json_str_eq(key, "store")) {
+            bool sv = false;
+            if (!j_try_null(&r) && velri_json_read_bool(&r, &sv) != VELRI_RC_OK) {
+                r.err_msg[0] = '\0';
+                j_set_err(&r, "'store' must be a boolean or null");
                 goto fail;
+            }
+        } else if (velri_json_str_eq(key, "parallel_tool_calls")) {
+            bool pv = false;
+            if (!j_try_null(&r) && velri_json_read_bool(&r, &pv) != VELRI_RC_OK) {
+                r.err_msg[0] = '\0';
+                j_set_err(&r, "'parallel_tool_calls' must be a boolean or null");
+                goto fail;
+            }
+        } else if (velri_json_str_eq(key, "reasoning_effort")) {
+            if (!j_try_null(&r)) {
+                size_t elen = 0U;
+                if (velri_json_read_string_buf(&r, tmp.reasoning_effort,
+                                               sizeof(tmp.reasoning_effort), &elen) != VELRI_RC_OK) {
+                    r.err_msg[0] = '\0';
+                    j_set_err(&r, "'reasoning_effort' must be one of 'none', 'minimal', 'low', 'medium', 'high', or null");
+                    goto fail;
+                }
+                if (strcmp(tmp.reasoning_effort, "none") == 0) {
+                    tmp.has_reasoning_effort = true;
+                    tmp.reasoning_effort_enable_thinking = false;
+                } else if (strcmp(tmp.reasoning_effort, "minimal") == 0 ||
+                           strcmp(tmp.reasoning_effort, "low") == 0 ||
+                           strcmp(tmp.reasoning_effort, "medium") == 0 ||
+                           strcmp(tmp.reasoning_effort, "high") == 0) {
+                    tmp.has_reasoning_effort = true;
+                    tmp.reasoning_effort_enable_thinking = true;
+                } else {
+                    j_set_err(&r, "'reasoning_effort' must be one of 'none', 'minimal', 'low', 'medium', 'high', or null");
+                    goto fail;
+                }
             }
         } else if (velri_json_str_eq(key, "temperature")) {
             if (!j_read_opt_pos_f32(
@@ -1194,6 +1275,10 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
     if (velri_json_finish(&r) != VELRI_RC_OK) {
         goto fail;
     }
+    if (tmp.has_max_tokens && tmp.has_max_completion_tokens) {
+        j_set_err(&r, "cannot specify both 'max_tokens' and 'max_completion_tokens'");
+        goto fail;
+    }
     if (is_chat ? (tmp.num_messages == 0U) : !tmp.prompt) {
         j_set_err(&r, is_chat ? "missing required field 'messages'"
                               : "missing required field 'prompt'");
@@ -1205,6 +1290,206 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
 
 fail:
     oai_gen_request_free(&tmp);
+    if (err_msg && err_cap > 0U) {
+        snprintf(err_msg, err_cap, "%s", r.err_msg[0] ? r.err_msg : "invalid JSON request");
+    }
+    return false;
+}
+
+/* ---- /tokenize & /detokenize Request Parsing (llama.cpp + vLLM Compatible) ---- */
+
+void oai_tokenize_request_free(oai_tokenize_request *req) {
+    if (!req) return;
+    free(req->content);
+    memset(req, 0, sizeof(*req));
+}
+
+bool oai_parse_tokenize_request(const char *json, size_t json_len, oai_tokenize_request *out_req,
+                                char *err_msg, size_t err_cap) {
+    if (err_msg && err_cap > 0U) err_msg[0] = '\0';
+    oai_tokenize_request tmp;
+    memset(&tmp, 0, sizeof(tmp));
+
+    velri_json_reader r;
+    velri_json_init(&r, json, json_len);
+    velri_json_iter it;
+    if (velri_json_begin_object(&r, &it) != VELRI_RC_OK) {
+        r.err_msg[0] = '\0';
+        j_set_err(&r, "request body must be a JSON object");
+        goto fail;
+    }
+
+    oai_buf text_b;
+    oai_buf_init(&text_b);
+    bool has_text = false;
+    velri_json_str key;
+    bool more = false;
+    velri_rc rc = VELRI_RC_OK;
+    while ((rc = velri_json_next_member(&r, &it, &key, &more)) == VELRI_RC_OK && more) {
+        if (velri_json_str_eq(key, "content") || velri_json_str_eq(key, "prompt")) {
+            if (!j_read_str_buf(&r, &text_b)) {
+                r.err_msg[0] = '\0';
+                j_set_err(&r, "'content'/'prompt' must be a string");
+                oai_buf_free(&text_b);
+                goto fail;
+            }
+            has_text = true;
+        } else if (velri_json_str_eq(key, "model")) {
+            if (!j_try_null(&r)) {
+                size_t ml = 0U;
+                if (velri_json_read_string_buf(&r, tmp.model, sizeof(tmp.model), &ml) !=
+                        VELRI_RC_OK ||
+                    ml == 0U) {
+                    r.err_msg[0] = '\0';
+                    j_set_err(&r, "'model' must be a non-empty string under 256 bytes");
+                    oai_buf_free(&text_b);
+                    goto fail;
+                }
+                tmp.has_model = true;
+            }
+        } else if (velri_json_str_eq(key, "add_special") ||
+                   velri_json_str_eq(key, "add_special_tokens")) {
+            if (!j_try_null(&r) && velri_json_read_bool(&r, &tmp.add_special) != VELRI_RC_OK) {
+                r.err_msg[0] = '\0';
+                j_set_err(&r, "'add_special' must be a boolean");
+                oai_buf_free(&text_b);
+                goto fail;
+            }
+        } else if (velri_json_str_eq(key, "parse_special")) {
+            if (!j_try_null(&r) && velri_json_read_bool(&r, &tmp.parse_special) != VELRI_RC_OK) {
+                r.err_msg[0] = '\0';
+                j_set_err(&r, "'parse_special' must be a boolean");
+                oai_buf_free(&text_b);
+                goto fail;
+            }
+        } else if (velri_json_str_eq(key, "with_pieces")) {
+            if (!j_try_null(&r) && velri_json_read_bool(&r, &tmp.with_pieces) != VELRI_RC_OK) {
+                r.err_msg[0] = '\0';
+                j_set_err(&r, "'with_pieces' must be a boolean");
+                oai_buf_free(&text_b);
+                goto fail;
+            }
+        } else if (velri_json_skip(&r) != VELRI_RC_OK) {
+            oai_buf_free(&text_b);
+            goto fail;
+        }
+    }
+    if (rc != VELRI_RC_OK || velri_json_finish(&r) != VELRI_RC_OK) {
+        oai_buf_free(&text_b);
+        goto fail;
+    }
+    if (!has_text) {
+        oai_buf_free(&text_b);
+        j_set_err(&r, "missing required string field 'content' or 'prompt'");
+        goto fail;
+    }
+    tmp.content = oai_dup_slice(text_b.data, text_b.len);
+    tmp.content_len = text_b.len;
+    oai_buf_free(&text_b);
+    if (!tmp.content) {
+        j_set_err(&r, "out of memory");
+        goto fail;
+    }
+    *out_req = tmp;
+    return true;
+
+fail:
+    oai_tokenize_request_free(&tmp);
+    if (err_msg && err_cap > 0U) {
+        snprintf(err_msg, err_cap, "%s", r.err_msg[0] ? r.err_msg : "invalid JSON request");
+    }
+    return false;
+}
+
+void oai_detokenize_request_free(oai_detokenize_request *req) {
+    if (!req) return;
+    free(req->tokens);
+    memset(req, 0, sizeof(*req));
+}
+
+bool oai_parse_detokenize_request(const char *json, size_t json_len, uint32_t vocab_size,
+                                  oai_detokenize_request *out_req, char *err_msg, size_t err_cap) {
+    if (err_msg && err_cap > 0U) err_msg[0] = '\0';
+    oai_detokenize_request tmp;
+    memset(&tmp, 0, sizeof(tmp));
+
+    velri_json_reader r;
+    velri_json_init(&r, json, json_len);
+    velri_json_iter it;
+    if (velri_json_begin_object(&r, &it) != VELRI_RC_OK) {
+        r.err_msg[0] = '\0';
+        j_set_err(&r, "request body must be a JSON object");
+        goto fail;
+    }
+
+    bool has_tokens = false;
+    size_t cap = 0U;
+    velri_json_str key;
+    bool more = false;
+    velri_rc rc = VELRI_RC_OK;
+    while ((rc = velri_json_next_member(&r, &it, &key, &more)) == VELRI_RC_OK && more) {
+        if (velri_json_str_eq(key, "tokens")) {
+            velri_json_iter ait;
+            if (velri_json_begin_array(&r, &ait) != VELRI_RC_OK) {
+                r.err_msg[0] = '\0';
+                j_set_err(&r, "'tokens' must be a JSON array of integers");
+                goto fail;
+            }
+            has_tokens = true;
+            tmp.num_tokens = 0U;
+            bool am = false;
+            velri_rc arc = VELRI_RC_OK;
+            while ((arc = velri_json_next_elem(&r, &ait, &am)) == VELRI_RC_OK && am) {
+                int64_t tid = -1;
+                if (velri_json_read_i64(&r, &tid) != VELRI_RC_OK || tid < 0 ||
+                    (uint64_t)tid >= (uint64_t)vocab_size) {
+                    r.err_msg[0] = '\0';
+                    j_set_err(&r, "token id out of vocabulary range or not an integer");
+                    goto fail;
+                }
+                if (tmp.num_tokens == cap) {
+                    size_t nc = cap ? cap * 2U : 32U;
+                    int32_t *nt = (int32_t *)realloc(tmp.tokens, nc * sizeof(*nt));
+                    if (!nt) { j_set_err(&r, "out of memory"); goto fail; }
+                    tmp.tokens = nt;
+                    cap = nc;
+                }
+                tmp.tokens[tmp.num_tokens++] = (int32_t)tid;
+            }
+            if (arc != VELRI_RC_OK) goto fail;
+        } else if (velri_json_str_eq(key, "model")) {
+            if (!j_try_null(&r)) {
+                size_t ml = 0U;
+                if (velri_json_read_string_buf(&r, tmp.model, sizeof(tmp.model), &ml) !=
+                        VELRI_RC_OK ||
+                    ml == 0U) {
+                    r.err_msg[0] = '\0';
+                    j_set_err(&r, "'model' must be a non-empty string under 256 bytes");
+                    goto fail;
+                }
+                tmp.has_model = true;
+            }
+        } else if (velri_json_str_eq(key, "skip_special") ||
+                   velri_json_str_eq(key, "skip_special_tokens")) {
+            if (!j_try_null(&r) && velri_json_read_bool(&r, &tmp.skip_special) != VELRI_RC_OK) {
+                r.err_msg[0] = '\0';
+                j_set_err(&r, "'skip_special_tokens' must be a boolean");
+                goto fail;
+            }
+        } else if (velri_json_skip(&r) != VELRI_RC_OK) {
+            goto fail;
+        }
+    }
+    if (rc != VELRI_RC_OK || velri_json_finish(&r) != VELRI_RC_OK) goto fail;
+    if (!has_tokens) {
+        j_set_err(&r, "missing required array field 'tokens'");
+        goto fail;
+    }
+    *out_req = tmp;
+    return true;
+
+fail:
+    oai_detokenize_request_free(&tmp);
     if (err_msg && err_cap > 0U) {
         snprintf(err_msg, err_cap, "%s", r.err_msg[0] ? r.err_msg : "invalid JSON request");
     }
