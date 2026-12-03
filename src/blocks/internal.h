@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -54,6 +55,40 @@ static inline bool velri_blocks_add_overflow_size(size_t a, size_t b, size_t *ou
     *out = a + b;
     return false;
 }
+
+static inline bool velri_blocks_vec_ensure(void *old_ptr, void **out_new_ptr, uint32_t *cap,
+                                           uint32_t count, uint32_t add, size_t elem_size) {
+    if (count > UINT32_MAX - add) {
+        return false;
+    }
+    uint32_t need = count + add;
+    if (need <= *cap) {
+        *out_new_ptr = old_ptr;
+        return true;
+    }
+    uint32_t next = (*cap == 0U) ? 16U : *cap;
+    while (next < need) {
+        if (next > UINT32_MAX / 2U) {
+            next = need;
+            break;
+        }
+        next *= 2U;
+    }
+    size_t bytes = 0U;
+    if (velri_blocks_mul_overflow_size((size_t)next, elem_size, &bytes)) {
+        return false;
+    }
+    void *p = realloc(old_ptr, bytes);
+    if (!p) {
+        return false;
+    }
+    *cap = next;
+    *out_new_ptr = p;
+    return true;
+}
+
+/* Resolve current scope's store device, sync it onto `mb->gb`, and return it in `*out_store`. */
+bool velri_mb_prepare_store_device(velri_model_builder *mb, velri_device_id *out_store);
 
 static inline bool velri_blocks_format_name(velri_model_builder *mb,
                                             char out[VELRI_MANIFEST_NAME_MAX], const char *prefix,

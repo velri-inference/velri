@@ -186,6 +186,7 @@ add_library(velri_engine_support STATIC
     ${VELRI_ENGINE_PLATFORM_SRC}
     src/json/json.c
     src/blocks/model_builder.c
+    src/blocks/manifest.c
     src/blocks/norm.c
     src/blocks/embedding.c
     src/blocks/attention.c

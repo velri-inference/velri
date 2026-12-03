@@ -20,8 +20,52 @@
 
 enum {
     VELRI_BUILDER_MAX_SCOPE_DEPTH = 8,
-    VELRI_BUILDER_MAX_SCOPE_PATH = 256
+    VELRI_BUILDER_MAX_SCOPE_PATH = 256,
+    VELRI_MANIFEST_NAME_MAX = 128
 };
+
+/* ---- Named Weight & State Manifest (populated automatically by engine blocks) ---- */
+
+typedef struct {
+    const char *name;        /* Logical tensor name (e.g. "transformer.wte.weight") */
+    const char *source_name; /* Canonical weight name for a replica on another device ("" if canonical) */
+    uint64_t logical_id;     /* Deterministic 64-bit ID matching storage_desc.logical_id */
+    velri_storage_id storage_id;
+    velri_view_id view_id;
+    velri_dtype dtype;
+    uint32_t rank;
+    size_t dims[VELRI_MAX_RANK];
+    velri_device_id device_id;
+} velri_manifest_entry;
+
+static inline const char *velri_manifest_weight_source(const velri_manifest_entry *entry) {
+    if (!entry) {
+        return "";
+    }
+    return (entry->source_name && entry->source_name[0]) ? entry->source_name
+                                                         : (entry->name ? entry->name : "");
+}
+
+typedef struct {
+    velri_storage_id token_ids_in;
+    velri_storage_id logits_out;
+
+    velri_manifest_entry *weights;
+    uint32_t num_weights;
+    uint32_t cap_weights;
+
+    velri_manifest_entry *states;
+    uint32_t num_states;
+    uint32_t cap_states;
+
+    struct velri_manifest_index *index; /* O(1) hash tables, alias table & string arena. */
+} velri_manifest;
+
+void velri_manifest_init(velri_manifest *m);
+void velri_manifest_destroy(velri_manifest *m);
+/* weights[] lists one binding per source and device. Remote tied names also resolve here. */
+const velri_manifest_entry *velri_manifest_find_weight(const velri_manifest *m, const char *name);
+const velri_manifest_entry *velri_manifest_find_state(const velri_manifest *m, const char *name);
 
 /* Checked placement resolver: only the requested placement outputs are non-null.
  * A failing resolver aborts the tensor or operation being built and sets the builder error. */
