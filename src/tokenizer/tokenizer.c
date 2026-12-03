@@ -76,8 +76,8 @@ static velri_rc ensure_vocab_cap(struct velri_tokenizer *t, uint32_t id) {
 }
 
 static velri_rc add_piece(struct velri_tokenizer *t, int32_t id, const char *s, size_t len,
-                          bool is_added, bool is_special) {
-    if (id < 0) return VELRI_RC_ERR_INVALID;
+                          float score, velri_tok_token_type type, bool is_added, bool is_special) {
+    if (id < 0 || (len > 0U && !s)) return VELRI_RC_ERR_INVALID;
     uint32_t uid = (uint32_t)id;
     velri_rc rc = ensure_vocab_cap(t, uid);
     if (rc != VELRI_RC_OK) return rc;
@@ -89,6 +89,8 @@ static velri_rc add_piece(struct velri_tokenizer *t, int32_t id, const char *s, 
             if (rc != VELRI_RC_OK) return rc;
             t->pieces[uid].offset = off;
             t->pieces[uid].len = (uint32_t)len;
+            t->pieces[uid].score = score;
+            t->pieces[uid].type = type;
             t->pieces[uid].is_added = true;
         }
         t->pieces[uid].is_special |= is_special;
@@ -100,6 +102,8 @@ static velri_rc add_piece(struct velri_tokenizer *t, int32_t id, const char *s, 
     t->pieces[uid] = (velri_tok_piece){
         .offset = off,
         .len = (uint32_t)len,
+        .score = score,
+        .type = type,
         .valid = true,
         .is_special = is_special,
         .is_added = is_added,
@@ -227,50 +231,144 @@ static velri_rc decode_json_reuse(velri_json_str s, char **buf, size_t *cap, siz
     return VELRI_RC_OK;
 }
 
-static void add_eos_id(struct velri_tokenizer *t, int32_t id) {
+static void eos_list_add(int32_t *eos_ids, uint32_t *num_eos_ids, int32_t id) {
     if (id < 0) return;
-    for (uint32_t i = 0U; i < t->num_eos_ids; ++i) {
-        if (t->eos_ids[i] == id) return;
+    for (uint32_t i = 0U; i < *num_eos_ids; ++i) {
+        if (eos_ids[i] == id) return;
     }
-    if (t->num_eos_ids < (uint32_t)(sizeof(t->eos_ids) / sizeof(t->eos_ids[0]))) {
-        t->eos_ids[t->num_eos_ids++] = id;
+    if (*num_eos_ids < VELRI_TOK_MAX_EOS_IDS) {
+        eos_ids[(*num_eos_ids)++] = id;
     }
 }
+
+/* ---- HuggingFace JSON Producer -> Typed `velri_tokenizer_source` ---- */
+
+typedef struct {
+    int32_t id;
+    uint32_t text_off;
+    uint32_t text_len;
+    velri_tok_token_type type;
+    uint32_t flags;
+} hf_raw_vocab;
 
 typedef struct {
     uint32_t a_off;
     uint32_t a_len;
     uint32_t b_off;
     uint32_t b_len;
-} raw_merge_pair;
+} hf_raw_merge;
 
 typedef struct {
-    raw_merge_pair *pairs;
-    size_t n_pairs;
-    size_t cap_pairs;
+    hf_raw_vocab *raw_vocab;
+    size_t n_vocab;
+    size_t cap_vocab;
+
+    hf_raw_merge *raw_merges;
+    size_t n_merges;
+    size_t cap_merges;
+
     char *arena;
     size_t arena_len;
     size_t arena_cap;
+
     char *unk_token;
     size_t unk_len;
-} raw_merge_store;
+    char *chat_template;
+    size_t chat_template_len;
 
-static void raw_merge_store_free(raw_merge_store *ms) {
-    if (!ms) return;
-    free(ms->pairs);
-    free(ms->arena);
-    free(ms->unk_token);
-    memset(ms, 0, sizeof(*ms));
+    velri_pretok_mode pretok_mode;
+    velri_dec_mode dec_mode;
+    bool split_digits_individual;
+    char metaspace_repl[16];
+    size_t metaspace_repl_len;
+    bool add_prefix_space;
+    bool dec_strip_prefix;
+    bool byte_fallback;
+
+    int32_t unk_id;
+    int32_t bos_id;
+    int32_t pad_id;
+    int32_t eos_ids[VELRI_TOK_MAX_EOS_IDS];
+    uint32_t num_eos_ids;
+    bool eos_from_explicit;
+    bool bos_explicit_null;
+    bool has_add_bos_token;
+    bool add_bos_token;
+
+    /* Finalized borrowed views into `arena` / arrays for `velri_tokenizer_build_from_source`. */
+    velri_tok_vocab_entry *vocab_out;
+    velri_tok_merge_entry *merges_out;
+    uint32_t *lookup_buckets; /* vocab_out index + 1, 0 == empty */
+    uint32_t lookup_cap;
+    velri_tokenizer_source src;
+} hf_tok_source_buf;
+
+static void hf_tok_source_free(hf_tok_source_buf *b) {
+    if (!b) return;
+    free(b->raw_vocab);
+    free(b->raw_merges);
+    free(b->arena);
+    free(b->unk_token);
+    free(b->chat_template);
+    free(b->vocab_out);
+    free(b->merges_out);
+    free(b->lookup_buckets);
+    memset(b, 0, sizeof(*b));
 }
 
-static velri_rc raw_merge_arena_append(raw_merge_store *ms, const char *s, size_t len,
-                                       uint32_t *out_off) {
-    return str_arena_append(&ms->arena, &ms->arena_len, &ms->arena_cap, 16384U, false, s, len,
-                            out_off);
+static velri_rc hf_arena_append(hf_tok_source_buf *b, const char *s, size_t len, uint32_t *out_off) {
+    return str_arena_append(&b->arena, &b->arena_len, &b->arena_cap, 16384U, false, s, len, out_off);
 }
 
-static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokenizer *t,
-                                      raw_merge_store *ms, char *err_msg, size_t err_cap) {
+static velri_rc hf_push_vocab(hf_tok_source_buf *b, int32_t id, const char *s, size_t len,
+                              velri_tok_token_type type, uint32_t flags) {
+    if (id < 0) return VELRI_RC_ERR_INVALID;
+    uint32_t off = 0U;
+    velri_rc rc = hf_arena_append(b, s, len, &off);
+    if (rc != VELRI_RC_OK) return rc;
+    if (b->n_vocab == b->cap_vocab) {
+        size_t nc = b->cap_vocab ? b->cap_vocab * 2U : 1024U;
+        if (nc > SIZE_MAX / sizeof(*b->raw_vocab)) return VELRI_RC_ERR_OVERFLOW;
+        hf_raw_vocab *nv = (hf_raw_vocab *)realloc(b->raw_vocab, nc * sizeof(*b->raw_vocab));
+        if (!nv) return VELRI_RC_ERR_NOMEM;
+        b->raw_vocab = nv;
+        b->cap_vocab = nc;
+    }
+    b->raw_vocab[b->n_vocab++] = (hf_raw_vocab){
+        .id = id,
+        .text_off = off,
+        .text_len = (uint32_t)len,
+        .type = type,
+        .flags = flags,
+    };
+    return VELRI_RC_OK;
+}
+
+static velri_rc hf_push_merge(hf_tok_source_buf *b, const char *sa, size_t alen, const char *sb,
+                              size_t blen) {
+    uint32_t a_off = 0U, b_off = 0U;
+    velri_rc rc = hf_arena_append(b, sa, alen, &a_off);
+    if (rc == VELRI_RC_OK) rc = hf_arena_append(b, sb, blen, &b_off);
+    if (rc != VELRI_RC_OK) return rc;
+    if (b->n_merges == b->cap_merges) {
+        size_t nc = b->cap_merges ? b->cap_merges * 2U : 4096U;
+        if (nc > SIZE_MAX / sizeof(*b->raw_merges)) return VELRI_RC_ERR_OVERFLOW;
+        hf_raw_merge *nm = (hf_raw_merge *)realloc(b->raw_merges, nc * sizeof(*b->raw_merges));
+        if (!nm) return VELRI_RC_ERR_NOMEM;
+        b->raw_merges = nm;
+        b->cap_merges = nc;
+    }
+    b->raw_merges[b->n_merges++] = (hf_raw_merge){
+        .a_off = a_off,
+        .a_len = (uint32_t)alen,
+        .b_off = b_off,
+        .b_len = (uint32_t)blen,
+    };
+    return VELRI_RC_OK;
+}
+
+static velri_rc parse_tokenizer_model(velri_json_reader *r, hf_tok_source_buf *b, char *err_msg,
+                                      size_t err_cap) {
     velri_json_iter it;
     if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
         velri_set_errf(err_msg, err_cap, "tokenizer.model: %s", r->err_msg);
@@ -302,7 +400,7 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
             }
         } else if (velri_json_str_eq(k, "byte_fallback")) {
             if (velri_json_peek(r) == VELRI_JSON_BOOL) {
-                (void)velri_json_read_bool(r, &t->byte_fallback);
+                (void)velri_json_read_bool(r, &b->byte_fallback);
             } else if (velri_json_skip(r) != VELRI_RC_OK) {
                 fail_rc = VELRI_RC_ERR_INVALID;
                 goto fail;
@@ -315,10 +413,10 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
                     fail_rc = VELRI_RC_ERR_INVALID;
                     goto fail;
                 }
-                free(ms->unk_token);
-                ms->unk_token = nullptr;
-                ms->unk_len = 0U;
-                velri_rc rc = decode_json_alloc(us, &ms->unk_token, &ms->unk_len);
+                free(b->unk_token);
+                b->unk_token = nullptr;
+                b->unk_len = 0U;
+                velri_rc rc = decode_json_alloc(us, &b->unk_token, &b->unk_len);
                 if (rc != VELRI_RC_OK) {
                     fail_rc = rc;
                     goto fail;
@@ -348,7 +446,7 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
                     fail_rc = rc;
                     goto fail;
                 }
-                rc = add_piece(t, (int32_t)vid, scratch, plen, false, false);
+                rc = hf_push_vocab(b, (int32_t)vid, scratch, plen, VELRI_TOK_TYPE_NORMAL, 0U);
                 if (rc != VELRI_RC_OK) {
                     fail_rc = rc;
                     goto fail;
@@ -422,32 +520,11 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, struct velri_tokeniz
                     goto fail;
                 }
 
-                uint32_t a_off = 0U, b_off = 0U;
-                velri_rc arc = raw_merge_arena_append(ms, aptr, alen, &a_off);
-                if (arc == VELRI_RC_OK) {
-                    arc = raw_merge_arena_append(ms, bptr, blen, &b_off);
-                }
-                if (arc != VELRI_RC_OK) {
-                    fail_rc = arc;
+                velri_rc mrc = hf_push_merge(b, aptr, alen, bptr, blen);
+                if (mrc != VELRI_RC_OK) {
+                    fail_rc = mrc;
                     goto fail;
                 }
-                if (ms->n_pairs == ms->cap_pairs) {
-                    size_t nc = ms->cap_pairs ? ms->cap_pairs * 2U : 4096U;
-                    raw_merge_pair *np =
-                        (raw_merge_pair *)realloc(ms->pairs, nc * sizeof(*ms->pairs));
-                    if (!np) {
-                        fail_rc = VELRI_RC_ERR_NOMEM;
-                        goto fail;
-                    }
-                    ms->pairs = np;
-                    ms->cap_pairs = nc;
-                }
-                ms->pairs[ms->n_pairs++] = (raw_merge_pair){
-                    .a_off = a_off,
-                    .a_len = (uint32_t)alen,
-                    .b_off = b_off,
-                    .b_len = (uint32_t)blen,
-                };
             }
             if (st != VELRI_RC_OK) {
                 fail_rc = VELRI_RC_ERR_INVALID;
@@ -472,7 +549,7 @@ fail:
     return fail_rc;
 }
 
-static velri_rc parse_added_tokens(velri_json_reader *r, struct velri_tokenizer *t) {
+static velri_rc parse_added_tokens(velri_json_reader *r, hf_tok_source_buf *b) {
     velri_json_iter it;
     if (velri_json_begin_array(r, &it) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
     bool more = false;
@@ -521,54 +598,49 @@ static velri_rc parse_added_tokens(velri_json_reader *r, struct velri_tokenizer 
         if (rc == VELRI_RC_OK && (st != VELRI_RC_OK || id < 0 || !content || clen == 0U)) {
             rc = VELRI_RC_ERR_INVALID;
         }
-        if (rc == VELRI_RC_OK) rc = add_piece(t, id, content, clen, true, special);
-        if (rc == VELRI_RC_OK && t->num_added == t->cap_added) {
-            uint32_t nc = t->cap_added ? t->cap_added * 2U : 32U;
-            velri_tok_added *na =
-                (velri_tok_added *)realloc(t->added, (size_t)nc * sizeof(*t->added));
-            if (!na) rc = VELRI_RC_ERR_NOMEM;
-            else { t->added = na; t->cap_added = nc; }
+        uint32_t flags = VELRI_TOK_FLAG_ADDED | (special ? VELRI_TOK_FLAG_SPECIAL : 0U) |
+                         (lstrip ? VELRI_TOK_FLAG_LSTRIP : 0U) |
+                         (rstrip ? VELRI_TOK_FLAG_RSTRIP : 0U);
+        velri_tok_token_type ttype = special ? VELRI_TOK_TYPE_CONTROL : VELRI_TOK_TYPE_USER_DEFINED;
+        if (rc == VELRI_RC_OK) {
+            rc = hf_push_vocab(b, id, content, clen, ttype, flags);
         }
-        if (rc != VELRI_RC_OK) {
-            free(content);
-            return rc;
+        if (rc == VELRI_RC_OK && special) {
+            if (strstr(content, "endoftext") != nullptr) {
+                if (b->bos_id < 0) b->bos_id = id;
+                eos_list_add(b->eos_ids, &b->num_eos_ids, id);
+            }
+            if (strstr(content, "begin_of_text") != nullptr && b->bos_id < 0) {
+                b->bos_id = id;
+            }
+            if (strstr(content, "end_of_text") != nullptr ||
+                strstr(content, "eot_id") != nullptr ||
+                strstr(content, "im_end") != nullptr) {
+                eos_list_add(b->eos_ids, &b->num_eos_ids, id);
+            }
         }
-        t->added[t->num_added++] = (velri_tok_added){
-            .id = id, .content = content, .len = clen,
-            .special = special, .lstrip = lstrip, .rstrip = rstrip,
-        };
-        if (special && strstr(content, "endoftext") != nullptr) {
-            if (t->bos_id < 0) t->bos_id = id;
-            add_eos_id(t, id);
-        }
-        if (special && strstr(content, "begin_of_text") != nullptr && t->bos_id < 0) {
-            t->bos_id = id;
-        }
-        if (special && (strstr(content, "end_of_text") != nullptr ||
-                        strstr(content, "eot_id") != nullptr ||
-                        strstr(content, "im_end") != nullptr)) {
-            add_eos_id(t, id);
-        }
+        free(content);
+        if (rc != VELRI_RC_OK) return rc;
     }
     return (st == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
 }
 
-static void set_metaspace_repl(struct velri_tokenizer *t, const char *s, size_t len) {
-    if (!t || !s || len == 0U || len >= sizeof(t->metaspace_repl)) {
+static void hf_set_metaspace_repl(hf_tok_source_buf *b, const char *s, size_t len) {
+    if (!b || !s || len == 0U || len >= sizeof(b->metaspace_repl)) {
         return;
     }
-    memcpy(t->metaspace_repl, s, len);
-    t->metaspace_repl[len] = '\0';
-    t->metaspace_repl_len = len;
+    memcpy(b->metaspace_repl, s, len);
+    b->metaspace_repl[len] = '\0';
+    b->metaspace_repl_len = len;
 }
 
-static void add_explicit_eos_id(struct velri_tokenizer *t, int32_t id) {
-    if (!t || id < 0) return;
-    if (!t->eos_from_explicit) {
-        t->num_eos_ids = 0U;
-        t->eos_from_explicit = true;
+static void hf_add_explicit_eos_id(hf_tok_source_buf *b, int32_t id) {
+    if (!b || id < 0) return;
+    if (!b->eos_from_explicit) {
+        b->num_eos_ids = 0U;
+        b->eos_from_explicit = true;
     }
-    add_eos_id(t, id);
+    eos_list_add(b->eos_ids, &b->num_eos_ids, id);
 }
 
 typedef struct {
@@ -793,58 +865,58 @@ static void visit_decoder_node(const tok_pipe_fields *f, void *user) {
     }
 }
 
-static void reconcile_tok_modes(struct velri_tokenizer *t, const norm_parse_info *norm,
+static void reconcile_tok_modes(hf_tok_source_buf *b, const norm_parse_info *norm,
                                 const pretok_parse_info *pretok, const dec_parse_info *dec) {
     /* 1. Apply custom metaspace replacement character when explicitly declared. */
     if (pretok->repl_len > 0U) {
-        set_metaspace_repl(t, pretok->repl, pretok->repl_len);
+        hf_set_metaspace_repl(b, pretok->repl, pretok->repl_len);
     } else if (norm->repl_len > 0U) {
-        set_metaspace_repl(t, norm->repl, norm->repl_len);
+        hf_set_metaspace_repl(b, norm->repl, norm->repl_len);
     } else if (dec->repl_len > 0U) {
-        set_metaspace_repl(t, dec->repl, dec->repl_len);
+        hf_set_metaspace_repl(b, dec->repl, dec->repl_len);
     }
     if (dec->saw_byte_fallback) {
-        t->byte_fallback = true;
+        b->byte_fallback = true;
     }
     if (pretok->saw_individual_digits) {
-        t->split_digits_individual = true;
+        b->split_digits_individual = true;
     }
 
     /* 2. Reconcile pre_tokenizer + normalizer + decoder cleanly (no premature GPT2 default!). */
     if (pretok->saw_bytelevel || dec->saw_bytelevel) {
-        t->dec_mode = VELRI_DEC_BYTELEVEL;
-        t->pretok_mode = (pretok->regex_mode != VELRI_PRETOK_NONE) ? pretok->regex_mode
+        b->dec_mode = VELRI_DEC_BYTELEVEL;
+        b->pretok_mode = (pretok->regex_mode != VELRI_PRETOK_NONE) ? pretok->regex_mode
                                                                    : VELRI_PRETOK_GPT2;
-        t->add_prefix_space =
+        b->add_prefix_space =
             pretok->saw_add_prefix_space ? pretok->add_prefix_space_val : false;
-        t->dec_strip_prefix = false;
+        b->dec_strip_prefix = false;
     } else if (pretok->saw_metaspace || norm->saw_replace_space || dec->saw_metaspace ||
                dec->saw_replace_to_space) {
-        t->pretok_mode = (pretok->regex_mode != VELRI_PRETOK_NONE) ? pretok->regex_mode
+        b->pretok_mode = (pretok->regex_mode != VELRI_PRETOK_NONE) ? pretok->regex_mode
                                                                    : VELRI_PRETOK_METASPACE;
-        t->dec_mode = VELRI_DEC_METASPACE;
+        b->dec_mode = VELRI_DEC_METASPACE;
         if (pretok->saw_metaspace) {
             bool disabled = pretok->saw_prepend_never ||
                             (pretok->saw_add_prefix_space && !pretok->add_prefix_space_val);
-            t->add_prefix_space = !disabled;
-            t->dec_strip_prefix = !disabled;
+            b->add_prefix_space = !disabled;
+            b->dec_strip_prefix = !disabled;
         } else {
             /* SentencePiece style (pre_tokenizer: null + normalizer Replace/Prepend + decoder). */
-            t->add_prefix_space = norm->saw_prepend;
-            t->dec_strip_prefix = dec->saw_strip_leading_space || norm->saw_prepend;
+            b->add_prefix_space = norm->saw_prepend;
+            b->dec_strip_prefix = dec->saw_strip_leading_space || norm->saw_prepend;
         }
         if (dec->saw_meta_no_strip) {
-            t->dec_strip_prefix = false;
+            b->dec_strip_prefix = false;
         } else if (dec->saw_strip_leading_space) {
-            t->dec_strip_prefix = true;
+            b->dec_strip_prefix = true;
         }
     } else if (pretok->regex_mode != VELRI_PRETOK_NONE) {
-        t->pretok_mode = pretok->regex_mode;
-        t->dec_mode = VELRI_DEC_RAW;
+        b->pretok_mode = pretok->regex_mode;
+        b->dec_mode = VELRI_DEC_RAW;
     } else if (!pretok->saw_null) {
         /* Backward-compatible fallback for minimal GPT-2 JSONs that omit pre_tokenizer & decoder. */
-        t->pretok_mode = VELRI_PRETOK_GPT2;
-        t->dec_mode = VELRI_DEC_BYTELEVEL;
+        b->pretok_mode = VELRI_PRETOK_GPT2;
+        b->dec_mode = VELRI_DEC_BYTELEVEL;
     }
 }
 
@@ -882,126 +954,183 @@ static velri_rc build_added_index(struct velri_tokenizer *t) {
     return VELRI_RC_OK;
 }
 
-velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
-                                        velri_tokenizer **out_tok, char *err_msg, size_t err_cap) {
+static void tok_set_metaspace_repl(struct velri_tokenizer *t, const char *s, size_t len) {
+    if (!t || !s || len == 0U || len >= sizeof(t->metaspace_repl)) {
+        return;
+    }
+    memcpy(t->metaspace_repl, s, len);
+    t->metaspace_repl[len] = '\0';
+    t->metaspace_repl_len = len;
+}
+
+velri_rc velri_tokenizer_build_from_source(const velri_tokenizer_source *src,
+                                           velri_tokenizer **out_tok, char *err_msg,
+                                           size_t err_cap) {
     if (err_msg && err_cap > 0U) err_msg[0] = '\0';
-    if (!out_tok || !json || json_len == 0U) {
+    if (!src || !out_tok) return VELRI_RC_ERR_INVALID;
+    *out_tok = nullptr;
+
+    if (!src->vocab || src->num_vocab == 0U || (src->num_merges > 0U && !src->merges) ||
+        src->num_eos_ids > VELRI_TOK_MAX_EOS_IDS || (src->num_eos_ids > 0U && !src->eos_ids) ||
+        (unsigned)src->pretok_mode > (unsigned)VELRI_PRETOK_METASPACE ||
+        (unsigned)src->dec_mode > (unsigned)VELRI_DEC_METASPACE) {
+        velri_set_errf(err_msg, err_cap, "tokenizer: invalid typed tokenizer source");
         return VELRI_RC_ERR_INVALID;
     }
-    *out_tok = nullptr;
 
     struct velri_tokenizer *t = (struct velri_tokenizer *)calloc(1U, sizeof(*t));
     if (!t) return VELRI_RC_ERR_NOMEM;
-    t->bos_id = -1;
-    t->unk_id = -1;
-    t->pretok_mode = VELRI_PRETOK_NONE;
-    t->dec_mode = VELRI_DEC_RAW;
+    t->bos_id = src->bos_id;
+    t->unk_id = src->unk_id;
+    t->pad_id = src->pad_id;
+    t->pretok_mode = src->pretok_mode;
+    t->dec_mode = src->dec_mode;
+    t->split_digits_individual = src->split_digits_individual;
+    t->add_prefix_space = src->add_prefix_space;
+    t->dec_strip_prefix = src->dec_strip_prefix;
+    t->byte_fallback = src->byte_fallback;
     memcpy(t->metaspace_repl, "\xE2\x96\x81", 4U);
     t->metaspace_repl_len = 3U;
+    if (src->metaspace_repl && src->metaspace_repl_len > 0U) {
+        if (src->metaspace_repl_len >= sizeof(t->metaspace_repl)) {
+            velri_set_errf(err_msg, err_cap, "tokenizer: metaspace replacement too long");
+            velri_tokenizer_destroy(t);
+            return VELRI_RC_ERR_INVALID;
+        }
+        tok_set_metaspace_repl(t, src->metaspace_repl, src->metaspace_repl_len);
+    }
     for (uint32_t b = 0U; b < 256U; ++b) t->added_head[b] = UINT32_MAX;
 
-    velri_json_reader r;
-    velri_json_init(&r, json, json_len);
-    velri_json_iter it;
-    if (velri_json_begin_object(&r, &it) != VELRI_RC_OK) {
-        velri_set_errf(err_msg, err_cap, "tokenizer: %s", r.err_msg);
-        velri_tokenizer_destroy(t);
-        return VELRI_RC_ERR_INVALID;
-    }
-
-    raw_merge_store ms;
-    memset(&ms, 0, sizeof(ms));
-    norm_parse_info norm_info;
-    memset(&norm_info, 0, sizeof(norm_info));
-    pretok_parse_info pretok_info;
-    memset(&pretok_info, 0, sizeof(pretok_info));
-    dec_parse_info dec_info;
-    memset(&dec_info, 0, sizeof(dec_info));
-    bool seen_model = false;
-
+    velri_rc rc = VELRI_RC_OK;
     char *concat_buf = nullptr;
     size_t concat_cap = 0U;
-    bool more = false;
-    velri_json_str k;
-    velri_rc st;
-    velri_rc rc = VELRI_RC_OK;
-    while ((st = velri_json_next_member(&r, &it, &k, &more)) == VELRI_RC_OK && more) {
-        if (velri_json_str_eq(k, "model")) {
-            if (seen_model) {
-                velri_set_errf(err_msg, err_cap, "tokenizer: duplicate 'model' object");
-                rc = VELRI_RC_ERR_INVALID;
-            } else {
-                seen_model = true;
-                rc = parse_tokenizer_model(&r, t, &ms, err_msg, err_cap);
-            }
-        } else if (velri_json_str_eq(k, "added_tokens")) {
-            if (velri_json_peek(&r) == VELRI_JSON_ARRAY) {
-                rc = parse_added_tokens(&r, t);
-            } else if (velri_json_skip(&r) != VELRI_RC_OK) {
-                rc = VELRI_RC_ERR_INVALID;
-            }
-        } else if (velri_json_str_eq(k, "normalizer")) {
-            rc = parse_tok_pipe_tree(&r, "normalizers", nullptr, visit_norm_node, &norm_info, 0U);
-        } else if (velri_json_str_eq(k, "pre_tokenizer")) {
-            rc = parse_tok_pipe_tree(&r, "pretokenizers", &pretok_info.saw_null, visit_pretok_node,
-                                     &pretok_info, 0U);
-        } else if (velri_json_str_eq(k, "decoder")) {
-            rc = parse_tok_pipe_tree(&r, "decoders", nullptr, visit_decoder_node, &dec_info, 0U);
-        } else if (velri_json_skip(&r) != VELRI_RC_OK) {
+
+    for (size_t i = 0U; i < src->num_vocab; ++i) {
+        const velri_tok_vocab_entry *e = &src->vocab[i];
+        if (e->id < 0 || (e->len > 0U && !e->text)) {
+            velri_set_errf(err_msg, err_cap, "tokenizer: invalid vocab entry %zu", i);
             rc = VELRI_RC_ERR_INVALID;
+            goto fail;
         }
+        bool is_special = ((e->flags & VELRI_TOK_FLAG_SPECIAL) != 0U) ||
+                          (e->type == VELRI_TOK_TYPE_CONTROL);
+        bool is_added = ((e->flags & VELRI_TOK_FLAG_ADDED) != 0U) ||
+                        (e->type == VELRI_TOK_TYPE_CONTROL) ||
+                        (e->type == VELRI_TOK_TYPE_USER_DEFINED);
+        rc = add_piece(t, e->id, e->text, e->len, e->score, e->type, is_added, is_special);
         if (rc != VELRI_RC_OK) goto fail;
+
+        if (e->type == VELRI_TOK_TYPE_UNKNOWN && t->unk_id < 0) {
+            t->unk_id = e->id;
+        }
+        if (is_added && e->len > 0U) {
+            if (t->num_added == t->cap_added) {
+                uint32_t nc = t->cap_added ? t->cap_added * 2U : 32U;
+                velri_tok_added *na =
+                    (velri_tok_added *)realloc(t->added, (size_t)nc * sizeof(*t->added));
+                if (!na) {
+                    rc = VELRI_RC_ERR_NOMEM;
+                    goto fail;
+                }
+                t->added = na;
+                t->cap_added = nc;
+            }
+            char *copy = (char *)malloc(e->len + 1U);
+            if (!copy) {
+                rc = VELRI_RC_ERR_NOMEM;
+                goto fail;
+            }
+            memcpy(copy, e->text, e->len);
+            copy[e->len] = '\0';
+            t->added[t->num_added++] = (velri_tok_added){
+                .id = e->id,
+                .content = copy,
+                .len = e->len,
+                .special = is_special,
+                .lstrip = (e->flags & VELRI_TOK_FLAG_LSTRIP) != 0U,
+                .rstrip = (e->flags & VELRI_TOK_FLAG_RSTRIP) != 0U,
+            };
+        }
     }
-    if (st != VELRI_RC_OK || velri_json_finish(&r) != VELRI_RC_OK || !seen_model || t->vocab_count == 0U) {
-        velri_set_errf(err_msg, err_cap, "tokenizer: invalid or missing BPE model/vocab");
+    if (t->vocab_count == 0U) {
+        velri_set_errf(err_msg, err_cap, "tokenizer: empty vocabulary");
         rc = VELRI_RC_ERR_INVALID;
         goto fail;
     }
-    reconcile_tok_modes(t, &norm_info, &pretok_info, &dec_info);
+
+    for (uint32_t i = 0U; i < src->num_eos_ids; ++i) {
+        eos_list_add(t->eos_ids, &t->num_eos_ids, src->eos_ids[i]);
+    }
+    if (src->chat_template && src->chat_template_len > 0U) {
+        t->chat_template = (char *)malloc(src->chat_template_len + 1U);
+        if (!t->chat_template) {
+            rc = VELRI_RC_ERR_NOMEM;
+            goto fail;
+        }
+        memcpy(t->chat_template, src->chat_template, src->chat_template_len);
+        t->chat_template[src->chat_template_len] = '\0';
+    }
 
     rc = build_vocab_hash(t);
     if (rc != VELRI_RC_OK) goto fail;
 
-    if (ms.unk_token && ms.unk_len > 0U) {
-        int32_t uid = vocab_lookup(t, ms.unk_token, ms.unk_len);
-        if (uid >= 0) t->unk_id = uid;
-    }
-
-    if (ms.n_pairs > 0U) {
+    if (src->num_merges > 0U) {
         uint32_t mcap = 64U;
-        while ((size_t)mcap < ms.n_pairs * 2U) {
-            if (mcap > UINT32_MAX / 2U) { rc = VELRI_RC_ERR_OVERFLOW; goto fail; }
+        while ((size_t)mcap < src->num_merges * 2U) {
+            if (mcap > UINT32_MAX / 2U) {
+                rc = VELRI_RC_ERR_OVERFLOW;
+                goto fail;
+            }
             mcap *= 2U;
         }
         t->merges = (velri_tok_merge_slot *)calloc((size_t)mcap, sizeof(*t->merges));
-        if (!t->merges) { rc = VELRI_RC_ERR_NOMEM; goto fail; }
+        if (!t->merges) {
+            rc = VELRI_RC_ERR_NOMEM;
+            goto fail;
+        }
         t->merges_cap = mcap;
 
-        for (size_t i = 0U; i < ms.n_pairs; ++i) {
-            const raw_merge_pair *mp = &ms.pairs[i];
-            const char *sa = ms.arena + mp->a_off;
-            const char *sb = ms.arena + mp->b_off;
-            int32_t id_a = vocab_lookup(t, sa, mp->a_len);
-            int32_t id_b = vocab_lookup(t, sb, mp->b_len);
+        for (size_t i = 0U; i < src->num_merges; ++i) {
+            const velri_tok_merge_entry *mp = &src->merges[i];
+            if ((mp->left_len > 0U && !mp->left) || (mp->right_len > 0U && !mp->right)) {
+                velri_set_errf(err_msg, err_cap, "tokenizer: invalid merge entry %zu", i);
+                rc = VELRI_RC_ERR_INVALID;
+                goto fail;
+            }
+            int32_t id_a = vocab_lookup(t, mp->left, mp->left_len);
+            int32_t id_b = vocab_lookup(t, mp->right, mp->right_len);
             if (id_a < 0 || id_b < 0) continue;
-            size_t mlen = (size_t)mp->a_len + (size_t)mp->b_len;
+            if (mp->left_len > SIZE_MAX - mp->right_len) {
+                rc = VELRI_RC_ERR_OVERFLOW;
+                goto fail;
+            }
+            size_t mlen = mp->left_len + mp->right_len;
             if (mlen > concat_cap) {
                 size_t nc = concat_cap ? concat_cap * 2U : 256U;
-                while (nc < mlen) nc *= 2U;
+                while (nc < mlen) {
+                    if (nc > SIZE_MAX / 2U) {
+                        rc = VELRI_RC_ERR_OVERFLOW;
+                        goto fail;
+                    }
+                    nc *= 2U;
+                }
                 char *nb = (char *)realloc(concat_buf, nc);
-                if (!nb) { rc = VELRI_RC_ERR_NOMEM; goto fail; }
+                if (!nb) {
+                    rc = VELRI_RC_ERR_NOMEM;
+                    goto fail;
+                }
                 concat_buf = nb;
                 concat_cap = nc;
             }
-            if (mp->a_len > 0U) memcpy(concat_buf, sa, mp->a_len);
-            if (mp->b_len > 0U) memcpy(concat_buf + mp->a_len, sb, mp->b_len);
+            if (mp->left_len > 0U) memcpy(concat_buf, mp->left, mp->left_len);
+            if (mp->right_len > 0U) memcpy(concat_buf + mp->left_len, mp->right, mp->right_len);
             int32_t mid = vocab_lookup(t, concat_buf, mlen);
-            if (mid >= 0) merge_insert(t, id_a, id_b, (uint32_t)i, mid);
+            uint32_t rank = src->has_explicit_merge_ranks ? mp->rank : (uint32_t)i;
+            if (mid >= 0) merge_insert(t, id_a, id_b, rank, mid);
         }
     }
     free(concat_buf);
     concat_buf = nullptr;
-    raw_merge_store_free(&ms);
 
     rc = build_added_index(t);
     if (rc != VELRI_RC_OK) goto fail;
@@ -1011,9 +1140,83 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
 
 fail:
     free(concat_buf);
-    raw_merge_store_free(&ms);
     velri_tokenizer_destroy(t);
     return rc;
+}
+
+static velri_rc hf_build_vocab_lookup(hf_tok_source_buf *b) {
+    uint32_t max_id = 0U;
+    for (size_t i = 0U; i < b->n_vocab; ++i) {
+        if ((uint32_t)b->vocab_out[i].id > max_id) {
+            max_id = (uint32_t)b->vocab_out[i].id;
+        }
+    }
+    if (max_id >= (uint32_t)INT32_MAX) return VELRI_RC_ERR_OVERFLOW;
+    size_t id_slots = (size_t)max_id + 1U;
+    uint32_t *by_id = (uint32_t *)calloc(id_slots, sizeof(uint32_t));
+    if (!by_id) return VELRI_RC_ERR_NOMEM;
+
+    uint32_t distinct = 0U;
+    for (size_t i = 0U; i < b->n_vocab; ++i) {
+        uint32_t uid = (uint32_t)b->vocab_out[i].id;
+        bool is_added = (b->vocab_out[i].flags & VELRI_TOK_FLAG_ADDED) != 0U;
+        if (by_id[uid] == 0U) {
+            by_id[uid] = (uint32_t)(i + 1U);
+            distinct++;
+        } else if (is_added) {
+            by_id[uid] = (uint32_t)(i + 1U);
+        }
+    }
+
+    uint32_t cap = 64U;
+    uint32_t need = distinct ? distinct : 1U;
+    while (cap < need * 2U) {
+        if (cap > UINT32_MAX / 2U) {
+            free(by_id);
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        cap *= 2U;
+    }
+    uint32_t *buckets = (uint32_t *)calloc((size_t)cap, sizeof(uint32_t));
+    if (!buckets) {
+        free(by_id);
+        return VELRI_RC_ERR_NOMEM;
+    }
+    uint32_t mask = cap - 1U;
+    for (size_t uid = 0U; uid < id_slots; ++uid) {
+        if (by_id[uid] == 0U) continue;
+        uint32_t vidx = by_id[uid] - 1U;
+        const velri_tok_vocab_entry *e = &b->vocab_out[vidx];
+        uint32_t slot = (uint32_t)(fnv1a_64_bytes(e->text, e->len) & mask);
+        bool dup = false;
+        while (buckets[slot] != 0U) {
+            const velri_tok_vocab_entry *ex = &b->vocab_out[buckets[slot] - 1U];
+            if (ex->len == e->len && (e->len == 0U || memcmp(ex->text, e->text, e->len) == 0)) {
+                dup = true;
+                break;
+            }
+            slot = (slot + 1U) & mask;
+        }
+        if (!dup) buckets[slot] = vidx + 1U;
+    }
+    free(by_id);
+    b->lookup_buckets = buckets;
+    b->lookup_cap = cap;
+    return VELRI_RC_OK;
+}
+
+static int32_t hf_vocab_lookup(const hf_tok_source_buf *b, const char *s, size_t len) {
+    if (!b->lookup_buckets || b->lookup_cap == 0U) return -1;
+    uint32_t mask = b->lookup_cap - 1U;
+    uint32_t slot = (uint32_t)(fnv1a_64_bytes(s, len) & mask);
+    while (b->lookup_buckets[slot] != 0U) {
+        const velri_tok_vocab_entry *e = &b->vocab_out[b->lookup_buckets[slot] - 1U];
+        if (e->len == len && (len == 0U || memcmp(e->text, s, len) == 0)) {
+            return e->id;
+        }
+        slot = (slot + 1U) & mask;
+    }
+    return -1;
 }
 
 static bool read_hf_token_string(velri_json_reader *r, char *out, size_t out_cap, size_t *out_len) {
@@ -1040,7 +1243,7 @@ static bool read_hf_token_string(velri_json_reader *r, char *out, size_t out_cap
     return false;
 }
 
-static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, uint32_t depth) {
+static void apply_bos_eos_obj(hf_tok_source_buf *b, velri_json_reader *r, uint32_t depth) {
     if (depth > 4U) {
         (void)velri_json_skip(r);
         return;
@@ -1051,19 +1254,19 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
     velri_json_str k;
     while (velri_json_next_member(r, &it, &k, &more) == VELRI_RC_OK && more) {
         if (velri_json_str_eq(k, "text_config") && velri_json_peek(r) == VELRI_JSON_OBJECT) {
-            apply_bos_eos_obj(t, r, depth + 1U);
+            apply_bos_eos_obj(b, r, depth + 1U);
         } else if (velri_json_str_eq(k, "bos_token_id")) {
             velri_json_type bt = velri_json_peek(r);
             if (bt == VELRI_JSON_NUMBER) {
                 int64_t v = -1;
                 if (velri_json_read_i64(r, &v) == VELRI_RC_OK && v >= 0 && v <= INT32_MAX) {
-                    t->bos_id = (int32_t)v;
-                    t->bos_explicit_null = false;
+                    b->bos_id = (int32_t)v;
+                    b->bos_explicit_null = false;
                 }
             } else if (bt == VELRI_JSON_NULL) {
                 if (velri_json_read_null(r) == VELRI_RC_OK) {
-                    t->bos_id = -1;
-                    t->bos_explicit_null = true;
+                    b->bos_id = -1;
+                    b->bos_explicit_null = true;
                 }
             } else {
                 (void)velri_json_skip(r);
@@ -1071,10 +1274,10 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
         } else if (velri_json_str_eq(k, "add_bos_token") && velri_json_peek(r) == VELRI_JSON_BOOL) {
             bool ab = true;
             if (velri_json_read_bool(r, &ab) == VELRI_RC_OK) {
-                t->has_add_bos_token = true;
-                t->add_bos_token = ab;
+                b->has_add_bos_token = true;
+                b->add_bos_token = ab;
                 if (!ab) {
-                    t->bos_id = -1;
+                    b->bos_id = -1;
                 }
             }
         } else if (velri_json_str_eq(k, "bos_token")) {
@@ -1082,20 +1285,20 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
             size_t tok_l = 0U;
             if (velri_json_peek(r) == VELRI_JSON_NULL) {
                 (void)velri_json_read_null(r);
-                t->bos_id = -1;
-                t->bos_explicit_null = true;
+                b->bos_id = -1;
+                b->bos_explicit_null = true;
             } else if (read_hf_token_string(r, tok_s, sizeof(tok_s), &tok_l) && tok_l > 0U &&
-                       t->bos_id < 0 && !t->bos_explicit_null &&
-                       !(t->has_add_bos_token && !t->add_bos_token)) {
-                int32_t bid = vocab_lookup(t, tok_s, tok_l);
-                if (bid >= 0) t->bos_id = bid;
+                       b->bos_id < 0 && !b->bos_explicit_null &&
+                       !(b->has_add_bos_token && !b->add_bos_token)) {
+                int32_t bid = hf_vocab_lookup(b, tok_s, tok_l);
+                if (bid >= 0) b->bos_id = bid;
             }
         } else if (velri_json_str_eq(k, "eos_token_id")) {
             velri_json_type et = velri_json_peek(r);
             if (et == VELRI_JSON_NUMBER) {
                 int64_t v = -1;
                 if (velri_json_read_i64(r, &v) == VELRI_RC_OK && v >= 0 && v <= INT32_MAX) {
-                    add_explicit_eos_id(t, (int32_t)v);
+                    hf_add_explicit_eos_id(b, (int32_t)v);
                 }
             } else if (et == VELRI_JSON_ARRAY) {
                 velri_json_iter ait;
@@ -1104,7 +1307,7 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
                     while (velri_json_next_elem(r, &ait, &amore) == VELRI_RC_OK && amore) {
                         int64_t v = -1;
                         if (velri_json_read_i64(r, &v) == VELRI_RC_OK && v >= 0 && v <= INT32_MAX) {
-                            add_explicit_eos_id(t, (int32_t)v);
+                            hf_add_explicit_eos_id(b, (int32_t)v);
                         }
                     }
                 }
@@ -1115,15 +1318,14 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
             char tok_s[128] = {0};
             size_t tok_l = 0U;
             if (read_hf_token_string(r, tok_s, sizeof(tok_s), &tok_l) && tok_l > 0U) {
-                int32_t eid = vocab_lookup(t, tok_s, tok_l);
-                if (eid >= 0) add_explicit_eos_id(t, eid);
+                int32_t eid = hf_vocab_lookup(b, tok_s, tok_l);
+                if (eid >= 0) hf_add_explicit_eos_id(b, eid);
             }
-        } else if (velri_json_str_eq(k, "chat_template") && !t->chat_template &&
+        } else if (velri_json_str_eq(k, "chat_template") && !b->chat_template &&
                    velri_json_peek(r) == VELRI_JSON_STRING) {
             velri_json_str cts;
             if (velri_json_read_string(r, &cts) == VELRI_RC_OK) {
-                size_t dummy = 0U;
-                (void)decode_json_alloc(cts, &t->chat_template, &dummy);
+                (void)decode_json_alloc(cts, &b->chat_template, &b->chat_template_len);
             }
         } else {
             (void)velri_json_skip(r);
@@ -1131,40 +1333,201 @@ static void apply_bos_eos_obj(struct velri_tokenizer *t, velri_json_reader *r, u
     }
 }
 
-static void apply_bos_eos_json(struct velri_tokenizer *t, const char *json, size_t len) {
+static void apply_bos_eos_json(hf_tok_source_buf *b, const char *json, size_t len) {
     if (!json || len == 0U) return;
     velri_json_reader r;
     velri_json_init(&r, json, len);
-    apply_bos_eos_obj(t, &r, 0U);
+    apply_bos_eos_obj(b, &r, 0U);
+}
+
+static velri_rc hf_parse_tokenizer_source(const velri_format_metadata *meta, hf_tok_source_buf *b,
+                                          char *err_msg, size_t err_cap) {
+    memset(b, 0, sizeof(*b));
+    b->bos_id = -1;
+    b->unk_id = -1;
+    b->pad_id = -1;
+    b->pretok_mode = VELRI_PRETOK_NONE;
+    b->dec_mode = VELRI_DEC_RAW;
+    memcpy(b->metaspace_repl, "\xE2\x96\x81", 4U);
+    b->metaspace_repl_len = 3U;
+
+    velri_json_reader r;
+    velri_json_init(&r, meta->tokenizer_json, meta->tokenizer_len);
+    velri_json_iter it;
+    if (velri_json_begin_object(&r, &it) != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "tokenizer: %s", r.err_msg);
+        return VELRI_RC_ERR_INVALID;
+    }
+
+    norm_parse_info norm_info;
+    memset(&norm_info, 0, sizeof(norm_info));
+    pretok_parse_info pretok_info;
+    memset(&pretok_info, 0, sizeof(pretok_info));
+    dec_parse_info dec_info;
+    memset(&dec_info, 0, sizeof(dec_info));
+    bool seen_model = false;
+
+    bool more = false;
+    velri_json_str k;
+    velri_rc st;
+    velri_rc rc = VELRI_RC_OK;
+    while ((st = velri_json_next_member(&r, &it, &k, &more)) == VELRI_RC_OK && more) {
+        if (velri_json_str_eq(k, "model")) {
+            if (seen_model) {
+                velri_set_errf(err_msg, err_cap, "tokenizer: duplicate 'model' object");
+                rc = VELRI_RC_ERR_INVALID;
+            } else {
+                seen_model = true;
+                rc = parse_tokenizer_model(&r, b, err_msg, err_cap);
+            }
+        } else if (velri_json_str_eq(k, "added_tokens")) {
+            if (velri_json_peek(&r) == VELRI_JSON_ARRAY) {
+                rc = parse_added_tokens(&r, b);
+            } else if (velri_json_skip(&r) != VELRI_RC_OK) {
+                rc = VELRI_RC_ERR_INVALID;
+            }
+        } else if (velri_json_str_eq(k, "normalizer")) {
+            rc = parse_tok_pipe_tree(&r, "normalizers", nullptr, visit_norm_node, &norm_info, 0U);
+        } else if (velri_json_str_eq(k, "pre_tokenizer")) {
+            rc = parse_tok_pipe_tree(&r, "pretokenizers", &pretok_info.saw_null, visit_pretok_node,
+                                     &pretok_info, 0U);
+        } else if (velri_json_str_eq(k, "decoder")) {
+            rc = parse_tok_pipe_tree(&r, "decoders", nullptr, visit_decoder_node, &dec_info, 0U);
+        } else if (velri_json_skip(&r) != VELRI_RC_OK) {
+            rc = VELRI_RC_ERR_INVALID;
+        }
+        if (rc != VELRI_RC_OK) return rc;
+    }
+    if (st != VELRI_RC_OK || velri_json_finish(&r) != VELRI_RC_OK || !seen_model ||
+        b->n_vocab == 0U) {
+        velri_set_errf(err_msg, err_cap, "tokenizer: invalid or missing BPE model/vocab");
+        return VELRI_RC_ERR_INVALID;
+    }
+    reconcile_tok_modes(b, &norm_info, &pretok_info, &dec_info);
+
+    b->vocab_out = (velri_tok_vocab_entry *)calloc(b->n_vocab, sizeof(*b->vocab_out));
+    if (!b->vocab_out) return VELRI_RC_ERR_NOMEM;
+    for (size_t i = 0U; i < b->n_vocab; ++i) {
+        const hf_raw_vocab *rv = &b->raw_vocab[i];
+        b->vocab_out[i] = (velri_tok_vocab_entry){
+            .id = rv->id,
+            .text = (rv->text_len > 0U) ? (b->arena + rv->text_off) : "",
+            .len = rv->text_len,
+            .score = 0.0f,
+            .rank = 0U,
+            .type = rv->type,
+            .flags = rv->flags,
+        };
+    }
+    if (b->n_merges > 0U) {
+        b->merges_out = (velri_tok_merge_entry *)calloc(b->n_merges, sizeof(*b->merges_out));
+        if (!b->merges_out) return VELRI_RC_ERR_NOMEM;
+        for (size_t i = 0U; i < b->n_merges; ++i) {
+            const hf_raw_merge *rm = &b->raw_merges[i];
+            b->merges_out[i] = (velri_tok_merge_entry){
+                .left = (rm->a_len > 0U) ? (b->arena + rm->a_off) : "",
+                .left_len = rm->a_len,
+                .right = (rm->b_len > 0U) ? (b->arena + rm->b_off) : "",
+                .right_len = rm->b_len,
+                .rank = (uint32_t)i,
+            };
+        }
+    }
+
+    rc = hf_build_vocab_lookup(b);
+    if (rc != VELRI_RC_OK) return rc;
+
+    if (b->unk_token && b->unk_len > 0U) {
+        int32_t uid = hf_vocab_lookup(b, b->unk_token, b->unk_len);
+        if (uid >= 0) b->unk_id = uid;
+    }
+    if (meta->chat_template && meta->chat_template_len > 0U) {
+        b->chat_template = (char *)malloc(meta->chat_template_len + 1U);
+        if (!b->chat_template) return VELRI_RC_ERR_NOMEM;
+        memcpy(b->chat_template, meta->chat_template, meta->chat_template_len);
+        b->chat_template[meta->chat_template_len] = '\0';
+        b->chat_template_len = meta->chat_template_len;
+    }
+    apply_bos_eos_json(b, meta->config_json, meta->config_len);
+    apply_bos_eos_json(b, meta->generation_config_json, meta->generation_config_len);
+    apply_bos_eos_json(b, meta->tokenizer_config_json, meta->tokenizer_config_len);
+
+    b->src = (velri_tokenizer_source){
+        .vocab = b->vocab_out,
+        .num_vocab = b->n_vocab,
+        .merges = b->merges_out,
+        .num_merges = b->n_merges,
+        .has_explicit_merge_ranks = false,
+        .pretok_mode = b->pretok_mode,
+        .dec_mode = b->dec_mode,
+        .split_digits_individual = b->split_digits_individual,
+        .metaspace_repl = b->metaspace_repl,
+        .metaspace_repl_len = b->metaspace_repl_len,
+        .add_prefix_space = b->add_prefix_space,
+        .dec_strip_prefix = b->dec_strip_prefix,
+        .byte_fallback = b->byte_fallback,
+        .bos_id = b->bos_id,
+        .unk_id = b->unk_id,
+        .pad_id = b->pad_id,
+        .eos_ids = b->num_eos_ids > 0U ? b->eos_ids : nullptr,
+        .num_eos_ids = b->num_eos_ids,
+        .chat_template = b->chat_template,
+        .chat_template_len = b->chat_template_len,
+    };
+    return VELRI_RC_OK;
+}
+
+velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
+                                        velri_tokenizer **out_tok, char *err_msg, size_t err_cap) {
+    if (err_msg && err_cap > 0U) err_msg[0] = '\0';
+    if (!out_tok || !json || json_len == 0U) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_tok = nullptr;
+
+    velri_format_metadata meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.tokenizer_json = json;
+    meta.tokenizer_len = json_len;
+
+    hf_tok_source_buf buf;
+    velri_rc rc = hf_parse_tokenizer_source(&meta, &buf, err_msg, err_cap);
+    if (rc == VELRI_RC_OK) {
+        rc = velri_tokenizer_build_from_source(&buf.src, out_tok, err_msg, err_cap);
+    }
+    hf_tok_source_free(&buf);
+    return rc;
 }
 
 velri_rc velri_tokenizer_load_from_metadata(const velri_format_metadata *meta,
                                             velri_tokenizer **out_tok, char *err_msg,
                                             size_t err_cap) {
+    if (err_msg && err_cap > 0U) err_msg[0] = '\0';
     if (!meta || !out_tok) return VELRI_RC_ERR_INVALID;
     *out_tok = nullptr;
+
+    if (meta->tokenizer_source != nullptr) {
+        velri_tokenizer_source src = *meta->tokenizer_source;
+        if ((!src.chat_template || src.chat_template_len == 0U) &&
+            meta->chat_template && meta->chat_template_len > 0U) {
+            src.chat_template = meta->chat_template;
+            src.chat_template_len = meta->chat_template_len;
+        }
+        return velri_tokenizer_build_from_source(&src, out_tok, err_msg, err_cap);
+    }
     if (!meta->tokenizer_json || meta->tokenizer_len == 0U) {
-        velri_set_errf(err_msg, err_cap, "container does not embed 'tokenizer' JSON");
+        velri_set_errf(err_msg, err_cap,
+                       "container provides neither typed tokenizer source nor 'tokenizer' JSON");
         return VELRI_RC_ERR_NOT_FOUND;
     }
-    struct velri_tokenizer *t = nullptr;
-    velri_rc rc = velri_tokenizer_load_from_json(meta->tokenizer_json, meta->tokenizer_len, &t,
-                                                 err_msg, err_cap);
-    if (rc != VELRI_RC_OK) return rc;
 
-    if (meta->chat_template && meta->chat_template_len > 0U) {
-        t->chat_template = (char *)malloc(meta->chat_template_len + 1U);
-        if (t->chat_template) {
-            memcpy(t->chat_template, meta->chat_template, meta->chat_template_len);
-            t->chat_template[meta->chat_template_len] = '\0';
-        }
+    hf_tok_source_buf buf;
+    velri_rc rc = hf_parse_tokenizer_source(meta, &buf, err_msg, err_cap);
+    if (rc == VELRI_RC_OK) {
+        rc = velri_tokenizer_build_from_source(&buf.src, out_tok, err_msg, err_cap);
     }
-    apply_bos_eos_json(t, meta->config_json, meta->config_len);
-    apply_bos_eos_json(t, meta->generation_config_json, meta->generation_config_len);
-    apply_bos_eos_json(t, meta->tokenizer_config_json, meta->tokenizer_config_len);
-
-    *out_tok = t;
-    return VELRI_RC_OK;
+    hf_tok_source_free(&buf);
+    return rc;
 }
 
 velri_rc velri_tokenizer_load_from_file(const char *path, velri_tokenizer **out_tok,
