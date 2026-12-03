@@ -5,7 +5,7 @@ if(VELRI_LIB_BACKENDS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${VELRI_FORMAT_DIR}"
     )
-    target_link_libraries(test_toy_format PRIVATE velri_engine VelriLib::velri)
+    target_link_libraries(test_toy_format PRIVATE ${VELRI_FORMAT_TEST_ENGINE} VelriLib::velri)
     velri_strict_target(test_toy_format)
     add_test(NAME toy_format COMMAND test_toy_format)
 endif()
