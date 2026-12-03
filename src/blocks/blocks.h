@@ -238,19 +238,6 @@ typedef struct {
     bool has_bias;           /* Optional bias on untied LM head */
 } velri_lm_head_spec;
 
-typedef struct {
-    uint32_t n_heads;
-    uint32_t n_kv_heads;
-    uint32_t head_dim_k;     /* Key/query dim d_k (1..VELRI_ATTN_MAX_HEAD_DIM) */
-    uint32_t head_dim_v;     /* Value/output dim d_v (0 => head_dim_k) */
-    uint32_t sliding_window;
-    uint32_t max_ctx;        /* Logical max_ctx when ring_kv==true (0 => cache_len) */
-    float scale;             /* 0.0f => 1.0f / sqrt(head_dim_k) */
-    bool causal;
-    bool ring_kv;            /* True => KV cache is a ring buffer indexed mod cache_len */
-    bool inplace_q;          /* Write output in-place into `q` when head_dim_k == head_dim_v */
-} velri_attention_core_spec;
-
 /* Named normalization block (LayerNorm or RMSNorm with automatic weight/bias registration). */
 velri_tensor velri_block_norm(velri_model_builder *mb, velri_tensor x, const char *prefix,
                               const char *norm_name, const velri_norm_spec *spec);
@@ -265,19 +252,12 @@ velri_tensor velri_block_linear(velri_model_builder *mb, velri_tensor x, const c
 /* Creates INPUT token_ids [max_seq_len] (recorded in manifest->token_ids_in) and embeds tokens (+ optional pos). */
 velri_tensor velri_block_embedding(velri_model_builder *mb, const velri_embedding_spec *spec);
 
-/* Unified attention core block: appends K/V into cache (supports d_k != d_v & shared K==V cache)
- * and computes scaled dot-product online-softmax attention via `velri_region_sdpa`. */
-velri_tensor velri_block_attention_core(velri_model_builder *mb, velri_tensor q, velri_tensor k_in,
-                                        velri_tensor v_in, velri_tensor k_cache,
-                                        velri_tensor v_cache,
-                                        const velri_attention_core_spec *spec);
-
-/* Dense attention wrapper: fused or split Q/K/V proj -> k/v_cache -> attention_core -> o_proj. */
+/* Dense attention wrapper: fused or split Q/K/V proj -> k/v_cache -> velri_region_sdpa -> o_proj. */
 velri_tensor velri_block_dense_attention(velri_model_builder *mb, velri_tensor x,
                                          const char *prefix, const velri_attention_spec *spec);
 
 /* Latent weight-absorbed attention wrapper: Q proj -> BatchedLinear(Q, W_K) -> single h_cache ->
- * unified attention_core (K==V==h_cache) -> BatchedLinear(h_bar, W_V, b_V) -> o_proj. */
+ * velri_region_sdpa (K==V==h_cache) -> BatchedLinear(h_bar, W_V, b_V) -> o_proj. */
 velri_tensor velri_block_latent_attention(velri_model_builder *mb, velri_tensor x,
                                           velri_tensor h_lat, const char *prefix,
                                           const velri_attention_spec *spec);
