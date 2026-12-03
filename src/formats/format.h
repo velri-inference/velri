@@ -62,7 +62,10 @@ typedef struct {
     size_t byte_size;
 } velri_format_tensor_desc;
 
-/* ---- Typed Tokenizer Source (Format-Agnostic, Zero JSON Required) ---- */
+/* ---- Typed Tokenizer Source (Format-Agnostic, Zero JSON Required) ----
+ *
+ * The built-in BPE tokenizer requires explicit merge pairs (`merges` / `num_merges`).
+ * Token-level scores/ranks (Unigram / score-inferred merging) are not supported. */
 
 typedef enum {
     VELRI_PRETOK_NONE = 0,
@@ -80,15 +83,6 @@ typedef enum {
     VELRI_DEC_METASPACE = 2
 } velri_dec_mode;
 
-typedef enum {
-    VELRI_TOK_TYPE_NORMAL = 0,       /* Regular BPE vocabulary piece */
-    VELRI_TOK_TYPE_UNKNOWN = 1,      /* Unknown fallback token (<unk>) */
-    VELRI_TOK_TYPE_CONTROL = 2,      /* Control / special token (e.g. <|endoftext|>, <bos>) */
-    VELRI_TOK_TYPE_USER_DEFINED = 3, /* Non-special added token matched literally before BPE */
-    VELRI_TOK_TYPE_UNUSED = 4,       /* Reserved / unused vocabulary slot */
-    VELRI_TOK_TYPE_BYTE = 5          /* Byte-fallback token (<0xNN>) */
-} velri_tok_token_type;
-
 enum {
     VELRI_TOK_FLAG_ADDED = 1U << 0,   /* Match literally before pre-tokenization */
     VELRI_TOK_FLAG_SPECIAL = 1U << 1, /* Omitted by decode(..., skip_special=true) */
@@ -101,9 +95,6 @@ typedef struct {
     int32_t id;       /* Non-negative token ID */
     const char *text; /* Borrowed UTF-8 token bytes (need not be NUL-terminated) */
     size_t len;       /* Byte length of `text` */
-    float score;      /* Optional token score / log-prob (0.0f if unused) */
-    uint32_t rank;    /* Optional token rank (0 if unused) */
-    velri_tok_token_type type;
     uint32_t flags;   /* Bitmask of VELRI_TOK_FLAG_* */
 } velri_tok_vocab_entry;
 
@@ -112,7 +103,7 @@ typedef struct {
     size_t left_len;
     const char *right; /* Borrowed UTF-8 right piece */
     size_t right_len;
-    uint32_t rank; /* Merge priority when `has_explicit_merge_ranks == true` (smaller first) */
+    uint32_t rank; /* Explicit merge priority when `has_explicit_merge_ranks == true` (smaller first) */
 } velri_tok_merge_entry;
 
 typedef struct {
@@ -120,7 +111,7 @@ typedef struct {
     size_t num_vocab;
     const velri_tok_merge_entry *merges;
     size_t num_merges;
-    bool has_explicit_merge_ranks; /* False => merge rank is array index 0..num_merges-1 */
+    bool has_explicit_merge_ranks; /* False => merge priority is array index 0..num_merges-1 */
 
     velri_pretok_mode pretok_mode;
     velri_dec_mode dec_mode;
@@ -133,7 +124,6 @@ typedef struct {
 
     int32_t bos_id; /* -1 => none / disabled */
     int32_t unk_id; /* -1 => none */
-    int32_t pad_id; /* -1 => none */
     const int32_t *eos_ids;
     uint32_t num_eos_ids;
 

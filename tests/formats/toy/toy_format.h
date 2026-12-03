@@ -76,7 +76,6 @@ typedef struct {
     uint32_t flags; /* bit0: explicit_ranks, bit1: split_digits, bit2: add_prefix, bit3: strip_prefix, bit4: byte_fb */
     int32_t bos_id;
     int32_t unk_id;
-    int32_t pad_id;
     uint32_t num_eos_ids;
     int32_t eos_ids[VELRI_TOK_MAX_EOS_IDS];
     uint32_t metaspace_repl_len;

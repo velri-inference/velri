@@ -76,7 +76,7 @@ static velri_rc ensure_vocab_cap(struct velri_tokenizer *t, uint32_t id) {
 }
 
 static velri_rc add_piece(struct velri_tokenizer *t, int32_t id, const char *s, size_t len,
-                          float score, velri_tok_token_type type, bool is_added, bool is_special) {
+                          bool is_added, bool is_special) {
     if (id < 0 || (len > 0U && !s)) return VELRI_RC_ERR_INVALID;
     uint32_t uid = (uint32_t)id;
     velri_rc rc = ensure_vocab_cap(t, uid);
@@ -89,8 +89,6 @@ static velri_rc add_piece(struct velri_tokenizer *t, int32_t id, const char *s, 
             if (rc != VELRI_RC_OK) return rc;
             t->pieces[uid].offset = off;
             t->pieces[uid].len = (uint32_t)len;
-            t->pieces[uid].score = score;
-            t->pieces[uid].type = type;
             t->pieces[uid].is_added = true;
         }
         t->pieces[uid].is_special |= is_special;
@@ -102,8 +100,6 @@ static velri_rc add_piece(struct velri_tokenizer *t, int32_t id, const char *s, 
     t->pieces[uid] = (velri_tok_piece){
         .offset = off,
         .len = (uint32_t)len,
-        .score = score,
-        .type = type,
         .valid = true,
         .is_special = is_special,
         .is_added = is_added,
@@ -247,7 +243,6 @@ typedef struct {
     int32_t id;
     uint32_t text_off;
     uint32_t text_len;
-    velri_tok_token_type type;
     uint32_t flags;
 } hf_raw_vocab;
 
@@ -287,7 +282,6 @@ typedef struct {
 
     int32_t unk_id;
     int32_t bos_id;
-    int32_t pad_id;
     int32_t eos_ids[VELRI_TOK_MAX_EOS_IDS];
     uint32_t num_eos_ids;
     bool eos_from_explicit;
@@ -321,7 +315,7 @@ static velri_rc hf_arena_append(hf_tok_source_buf *b, const char *s, size_t len,
 }
 
 static velri_rc hf_push_vocab(hf_tok_source_buf *b, int32_t id, const char *s, size_t len,
-                              velri_tok_token_type type, uint32_t flags) {
+                              uint32_t flags) {
     if (id < 0) return VELRI_RC_ERR_INVALID;
     uint32_t off = 0U;
     velri_rc rc = hf_arena_append(b, s, len, &off);
@@ -338,7 +332,6 @@ static velri_rc hf_push_vocab(hf_tok_source_buf *b, int32_t id, const char *s, s
         .id = id,
         .text_off = off,
         .text_len = (uint32_t)len,
-        .type = type,
         .flags = flags,
     };
     return VELRI_RC_OK;
@@ -446,7 +439,7 @@ static velri_rc parse_tokenizer_model(velri_json_reader *r, hf_tok_source_buf *b
                     fail_rc = rc;
                     goto fail;
                 }
-                rc = hf_push_vocab(b, (int32_t)vid, scratch, plen, VELRI_TOK_TYPE_NORMAL, 0U);
+                rc = hf_push_vocab(b, (int32_t)vid, scratch, plen, 0U);
                 if (rc != VELRI_RC_OK) {
                     fail_rc = rc;
                     goto fail;
@@ -601,9 +594,8 @@ static velri_rc parse_added_tokens(velri_json_reader *r, hf_tok_source_buf *b) {
         uint32_t flags = VELRI_TOK_FLAG_ADDED | (special ? VELRI_TOK_FLAG_SPECIAL : 0U) |
                          (lstrip ? VELRI_TOK_FLAG_LSTRIP : 0U) |
                          (rstrip ? VELRI_TOK_FLAG_RSTRIP : 0U);
-        velri_tok_token_type ttype = special ? VELRI_TOK_TYPE_CONTROL : VELRI_TOK_TYPE_USER_DEFINED;
         if (rc == VELRI_RC_OK) {
-            rc = hf_push_vocab(b, id, content, clen, ttype, flags);
+            rc = hf_push_vocab(b, id, content, clen, flags);
         }
         if (rc == VELRI_RC_OK && special) {
             if (strstr(content, "endoftext") != nullptr) {
@@ -982,7 +974,6 @@ velri_rc velri_tokenizer_build_from_source(const velri_tokenizer_source *src,
     if (!t) return VELRI_RC_ERR_NOMEM;
     t->bos_id = src->bos_id;
     t->unk_id = src->unk_id;
-    t->pad_id = src->pad_id;
     t->pretok_mode = src->pretok_mode;
     t->dec_mode = src->dec_mode;
     t->split_digits_individual = src->split_digits_individual;
@@ -1012,17 +1003,11 @@ velri_rc velri_tokenizer_build_from_source(const velri_tokenizer_source *src,
             rc = VELRI_RC_ERR_INVALID;
             goto fail;
         }
-        bool is_special = ((e->flags & VELRI_TOK_FLAG_SPECIAL) != 0U) ||
-                          (e->type == VELRI_TOK_TYPE_CONTROL);
-        bool is_added = ((e->flags & VELRI_TOK_FLAG_ADDED) != 0U) ||
-                        (e->type == VELRI_TOK_TYPE_CONTROL) ||
-                        (e->type == VELRI_TOK_TYPE_USER_DEFINED);
-        rc = add_piece(t, e->id, e->text, e->len, e->score, e->type, is_added, is_special);
+        bool is_special = (e->flags & VELRI_TOK_FLAG_SPECIAL) != 0U;
+        bool is_added = (e->flags & VELRI_TOK_FLAG_ADDED) != 0U;
+        rc = add_piece(t, e->id, e->text, e->len, is_added, is_special);
         if (rc != VELRI_RC_OK) goto fail;
 
-        if (e->type == VELRI_TOK_TYPE_UNKNOWN && t->unk_id < 0) {
-            t->unk_id = e->id;
-        }
         if (is_added && e->len > 0U) {
             if (t->num_added == t->cap_added) {
                 uint32_t nc = t->cap_added ? t->cap_added * 2U : 32U;
@@ -1345,7 +1330,6 @@ static velri_rc hf_parse_tokenizer_source(const velri_format_metadata *meta, hf_
     memset(b, 0, sizeof(*b));
     b->bos_id = -1;
     b->unk_id = -1;
-    b->pad_id = -1;
     b->pretok_mode = VELRI_PRETOK_NONE;
     b->dec_mode = VELRI_DEC_RAW;
     memcpy(b->metaspace_repl, "\xE2\x96\x81", 4U);
@@ -1413,9 +1397,6 @@ static velri_rc hf_parse_tokenizer_source(const velri_format_metadata *meta, hf_
             .id = rv->id,
             .text = (rv->text_len > 0U) ? (b->arena + rv->text_off) : "",
             .len = rv->text_len,
-            .score = 0.0f,
-            .rank = 0U,
-            .type = rv->type,
             .flags = rv->flags,
         };
     }
@@ -1468,7 +1449,6 @@ static velri_rc hf_parse_tokenizer_source(const velri_format_metadata *meta, hf_
         .byte_fallback = b->byte_fallback,
         .bos_id = b->bos_id,
         .unk_id = b->unk_id,
-        .pad_id = b->pad_id,
         .eos_ids = b->num_eos_ids > 0U ? b->eos_ids : nullptr,
         .num_eos_ids = b->num_eos_ids,
         .chat_template = b->chat_template,
