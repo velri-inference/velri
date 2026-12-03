@@ -162,7 +162,7 @@ typedef struct {
 
 /* Opaque stack-allocated scratch context passed to `attach_builder`. */
 typedef struct {
-    alignas(8) uint8_t storage[32];
+    alignas(8) uint8_t storage[64];
 } velri_format_builder_ctx;
 
 /* Chunk callback invoked sequentially by `velri_format_vtable.stream_tensor`. */
@@ -190,9 +190,21 @@ typedef struct velri_format_vtable {
     velri_rc (*tensor_at)(const velri_format_reader *reader, uint32_t index,
                           velri_format_tensor_desc *out_desc, const void **out_data);
     velri_rc (*read_metadata)(const velri_format_reader *reader, velri_format_metadata *out_meta);
-    /* Optional format-specific graph builder / custom-op plugin attachment (may be nullptr). */
+    /* Optional format-specific graph builder / custom-op plugin attachment (may be nullptr).
+     * Every format emitting `VELRI_OP_CUSTOM` MUST provide a pure-MatOp fallback (using
+     * `velri_format_device_supports_graph()` to select provider vs fallback per compute device)
+     * paired with `materialize_weight` so any backend runs the model without returning
+     * `UNSUPPORTED` merely because a provider is absent. */
     velri_rc (*attach_builder)(const velri_format_reader *reader, velri_context *vl_ctx,
                                velri_builder *b, velri_format_builder_ctx *bctx);
+    /* Optional on-demand weight materializer (may be nullptr). Invoked during program weight
+     * binding for manifest weights declared by a format's pure-MatOp fallback that are not
+     * directly enumerated in `tensor_at()` (e.g. dequantizing a quantized weight to F32/F16).
+     * Writes exactly `dst_bytes` matching `(dst_dtype, rank, dims)` into `dst`, or returns
+     * `VELRI_RC_ERR_NOT_FOUND` if `name` is not a fallback weight owned by this format. */
+    velri_rc (*materialize_weight)(const velri_format_reader *reader, const char *name,
+                                   velri_dtype dst_dtype, uint32_t rank, const size_t *dims,
+                                   void *dst, size_t dst_bytes);
     velri_rc (*read_quant_codecs)(const velri_format_reader *reader, const char **out_name,
                                   const void **out_data, size_t *out_bytes);
     /* Optional: advise OS to evict clean file-backed pages for `[data, data + bytes)` after
@@ -227,5 +239,16 @@ typedef struct {
 } velri_format_tensor_probe;
 
 bool velri_format_has_tensor_cb(const void *ctx, const char *canonical_name);
+
+/* Probe whether `vl_ctx` natively executes `probe_graph` without host fallback (dry-run,
+ * 0 B device allocations). Used by format plugins to select `VELRI_OP_CUSTOM` providers when
+ * available on a device and pure-MatOp fallback otherwise. */
+bool velri_format_device_supports_graph(velri_context *vl_ctx, const velri_graph *probe_graph);
+
+/* Test-only toggle for `VELRI_OP_CUSTOM` provider lookup (default: true). Disabling forces
+ * `velri_format_device_supports_graph()` to return false so pure-MatOp fallbacks can be tested
+ * on backends that ship native providers. */
+void velri_format_set_custom_providers_enabled(bool enabled);
+bool velri_format_custom_providers_enabled(void);
 
 #endif /* VELRI_FORMATS_FORMAT_H */

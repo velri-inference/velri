@@ -927,6 +927,380 @@ static void test_trellis_negative_validation(velri_context *ctx, velri_ext_op_id
     printf("  [OK] Bind-time negative & GPU snapshot-lifetime validation on %u device(s)\n", ndev);
 }
 
+/* ---- Test 4: End-to-End VTQ Trellis CUSTOM-op Pure-MatOp Fallback Parity ---- */
+
+typedef struct {
+    char name[128];
+    const char *dtype_str;
+    uint32_t rank;
+    size_t dims[4];
+    void *data;
+    size_t byte_size;
+} qtest_tensor;
+
+typedef struct {
+    qtest_tensor *items;
+    size_t count;
+    size_t cap;
+} qtest_tensor_list;
+
+static void qtest_push_tensor(qtest_tensor_list *l, const char *name, const char *dtype_str,
+                              uint32_t rank, const size_t *dims, void *data, size_t byte_size) {
+    if (l->count == l->cap) {
+        l->cap = l->cap ? l->cap * 2U : 32U;
+        l->items = (qtest_tensor *)realloc(l->items, l->cap * sizeof(*l->items));
+        CHECK(l->items != nullptr, "realloc qtest_tensor_list");
+    }
+    qtest_tensor *t = &l->items[l->count++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->dtype_str = dtype_str;
+    t->rank = rank;
+    for (uint32_t i = 0U; i < rank; ++i) t->dims[i] = dims[i];
+    t->data = data;
+    t->byte_size = byte_size;
+}
+
+static void qtest_add_trellis_weight(qtest_tensor_list *l, const char *base, uint32_t orig_m,
+                                     uint32_t orig_k, uint32_t padded_k, int32_t rot_block,
+                                     bool add_suh, bool drow_f16, uint32_t codec_idx,
+                                     uint32_t st_bytes, uint64_t *seed) {
+    uint32_t padded_m = (orig_m + 15U) & ~15U;
+    uint32_t nbg = padded_m / 16U;
+    uint32_t nsb = padded_k / 256U;
+    size_t w_bytes = (size_t)nbg * (size_t)nsb * (size_t)st_bytes;
+    uint8_t *w = (uint8_t *)malloc(w_bytes);
+    CHECK(w != nullptr, "malloc trellis w");
+    for (size_t i = 0U; i < w_bytes; ++i) w[i] = (uint8_t)(rng_u32(seed) & 0xFFU);
+
+    int32_t *sl = (int32_t *)malloc(7U * sizeof(int32_t));
+    CHECK(sl != nullptr, "malloc trellis sl");
+    sl[0] = 0;
+    sl[1] = (int32_t)padded_m;
+    sl[2] = (int32_t)codec_idx;
+    sl[3] = 0;
+    sl[4] = rot_block;
+    sl[5] = (int32_t)orig_m;
+    sl[6] = (int32_t)orig_k;
+
+    void *dr = nullptr;
+    size_t dr_bytes = 0U;
+    if (drow_f16) {
+        uint16_t *dr16 = (uint16_t *)malloc((size_t)padded_m * sizeof(uint16_t));
+        CHECK(dr16 != nullptr, "malloc d_row f16");
+        for (uint32_t r = 0U; r < padded_m; ++r) dr16[r] = f32_to_f16(rng_f32(seed, 0.005f, 0.02f));
+        dr = dr16;
+        dr_bytes = (size_t)padded_m * sizeof(uint16_t);
+    } else {
+        float *dr32 = (float *)malloc((size_t)padded_m * sizeof(float));
+        CHECK(dr32 != nullptr, "malloc d_row f32");
+        for (uint32_t r = 0U; r < padded_m; ++r) dr32[r] = rng_f32(seed, 0.005f, 0.02f);
+        dr = dr32;
+        dr_bytes = (size_t)padded_m * sizeof(float);
+    }
+
+    char tname[128];
+    size_t d1[1] = {w_bytes};
+    snprintf(tname, sizeof(tname), "%s.vtq.data", base);
+    qtest_push_tensor(l, tname, "u8", 1U, d1, w, w_bytes);
+
+    size_t dsl[2] = {1U, 7U};
+    snprintf(tname, sizeof(tname), "%s.vtq.slices", base);
+    qtest_push_tensor(l, tname, "i32", 2U, dsl, sl, 7U * sizeof(int32_t));
+
+    size_t ddr[1] = {padded_m};
+    snprintf(tname, sizeof(tname), "%s.vtq.d_row", base);
+    qtest_push_tensor(l, tname, drow_f16 ? "f16" : "f32", 1U, ddr, dr, dr_bytes);
+
+    if (add_suh) {
+        uint16_t *suh = (uint16_t *)malloc((size_t)padded_k * sizeof(uint16_t));
+        CHECK(suh != nullptr, "malloc suh");
+        for (uint32_t c = 0U; c < padded_k; ++c) {
+            suh[c] = f32_to_f16((rng_u32(seed) & 1U) ? 1.0f : -1.0f);
+        }
+        size_t dsuh[1] = {padded_k};
+        snprintf(tname, sizeof(tname), "%s.vtq.suh", base);
+        qtest_push_tensor(l, tname, "f16", 1U, dsuh, suh, (size_t)padded_k * sizeof(uint16_t));
+    }
+}
+
+static void qtest_write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8U) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16U) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24U) & 0xFFU);
+}
+
+static void qtest_write_u64_le(uint8_t *p, uint64_t v) {
+    for (unsigned i = 0U; i < 8U; ++i) p[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+}
+
+static void qtest_write_vtq(const char *path, const char *extra_footer, const qtest_tensor_list *l) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != nullptr, "open synth trellis vtq");
+    uint8_t prefix[64] = {0};
+    CHECK(fwrite(prefix, 1U, 64U, f) == 64U, "write prefix");
+    uint64_t *offs = (uint64_t *)calloc(l->count ? l->count : 1U, sizeof(uint64_t));
+    CHECK(offs != nullptr, "alloc offs");
+    uint64_t rel = 0U;
+    uint8_t zeros[64] = {0};
+    for (size_t i = 0U; i < l->count; ++i) {
+        uint64_t aligned = (rel + 63ULL) & ~63ULL;
+        if (aligned > rel) {
+            CHECK(fwrite(zeros, 1U, (size_t)(aligned - rel), f) == (size_t)(aligned - rel), "pad");
+            rel = aligned;
+        }
+        offs[i] = rel;
+        CHECK(fwrite(l->items[i].data, 1U, l->items[i].byte_size, f) == l->items[i].byte_size,
+              "write tensor");
+        rel += l->items[i].byte_size;
+    }
+    uint64_t aligned_end = (rel + 63ULL) & ~63ULL;
+    if (aligned_end > rel) {
+        CHECK(fwrite(zeros, 1U, (size_t)(aligned_end - rel), f) == (size_t)(aligned_end - rel),
+              "pad end");
+        rel = aligned_end;
+    }
+    uint64_t hdr_off = 64ULL + rel;
+
+    size_t cap = 65536U;
+    char *json = (char *)malloc(cap);
+    CHECK(json != nullptr, "malloc footer");
+    size_t pos = 0U;
+    pos += (size_t)snprintf(json + pos, cap - pos, "{%s,\"tensors\":{", extra_footer);
+    for (size_t i = 0U; i < l->count; ++i) {
+        pos += (size_t)snprintf(json + pos, cap - pos, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                                i ? "," : "", l->items[i].name, l->items[i].dtype_str);
+        for (uint32_t d = 0U; d < l->items[i].rank; ++d) {
+            pos += (size_t)snprintf(json + pos, cap - pos, "%s%zu", d ? "," : "",
+                                    l->items[i].dims[d]);
+        }
+        pos += (size_t)snprintf(json + pos, cap - pos, "],\"offset\":%llu}",
+                                (unsigned long long)offs[i]);
+    }
+    pos += (size_t)snprintf(json + pos, cap - pos, "}}");
+    CHECK(pos < cap, "footer buffer sufficient");
+    CHECK(fwrite(json, 1U, pos, f) == pos, "write footer");
+
+    memcpy(prefix, "VTQ\0", 4U);
+    qtest_write_u32_le(prefix + 4U, 2U);
+    qtest_write_u64_le(prefix + 8U, hdr_off);
+    qtest_write_u64_le(prefix + 16U, (uint64_t)pos);
+    qtest_write_u64_le(prefix + 24U, 64ULL);
+    CHECK(fseek(f, 0, SEEK_SET) == 0, "seek 0");
+    CHECK(fwrite(prefix, 1U, 64U, f) == 64U, "write final prefix");
+    CHECK(fclose(f) == 0, "close synth trellis vtq");
+    free(json);
+    free(offs);
+}
+
+static void test_vtq_trellis_custom_op_fallback_parity(void) {
+    /* Full synthetic 2-layer GQA Llama model in `.vtq` v2 with Trellis-quantized tied embeddings,
+     * Inner-DCT / Block-FWHT / unrotated projections, non-multiple orig_m (VOCAB=30 < padded_m=32)
+     * and non-multiple orig_k (FF=240 < padded_k=256). Verifies provider-disabled pure-MatOp
+     * fallback matches native provider logits within VTQ tolerance (< 1e-4f) on every device. */
+    enum {
+        VOCAB = 30, MAX_POS = 32, HIDDEN = 256, LAYERS = 2, HEADS = 4, KV_HEADS = 2, HD = 64,
+        FF = 240
+    };
+    uint64_t seed = 0x51A7F411BACE1234ULL;
+    qtest_tensor_list list = {0};
+
+    /* Tied Trellis embed_tokens + lm_head (Inner-DCT, orig_m=30 < padded_m=32). */
+    qtest_add_trellis_weight(&list, "model.embed_tokens", VOCAB, HIDDEN, 256U, -1, true, true, 0U,
+                             1072U, &seed);
+
+    for (uint32_t l = 0U; l < LAYERS; ++l) {
+        char nm[128];
+        size_t dnorm[1] = {HIDDEN};
+        float *n1 = (float *)malloc(HIDDEN * sizeof(float));
+        float *n2 = (float *)malloc(HIDDEN * sizeof(float));
+        CHECK(n1 && n2, "malloc norms");
+        for (int i = 0; i < HIDDEN; ++i) {
+            n1[i] = 1.0f + rng_f32(&seed, -0.05f, 0.05f);
+            n2[i] = 1.0f + rng_f32(&seed, -0.05f, 0.05f);
+        }
+        snprintf(nm, sizeof(nm), "model.layers.%u.input_layernorm.weight", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dnorm, n1, HIDDEN * sizeof(float));
+        snprintf(nm, sizeof(nm), "model.layers.%u.post_attention_layernorm.weight", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dnorm, n2, HIDDEN * sizeof(float));
+
+        /* Layer 0: Block-FWHT (rot_block=256, codec 1, F32 d_row);
+         * Layer 1: unrotated (rot_block=0, no suh, codec 0, F16 d_row -> tests K-pad fallback!). */
+        int32_t rot = (l == 0U) ? 256 : 0;
+        bool suh = (l == 0U);
+        bool dr16 = (l == 1U);
+        uint32_t ci = (l == 0U) ? 1U : 0U;
+        uint32_t stb = (l == 0U) ? 1328U : 1072U;
+
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.q_proj", l);
+        qtest_add_trellis_weight(&list, nm, HEADS * HD, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.k_proj", l);
+        qtest_add_trellis_weight(&list, nm, KV_HEADS * HD, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.v_proj", l);
+        qtest_add_trellis_weight(&list, nm, KV_HEADS * HD, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+
+        float *qb = (float *)malloc((size_t)(HEADS * HD) * sizeof(float));
+        float *kb = (float *)malloc((size_t)(KV_HEADS * HD) * sizeof(float));
+        float *vb = (float *)malloc((size_t)(KV_HEADS * HD) * sizeof(float));
+        CHECK(qb && kb && vb, "malloc qkv bias");
+        for (int i = 0; i < HEADS * HD; ++i) qb[i] = rng_f32(&seed, -0.05f, 0.05f);
+        for (int i = 0; i < KV_HEADS * HD; ++i) {
+            kb[i] = rng_f32(&seed, -0.05f, 0.05f);
+            vb[i] = rng_f32(&seed, -0.05f, 0.05f);
+        }
+        size_t dqb[1] = {HEADS * HD};
+        size_t dkvb[1] = {KV_HEADS * HD};
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.q_proj.bias", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dqb, qb, (size_t)(HEADS * HD) * sizeof(float));
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.k_proj.bias", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dkvb, kb, (size_t)(KV_HEADS * HD) * sizeof(float));
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.v_proj.bias", l);
+        qtest_push_tensor(&list, nm, "f32", 1U, dkvb, vb, (size_t)(KV_HEADS * HD) * sizeof(float));
+        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.o_proj", l);
+        qtest_add_trellis_weight(&list, nm, HIDDEN, HEADS * HD, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.mlp.gate_proj", l);
+        qtest_add_trellis_weight(&list, nm, FF, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.mlp.up_proj", l);
+        qtest_add_trellis_weight(&list, nm, FF, HIDDEN, 256U, rot, suh, dr16, ci, stb, &seed);
+        snprintf(nm, sizeof(nm), "model.layers.%u.mlp.down_proj", l);
+        qtest_add_trellis_weight(&list, nm, HIDDEN, FF, 256U, rot, suh, dr16, ci, stb, &seed);
+    }
+
+    size_t dnorm[1] = {HIDDEN};
+    float *fn = (float *)malloc(HIDDEN * sizeof(float));
+    CHECK(fn != nullptr, "malloc final norm");
+    for (int i = 0; i < HIDDEN; ++i) fn[i] = 1.0f;
+    qtest_push_tensor(&list, "model.norm.weight", "f32", 1U, dnorm, fn, HIDDEN * sizeof(float));
+
+    char footer[4096];
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+             "\"rope_theta\":10000.0,\"tie_word_embeddings\":true,\"attention_bias\":true},"
+             "\"quantization\":{\"quant_method\":\"vtq\",\"formats\":["
+             "{\"fmt_code\":20,\"gain_u8\":[48,80],\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,"
+             "\"tab_div\":64,\"tab_u8\":[4,12,20,28,36,44,52,60,68,76,84,92,100,108,116,124]}},"
+             "{\"fmt_code\":25,\"gain_u8\":[40,76],\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,"
+             "\"tab_div\":64,\"tab_u8\":[3,7,11,15,19,23,27,31,35,39,43,47,51,55,59,63,"
+             "67,71,75,79,83,87,91,95,99,103,107,111,115,119,123,127]}}]}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+
+    char vpath[256];
+    snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_fallback_%ld.vtq",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+    qtest_write_vtq(vpath, footer, &list);
+
+    velri_ctx *ectx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ectx), "create engine ctx for fallback parity");
+    velri_model *model = nullptr;
+    CHECK_RC(velri_model_load_file(ectx, vpath, &model), "load synth trellis vtq");
+
+    const char *placements[3] = {
+        "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}",
+        "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}",
+        ("{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\","
+         "\"hidden-layers\":{\"0\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}}}"),
+    };
+    const char *pnames[3] = {"CPU", "Vulkan", "Hybrid(CPU+Vulkan)"};
+    uint32_t dev_cnt = velri_ctx_device_count(ectx);
+    int num_p = (dev_cnt >= 2U) ? 3 : 1;
+    const int32_t toks[4] = {2, 13, 7, 29};
+    const velri_sampling_params greedy = {.temperature = 0.0f};
+
+    for (int p = 0; p < num_p; ++p) {
+        velri_program_options popts = {
+            .placement_json = placements[p],
+            .placement_json_len = strlen(placements[p]),
+            .max_ctx = 16U,
+            .prefill_chunk_size = 8U,
+        };
+
+        /* 1. Native provider path */
+        velri_format_set_custom_providers_enabled(true);
+        velri_program *prov_prog = nullptr;
+        CHECK_RC(velri_program_prepare(ectx, model, &popts, &prov_prog), "prepare provider");
+        velri_session *prov_sess = nullptr;
+        CHECK_RC(velri_session_create(prov_prog, nullptr, &prov_sess), "session provider");
+        velri_step_result prov_pre = {0}, prov_dec = {0};
+        CHECK_RC(velri_session_step(prov_sess, toks, 4U, &greedy, nullptr, &prov_pre),
+                 "provider prefill");
+        float prov_pre_logits[VOCAB];
+        memcpy(prov_pre_logits, prov_pre.logits, sizeof(prov_pre_logits));
+        int32_t prov_pre_tok = prov_pre.sampled_token;
+
+        CHECK_RC(velri_session_reset(prov_sess), "provider reset");
+        for (int t = 0; t < 4; ++t) {
+            CHECK_RC(velri_session_step(prov_sess, &toks[t], 1U, &greedy, nullptr, &prov_dec),
+                     "provider decode");
+        }
+        float prov_dec_logits[VOCAB];
+        memcpy(prov_dec_logits, prov_dec.logits, sizeof(prov_dec_logits));
+        int32_t prov_dec_tok = prov_dec.sampled_token;
+        CHECK_RC(velri_session_destroy(prov_sess), "destroy prov_sess");
+        CHECK_RC(velri_program_destroy(prov_prog), "destroy prov_prog");
+
+        /* 2. Provider lookup disabled -> pure-MatOp fallback path (dry-run + live run) */
+        velri_format_set_custom_providers_enabled(false);
+        velri_program_options dry_opts = popts;
+        dry_opts.dry_run = true;
+        velri_program *dry_prog = nullptr;
+        CHECK_RC(velri_program_prepare(ectx, model, &dry_opts, &dry_prog), "dry-run fallback");
+        CHECK_RC(velri_program_destroy(dry_prog), "destroy dry_prog");
+
+        velri_program *fb_prog = nullptr;
+        CHECK_RC(velri_program_prepare(ectx, model, &popts, &fb_prog), "prepare fallback");
+        velri_session *fb_sess = nullptr;
+        CHECK_RC(velri_session_create(fb_prog, nullptr, &fb_sess), "session fallback");
+        velri_step_result fb_pre = {0}, fb_dec = {0};
+        CHECK_RC(velri_session_step(fb_sess, toks, 4U, &greedy, nullptr, &fb_pre),
+                 "fallback prefill");
+        CHECK(fb_pre.last_step_allocs == 0U, "zero hot-path allocs on fallback prefill");
+        CHECK(fb_pre.sampled_token == prov_pre_tok, "fallback prefill greedy token matches provider");
+        float max_pre_err = 0.0f;
+        for (int v = 0; v < VOCAB; ++v) {
+            CHECK(isfinite(fb_pre.logits[v]), "fallback prefill logits finite");
+            float e = fabsf(fb_pre.logits[v] - prov_pre_logits[v]);
+            if (e > max_pre_err) max_pre_err = e;
+        }
+        CHECK(max_pre_err < 1e-4f, "fallback prefill logits match provider within VTQ tolerance");
+
+        CHECK_RC(velri_session_reset(fb_sess), "fallback reset");
+        for (int t = 0; t < 4; ++t) {
+            CHECK_RC(velri_session_step(fb_sess, &toks[t], 1U, &greedy, nullptr, &fb_dec),
+                     "fallback decode");
+            CHECK(fb_dec.last_step_allocs == 0U, "zero hot-path allocs on fallback decode");
+        }
+        CHECK(fb_dec.sampled_token == prov_dec_tok, "fallback decode greedy token matches provider");
+        float max_dec_err = 0.0f;
+        for (int v = 0; v < VOCAB; ++v) {
+            float e = fabsf(fb_dec.logits[v] - prov_dec_logits[v]);
+            if (e > max_dec_err) max_dec_err = e;
+        }
+        CHECK(max_dec_err < 1e-4f, "fallback decode logits match provider within VTQ tolerance");
+
+        printf("  [OK] VTQ CUSTOM-op pure-MatOp fallback parity [%s]: prefill_err=%.3e decode_err=%.3e\n",
+               pnames[p], max_pre_err, max_dec_err);
+
+        CHECK_RC(velri_session_destroy(fb_sess), "destroy fb_sess");
+        CHECK_RC(velri_program_destroy(fb_prog), "destroy fb_prog");
+        velri_format_set_custom_providers_enabled(true);
+    }
+
+    CHECK_RC(velri_model_destroy(model), "destroy synth trellis model");
+    CHECK_RC(velri_ctx_destroy(ectx), "destroy engine ctx");
+    remove(vpath);
+    for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--verify-vtq") == 0) {
         verify_vtq_file_against_ref(argv[2], argv[3]);
@@ -961,6 +1335,7 @@ int main(int argc, char **argv) {
     test_trellis_gather_cpu_vs_gpu(ctx, gather_id);
     test_trellis_negative_validation(ctx, trellis_id, gather_id);
     velri_context_destroy(ctx);
-    printf("ALL Stage 1+2+3 VTQ plugin & quantization tests PASSED!\n");
+    test_vtq_trellis_custom_op_fallback_parity();
+    printf("ALL Stage 1+2+3+F4 VTQ plugin, quantization & fallback tests PASSED!\n");
     return 0;
 }

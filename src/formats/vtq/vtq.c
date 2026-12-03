@@ -1717,6 +1717,7 @@ const velri_format_vtable *velri_format_vtq_vtable(void) {
         .tensor_at = vtq_tensor_at,
         .read_metadata = vtq_read_metadata,
         .attach_builder = velri_vtq_attach_builder,
+        .materialize_weight = velri_vtq_materialize_weight,
         .read_quant_codecs = velri_vtq_read_quant_codecs,
         .release_host_pages = vtq_release_host_pages,
         .stream_begin = vtq_stream_begin,
