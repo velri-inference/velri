@@ -10,7 +10,7 @@ description: >-
 
 ## 1. Layer Boundaries
 1. **Velri Apps (`apps/`):** depend ONLY on `include/velri/velri.h`.
-2. **Velri Engine (`src/{json,config,formats,models,runtime}/`):** depends ONLY on `velri-lib/include/velri_lib/`. Never hardcodes `"cpu"` / `"vulkan"` or backend-specific config structs.
+2. **Velri Engine (`src/{json,config,formats,models,runtime}/`):** depends ONLY on `velri-lib/include/velri_lib/`. Never hardcodes `"cpu"` / `"vulkan"` or backend-specific config structs. Exception: format plugins under `src/formats/` may include optional brick extension headers (`<velri_lib/backend_*_ext.h>`) strictly inside a matching `#if ... __has_include(<same header>)` guard so deleting any backend brick leaves zero broken includes.
 3. **Velri-lib Blocks (`velri-lib/src/{blocks,layers}/`):** 100% backend-agnostic atomic blocks built solely from `ops/` MatOps (+ optional semantic region tags).
 4. **Velri-lib Core (`velri-lib/src/{platform,core,ops,graph,plan,runtime}/`):** device-agnostic Graph IR, MatOp validator, Backend Registry, Planner (runs optional backend region lowering *before* liveness scratch allocation), and Executor.
 5. **Velri-lib Backends (`velri-lib/src/backend/<name>/`):** self-contained Lego bricks implementing `velri_backend_vtable` (Contract v4).
