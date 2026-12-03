@@ -2,14 +2,18 @@
 
 [Русский](../RU/roadmap.md)
 
-The goal is a verifiable, maintainable, fast native C23 engine (with zero Python or PyTorch at runtime) powered by a unified library of composable **Khronos Slang (`slangc` AOT)** kernels and **CPU + Vulkan** as the first backends. Every new or migrated piece is accepted only after checking correctness, memory cost, and full execution time.
+The goal is a verifiable, maintainable, fast native C23 engine (with zero Python or PyTorch at runtime) built on `velri-lib`, a library of composable MatOp kernels with **CPU + Vulkan** as the first backends. Every new or migrated piece is accepted only after checking correctness, memory cost, and full execution time.
 
-Stages express dependencies; independent tracks (e.g., weight container formats and Slang PoC) may progress in parallel.
+**Kernel languages.** Kernels are currently compiled AOT from **Khronos Slang** (`slangc`). Decided in December 2026: kernels move to **C (CPU)** and **GLSL (Vulkan)**, because the Slang compiler is young and its bugs keep costing time. A future CUDA backend, if needed, would use CUDA C++.
+
+**Lego bricks are a hard requirement:** a new backend is one directory `velri-lib/src/backend/<name>/`, a new weight format is one directory `src/formats/<name>/`, with zero edits elsewhere.
+
+Stages express dependencies. Every non-trivial stage starts with a one-page design approved by the project owner.
 
 ---
 
 ### Stage 0 *(Completed, archived on `archive/c23-cpu-legacy`)* — Initial C23/SIMD Baseline
-This stage built the initial handwritten C23/SIMD CPU suite (`VelriLib::cpu` and legacy `cpu_linear`), the persistent `velri_pool` (pthreads), independent FP64/INT64 references, and root `Velri` integration (subdirectory and installed `VelriLib` CMake package). The handwritten SIMD suite served as the accuracy and throughput benchmark bar for Slang CPU and is preserved on branch `archive/c23-cpu-legacy` now that `main` is pure Slang-first.
+This stage built the initial handwritten C23/SIMD CPU suite (`VelriLib::cpu` and legacy `cpu_linear`), the persistent `velri_pool` (pthreads), independent FP64/INT64 references, and root `Velri` integration (subdirectory and installed `VelriLib` CMake package). The handwritten SIMD suite served as the accuracy and throughput bar for Slang CPU and is preserved on branch `archive/c23-cpu-legacy`.
 
 ---
 
@@ -17,61 +21,77 @@ This stage built the initial handwritten C23/SIMD CPU suite (`VelriLib::cpu` and
 Implemented the `VelriLib::velri` library core ([velri-lib/docs/EN/architecture.md](../../velri-lib/docs/EN/architecture.md)):
 - `Storage` / `TensorView`, explicit K/V roles (`VELRI_KV_SEPARATE` / `SHARED` / `DERIVED`), central operation registry, graph builder, and liveness-based scratch arena memory planner with UMA-aware reporting;
 - 6-group C backend contract (`query_operation`, `prepare_op`, `submit`, `poll`, `wait`), static registration, and automatic `Device A → RAM staging → Device B` transfers;
-- modular backend bricks (`-DVELRI_BACKENDS="cpu;vulkan"`, verified down to `""`), plus controllable `mock_async` backend (`tests/core/test_core_contract.c`: 2 concurrent SwiGLU MLP slots, pre-accept rejection, post-accept/partial-accept drain, 3-window cancellation, RAM bus transfers, and hybrid CPU↔Vulkan).
+- modular backend bricks (`-DVELRI_BACKENDS="cpu;vulkan"`, verified down to `""`), plus controllable `mock_async` backend (`tests/core/test_core_contract.c`).
 
 ---
 
-### Stage 2 *(Completed)* — Slang-First MatOps AOT (CPU + Vulkan)
-`slangc` is integrated into CMake as a required build-time AOT compiler ([velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md)):
-- authored shared Slang modules (`common/` + `ops/`) covering core MatOps: `GEMV`/`GEMM` (`F64`, `FP32`, `FP16`, `BF16`, `W8A8`, `W8A32`, mixed modes), `RMSNorm`, `Add+RMSNorm`, `LayerNorm`, `RoPE`, activations, `GatedMLP`, `Softmax`, `FWHT`, `QuantRow`, and conversions;
-- compiled the shared `.slang` sources AOT to **SPIR-V 1.6** (35 `spirv-val`-verified shaders including `CoopMat` and `Split-K`) and **CPU `.o`** (`base`/`avx2`/`avx512` on x86-64 with zero per-ISA source duplication);
-- integrated CPU `.o` dispatch directly over `velri_pool` (`VelriLib::cpu`) with `0 B` heap allocation; verified numerical accuracy against independent C23 references (`bench_slang_cpu --verify-only`, `bench_vulkan --verify-only`) and measured against CPU and GPU physical ceilings; recorded remaining `slang-llvm` gaps (`BF16`/`VNNI`).
+### Stage 2 *(Completed)* — Slang MatOps AOT (CPU + Vulkan)
+`slangc` is integrated into CMake as a build-time AOT compiler ([velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md)): shared Slang modules for the core MatOps (`GEMV`/`GEMM` in `F64`/`FP32`/`FP16`/`BF16`/`W8A8`/`W8A32`, norms, `RoPE`, activations, `Softmax`, `FWHT`, `QuantRow`, conversions), compiled to SPIR-V 1.6 and CPU `.o` (`base`/`avx2`/`avx512`), dispatched over `velri_pool` with `0 B` hot-path allocation and verified against independent C23 references. Stages 7–9 replace this toolchain.
 
 ---
 
-### Stage 3 *(Completed)* — End-to-End Synthetic Decoder & Engine Skeleton (CPU + Vulkan + Hybrid)
-Assembled reusable blocks (`src/blocks/blocks.h`) over `velri-lib`'s graph builder and region emitters (`velri-lib/include/velri_lib/builder.h`), streaming C23 JSON & cascading placement (`src/json/json.c`, `src/config/placement.{h,c}`), declarative GPT-2 and Llama/Qwen2 architectures (`src/models/arch/{gpt2,llama}.c`), DAG barrier elision + persistent Vulkan decode graph capture + FlashDecoding Split-KV, and the public C23 runtime (`include/velri/velri.h`: `Context`, `Model`, single/dual-plan zero-duplication `Program`, `Session`, zero-alloc sampler).
+### Stage 3 *(Completed)* — End-to-End Decoder & Engine Skeleton (CPU + Vulkan + Hybrid)
+Streaming C23 JSON & cascading placement (`src/json/json.c`, `src/config/`), declarative architectures (`src/models/arch/`), DAG barrier elision, persistent Vulkan decode graph capture, FlashDecoding Split-KV, and the public C23 runtime (`include/velri/velri.h`: `Context`, `Model`, single/dual-plan zero-duplication `Program`, `Session`, zero-alloc sampler).
 
-**Verified:** synthetic `prefill` and `decode` match independent fixtures across chunked/single-token splits, CPU, Vulkan, and hybrid `prefill-compute != compute` dual-plan placements with 0 weight/KV duplication, `0 B` hot-path allocations, multi-session isolation, and safe cancellation/reset (`gpt2_blocks`, `config_placement`, `engine_runtime`, `core_contract`).
-
----
-
-### Stage 4 — Slang CPU Expansion, `slang-llvm` Improvements, and Portability
-Add block-level and quantized Slang CPU kernels, close the recorded `slang-llvm` gaps (`AVX512_BF16`, `AVX512_VNNI`), and expand guard-page contract testing plus AArch64/RISC-V cross-compilation (via LLVM IR).
-
-**Acceptance:** all CPU kernels pass contract tests (guard pages, ASan/UBSan, x86/AArch64/RISC-V QEMU); Windows (Clang + native worker pool) and Android NDK builds are verified.
+**Verified:** `prefill` and `decode` match independent fixtures across chunked/single-token splits on CPU, Vulkan, and hybrid `prefill-compute != compute` dual-plan placements with 0 weight/KV duplication, `0 B` hot-path allocations, multi-session isolation, and safe cancellation/reset.
 
 ---
 
-### Stage 5 — Real Model Loading
-Implement `.vtq` weight-format loading (using the built-in streaming C23 JSON footer scanner), real weight binding for dense family adapters (`GPT-2` / `Llama` / `Qwen`), tokenizer, chat templates, and CLI `inspect` / `run`.
-
-**Acceptance:** full-model `token IDs` and logits match an independent reference; `inspect` accurately reports devices, resolved placement, and memory budgets.
+### Stage 4 *(Completed)* — Real Models and Applications
+Plug-in weight formats (`src/formats/<name>/`, starting with `.vtq`), typed-source BPE tokenizer (`src/tokenizer/`), real weight binding for GPT-2 and Llama/Qwen2 family adapters, UNIX CLI (`apps/cli`) and OpenAI-compatible HTTP server with chat templates (`apps/oai`).
 
 ---
 
-### Stage 6 — First Vulkan Backend
-Integrate `Vulkan-Headers`, `volk`, `VMA`, and Slang SPIR-V kernels (Vulkan 1.1 baseline + capability-gated `CoopMat`/subgroups/FP16/BF16/INT8).
-
-**Acceptance:** end-to-end Vulkan decoder matches CPU within tolerances, passes Vulkan API and synchronization validation layers, and is measured across multiple GPU vendors and Android.
-
----
-
-### Stage 7 — Hybrid CPU + Vulkan Execution
-Implement mixed CPU + GPU plans over RAM staging, explicit layout conversions, cross-queue/pool dependencies ([velri-lib/docs/EN/execution.md](../../velri-lib/docs/EN/execution.md)), followed by disk-backed tables (PLE).
-
-**Acceptance:** changing placement (`vulkan:0` / `cpu:0` compute; `vram:0` / `ram:0` / `disk` storage) preserves accuracy within tolerances; peak memory (including UMA), cancellation, errors, and transfer p50/p99 latencies are verified.
+### Stage 5 *(Completed, December 2026)* — Audit and Clean Contracts
+- **Audit:** 74 findings fixed and independently reviewed.
+- **Universal attention:** scalar flash attention for any subgroup size (16/32/64) and multi-token prefill; vendor-only NV FA2 path removed; generic `attention_prefill` kept as fallback where it measured faster.
+- **Format plug-in contract:** auto-discovered formats, canonical HuggingFace tensor names, typed tokenizer source, and a pure-MatOp fallback for every `VELRI_OP_CUSTOM`, so any backend runs any format (proven by a toy test format).
+- **`velri-lib` / engine split:** `velri-lib` keeps only graph IR, MatOps, typed graph builder (`velri_lib/builder.h`), canonical region emitters (`velri_region_sdpa`), planner, executor, and backends; blocks, layers, named weight manifest, placement scopes, KV sizing, and format hooks live in the engine (`src/blocks/`). Enforced by `tools/check_architecture.py`.
 
 ---
 
-### Stage 8 — Advanced Architectures and Quantized Paths
-Add `GatedDeltaNet`, `QSA`, `MoE`, `Hyper-Connections`, `PLE`, fused Slang paths such as bufferless `K = RoPE(V * w_k)` (`Gemma 4`), plus the active low-bit quantization format and `velri-quantize`.
+### Stage 6 — Fusion via Semantic Regions and Backend Tiers
+Replace per-backend pattern matchers (including the order-dependent fast-W8 layer recognizer) with library region emitters (`GATED_MLP`, `QKV_PROJ`, `ADD_RMSNORM`, …). A backend declares which regions it supports and provides one kernel per region. Backend tiers: **T0** pure MatOps, **T1** + SDPA, **T2** + regions.
+
+**Acceptance:** one conformance suite parameterized by backend vtable passes on every backend and tier; decode/prefill throughput is not worse than before.
+
+---
+
+### Stage 7 — Vulkan Kernels: Slang → GLSL
+Port Vulkan kernels batch by kernel family.
+
+**Acceptance:** per-batch parity tests against the previous kernels and independent references; no throughput regression beyond noise.
+
+---
+
+### Stage 8 — CPU Kernels: Slang → C
+One C source compiled per ISA using vector extensions and autovectorization, with no per-ISA intrinsic zoo (VNNI dot product excepted). Shared constants live in one C/GLSL header; formulas are guarded by reference tests.
+
+**Acceptance:** same as Stage 7, on x86-64 `base`/`avx2`/`avx512`.
+
+---
+
+### Stage 9 — Toolchain and Rules Cleanup
+Remove `slangc` from the build and CI; update `AGENTS.md`, skills, and EN/RU docs for the new languages, backend tiers, and region contract.
+
+---
+
+### Stage 10 — Performance at ≥ 90% of the Hardware Ceiling
+The ceiling is measured, not quoted: decode against a memory-bandwidth roofline (bytes read per token / bandwidth from our own STREAM-style microbenchmark), prefill against a compute roofline (useful FLOPs / peak from a GEMM microbenchmark per dtype). A design page fixes which models, quantization formats, context lengths, and batch sizes count, and how `bench_session` reports the percentage. Then per-kernel profiling against the roofline and fixing the largest gaps.
+
+**Acceptance:** ≥ 90% of the measured ceiling on the agreed model set for CPU and Vulkan, decode and prefill.
+
+---
+
+### Stage 11 — Advanced Architectures
+MoE first (new atomic MatOps such as `TOPK`, expert-indexed linear, weighted combine; MoE block in the engine plus a region emitter in the library), then `GatedDeltaNet` (`SIGMOID`/`SOFTPLUS`/`EXP`, depthwise `CONV1D`, `CUMSUM`, triangular solve, GDN region, batch-engine state). Later: sparse attention (`QSA`), `Hyper-Connections`, `PLE`, low-bit quantization with `velri-quantize`.
 
 **Acceptance:** each mechanism and full model match independent reference implementations; shared blocks remain free of family-name branches.
 
 ---
 
-### Stage 9 — Applications and Multi-Request Serving
-Build out CLI/chat, optional HTTP/SSE server (`serve`), multi-request batching, `prefix reuse`, speculative decoding (`MTP` / `Gemma4Assistant`), and multimodal encoders (`ViT`, `Conformer`, direct patch projection).
-
-**Acceptance:** strict session isolation, bounded queues with backpressure, clean cancellation on client disconnect, and verified speculative commit/rollback.
+### Later (unordered)
+- **Portability:** AArch64/RISC-V builds and QEMU tests, Windows (Clang + native worker pool), Android NDK, guard-page contract tests for CPU kernels.
+- **Vulkan breadth:** measurements across GPU vendors and Android; clean Vulkan validation and synchronization layers.
+- **Hybrid execution:** disk-backed tables (PLE), transfer p50/p99 latencies, peak-memory verification across `vram`/`ram`/`disk` placements.
+- **Serving:** multi-request batching, prefix reuse, speculative decoding (`MTP`), multimodal encoders (`ViT`, `Conformer`), bounded queues with backpressure and cancellation on client disconnect.
