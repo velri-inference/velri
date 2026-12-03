@@ -14,16 +14,17 @@ enum {
 
 /*
  * Compile a HuggingFace Jinja2 chat template once into an immutable, thread-safe program
- * (`oai_jinja_prog`), and evaluate it per request against `msgs[0..num_msgs-1]`.
+ * (`oai_jinja_prog`), and evaluate it per request against `inputs`.
  *
- * Exposes standard HF variables: `messages`, `add_generation_prompt`, `bos_token`, `eos_token`,
- * `enable_thinking`. Hard-bounded by depth, step count, output size, and arena size.
+ * Exposes standard HF variables & helpers: `messages` (all fields), `tools`, `tool_choice`,
+ * `add_generation_prompt`, `bos_token`, `eos_token`, `enable_thinking`, `strftime_now`,
+ * `raise_exception`, plus per-request `chat_template_kwargs`.
+ * Hard-bounded by depth, step count, output size, and arena size.
  */
 oai_jinja_prog *oai_jinja_compile(const char *tpl, size_t tpl_len);
 void oai_jinja_free(oai_jinja_prog *prog);
 
-bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, size_t num_msgs,
-                    bool add_generation_prompt, bool enable_thinking, const char *bos_token,
-                    const char *eos_token, oai_tbuf *out);
+bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, oai_tbuf *out,
+                    char *err_msg, size_t err_cap);
 
 #endif /* VELRI_OAI_JINJA_H */

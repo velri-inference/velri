@@ -126,6 +126,16 @@ typedef struct {
     char role[32];
     char *content;
     size_t content_len;
+    bool has_content;
+    bool content_is_null;
+    char *name;
+    size_t name_len;
+    char *tool_call_id;
+    size_t tool_call_id_len;
+    char *reasoning_content;
+    size_t reasoning_content_len;
+    char *tool_calls_json;
+    size_t tool_calls_json_len;
 } oai_chat_message;
 
 typedef struct {
@@ -137,6 +147,13 @@ typedef struct {
     oai_chat_message *messages; /* Used for /v1/chat/completions */
     size_t num_messages;
     size_t cap_messages;
+
+    char *tools_json;
+    size_t tools_json_len;
+    char *tool_choice_json;
+    size_t tool_choice_json_len;
+    char *chat_template_kwargs_json;
+    size_t chat_template_kwargs_json_len;
 
     velri_sampling_params sampling;
     bool has_seed;
@@ -160,12 +177,29 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
 
 typedef struct oai_jinja_prog oai_jinja_prog;
 
+typedef struct {
+    const oai_chat_message *messages;
+    size_t num_messages;
+    const char *tools_json;
+    size_t tools_json_len;
+    const char *tool_choice_json;
+    size_t tool_choice_json_len;
+    const char *kwargs_json;
+    size_t kwargs_json_len;
+    bool add_generation_prompt;
+    bool enable_thinking;
+    const char *bos_token;
+    const char *eos_token;
+    int64_t now_unix_sec; /* 0 => current UTC time; !=0 => deterministic UTC timestamp */
+} oai_jinja_inputs;
+
 bool oai_chat_template_valid(const char *name);
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
-                            const oai_jinja_prog *compiled_tpl, bool enable_thinking,
-                            const oai_chat_message *msgs, size_t num_msgs, oai_tbuf *out_prompt,
+                            const oai_jinja_prog *compiled_tpl, const oai_jinja_inputs *inputs,
+                            oai_tbuf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
-                            uint32_t *io_num_stops, bool *out_add_bos);
+                            uint32_t *io_num_stops, bool *out_add_bos, char *err_msg,
+                            size_t err_cap);
 
 /* Encode a trust-annotated prompt span-by-span: trusted spans with VELRI_TOKENIZE_PARSE_SPECIAL,
  * untrusted spans without it. Uses two-call sizing matching `velri_tokenize`. */

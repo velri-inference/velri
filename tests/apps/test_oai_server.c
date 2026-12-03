@@ -99,8 +99,15 @@ static bool test_jinja_render_tbuf(const char *tpl, size_t tpl_len, const oai_ch
         oai_tbuf_clear(out);
         return false;
     }
-    bool ok = oai_jinja_eval(prog, msgs, num_msgs, add_generation_prompt, enable_thinking,
-                             bos_token, eos_token, out);
+    oai_jinja_inputs jin = {
+        .messages = msgs,
+        .num_messages = num_msgs,
+        .add_generation_prompt = add_generation_prompt,
+        .enable_thinking = enable_thinking,
+        .bos_token = bos_token,
+        .eos_token = eos_token,
+    };
+    bool ok = oai_jinja_eval(prog, &jin, out, nullptr, 0U);
     oai_jinja_free(prog);
     return ok;
 }
@@ -379,8 +386,14 @@ static void test_chat_templates(void) {
         char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN];
         uint32_t nstops = 0U;
         bool add_bos = false;
-        CHECK(oai_format_chat_prompt(nullptr, cases[i].tpl, nullptr, true, msgs, 2U, &out,
-                                     stops, &nstops, &add_bos),
+        oai_jinja_inputs jin = {
+            .messages = msgs,
+            .num_messages = 2U,
+            .add_generation_prompt = true,
+            .enable_thinking = true,
+        };
+        CHECK(oai_format_chat_prompt(nullptr, cases[i].tpl, nullptr, &jin, &out, stops, &nstops,
+                                     &add_bos, nullptr, 0U),
               cases[i].tpl);
         CHECK(out.text.data && strstr(out.text.data, cases[i].must_contain) != nullptr,
               cases[i].tpl);
@@ -417,12 +430,22 @@ static void test_chat_templates(void) {
             "{%- if add_generation_prompt -%}<|im_start|>assistant\n{% if enable_thinking %}<think>\n{% endif %}{%- endif -%}";
         oai_jinja_prog *q3_prog = oai_jinja_compile(qwen3_tpl, strlen(qwen3_tpl));
         CHECK(q3_prog != nullptr, "compile qwen3 jinja template once");
-        CHECK(oai_jinja_eval(q3_prog, jmsgs, 4U, true, true, "", "<|im_end|>", &out),
+        oai_jinja_inputs q3_on = {
+            .messages = jmsgs,
+            .num_messages = 4U,
+            .add_generation_prompt = true,
+            .enable_thinking = true,
+            .bos_token = "",
+            .eos_token = "<|im_end|>",
+        };
+        CHECK(oai_jinja_eval(q3_prog, &q3_on, &out, nullptr, 0U),
               "jinja qwen3 eval (enable_thinking=true)");
         CHECK(out.text.data && strstr(out.text.data, "<|im_start|>assistant\nHello<|im_end|>\n") != nullptr &&
                   strstr(out.text.data, "<|im_start|>assistant\n<think>\n") != nullptr,
               "jinja qwen3 strips prior think and emits <think> when enable_thinking=true");
-        CHECK(oai_jinja_eval(q3_prog, jmsgs, 4U, true, false, "", "<|im_end|>", &out),
+        oai_jinja_inputs q3_off = q3_on;
+        q3_off.enable_thinking = false;
+        CHECK(oai_jinja_eval(q3_prog, &q3_off, &out, nullptr, 0U),
               "jinja qwen3 eval (enable_thinking=false)");
         CHECK(out.text.data && strstr(out.text.data, "<|im_start|>assistant\nHello<|im_end|>\n") != nullptr &&
                   strstr(out.text.data, "<think>\n") == nullptr,
@@ -559,18 +582,26 @@ static void test_chat_templates(void) {
         char bstop_buf[OAI_MAX_STOPS][OAI_MAX_STOP_LEN] = {0};
         uint32_t bstops = 0U;
         bool badd_bos = false;
-        CHECK(!oai_format_chat_prompt(broken_tok, "auto", bprog, true, jmsgs, 1U, &out,
-                                      bstop_buf, &bstops, &badd_bos),
+        oai_jinja_inputs bjin = {
+            .messages = jmsgs,
+            .num_messages = 1U,
+            .add_generation_prompt = true,
+            .enable_thinking = true,
+        };
+        char berr[128] = {0};
+        CHECK(!oai_format_chat_prompt(broken_tok, "auto", bprog, &bjin, &out, bstop_buf, &bstops,
+                                      &badd_bos, berr, sizeof(berr)),
               "auto mode returns error when model Jinja template fails at eval (no silent family fallback)");
-        CHECK(out.text.len == 0U, "failed auto render leaves output buffer empty");
+        CHECK(out.text.len == 0U && berr[0] != '\0', "failed auto render leaves output buffer empty and sets err");
         oai_jinja_free(bprog);
-        CHECK(!oai_format_chat_prompt(broken_tok, "auto", nullptr, true, jmsgs, 1U, &out,
-                                      bstop_buf, &bstops, &badd_bos),
+        berr[0] = '\0';
+        CHECK(!oai_format_chat_prompt(broken_tok, "auto", nullptr, &bjin, &out, bstop_buf, &bstops,
+                                      &badd_bos, berr, sizeof(berr)),
               "auto mode returns error when compiled_tpl is null (compile failure)");
-        CHECK(out.text.len == 0U, "failed auto compile leaves output buffer empty");
+        CHECK(out.text.len == 0U && berr[0] != '\0', "failed auto compile leaves output buffer empty and sets err");
         /* Explicit family override still works even if model template is broken. */
-        CHECK(oai_format_chat_prompt(broken_tok, "chatml", nullptr, true, jmsgs, 1U, &out,
-                                     bstop_buf, &bstops, &badd_bos) &&
+        CHECK(oai_format_chat_prompt(broken_tok, "chatml", nullptr, &bjin, &out, bstop_buf,
+                                     &bstops, &badd_bos, nullptr, 0U) &&
                   out.text.len > 0U,
               "explicit family override still formats prompt");
         velri_tokenizer_destroy(broken_tok);
@@ -723,6 +754,128 @@ static void test_special_token_safety(void) {
 
     oai_tbuf_free(&out);
     printf("  [PASS] special-token safety (Jinja trust-span propagation + injection defense)\n");
+}
+
+static void test_full_messages_and_template_vars(void) {
+    char perr[256] = {0};
+    oai_gen_request req;
+
+    /* 1. All 5 roles + name + tool_calls + tool_call_id + reasoning_content + tools + tool_choice
+     *    + chat_template_kwargs parsed cleanly. */
+    const char *full_req =
+        "{"
+        "\"model\":\"m\","
+        "\"messages\":["
+        "  {\"role\":\"system\",\"content\":\"sys\"},"
+        "  {\"role\":\"developer\",\"content\":\"dev\",\"name\":\"lead\"},"
+        "  {\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"weather?\"}]},"
+        "  {\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"need tool\","
+        "   \"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+        "     \"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]},"
+        "  {\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"name\":\"get_weather\",\"content\":\"20C\"}"
+        "],"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+        "  \"description\":\"Get weather\",\"parameters\":{\"type\":\"object\","
+        "  \"properties\":{\"city\":{\"type\":\"string\"}}}}}],"
+        "\"tool_choice\":\"auto\","
+        "\"chat_template_kwargs\":{\"enable_thinking\":false,\"custom_tag\":\"<|im_end|>\"}"
+        "}";
+    CHECK(oai_parse_gen_request(full_req, strlen(full_req), true, nullptr, &req, perr,
+                                sizeof(perr)),
+          "parse full chat request with all 5 roles, tools, tool_calls, reasoning_content, kwargs");
+    CHECK(req.num_messages == 5U && strcmp(req.messages[1].role, "developer") == 0 &&
+              req.messages[1].name && strcmp(req.messages[1].name, "lead") == 0 &&
+              req.messages[3].content_is_null && !req.messages[3].has_content &&
+              req.messages[3].reasoning_content &&
+              strcmp(req.messages[3].reasoning_content, "need tool") == 0 &&
+              req.messages[3].tool_calls_json && req.messages[4].tool_call_id &&
+              strcmp(req.messages[4].tool_call_id, "call_1") == 0 && req.tools_json &&
+              req.tool_choice_json && req.chat_template_kwargs_json,
+          "all message and request fields preserved");
+
+    /* Evaluate a template that exercises every variable + strftime_now + trust spans. */
+    const char *tpl =
+        "DATE={{ strftime_now('%Y-%m-%d') }}|"
+        "THINK={{ enable_thinking }}|"
+        "TC={{ tool_choice }}|"
+        "TAG={{ custom_tag }}|"
+        "TOOLS={{ tools[0].function.name }}|"
+        "{%- for m in messages -%}"
+        "{{ m.role }}"
+        "{%- if m.name is defined %}[{{ m.name }}]{% endif -%}"
+        "{%- if m.reasoning_content is defined %}<r>{{ m.reasoning_content }}</r>{% endif -%}"
+        "{%- if m.tool_calls is defined %}<tc>{{ m.tool_calls[0].function.name }}={{ m.tool_calls[0].function.arguments | tojson }}</tc>{% endif -%}"
+        "{%- if m.tool_call_id is defined %}<id>{{ m.tool_call_id }}</id>{% endif -%}"
+        ":{% if m.content is string %}{{ m.content }}{% else %}NONE{% endif %};"
+        "{%- endfor -%}";
+    oai_jinja_prog *prog = oai_jinja_compile(tpl, strlen(tpl));
+    CHECK(prog != nullptr, "compile full-vars template");
+    oai_tbuf out;
+    oai_tbuf_init(&out);
+    oai_jinja_inputs jin = {
+        .messages = req.messages,
+        .num_messages = req.num_messages,
+        .tools_json = req.tools_json,
+        .tools_json_len = req.tools_json_len,
+        .tool_choice_json = req.tool_choice_json,
+        .tool_choice_json_len = req.tool_choice_json_len,
+        .kwargs_json = req.chat_template_kwargs_json,
+        .kwargs_json_len = req.chat_template_kwargs_json_len,
+        .add_generation_prompt = true,
+        .enable_thinking = true, /* server default true, overridden to false by kwargs */
+        .bos_token = "<bos>",
+        .eos_token = "<eos>",
+        .now_unix_sec = 1767225600LL, /* 2026-01-01 00:00:00 UTC */
+    };
+    char jerr[256] = {0};
+    CHECK(oai_jinja_eval(prog, &jin, &out, jerr, sizeof(jerr)), "eval full-vars template");
+    CHECK(out.text.data &&
+              strstr(out.text.data, "DATE=2026-01-01|THINK=False|TC=auto|TAG=<|im_end|>|TOOLS=get_weather|") != nullptr &&
+              strstr(out.text.data, "developer[lead]:dev;") != nullptr &&
+              strstr(out.text.data, "assistant<r>need tool</r><tc>get_weather={\"city\": \"Paris\"}</tc>:NONE;") != nullptr &&
+              strstr(out.text.data, "tool[get_weather]<id>call_1</id>:20C;") != nullptr,
+          "all template vars, strftime_now, kwargs override, and tool_calls rendered accurately");
+    /* Verify custom_tag from chat_template_kwargs is UNTRUSTED while DATE=2026-01-01 is TRUSTED. */
+    const char *tag_pos = strstr(out.text.data, "<|im_end|>");
+    CHECK(tag_pos != nullptr && tbuf_byte_trusted(&out, 5U) &&
+              !tbuf_byte_trusted(&out, (size_t)(tag_pos - out.text.data)),
+          "strftime_now is trusted; chat_template_kwargs strings are untrusted");
+    oai_jinja_free(prog);
+    oai_gen_request_free(&req);
+
+    /* 2. raise_exception captures exact message. */
+    {
+        const char *raise_tpl =
+            "{%- if messages[0].role != 'system' %}{{ raise_exception('system message required!') }}{% endif %}ok";
+        oai_jinja_prog *rp = oai_jinja_compile(raise_tpl, strlen(raise_tpl));
+        CHECK(rp != nullptr, "compile raise_exception tpl");
+        oai_chat_message umsg = {.role = "user", .content = "hi", .content_len = 2U};
+        oai_jinja_inputs rjin = {.messages = &umsg, .num_messages = 1U};
+        jerr[0] = '\0';
+        CHECK(!oai_jinja_eval(rp, &rjin, &out, jerr, sizeof(jerr)), "raise_exception fails eval");
+        CHECK(strcmp(jerr, "system message required!") == 0,
+              "raise_exception propagates exact error message");
+        oai_jinja_free(rp);
+    }
+
+    /* 3. Strict validation: non-text content part -> 400 (no silent drop); invalid role -> 400. */
+    const char *bad_reqs[] = {
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"data\":\"abc\"}]}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"missing type\"}]}]}",
+        "{\"messages\":[{\"role\":\"admin\",\"content\":\"hi\"}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":123}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"code\"}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"bogus\"}",
+    };
+    for (size_t i = 0U; i < sizeof(bad_reqs) / sizeof(bad_reqs[0]); ++i) {
+        CHECK(!oai_parse_gen_request(bad_reqs[i], strlen(bad_reqs[i]), true, nullptr, &req, perr,
+                                     sizeof(perr)),
+              "invalid chat request rejected with 400");
+    }
+
+    oai_tbuf_free(&out);
+    printf("  [PASS] full messages (5 roles, name/tool_calls/tool_call_id/reasoning_content), content parts, tools, kwargs, strftime_now, raise_exception\n");
 }
 
 static void extract_json_text_field(const char *resp, char *out, size_t out_cap) {
@@ -1057,6 +1210,7 @@ int main(void) {
     test_server_config_parser();
     test_chat_templates();
     test_special_token_safety();
+    test_full_messages_and_template_vars();
 
     /* Build a tiny deterministic GPT-2 + BPE tokenizer for end-to-end HTTP/SSE testing. */
     enum { VOCAB = 16, MAX_POS = 64, HIDDEN = 32, LAYERS = 1, HEADS = 2, FF = 64 };
@@ -1579,7 +1733,88 @@ int main(void) {
             CHECK(strstr(resp, "200 OK") && strstr(resp, "\"prompt_tokens\":2"),
                   "enable_thinking=true emits <think> token (2 prompt tokens)");
             free(resp);
+
+            /* Per-request chat_template_kwargs overrides server enable_thinking default! */
+            const char *cb_kw =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],"
+                "\"chat_template_kwargs\":{\"enable_thinking\":false},"
+                "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"fn\","
+                "  \"parameters\":{\"type\":\"object\"}}}],\"tool_choice\":\"auto\","
+                "\"max_tokens\":1,\"temperature\":0.0}";
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(cb_kw), cb_kw);
+            resp = http_roundtrip(velri_oai_server_bound_port(s_on), req_buf, &rlen);
+            CHECK(strstr(resp, "200 OK") && strstr(resp, "\"prompt_tokens\":1"),
+                  "chat_template_kwargs enable_thinking=false overrides server default & tools accepted");
+            free(resp);
+
+            /* Non-text content part -> HTTP 400 (no silent drop). */
+            const char *cb_img =
+                "{\"messages\":[{\"role\":\"user\",\"content\":["
+                "{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/a.png\"}}]}],"
+                "\"max_tokens\":1,\"temperature\":0.0}";
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(cb_img), cb_img);
+            resp = http_roundtrip(velri_oai_server_bound_port(s_on), req_buf, &rlen);
+            CHECK(strstr(resp, "400 Bad Request") && strstr(resp, "unsupported content part"),
+                  "non-text content part returns HTTP 400");
+            free(resp);
+
             velri_oai_server_destroy(s_on);
+
+            /* raise_exception in chat template returns HTTP 400 with exact message. */
+            {
+                const char *raise_footer =
+                    "{\"tokenizer\":{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+                    "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,"
+                    "\"hello\":7,\"<|endoftext|>\":15},\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
+                    "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true}],"
+                    "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}},"
+                    "\"chat_template\":\"{{ raise_exception('roles must alternate') }}\",\"tensors\":{}}";
+                char tmp_raise[512];
+                make_temp_vtq_path(tmp_raise, sizeof(tmp_raise), "raise_tpl");
+                FILE *rf = fopen(tmp_raise, "wb");
+                CHECK(rf != nullptr, "create temp raise vtq");
+                uint8_t rhdr[64] = {0};
+                const uint64_t rflen = (uint64_t)strlen(raise_footer);
+                memcpy(rhdr, "VTQ\0", 4U);
+                rhdr[4] = 2U;
+                memcpy(rhdr + 8U, &off64, 8U);
+                memcpy(rhdr + 16U, &rflen, 8U);
+                memcpy(rhdr + 24U, &off64, 8U);
+                CHECK(fwrite(rhdr, 1U, 64U, rf) == 64U &&
+                          fwrite(raise_footer, 1U, (size_t)rflen, rf) == rflen,
+                      "write temp raise vtq");
+                fclose(rf);
+                velri_tokenizer *rtok = nullptr;
+                CHECK_RC(velri_tokenizer_load_from_file(tmp_raise, &rtok, err, sizeof(err)),
+                         "load raise tok");
+                remove(tmp_raise);
+                velri_oai_server *rsrv = nullptr;
+                CHECK_RC(velri_oai_server_create(uprog, rtok, &cfg_on, &rsrv, err, sizeof(err)),
+                         "create raise srv");
+                CHECK_RC(velri_oai_server_start(rsrv, err, sizeof(err)), "start raise srv");
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(cb), cb);
+                resp = http_roundtrip(velri_oai_server_bound_port(rsrv), req_buf, &rlen);
+                CHECK(strstr(resp, "400 Bad Request") && strstr(resp, "roles must alternate"),
+                      "raise_exception returns HTTP 400 with exact exception message");
+                free(resp);
+                velri_oai_server_destroy(rsrv);
+                velri_tokenizer_destroy(rtok);
+            }
+
+            /* Restore cb into req_buf for the split-header test below. */
+            snprintf(req_buf, sizeof(req_buf),
+                     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                     strlen(cb), cb);
 
             /* Thinking disabled: "hello" -> 1 prompt token; also send headers in split chunks. */
             velri_oai_server *s_off = nullptr;

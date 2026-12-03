@@ -1011,11 +1011,28 @@ static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
 
     bool add_bos = false;
     if (job->is_chat) {
-        if (!oai_format_chat_prompt(srv->tok, srv->chat_template, srv->compiled_tpl,
-                                    srv->enable_thinking, job->greq.messages,
-                                    job->greq.num_messages, &prompt_buf, job->greq.stops,
-                                    &job->greq.num_stops, &add_bos)) {
-            err_msg = "failed formatting chat prompt";
+        oai_jinja_inputs jin = {
+            .messages = job->greq.messages,
+            .num_messages = job->greq.num_messages,
+            .tools_json = job->greq.tools_json,
+            .tools_json_len = job->greq.tools_json_len,
+            .tool_choice_json = job->greq.tool_choice_json,
+            .tool_choice_json_len = job->greq.tool_choice_json_len,
+            .kwargs_json = job->greq.chat_template_kwargs_json,
+            .kwargs_json_len = job->greq.chat_template_kwargs_json_len,
+            .add_generation_prompt = true,
+            .enable_thinking = srv->enable_thinking,
+        };
+        char tpl_err[512] = {0};
+        if (!oai_format_chat_prompt(srv->tok, srv->chat_template, srv->compiled_tpl, &jin,
+                                    &prompt_buf, job->greq.stops, &job->greq.num_stops, &add_bos,
+                                    tpl_err, sizeof(tpl_err))) {
+            snprintf(emsg, sizeof(emsg), "%s",
+                     tpl_err[0] ? tpl_err : "failed formatting chat prompt");
+            err_status = 400;
+            err_type = "invalid_request_error";
+            err_msg = emsg;
+            err_ka = job->http_keep_alive;
             goto fail_err;
         }
     } else {

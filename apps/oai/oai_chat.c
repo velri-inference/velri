@@ -1,6 +1,7 @@
 #include "oai_internal.h"
 #include "oai_jinja.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static void append_extra_stop(char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN], uint32_t *io_num,
@@ -89,11 +90,20 @@ static void append_family_stops_from_tpl(const char *tpl, const char *eos_str,
 }
 
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
-                            const oai_jinja_prog *compiled_tpl, bool enable_thinking,
-                            const oai_chat_message *msgs, size_t num_msgs, oai_tbuf *out_prompt,
+                            const oai_jinja_prog *compiled_tpl, const oai_jinja_inputs *inputs,
+                            oai_tbuf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
-                            uint32_t *io_num_stops, bool *out_add_bos) {
+                            uint32_t *io_num_stops, bool *out_add_bos, char *err_msg,
+                            size_t err_cap) {
+    if (err_msg && err_cap > 0U) err_msg[0] = '\0';
     oai_tbuf_clear(out_prompt);
+    if (!inputs) {
+        if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "missing chat inputs");
+        return false;
+    }
+    const oai_chat_message *msgs = inputs->messages;
+    size_t num_msgs = inputs->num_messages;
+
     int32_t bos = tok ? velri_tokenizer_bos_id(tok) : -1;
     int32_t eos = tok ? velri_tokenizer_eos_id(tok) : -1;
     if (out_add_bos) {
@@ -105,6 +115,9 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
     const char *tpl = tok ? velri_tokenizer_chat_template(tok) : nullptr;
     if (is_auto && tpl && tpl[0]) {
         if (!compiled_tpl) {
+            if (err_msg && err_cap > 0U) {
+                snprintf(err_msg, err_cap, "chat template failed to compile");
+            }
             return false;
         }
         char bos_str[128] = {0};
@@ -120,10 +133,15 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
             eos_str[0] = '\0';
             elen = 0U;
         }
-        bool ok = oai_jinja_eval(compiled_tpl, msgs, num_msgs, true, enable_thinking, bos_str,
-                                 eos_str, out_prompt);
+        oai_jinja_inputs eval_in = *inputs;
+        eval_in.bos_token = bos_str;
+        eval_in.eos_token = eos_str;
+        bool ok = oai_jinja_eval(compiled_tpl, &eval_in, out_prompt, err_msg, err_cap);
         if (!ok || out_prompt->text.len == 0U) {
             oai_tbuf_clear(out_prompt);
+            if (err_msg && err_cap > 0U && err_msg[0] == '\0') {
+                snprintf(err_msg, err_cap, "chat template rendered empty output");
+            }
             return false;
         }
         if (out_add_bos && *out_add_bos && blen > 0U && out_prompt->text.len >= blen &&

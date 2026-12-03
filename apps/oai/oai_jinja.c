@@ -1,9 +1,19 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#elif !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "oai_jinja.h"
 
+#include <velri/json.h>
+
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ---- Arena Allocator (Zero-Leak Single-Sweep Cleanup) ---- */
 
@@ -72,9 +82,10 @@ typedef enum {
     JV_UNDEF = 1,
     JV_BOOL = 2,
     JV_INT = 3,
-    JV_STR = 4,
-    JV_LIST = 5,
-    JV_DICT = 6
+    JV_FLOAT = 4,
+    JV_STR = 5,
+    JV_LIST = 6,
+    JV_DICT = 7
 } jv_kind;
 
 typedef struct jv jv;
@@ -106,6 +117,7 @@ struct jv {
     union {
         bool b;
         int64_t i;
+        double f;
         jv_str s;
         jv_list *list;
         jv_dict *dict;
@@ -123,6 +135,7 @@ static jv jv_none(void) { return (jv){.kind = JV_NONE}; }
 static jv jv_undef(void) { return (jv){.kind = JV_UNDEF}; }
 static jv jv_bool(bool b) { return (jv){.kind = JV_BOOL, .u.b = b}; }
 static jv jv_int(int64_t i) { return (jv){.kind = JV_INT, .u.i = i}; }
+static jv jv_float(double f) { return (jv){.kind = JV_FLOAT, .u.f = f}; }
 
 static jv jv_str_view_t(const char *p, size_t n, bool trusted) {
     return (jv){
@@ -296,6 +309,7 @@ static bool jv_truthy(jv v) {
     case JV_UNDEF: return false;
     case JV_BOOL:  return v.u.b;
     case JV_INT:   return v.u.i != 0;
+    case JV_FLOAT: return v.u.f != 0.0;
     case JV_STR:   return v.u.s.len > 0U;
     case JV_LIST:  return v.u.list && v.u.list->len > 0U;
     case JV_DICT:  return v.u.dict && v.u.dict->len > 0U;
@@ -303,16 +317,34 @@ static bool jv_truthy(jv v) {
     return false;
 }
 
+static bool jv_is_num(jv v) {
+    return v.kind == JV_INT || v.kind == JV_FLOAT || v.kind == JV_BOOL;
+}
+
+static double jv_as_double(jv v) {
+    if (v.kind == JV_FLOAT) return v.u.f;
+    if (v.kind == JV_INT) return (double)v.u.i;
+    if (v.kind == JV_BOOL) return v.u.b ? 1.0 : 0.0;
+    return 0.0;
+}
+
 static bool jv_equal(jv a, jv b) {
     if (a.kind == JV_UNDEF) a.kind = JV_NONE;
     if (b.kind == JV_UNDEF) b.kind = JV_NONE;
-    if (a.kind == JV_BOOL && b.kind == JV_INT) return (int64_t)a.u.b == b.u.i;
-    if (a.kind == JV_INT && b.kind == JV_BOOL) return a.u.i == (int64_t)b.u.b;
+    if (jv_is_num(a) && jv_is_num(b)) {
+        if (a.kind == JV_FLOAT || b.kind == JV_FLOAT) {
+            return jv_as_double(a) == jv_as_double(b);
+        }
+        int64_t ai = (a.kind == JV_BOOL) ? (int64_t)a.u.b : a.u.i;
+        int64_t bi = (b.kind == JV_BOOL) ? (int64_t)b.u.b : b.u.i;
+        return ai == bi;
+    }
     if (a.kind != b.kind) return false;
     switch (a.kind) {
     case JV_NONE:  return true;
     case JV_BOOL:  return a.u.b == b.u.b;
     case JV_INT:   return a.u.i == b.u.i;
+    case JV_FLOAT: return a.u.f == b.u.f;
     case JV_STR:
         return a.u.s.len == b.u.s.len &&
                (a.u.s.len == 0U || memcmp(a.u.s.ptr, b.u.s.ptr, a.u.s.len) == 0);
@@ -322,10 +354,35 @@ static bool jv_equal(jv a, jv b) {
             if (!jv_equal(a.u.list->items[i], b.u.list->items[i])) return false;
         }
         return true;
-    case JV_DICT: return a.u.dict == b.u.dict;
+    case JV_DICT: {
+        if (a.u.dict == b.u.dict) return true;
+        if (!a.u.dict || !b.u.dict || a.u.dict->len != b.u.dict->len) return false;
+        for (size_t i = 0U; i < a.u.dict->len; ++i) {
+            jv bv;
+            if (!jv_dict_get(b.u.dict, a.u.dict->entries[i].key, a.u.dict->entries[i].key_len,
+                             &bv) ||
+                !jv_equal(a.u.dict->entries[i].val, bv)) {
+                return false;
+            }
+        }
+        return true;
+    }
     case JV_UNDEF: return true;
     }
     return false;
+}
+
+static size_t format_py_float(double f, char *buf, size_t cap) {
+    int n = snprintf(buf, cap, "%.15g", f);
+    if (n <= 0 || (size_t)n >= cap) return 0U;
+    size_t len = (size_t)n;
+    if (isfinite(f) && !memchr(buf, '.', len) && !memchr(buf, 'e', len) && !memchr(buf, 'E', len) &&
+        len + 2U < cap) {
+        buf[len++] = '.';
+        buf[len++] = '0';
+        buf[len] = '\0';
+    }
+    return len;
 }
 
 static jv jv_to_str(j_arena *a, jv v) {
@@ -338,6 +395,10 @@ static jv jv_to_str(j_arena *a, jv v) {
     case JV_INT: {
         int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v.u.i);
         return jv_str_copy_t(a, tmp, n > 0 ? (size_t)n : 0U, tr);
+    }
+    case JV_FLOAT: {
+        size_t n = format_py_float(v.u.f, tmp, sizeof(tmp));
+        return jv_str_copy_t(a, tmp, n, tr);
     }
     case JV_STR: return v;
     case JV_LIST:
@@ -385,6 +446,10 @@ static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth) {
     case JV_INT: {
         int n = snprintf(nbuf, sizeof(nbuf), "%lld", (long long)v.u.i);
         return n > 0 && oai_tbuf_append(out, nbuf, (size_t)n, tr);
+    }
+    case JV_FLOAT: {
+        size_t n = format_py_float(v.u.f, nbuf, sizeof(nbuf));
+        return n > 0U && oai_tbuf_append(out, nbuf, n, tr);
     }
     case JV_STR: return jv_str_append_json(v.u.s, out);
     case JV_LIST:
@@ -533,15 +598,25 @@ typedef struct {
     uint32_t steps;
     uint32_t depth;
     bool failed;
+    char err_msg[512];
+    int64_t now_unix_sec;
     oai_tbuf *out;
 } j_vm;
 
+static void vm_set_err(j_vm *vm, const char *msg) {
+    if (vm->err_msg[0] == '\0' && msg && msg[0]) {
+        snprintf(vm->err_msg, sizeof(vm->err_msg), "%s", msg);
+    }
+}
+
 static bool vm_tick(j_vm *vm) {
     if (vm->failed || vm->arena.oom) {
+        if (vm->arena.oom) vm_set_err(vm, "chat template arena limit exceeded");
         vm->failed = true;
         return false;
     }
     if (++vm->steps > OAI_JINJA_MAX_STEPS) {
+        vm_set_err(vm, "chat template step limit exceeded");
         vm->failed = true;
         return false;
     }
@@ -1108,7 +1183,38 @@ static jv parse_primary(j_expr *e) {
             return (jv){.kind = JV_LIST, .u.list = l};
         }
         if (eq_s(id, il, "len") && args.n_pos >= 1U) return jv_int((int64_t)jv_len(args.pos_args[0]));
-        /* `raise_exception(...)` or unknown callable aborts template cleanly. */
+        if (eq_s(id, il, "strftime_now")) {
+            jv fmt_v = (args.n_pos >= 1U) ? jv_to_str(&e->vm->arena, args.pos_args[0])
+                                          : jv_str_view("%Y-%m-%d", 8U);
+            char *fmt_z = j_strdup_n(&e->vm->arena, fmt_v.u.s.ptr, fmt_v.u.s.len);
+            if (!fmt_z) return jv_fail(e->vm);
+            time_t tt = (e->vm->now_unix_sec != 0) ? (time_t)e->vm->now_unix_sec : time(nullptr);
+            struct tm tmv;
+            memset(&tmv, 0, sizeof(tmv));
+#if defined(_WIN32)
+            (void)gmtime_s(&tmv, &tt);
+#else
+            (void)gmtime_r(&tt, &tmv);
+#endif
+            char tbuf[256];
+            size_t tlen = strftime(tbuf, sizeof(tbuf), fmt_z, &tmv);
+            return jv_str_copy_t(&e->vm->arena, tbuf, tlen, true);
+        }
+        if (eq_s(id, il, "raise_exception")) {
+            if (args.n_pos >= 1U) {
+                jv ms = jv_to_str(&e->vm->arena, args.pos_args[0]);
+                if (ms.u.s.len > 0U) {
+                    snprintf(e->vm->err_msg, sizeof(e->vm->err_msg), "%.*s", (int)ms.u.s.len,
+                             ms.u.s.ptr);
+                }
+            }
+            if (e->vm->err_msg[0] == '\0') {
+                vm_set_err(e->vm, "chat template raised an exception");
+            }
+            return jv_fail(e->vm);
+        }
+        /* Unknown callable aborts template cleanly. */
+        vm_set_err(e->vm, "unknown callable in chat template");
         return jv_fail(e->vm);
     }
     return vm_get_var(e->vm, id, il);
@@ -1784,47 +1890,239 @@ void oai_jinja_free(oai_jinja_prog *prog) {
     free(prog);
 }
 
-bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, size_t num_msgs,
-                    bool add_generation_prompt, bool enable_thinking, const char *bos_token,
-                    const char *eos_token, oai_tbuf *out) {
-    if (!prog || !out) return false;
+static jv jv_from_json_reader(j_arena *a, velri_json_reader *r, bool untrusted, uint32_t depth,
+                               bool *out_ok) {
+    if (depth > 32U || a->oom) {
+        *out_ok = false;
+        return jv_none();
+    }
+    velri_json_type t = velri_json_peek(r);
+    if (t == VELRI_JSON_NULL) {
+        if (velri_json_read_null(r) != VELRI_RC_OK) { *out_ok = false; return jv_none(); }
+        jv v = jv_none();
+        v.untrusted = untrusted;
+        return v;
+    }
+    if (t == VELRI_JSON_BOOL) {
+        bool bv = false;
+        if (velri_json_read_bool(r, &bv) != VELRI_RC_OK) { *out_ok = false; return jv_none(); }
+        jv v = jv_bool(bv);
+        v.untrusted = untrusted;
+        return v;
+    }
+    if (t == VELRI_JSON_NUMBER) {
+        size_t p0 = r->pos;
+        bool is_float = false;
+        for (size_t p = p0; p < r->len; ++p) {
+            char c = r->data[p];
+            if (c == '.' || c == 'e' || c == 'E') { is_float = true; break; }
+            if (!((c >= '0' && c <= '9') || c == '-' || c == '+')) break;
+        }
+        if (!is_float) {
+            int64_t iv = 0;
+            size_t saved = r->pos;
+            if (velri_json_read_i64(r, &iv) == VELRI_RC_OK) {
+                jv v = jv_int(iv);
+                v.untrusted = untrusted;
+                return v;
+            }
+            r->pos = saved;
+            r->err_msg[0] = '\0';
+        }
+        double dv = 0.0;
+        if (velri_json_read_f64(r, &dv) != VELRI_RC_OK) { *out_ok = false; return jv_none(); }
+        jv v = jv_float(dv);
+        v.untrusted = untrusted;
+        return v;
+    }
+    if (t == VELRI_JSON_STRING) {
+        velri_json_str js;
+        if (velri_json_read_string(r, &js) != VELRI_RC_OK) { *out_ok = false; return jv_none(); }
+        char *buf = (char *)j_alloc(a, js.len + 1U);
+        if (!buf) { *out_ok = false; return jv_none(); }
+        size_t dlen = 0U;
+        if (velri_json_str_decode(js, buf, js.len + 1U, &dlen) != VELRI_RC_OK) {
+            *out_ok = false;
+            return jv_none();
+        }
+        buf[dlen] = '\0';
+        return jv_str_view_t(buf, dlen, !untrusted);
+    }
+    if (t == VELRI_JSON_ARRAY) {
+        velri_json_iter it;
+        if (velri_json_begin_array(r, &it) != VELRI_RC_OK) { *out_ok = false; return jv_none(); }
+        jv_list *l = jv_list_new(a, 4U);
+        if (!l) { *out_ok = false; return jv_none(); }
+        bool more = false;
+        velri_rc rc = VELRI_RC_OK;
+        while ((rc = velri_json_next_elem(r, &it, &more)) == VELRI_RC_OK && more) {
+            jv elem = jv_from_json_reader(a, r, untrusted, depth + 1U, out_ok);
+            if (!*out_ok || !jv_list_push(a, l, elem)) { *out_ok = false; return jv_none(); }
+        }
+        if (rc != VELRI_RC_OK) { *out_ok = false; return jv_none(); }
+        return (jv){.kind = JV_LIST, .untrusted = untrusted, .u.list = l};
+    }
+    if (t == VELRI_JSON_OBJECT) {
+        velri_json_iter it;
+        if (velri_json_begin_object(r, &it) != VELRI_RC_OK) { *out_ok = false; return jv_none(); }
+        jv_dict *d = jv_dict_new(a, 4U);
+        if (!d) { *out_ok = false; return jv_none(); }
+        velri_json_str k;
+        bool more = false;
+        velri_rc rc = VELRI_RC_OK;
+        while ((rc = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
+            char *kb = (char *)j_alloc(a, k.len + 1U);
+            if (!kb) { *out_ok = false; return jv_none(); }
+            size_t kl = 0U;
+            if (velri_json_str_decode(k, kb, k.len + 1U, &kl) != VELRI_RC_OK) {
+                *out_ok = false;
+                return jv_none();
+            }
+            jv val = jv_from_json_reader(a, r, untrusted, depth + 1U, out_ok);
+            if (!*out_ok || !jv_dict_set_t(a, d, kb, kl, !untrusted, val)) {
+                *out_ok = false;
+                return jv_none();
+            }
+        }
+        if (rc != VELRI_RC_OK) { *out_ok = false; return jv_none(); }
+        return (jv){.kind = JV_DICT, .untrusted = untrusted, .u.dict = d};
+    }
+    *out_ok = false;
+    return jv_none();
+}
+
+static jv jv_from_json(j_arena *a, const char *json, size_t len, bool untrusted, bool *out_ok) {
+    *out_ok = true;
+    velri_json_reader r;
+    velri_json_init(&r, json, len);
+    jv v = jv_from_json_reader(a, &r, untrusted, 0U, out_ok);
+    if (*out_ok && velri_json_finish(&r) != VELRI_RC_OK) {
+        *out_ok = false;
+    }
+    return v;
+}
+
+bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, oai_tbuf *out,
+                    char *err_msg, size_t err_cap) {
+    if (err_msg && err_cap > 0U) err_msg[0] = '\0';
+    if (!prog || !inputs || !out) {
+        if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "invalid chat template arguments");
+        return false;
+    }
     oai_tbuf_clear(out);
 
     j_vm vm;
     memset(&vm, 0, sizeof(vm));
     vm.out = out;
+    vm.now_unix_sec = inputs->now_unix_sec;
 
     if (!vm_push_scope(&vm)) {
         j_arena_free(&vm.arena);
         oai_tbuf_clear(out);
+        if (err_msg && err_cap > 0U) snprintf(err_msg, err_cap, "out of memory");
         return false;
     }
 
+    const oai_chat_message *msgs = inputs->messages;
+    size_t num_msgs = inputs->num_messages;
     jv_list *msg_list = jv_list_new(&vm.arena, num_msgs > 0U ? num_msgs : 1U);
     for (size_t i = 0U; msg_list && i < num_msgs; ++i) {
-        jv_dict *md = jv_dict_new(&vm.arena, 2U);
+        jv_dict *md = jv_dict_new(&vm.arena, 6U);
         if (!md) {
             vm.failed = true;
             break;
         }
-        /* All values coming from the client request are marked untrusted. */
+        /* Every value originating from the request is marked untrusted. */
         jv_dict_set_t(&vm.arena, md, "role", 4U, false,
                       jv_str_view_t(msgs[i].role, strlen(msgs[i].role), false));
-        jv_dict_set_t(&vm.arena, md, "content", 7U, false,
-                      jv_str_view_t(msgs[i].content ? msgs[i].content : "", msgs[i].content_len,
-                                    false));
+        if (msgs[i].content != nullptr || msgs[i].has_content) {
+            jv_dict_set_t(&vm.arena, md, "content", 7U, false,
+                          jv_str_view_t(msgs[i].content ? msgs[i].content : "", msgs[i].content_len,
+                                        false));
+        } else if (msgs[i].content_is_null) {
+            jv nv = jv_none();
+            nv.untrusted = true;
+            jv_dict_set_t(&vm.arena, md, "content", 7U, false, nv);
+        }
+        if (msgs[i].name != nullptr) {
+            jv_dict_set_t(&vm.arena, md, "name", 4U, false,
+                          jv_str_view_t(msgs[i].name, msgs[i].name_len, false));
+        }
+        if (msgs[i].tool_call_id != nullptr) {
+            jv_dict_set_t(&vm.arena, md, "tool_call_id", 12U, false,
+                          jv_str_view_t(msgs[i].tool_call_id, msgs[i].tool_call_id_len, false));
+        }
+        if (msgs[i].reasoning_content != nullptr) {
+            jv_dict_set_t(&vm.arena, md, "reasoning_content", 17U, false,
+                          jv_str_view_t(msgs[i].reasoning_content, msgs[i].reasoning_content_len,
+                                        false));
+        }
+        if (msgs[i].tool_calls_json && msgs[i].tool_calls_json_len > 0U) {
+            bool jok = false;
+            jv tc_val = jv_from_json(&vm.arena, msgs[i].tool_calls_json,
+                                     msgs[i].tool_calls_json_len, true, &jok);
+            if (!jok) {
+                vm_set_err(&vm, "invalid message.tool_calls JSON");
+                vm.failed = true;
+                break;
+            }
+            jv_dict_set_t(&vm.arena, md, "tool_calls", 10U, false, tc_val);
+        }
         jv_list_push(&vm.arena, msg_list, (jv){.kind = JV_DICT, .untrusted = true, .u.dict = md});
     }
     vm_set_var(&vm, "messages", 8U, (jv){.kind = JV_LIST, .untrusted = true, .u.list = msg_list});
-    vm_set_var(&vm, "add_generation_prompt", 21U, jv_bool(add_generation_prompt));
-    vm_set_var(&vm, "enable_thinking", 15U, jv_bool(enable_thinking));
+    if (inputs->tools_json && inputs->tools_json_len > 0U) {
+        bool jok = false;
+        jv tv = jv_from_json(&vm.arena, inputs->tools_json, inputs->tools_json_len, true, &jok);
+        if (!jok) {
+            vm_set_err(&vm, "invalid tools JSON");
+            vm.failed = true;
+        } else {
+            vm_set_var(&vm, "tools", 5U, tv);
+        }
+    }
+    if (inputs->tool_choice_json && inputs->tool_choice_json_len > 0U) {
+        bool jok = false;
+        jv tcv = jv_from_json(&vm.arena, inputs->tool_choice_json, inputs->tool_choice_json_len,
+                              true, &jok);
+        if (!jok) {
+            vm_set_err(&vm, "invalid tool_choice JSON");
+            vm.failed = true;
+        } else {
+            vm_set_var(&vm, "tool_choice", 11U, tcv);
+        }
+    }
+    vm_set_var(&vm, "add_generation_prompt", 21U, jv_bool(inputs->add_generation_prompt));
+    vm_set_var(&vm, "enable_thinking", 15U, jv_bool(inputs->enable_thinking));
     vm_set_var(&vm, "bos_token", 9U,
-               jv_str_view_t(bos_token ? bos_token : "", bos_token ? strlen(bos_token) : 0U, true));
+               jv_str_view_t(inputs->bos_token ? inputs->bos_token : "",
+                             inputs->bos_token ? strlen(inputs->bos_token) : 0U, true));
     vm_set_var(&vm, "eos_token", 9U,
-               jv_str_view_t(eos_token ? eos_token : "", eos_token ? strlen(eos_token) : 0U, true));
+               jv_str_view_t(inputs->eos_token ? inputs->eos_token : "",
+                             inputs->eos_token ? strlen(inputs->eos_token) : 0U, true));
+
+    /* Per-request `chat_template_kwargs` overrides defaults (e.g. `enable_thinking`),
+     * with all values coming from the request marked untrusted. */
+    if (!vm.failed && inputs->kwargs_json && inputs->kwargs_json_len > 0U) {
+        bool jok = false;
+        jv kwv = jv_from_json(&vm.arena, inputs->kwargs_json, inputs->kwargs_json_len, true, &jok);
+        if (!jok || kwv.kind != JV_DICT || !kwv.u.dict) {
+            vm_set_err(&vm, "invalid chat_template_kwargs JSON");
+            vm.failed = true;
+        } else {
+            for (size_t i = 0U; i < kwv.u.dict->len; ++i) {
+                const jv_kv *e = &kwv.u.dict->entries[i];
+                vm_set_var(&vm, e->key, e->key_len, e->val);
+            }
+        }
+    }
 
     bool ok =
         !vm.failed && exec_range(&vm, prog->toks, 0U, prog->n_toks) && !vm.failed && !vm.arena.oom;
+    if (!ok && err_msg && err_cap > 0U) {
+        snprintf(err_msg, err_cap, "%s",
+                 vm.err_msg[0] ? vm.err_msg : "chat template evaluation failed");
+    }
     j_arena_free(&vm.arena);
     if (!ok) {
         oai_tbuf_clear(out);
