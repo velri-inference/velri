@@ -2,6 +2,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "formats/format.h"
+#include "models/arch_registry.h"
 #include "velri/velri.h"
 
 #include <math.h>
@@ -1387,6 +1389,103 @@ static void test_wave2_vtq_metadata_and_mixed_dtypes(const char *dir) {
     printf("  [PASS] Wave 2: mistral alias, partial_rotary_factor, rope_scaling & mixed-dtype VTQ\n");
 }
 
+/* ---- Canonical Tensor Name Contract Test (Mock Foreign-Named Format) ---- */
+
+struct mock_foreign_reader {
+    const char *const *native_names;
+    size_t count;
+};
+
+static velri_rc mock_foreign_canonical_name(const velri_format_reader *reader,
+                                            const char *native_name, char *out_canonical,
+                                            size_t out_cap) {
+    (void)reader;
+    static const struct {
+        const char *native;
+        const char *canonical;
+    } k_map[] = {
+        {"blk.0.attn_q", "model.layers.0.self_attn.q_proj.weight"},
+        {"blk.0.attn_qkv", "model.layers.0.self_attn.qkv_proj.weight"},
+        {"blk.0.attn_q_norm", "model.layers.0.self_attn.q_norm.weight"},
+    };
+    for (size_t i = 0U; i < sizeof(k_map) / sizeof(k_map[0]); ++i) {
+        if (strcmp(native_name, k_map[i].native) == 0) {
+            size_t len = strlen(k_map[i].canonical);
+            if (len >= out_cap) {
+                return VELRI_RC_ERR_OVERFLOW;
+            }
+            memcpy(out_canonical, k_map[i].canonical, len + 1U);
+            return VELRI_RC_OK;
+        }
+    }
+    return VELRI_RC_ERR_NOT_FOUND;
+}
+
+static velri_rc mock_foreign_find_tensor(const velri_format_reader *reader, const char *name,
+                                         velri_format_tensor_desc *out_desc,
+                                         const void **out_data) {
+    const struct mock_foreign_reader *mr = (const struct mock_foreign_reader *)reader;
+    for (size_t i = 0U; i < mr->count; ++i) {
+        char canon[VELRI_FORMAT_TENSOR_NAME_MAX];
+        if (mock_foreign_canonical_name(reader, mr->native_names[i], canon, sizeof(canon)) ==
+                VELRI_RC_OK &&
+            strcmp(canon, name) == 0) {
+            if (out_desc) {
+                memset(out_desc, 0, sizeof(*out_desc));
+                snprintf(out_desc->name, sizeof(out_desc->name), "%s", canon);
+            }
+            if (out_data) *out_data = nullptr;
+            return VELRI_RC_OK;
+        }
+    }
+    return VELRI_RC_ERR_NOT_FOUND;
+}
+
+static void test_canonical_tensor_name_contract(void) {
+    /* 1. Identity mapping when canonical_name hook is nullptr (VTQ). */
+    const velri_format_vtable *vtq = velri_format_find("vtq");
+    CHECK(vtq != nullptr && vtq->canonical_name == nullptr, "vtq uses identity canonical names");
+    char buf[VELRI_FORMAT_TENSOR_NAME_MAX];
+    CHECK_RC(velri_format_canonical_name(vtq, nullptr, "model.layers.0.self_attn.q_proj.weight",
+                                         buf, sizeof(buf)),
+             "identity canonical_name");
+    CHECK(strcmp(buf, "model.layers.0.self_attn.q_proj.weight") == 0, "identity matches input");
+    CHECK(velri_format_canonical_name(vtq, nullptr, "model.layers.0.self_attn.q_proj.weight", buf,
+                                      8U) == VELRI_RC_ERR_OVERFLOW,
+          "identity rejects short buffer");
+
+    /* 2. Foreign-name format maps to canonical HF names and drives detect_from_tensors. */
+    const velri_format_vtable mock_vt = {
+        .name = "mock_foreign",
+        .find_tensor = mock_foreign_find_tensor,
+        .canonical_name = mock_foreign_canonical_name,
+    };
+    const char *foreign_tensors[2] = {"blk.0.attn_q_norm", "blk.0.attn_qkv"};
+    struct mock_foreign_reader mr = {.native_names = foreign_tensors, .count = 2U};
+    const velri_format_reader *rd = (const velri_format_reader *)&mr;
+
+    CHECK_RC(velri_format_canonical_name(&mock_vt, rd, "blk.0.attn_q", buf, sizeof(buf)),
+             "map blk.0.attn_q");
+    CHECK(strcmp(buf, "model.layers.0.self_attn.q_proj.weight") == 0, "canonical q_proj name");
+    CHECK(velri_format_canonical_name(&mock_vt, rd, "blk.0.unknown", buf, sizeof(buf)) ==
+              VELRI_RC_ERR_NOT_FOUND,
+          "unmapped foreign name returns NOT_FOUND");
+    CHECK(velri_format_canonical_name(&mock_vt, rd, "blk.0.attn_q", buf, 10U) ==
+              VELRI_RC_ERR_OVERFLOW,
+          "short buffer returns OVERFLOW");
+
+    const velri_arch_ops *llama = velri_arch_find(VELRI_ARCH_LLAMA);
+    CHECK(llama != nullptr && llama->policy && llama->policy->detect_from_tensors != nullptr,
+          "llama detect_from_tensors available");
+    velri_model_desc d;
+    memset(&d, 0, sizeof(d));
+    const velri_format_tensor_probe probe = {.vt = &mock_vt, .reader = rd};
+    llama->policy->detect_from_tensors(nullptr, velri_format_has_tensor_cb, &probe, &d);
+    CHECK(d.qk_norm && d.fused_qkv,
+          "detect_from_tensors detects qk_norm & fused_qkv on canonical names mapped from foreign names");
+    printf("  [PASS] canonical tensor name contract (identity + foreign mapping + detect_from_tensors)\n");
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -1488,6 +1587,7 @@ int main(void) {
     test_gpt2_sharded_and_config_placement(dir);
     test_vtq_direct_stream_sharded();
     test_wave2_vtq_metadata_and_mixed_dtypes(dir);
+    test_canonical_tensor_name_contract();
     test_tokenizer_edge_cases();
 
 #if !defined(_WIN32)
