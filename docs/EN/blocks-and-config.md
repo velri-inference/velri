@@ -72,7 +72,7 @@ Configuration is parsed once at load time via the built-in zero-dependency C23 s
 
 ### Placement fields and devices
 Any node in the model tree accepts three inheritable placement keys:
-- **`store`** — persistent storage location (`vram:<index>`, `ram:0`, or `disk`);
+- **`store`** — persistent storage location (`vram:<index>` or `ram:0`; `disk` is reserved in the target schema and currently rejected as unsupported at parse time);
 - **`compute`** — compute backend device for decode (and default for prefill), formatted as `<backend>:<index>`;
 - **`prefill-compute`** *(optional)* — separate compute backend device for prefill (`<backend>:<index>`).
 
@@ -82,11 +82,11 @@ Storage locations and compute backends are kept strictly separate — compute de
 | :--- | :--- | :--- |
 | `store` | `vram:0` | Device memory (VRAM) of the 0-th non-host accelerator device in context (`vram:<index>`) |
 | `store` | `ram:0` | Host RAM storage (`store` only; maps to the host-memory device) |
-| `store` | `disk` | File-backed storage with explicit loading and staging buffers (`store` only) |
+| `store` | `disk` | Reserved for file-backed storage with explicit loading and staging buffers *(not yet implemented; rejected at parse time with `VELRI_RC_ERR_UNSUPPORTED`)* |
 | `compute` / `prefill-compute` | `cpu:0` | CPU compute context |
 | `compute` / `prefill-compute` | `vulkan:0` | Compute execution on the selected Vulkan device |
 
-Device and VRAM indices bind at runtime and are reported by `velri inspect`. Passing a backend name (e.g., `vulkan:0` or `cpu:0`) to `store`, passing a storage location (`vram:N`, `ram:0`, `disk`) to `compute`/`prefill-compute`, or using legacy `cuda:N` / ambiguous `device:0` is never silently rewritten — the parser returns an explicit error.
+Device and VRAM indices bind at runtime and are reported by `velri inspect`. Passing a backend name (e.g., `vulkan:0` or `cpu:0`) to `store`, passing a storage location (`vram:N`, `ram:0`, `disk`) to `compute`/`prefill-compute`, requesting unimplemented `store: "disk"`, or using ambiguous `device:0` is never silently rewritten — the parser returns an explicit error (and unknown or disabled compute backends fail explicitly at bind time).
 
 Pure storage/lookup scopes — **`input-layer`**, **`kv-cache`**, **`ple.table`**, and **`attention.indexer.keys`** — accept only `store` (`compute` and `prefill-compute` are rejected at parse time). Embedding lookup (`input-layer`) always runs locally on its storage device (`store=ram:0` → `cpu:0`, `store=vram:0` → `vulkan:0`) so the embedding table is never staged across devices into another backend's `scratch` buffer.
 

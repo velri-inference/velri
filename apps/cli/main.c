@@ -275,19 +275,19 @@ static bool cli_load_bundle(const char *cmd_label, const char *config_path, bool
     resolve_model_path(config_path, out->srv_cfg.model_path, out->resolved_model_path,
                        sizeof(out->resolved_model_path));
 
-    out->t_all0 = cli_monotonic_ns();
+    out->t_all0 = velri_monotonic_ns();
     uint64_t t0 = out->t_all0;
     rc = velri_ctx_create_from_config(nullptr, vcfg, &out->ctx, err_msg, sizeof(err_msg));
-    out->timings.ctx_ms = (double)(cli_monotonic_ns() - t0) * 1e-6;
+    out->timings.ctx_ms = (double)(velri_monotonic_ns() - t0) * 1e-6;
     if (rc != VELRI_RC_OK) {
         fprintf(stderr, "%s: context init failed: %s\n", cmd_label,
                 err_msg[0] ? err_msg : velri_rc_str(rc));
         goto fail;
     }
 
-    t0 = cli_monotonic_ns();
+    t0 = velri_monotonic_ns();
     rc = velri_model_load_file(out->ctx, out->resolved_model_path, &out->model);
-    out->timings.model_ms = (double)(cli_monotonic_ns() - t0) * 1e-6;
+    out->timings.model_ms = (double)(velri_monotonic_ns() - t0) * 1e-6;
     if (rc != VELRI_RC_OK) {
         fprintf(stderr, "%s: model load failed ('%s'): %s\n", cmd_label, out->resolved_model_path,
                 velri_ctx_last_error(out->ctx));
@@ -295,9 +295,9 @@ static bool cli_load_bundle(const char *cmd_label, const char *config_path, bool
     }
 
     if (need_tok) {
-        t0 = cli_monotonic_ns();
+        t0 = velri_monotonic_ns();
         rc = velri_tokenizer_load_from_model(out->model, &out->tok);
-        out->timings.tokenizer_ms = (double)(cli_monotonic_ns() - t0) * 1e-6;
+        out->timings.tokenizer_ms = (double)(velri_monotonic_ns() - t0) * 1e-6;
         if (rc != VELRI_RC_OK) {
             fprintf(stderr, "%s: tokenizer load failed: %s\n", cmd_label,
                     velri_ctx_last_error(out->ctx));
@@ -431,10 +431,10 @@ static int cmd_serve(const char *prog_name, int argc, char **argv) {
     };
     char err_msg[512] = {0};
     velri_oai_server *srv = nullptr;
-    uint64_t t0 = cli_monotonic_ns();
+    uint64_t t0 = velri_monotonic_ns();
     velri_rc rc = velri_oai_server_create(b.prog, b.tok, &oai_cfg, &srv, err_msg, sizeof(err_msg));
-    b.timings.session_ms = (double)(cli_monotonic_ns() - t0) * 1e-6;
-    b.timings.total_ms = (double)(cli_monotonic_ns() - b.t_all0) * 1e-6;
+    b.timings.session_ms = (double)(velri_monotonic_ns() - t0) * 1e-6;
+    b.timings.total_ms = (double)(velri_monotonic_ns() - b.t_all0) * 1e-6;
     int exit_code = 0;
     if (rc != VELRI_RC_OK) {
         fprintf(stderr, "velri serve: OAI server init failed: %s\n",
@@ -511,7 +511,7 @@ static int cmd_inspect(const char *prog_name, int argc, char **argv) {
                          quiet || as_json, &b)) {
         return 1;
     }
-    b.timings.total_ms = (double)(cli_monotonic_ns() - b.t_all0) * 1e-6;
+    b.timings.total_ms = (double)(velri_monotonic_ns() - b.t_all0) * 1e-6;
     cli_ui_print_inspect_program(b.ctx, b.model, b.prog, &b.srv_cfg, b.resolved_model_path,
                                  &b.timings, as_json);
     cli_bundle_destroy(&b);

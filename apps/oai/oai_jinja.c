@@ -1642,18 +1642,3 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_chat_message *msgs, si
     }
     return true;
 }
-
-bool oai_jinja_render(const char *tpl, size_t tpl_len, const oai_chat_message *msgs,
-                      size_t num_msgs, bool add_generation_prompt, bool enable_thinking,
-                      const char *bos_token, const char *eos_token, oai_buf *out) {
-    if (!tpl || tpl_len == 0U || !out) return false;
-    oai_jinja_prog *prog = oai_jinja_compile(tpl, tpl_len);
-    if (!prog) {
-        oai_buf_clear(out);
-        return false;
-    }
-    bool ok = oai_jinja_eval(prog, msgs, num_msgs, add_generation_prompt, enable_thinking,
-                             bos_token, eos_token, out);
-    oai_jinja_free(prog);
-    return ok;
-}

@@ -34,7 +34,6 @@ typedef struct {
     uint32_t last_pct_bucket;
 } cli_progress_state;
 
-uint64_t cli_monotonic_ns(void);
 /* Inspect stderr TTY/color capabilities (all status/progress/logs go to stderr per UNIX convention). */
 void cli_ui_init_term(bool no_color, bool *out_is_tty, bool *out_use_color);
 void cli_ui_print_banner(const char *subcmd, const char *config_label, bool use_color);

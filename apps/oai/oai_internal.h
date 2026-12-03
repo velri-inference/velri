@@ -83,7 +83,6 @@ oai_socket oai_wakeup_poll_fd(const oai_wakeup *w);
 void oai_wakeup_signal(oai_wakeup *w);
 void oai_wakeup_drain(oai_wakeup *w);
 
-uint64_t oai_monotonic_ns(void);
 int64_t oai_unix_time_sec(void);
 
 bool oai_thread_spawn(oai_thread **out_t, oai_thread_fn fn, void *arg);
@@ -140,9 +139,8 @@ typedef struct oai_jinja_prog oai_jinja_prog;
 
 bool oai_chat_template_valid(const char *name);
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
-                            const oai_jinja_prog *compiled_tpl, bool compiled_tpl_failed,
-                            bool enable_thinking, const oai_chat_message *msgs, size_t num_msgs,
-                            oai_buf *out_prompt,
+                            const oai_jinja_prog *compiled_tpl, bool enable_thinking,
+                            const oai_chat_message *msgs, size_t num_msgs, oai_buf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
                             uint32_t *io_num_stops, bool *out_add_bos);
 

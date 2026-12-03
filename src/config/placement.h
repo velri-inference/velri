@@ -7,9 +7,9 @@
  * Velri Engine Configuration & Cascading Device Placement.
  *
  * Parses JSON configs (via `<velri/json.h>` with 0 external dependencies), validates
- * schema keys, placement locations (`store`: `vram:<index>` | `ram:0`;
- * `compute`/`prefill-compute`: `<backend>:<index>`, with explicit diagnostics for legacy
- * `cuda:N` and ambiguous `device:N`), non-overlapping layer selectors (`"N"`, `"N-M"`),
+ * schema keys, placement locations (`store`: `vram:<index>` | `ram:0`, rejecting unimplemented
+ * `disk` with `VELRI_ERR_UNSUPPORTED`; `compute`/`prefill-compute`: `<backend>:<index>`,
+ * rejecting ambiguous `device:N`), non-overlapping layer selectors (`"N"`, `"N-M"`),
  * and generic `backends.<name>.*` options validated by each owning backend brick.
  */
 
