@@ -371,6 +371,34 @@ class TestCheckArchitecture(unittest.TestCase):
             arch.check_velri_engine_boundaries(errors, root)
             self.assertTrue(any("[engine-private-inc]" in e for e in errors), errors)
 
+    def test_format_brick_discovery_and_orphan_checks(self) -> None:
+        # Format brick without format.cmake auto-globs top-level *.c cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "src" / "formats" / "demo" / "demo.c", "int demo_ok(void) { return 0; }\n")
+            errors: list[str] = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+        # Format brick with format.cmake checks every .c/.slang against format.cmake.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root / "src" / "formats" / "demo" / "format.cmake",
+                "target_sources(${VELRI_FORMAT_TARGET} PRIVATE ${VELRI_FORMAT_DIR}/demo.c)\n",
+            )
+            _write(root / "src" / "formats" / "demo" / "demo.c", "int demo_ok(void) { return 0; }\n")
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+            _write(root / "src" / "formats" / "demo" / "unused.c", "int dead(void) { return 1; }\n")
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertTrue(any("[orphan-engine-source]" in e and "unused.c" in e for e in errors), errors)
+
     def test_real_repo_passes(self) -> None:
         errors: list[str] = []
         arch.check_velri_lib_boundaries(errors, REPO_ROOT)

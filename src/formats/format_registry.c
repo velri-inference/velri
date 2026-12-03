@@ -1,19 +1,29 @@
 #include "formats/format.h"
+#include "formats.h"
 #include "platform/os.h"
 #include "util/errf.h"
 
-typedef const velri_format_vtable *(*velri_format_getter_fn)(void);
+#include <string.h>
 
-static const velri_format_getter_fn k_builtin_formats[] = {
-    velri_format_vtq_vtable,
-};
+const velri_format_vtable *velri_format_find(const char *name) {
+    if (!name || name[0] == '\0') {
+        return nullptr;
+    }
+    for (size_t i = 0U; k_format_table[i] != nullptr; ++i) {
+        const velri_format_vtable *vt = k_format_table[i]();
+        if (vt && vt->name && strcmp(vt->name, name) == 0) {
+            return vt;
+        }
+    }
+    return nullptr;
+}
 
 const velri_format_vtable *velri_format_probe(const uint8_t *magic, size_t magic_len) {
     if (!magic || magic_len == 0U) {
         return nullptr;
     }
-    for (size_t i = 0U; i < sizeof(k_builtin_formats) / sizeof(k_builtin_formats[0]); ++i) {
-        const velri_format_vtable *vt = k_builtin_formats[i]();
+    for (size_t i = 0U; k_format_table[i] != nullptr; ++i) {
+        const velri_format_vtable *vt = k_format_table[i]();
         if (vt && vt->probe && vt->probe(magic, magic_len)) {
             return vt;
         }
