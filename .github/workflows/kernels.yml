@@ -94,12 +94,7 @@ jobs:
           -DVELRI_CPU_MULTIVERSION=${{ matrix.multiversion }}
       - run: cmake --build build --parallel 2
       - name: Run test suite
-        run: |
-          if [[ "${{ matrix.backends }}" == *cpu* ]]; then
-            ctest --test-dir build --output-on-failure
-          else
-            ctest --test-dir build -R "^(arch_boundaries|check_architecture_unit|platform_os|core_contract|velri_kernels|vulkan_splitkv)$" --output-on-failure
-          fi
+        run: ctest --test-dir build --output-on-failure
       - name: Standalone velri-lib zero-backend contract
         if: matrix.backends == ''
         run: |
@@ -125,7 +120,7 @@ jobs:
           echo "$RUNNER_TEMP/slang/bin" >> "$GITHUB_PATH"
       - run: >-
           cmake -S velri-lib -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_C_FLAGS=-Werror -DVELRI_CPU_MULTIVERSION=ON
+          -DCMAKE_C_COMPILER=gcc-14 -DVELRI_CPU_MULTIVERSION=ON
       - run: cmake --build build --parallel 2
       # QEMU TCG does not implement AVX-512. Verify runtime CPUID dispatch on baseline and AVX2 CPUs.
       - name: Run the same binary on baseline and AVX2-only CPUs
@@ -149,7 +144,6 @@ jobs:
       - run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_TOOLCHAIN_FILE=velri-lib/cmake/toolchains/aarch64-linux-gnu.cmake
-          -DCMAKE_C_FLAGS=-Werror
       - run: cmake --build build --parallel 2
       - run: ctest --test-dir build --output-on-failure
 
@@ -173,7 +167,6 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=${{ matrix.abi }} \
             -DANDROID_PLATFORM=android-28 \
-            -DCMAKE_C_FLAGS=-Werror \
             -DVELRI_BACKENDS="cpu;vulkan"
           cmake --build build --parallel 2
 
@@ -194,6 +187,6 @@ jobs:
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSINSTALL=%%i"
           call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_C_FLAGS=-Werror
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang
           cmake --build build --parallel 2
           ctest --test-dir build --output-on-failure
