@@ -31,8 +31,20 @@ def make_hf_env(fixed_ts: int) -> ImmutableSandboxedEnvironment:
     def strftime_now(fmt: str) -> str:
         return datetime.fromtimestamp(fixed_ts, tz=timezone.utc).strftime(fmt)
 
-    def tojson_hf(value: object, indent: int | None = None) -> str:
-        return json.dumps(value, indent=indent, ensure_ascii=False)
+    def tojson_hf(
+        x: object,
+        ensure_ascii: bool = False,
+        indent: int | None = None,
+        separators: tuple[str, str] | None = None,
+        sort_keys: bool = False,
+    ) -> str:
+        return json.dumps(
+            x,
+            ensure_ascii=ensure_ascii,
+            indent=indent,
+            separators=separators,
+            sort_keys=sort_keys,
+        )
 
     env.globals["raise_exception"] = raise_exception
     env.globals["strftime_now"] = strftime_now
@@ -61,13 +73,12 @@ def main() -> None:
             cname = conv["name"]
             kwargs: dict[str, object] = {
                 "messages": conv["messages"],
+                "tools": conv.get("tools", None),
                 "add_generation_prompt": bool(conv["add_generation_prompt"]),
                 "enable_thinking": bool(conv["enable_thinking"]),
                 "bos_token": fix_info["bos_token"],
                 "eos_token": fix_info["eos_token"],
             }
-            if "tools" in conv and conv["tools"] is not None:
-                kwargs["tools"] = conv["tools"]
 
             out_path = fix_out / f"{cname}.txt"
             err_path = fix_out / f"{cname}.err"

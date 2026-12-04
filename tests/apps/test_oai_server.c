@@ -1195,6 +1195,17 @@ static void test_jinja_completeness(void) {
             {"{{ 'h\xC3\xA9llo\xF0\x9F\x9A\x80' | reverse }}", "\xF0\x9F\x9A\x80oll\xC3\xA9h"},
             {"{% if true %}{% for x in [] %}A{% else %}B{% endfor %}{% else %}C{% endif %}", "B"},
             {"{% if false %}{% for x in [] %}A{% else %}B{% endfor %}{% else %}C{% endif %}", "C"},
+            /* Fix 8: tojson options (separators, sort_keys, ensure_ascii, indent) + tools=none */
+            {"{{ {'b': 1, 'a': 2} | tojson(sort_keys=true) }}", "{\"a\": 2, \"b\": 1}"},
+            {"{{ {'b': 1, 'a': [2, 3]} | tojson(separators=(',', ':'), sort_keys=true) }}",
+             "{\"a\":[2,3],\"b\":1}"},
+            {"{{ 'caf\xC3\xA9\xF0\x9F\x9A\x80' | tojson(ensure_ascii=false) }}",
+             "\"caf\xC3\xA9\xF0\x9F\x9A\x80\""},
+            {"{{ 'caf\xC3\xA9\xF0\x9F\x9A\x80' | tojson(ensure_ascii=true) }}",
+             "\"caf\\u00e9\\ud83d\\ude80\""},
+            {"{{ {'b': 1, 'a': 2} | tojson(indent=2, sort_keys=true) }}",
+             "{\n  \"a\": 2,\n  \"b\": 1\n}"},
+            {"{{ tools is defined }}|{{ tools is none }}|{{ tools }}", "True|True|None"},
         };
         for (size_t i = 0U; i < sizeof(py_cases) / sizeof(py_cases[0]); ++i) {
             oai_jinja_prog *p = oai_jinja_compile(py_cases[i].tpl, strlen(py_cases[i].tpl));

@@ -644,32 +644,101 @@ static jv jv_to_str(j_arena *a, jv v) {
     return jv_str_view_t("", 0U, tr);
 }
 
-static bool jv_str_append_json(jv_str s, oai_tbuf *out) {
+typedef struct {
+    int indent;
+    bool ensure_ascii;
+    bool sort_keys;
+    const char *item_sep;
+    size_t item_sep_len;
+    const char *key_sep;
+    size_t key_sep_len;
+} jv_json_opts;
+
+static bool append_json_escaped_span(oai_tbuf *out, const char *s, size_t len, bool trusted,
+                                     bool ensure_ascii) {
+    for (size_t i = 0U; i < len;) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') {
+            char esc[2] = {'\\', (char)c};
+            if (!oai_tbuf_append(out, esc, 2U, trusted)) return false;
+            i++;
+        } else if (c == '\b') {
+            if (!oai_tbuf_append(out, "\\b", 2U, trusted)) return false;
+            i++;
+        } else if (c == '\f') {
+            if (!oai_tbuf_append(out, "\\f", 2U, trusted)) return false;
+            i++;
+        } else if (c == '\n') {
+            if (!oai_tbuf_append(out, "\\n", 2U, trusted)) return false;
+            i++;
+        } else if (c == '\r') {
+            if (!oai_tbuf_append(out, "\\r", 2U, trusted)) return false;
+            i++;
+        } else if (c == '\t') {
+            if (!oai_tbuf_append(out, "\\t", 2U, trusted)) return false;
+            i++;
+        } else if (c < 0x20U) {
+            char hx[7];
+            snprintf(hx, sizeof(hx), "\\u%04x", (unsigned)c);
+            if (!oai_tbuf_append(out, hx, 6U, trusted)) return false;
+            i++;
+        } else if (ensure_ascii && c >= 0x80U) {
+            size_t step = j_utf8_step(s, len, i);
+            uint32_t cp = 0xFFFDU;
+            if (step == 2U && ((unsigned char)s[i + 1U] & 0xC0U) == 0x80U) {
+                cp = ((uint32_t)(c & 0x1FU) << 6U) | (uint32_t)((unsigned char)s[i + 1U] & 0x3FU);
+            } else if (step == 3U && ((unsigned char)s[i + 1U] & 0xC0U) == 0x80U &&
+                       ((unsigned char)s[i + 2U] & 0xC0U) == 0x80U) {
+                cp = ((uint32_t)(c & 0x0FU) << 12U) |
+                     ((uint32_t)((unsigned char)s[i + 1U] & 0x3FU) << 6U) |
+                     (uint32_t)((unsigned char)s[i + 2U] & 0x3FU);
+            } else if (step == 4U && ((unsigned char)s[i + 1U] & 0xC0U) == 0x80U &&
+                       ((unsigned char)s[i + 2U] & 0xC0U) == 0x80U &&
+                       ((unsigned char)s[i + 3U] & 0xC0U) == 0x80U) {
+                cp = ((uint32_t)(c & 0x07U) << 18U) |
+                     ((uint32_t)((unsigned char)s[i + 1U] & 0x3FU) << 12U) |
+                     ((uint32_t)((unsigned char)s[i + 2U] & 0x3FU) << 6U) |
+                     (uint32_t)((unsigned char)s[i + 3U] & 0x3FU);
+            }
+            if (cp <= 0xFFFFU) {
+                char hx[7];
+                snprintf(hx, sizeof(hx), "\\u%04x", (unsigned)cp);
+                if (!oai_tbuf_append(out, hx, 6U, trusted)) return false;
+            } else if (cp <= 0x10FFFFU) {
+                uint32_t u = cp - 0x10000U;
+                uint32_t hi = 0xD800U + (u >> 10U);
+                uint32_t lo = 0xDC00U + (u & 0x3FFU);
+                char hx[13];
+                snprintf(hx, sizeof(hx), "\\u%04x\\u%04x", (unsigned)hi, (unsigned)lo);
+                if (!oai_tbuf_append(out, hx, 12U, trusted)) return false;
+            }
+            i += step;
+        } else {
+            if (!oai_tbuf_append(out, s + i, 1U, trusted)) return false;
+            i++;
+        }
+    }
+    return true;
+}
+
+static bool jv_str_append_json(jv_str s, oai_tbuf *out, bool ensure_ascii) {
+    bool q_tr = (!s.spans || s.num_spans == 0U) ? s.trusted : false;
+    if (!oai_tbuf_append(out, "\"", 1U, q_tr)) return false;
     if (!s.spans || s.num_spans == 0U) {
-        return oai_tbuf_append_json_str(out, s.ptr, s.len, s.trusted);
-    }
-    /* Mixed-trust string: encode each span's JSON-escaped body preserving its trust bit. */
-    if (!oai_tbuf_append(out, "\"", 1U, false)) return false;
-    size_t off = 0U;
-    oai_buf seg;
-    oai_buf_init(&seg);
-    for (size_t i = 0U; i < s.num_spans && off < s.len; ++i) {
-        size_t take = s.spans[i].len;
-        if (take > s.len - off) take = s.len - off;
-        oai_buf_clear(&seg);
-        if (!oai_buf_append_json_str(&seg, s.ptr + off, take) || seg.len < 2U) {
-            oai_buf_free(&seg);
-            return false;
+        if (!append_json_escaped_span(out, s.ptr, s.len, s.trusted, ensure_ascii)) return false;
+    } else {
+        size_t off = 0U;
+        for (size_t i = 0U; i < s.num_spans && off < s.len; ++i) {
+            size_t take = s.spans[i].len;
+            if (take > s.len - off) take = s.len - off;
+            if (!append_json_escaped_span(out, s.ptr + off, take, s.spans[i].trusted,
+                                          ensure_ascii)) {
+                return false;
+            }
+            off += take;
         }
-        /* Strip surrounding quotes added by oai_buf_append_json_str. */
-        if (!oai_tbuf_append(out, seg.data + 1U, seg.len - 2U, s.spans[i].trusted)) {
-            oai_buf_free(&seg);
-            return false;
-        }
-        off += take;
     }
-    oai_buf_free(&seg);
-    return oai_tbuf_append(out, "\"", 1U, false);
+    return oai_tbuf_append(out, "\"", 1U, q_tr);
 }
 
 static bool append_json_indent(oai_tbuf *out, int indent, uint32_t depth, bool tr) {
@@ -685,7 +754,7 @@ static bool append_json_indent(oai_tbuf *out, int indent, uint32_t depth, bool t
     return true;
 }
 
-static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, int indent) {
+static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, const jv_json_opts *opts) {
     if (depth > 64U) return false;
     bool tr = !v.untrusted;
     char nbuf[64];
@@ -702,37 +771,79 @@ static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, int indent) {
         size_t n = format_py_float(v.u.f, nbuf, sizeof(nbuf));
         return n > 0U && oai_tbuf_append(out, nbuf, n, tr);
     }
-    case JV_STR: return jv_str_append_json(v.u.s, out);
+    case JV_STR: return jv_str_append_json(v.u.s, out, opts->ensure_ascii);
     case JV_LIST:
         if (!v.u.list || v.u.list->len == 0U) return oai_tbuf_append_cstr(out, "[]", tr);
         if (!oai_tbuf_append_cstr(out, "[", tr)) return false;
         for (size_t i = 0U; i < v.u.list->len; ++i) {
             if (i > 0U) {
-                if (!oai_tbuf_append_cstr(out, (indent >= 0) ? "," : ", ", tr)) return false;
+                if (!oai_tbuf_append(out, opts->item_sep, opts->item_sep_len, tr)) return false;
             }
-            if (indent >= 0 && !append_json_indent(out, indent, depth + 1U, tr)) return false;
-            if (!jv_to_json(v.u.list->items[i], out, depth + 1U, indent)) return false;
-        }
-        if (indent >= 0 && !append_json_indent(out, indent, depth, tr)) return false;
-        return oai_tbuf_append_cstr(out, "]", tr);
-    case JV_DICT:
-        if (!v.u.dict || v.u.dict->len == 0U) return oai_tbuf_append_cstr(out, "{}", tr);
-        if (!oai_tbuf_append_cstr(out, "{", tr)) return false;
-        for (size_t i = 0U; i < v.u.dict->len; ++i) {
-            if (i > 0U) {
-                if (!oai_tbuf_append_cstr(out, (indent >= 0) ? "," : ", ", tr)) return false;
-            }
-            if (indent >= 0 && !append_json_indent(out, indent, depth + 1U, tr)) return false;
-            if (!oai_tbuf_append_json_str(out, v.u.dict->entries[i].key,
-                                          v.u.dict->entries[i].key_len,
-                                          v.u.dict->entries[i].key_trusted) ||
-                !oai_tbuf_append_cstr(out, ": ", tr) ||
-                !jv_to_json(v.u.dict->entries[i].val, out, depth + 1U, indent)) {
+            if (opts->indent >= 0 && !append_json_indent(out, opts->indent, depth + 1U, tr)) {
                 return false;
             }
+            if (!jv_to_json(v.u.list->items[i], out, depth + 1U, opts)) return false;
         }
-        if (indent >= 0 && !append_json_indent(out, indent, depth, tr)) return false;
-        return oai_tbuf_append_cstr(out, "}", tr);
+        if (opts->indent >= 0 && !append_json_indent(out, opts->indent, depth, tr)) return false;
+        return oai_tbuf_append_cstr(out, "]", tr);
+    case JV_DICT: {
+        if (!v.u.dict || v.u.dict->len == 0U) return oai_tbuf_append_cstr(out, "{}", tr);
+        size_t dlen = v.u.dict->len;
+        size_t stack_idx[64];
+        size_t *order = stack_idx;
+        if (opts->sort_keys) {
+            if (dlen > 64U) {
+                order = (size_t *)malloc(dlen * sizeof(size_t));
+                if (!order) return false;
+            }
+            for (size_t i = 0U; i < dlen; ++i) order[i] = i;
+            for (size_t i = 1U; i < dlen; ++i) {
+                size_t cur = order[i];
+                const jv_kv *ce = &v.u.dict->entries[cur];
+                size_t j = i;
+                while (j > 0U) {
+                    const jv_kv *pe = &v.u.dict->entries[order[j - 1U]];
+                    size_t ml = (pe->key_len < ce->key_len) ? pe->key_len : ce->key_len;
+                    int cmp = (ml > 0U) ? memcmp(pe->key, ce->key, ml) : 0;
+                    if (cmp == 0) cmp = (pe->key_len < ce->key_len) ? -1
+                                      : (pe->key_len > ce->key_len) ? 1
+                                                                    : 0;
+                    if (cmp <= 0) break;
+                    order[j] = order[j - 1U];
+                    j--;
+                }
+                order[j] = cur;
+            }
+        }
+        bool ok = oai_tbuf_append_cstr(out, "{", tr);
+        for (size_t i = 0U; ok && i < dlen; ++i) {
+            size_t ei = opts->sort_keys ? order[i] : i;
+            if (i > 0U) {
+                ok = oai_tbuf_append(out, opts->item_sep, opts->item_sep_len, tr);
+            }
+            if (ok && opts->indent >= 0) {
+                ok = append_json_indent(out, opts->indent, depth + 1U, tr);
+            }
+            if (ok) {
+                jv_str ks = {
+                    .ptr = v.u.dict->entries[ei].key,
+                    .len = v.u.dict->entries[ei].key_len,
+                    .spans = nullptr,
+                    .num_spans = 0U,
+                    .trusted = v.u.dict->entries[ei].key_trusted,
+                };
+                ok = jv_str_append_json(ks, out, opts->ensure_ascii) &&
+                     oai_tbuf_append(out, opts->key_sep, opts->key_sep_len, tr) &&
+                     jv_to_json(v.u.dict->entries[ei].val, out, depth + 1U, opts);
+            }
+        }
+        if (ok && opts->indent >= 0) {
+            ok = append_json_indent(out, opts->indent, depth, tr);
+        }
+        if (ok) ok = oai_tbuf_append_cstr(out, "}", tr);
+        if (opts->sort_keys && order != stack_idx) free(order);
+        return ok;
+    }
     }
     return false;
 }
@@ -2201,17 +2312,75 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
         return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
     }
     if (eq_s(f, fl, "tojson")) {
-        int indent = -1;
-        if (args->n_pos >= 1U && args->pos_args[0].kind == JV_INT && args->pos_args[0].u.i >= 0) {
-            indent = (int)(args->pos_args[0].u.i > 16 ? 16 : args->pos_args[0].u.i);
+        /* HF signature: tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False)
+         * Also accepts single positional integer `tojson(indent)` for Jinja2 compatibility. */
+        jv_json_opts opts = {
+            .indent = -1,
+            .ensure_ascii = false,
+            .sort_keys = false,
+            .item_sep = nullptr,
+            .item_sep_len = 0U,
+            .key_sep = nullptr,
+            .key_sep_len = 0U,
+        };
+        if (args->n_pos >= 1U) {
+            if (args->pos_args[0].kind == JV_BOOL) {
+                opts.ensure_ascii = args->pos_args[0].u.b;
+                if (args->n_pos >= 2U && args->pos_args[1].kind == JV_INT &&
+                    args->pos_args[1].u.i >= 0) {
+                    opts.indent = (int)(args->pos_args[1].u.i > 16 ? 16 : args->pos_args[1].u.i);
+                }
+                if (args->n_pos >= 3U && args->pos_args[2].kind == JV_LIST &&
+                    args->pos_args[2].u.list && args->pos_args[2].u.list->len == 2U &&
+                    args->pos_args[2].u.list->items[0].kind == JV_STR &&
+                    args->pos_args[2].u.list->items[1].kind == JV_STR) {
+                    opts.item_sep = args->pos_args[2].u.list->items[0].u.s.ptr;
+                    opts.item_sep_len = args->pos_args[2].u.list->items[0].u.s.len;
+                    opts.key_sep = args->pos_args[2].u.list->items[1].u.s.ptr;
+                    opts.key_sep_len = args->pos_args[2].u.list->items[1].u.s.len;
+                }
+                if (args->n_pos >= 4U) {
+                    opts.sort_keys = jv_truthy(args->pos_args[3]);
+                }
+            } else if (args->pos_args[0].kind == JV_INT && args->pos_args[0].u.i >= 0) {
+                opts.indent = (int)(args->pos_args[0].u.i > 16 ? 16 : args->pos_args[0].u.i);
+            }
         }
-        jv kw_ind;
-        if (call_args_get_kw(args, "indent", &kw_ind) && kw_ind.kind == JV_INT && kw_ind.u.i >= 0) {
-            indent = (int)(kw_ind.u.i > 16 ? 16 : kw_ind.u.i);
+        jv kw;
+        if (call_args_get_kw(args, "ensure_ascii", &kw)) {
+            opts.ensure_ascii = jv_truthy(kw);
+        }
+        if (call_args_get_kw(args, "indent", &kw)) {
+            if (kw.kind == JV_INT && kw.u.i >= 0) {
+                opts.indent = (int)(kw.u.i > 16 ? 16 : kw.u.i);
+            } else if (kw.kind == JV_NONE) {
+                opts.indent = -1;
+            }
+        }
+        if (call_args_get_kw(args, "separators", &kw) && kw.kind != JV_NONE) {
+            if (kw.kind == JV_LIST && kw.u.list && kw.u.list->len == 2U &&
+                kw.u.list->items[0].kind == JV_STR && kw.u.list->items[1].kind == JV_STR) {
+                opts.item_sep = kw.u.list->items[0].u.s.ptr;
+                opts.item_sep_len = kw.u.list->items[0].u.s.len;
+                opts.key_sep = kw.u.list->items[1].u.s.ptr;
+                opts.key_sep_len = kw.u.list->items[1].u.s.len;
+            } else {
+                vm_set_err(vm, "tojson separators must be a 2-tuple of strings or None");
+                return jv_fail(vm);
+            }
+        }
+        if (call_args_get_kw(args, "sort_keys", &kw)) {
+            opts.sort_keys = jv_truthy(kw);
+        }
+        if (!opts.item_sep) {
+            opts.item_sep = (opts.indent >= 0) ? "," : ", ";
+            opts.item_sep_len = (opts.indent >= 0) ? 1U : 2U;
+            opts.key_sep = ": ";
+            opts.key_sep_len = 2U;
         }
         oai_tbuf tmp;
         oai_tbuf_init(&tmp);
-        bool ok = jv_to_json(val, &tmp, 0U, indent);
+        bool ok = jv_to_json(val, &tmp, 0U, &opts);
         if (!ok) {
             oai_tbuf_free(&tmp);
             vm_set_err(vm, "chat template JSON serialization depth or memory limit exceeded");
@@ -4021,6 +4190,8 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, 
         } else {
             vm_set_var(&vm, "tools", 5U, tv);
         }
+    } else {
+        vm_set_var(&vm, "tools", 5U, jv_none());
     }
     if (inputs->tool_choice_json && inputs->tool_choice_json_len > 0U) {
         bool jok = false;
