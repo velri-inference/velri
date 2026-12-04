@@ -234,8 +234,9 @@ bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_ove
                             uint32_t *io_num_stops, bool *out_add_bos, char *err_msg,
                             size_t err_cap);
 
-/* Encode a trust-annotated prompt span-by-span: trusted spans with VELRI_TOKENIZE_PARSE_SPECIAL,
- * untrusted spans without it. Uses two-call sizing matching `velri_tokenize`. */
+/* Encode a trust-annotated prompt in a single whole-text `velri_tokenize` call, passing the
+ * prompt's untrusted spans as `velri_byte_range` intervals. Uses two-call sizing matching
+ * `velri_tokenize`. */
 velri_rc oai_encode_trusted_prompt(const velri_tokenizer *tok, const oai_tbuf *prompt, bool add_bos,
                                    int32_t *out_ids, size_t out_cap, size_t *out_len);
 

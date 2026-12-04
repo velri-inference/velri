@@ -472,9 +472,15 @@ static void verify_tokenizers_identical(const velri_model *toy_m, const velri_mo
     const char *text = "<|begin_of_text|>hello world!";
     int32_t tids[16], vids[16], fids[16];
     size_t tlen = 0U, vlen = 0U, flen = 0U;
-    CHECK_RC(velri_tokenize(tt, text, strlen(text), VELRI_TOKENIZE_PARSE_SPECIAL, tids, 16U, &tlen), "enc toy");
-    CHECK_RC(velri_tokenize(vt, text, strlen(text), VELRI_TOKENIZE_PARSE_SPECIAL, vids, 16U, &vlen), "enc vtq");
-    CHECK_RC(velri_tokenize(tf, text, strlen(text), VELRI_TOKENIZE_PARSE_SPECIAL, fids, 16U, &flen), "enc file");
+    CHECK_RC(velri_tokenize(tt, text, strlen(text), VELRI_TOKENIZE_PARSE_SPECIAL, nullptr, 0U, tids,
+                            16U, &tlen),
+             "enc toy");
+    CHECK_RC(velri_tokenize(vt, text, strlen(text), VELRI_TOKENIZE_PARSE_SPECIAL, nullptr, 0U, vids,
+                            16U, &vlen),
+             "enc vtq");
+    CHECK_RC(velri_tokenize(tf, text, strlen(text), VELRI_TOKENIZE_PARSE_SPECIAL, nullptr, 0U, fids,
+                            16U, &flen),
+             "enc file");
     CHECK(tlen == 4U && tlen == vlen && tlen == flen &&
               memcmp(tids, vids, tlen * sizeof(int32_t)) == 0 &&
               memcmp(tids, fids, tlen * sizeof(int32_t)) == 0,
@@ -484,8 +490,12 @@ static void verify_tokenizers_identical(const velri_model *toy_m, const velri_mo
     const char *oov = "hellow";
     int32_t otids[8], ovids[8];
     size_t otlen = 0U, ovlen = 0U;
-    CHECK_RC(velri_tokenize(tt, oov, strlen(oov), VELRI_TOKENIZE_NONE, otids, 8U, &otlen), "enc oov toy");
-    CHECK_RC(velri_tokenize(vt, oov, strlen(oov), VELRI_TOKENIZE_NONE, ovids, 8U, &ovlen), "enc oov vtq");
+    CHECK_RC(velri_tokenize(tt, oov, strlen(oov), VELRI_TOKENIZE_NONE, nullptr, 0U, otids, 8U,
+                            &otlen),
+             "enc oov toy");
+    CHECK_RC(velri_tokenize(vt, oov, strlen(oov), VELRI_TOKENIZE_NONE, nullptr, 0U, ovids, 8U,
+                            &ovlen),
+             "enc oov vtq");
     CHECK(otlen == 2U && otids[0] == 7 && otids[1] == 9 && ovlen == otlen &&
               memcmp(otids, ovids, otlen * sizeof(int32_t)) == 0,
           "toy and vtq BPE merges match on OOV piece 'hellow' -> [hello, w]");

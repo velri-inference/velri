@@ -1600,11 +1600,16 @@ typedef struct {
 
 typedef struct {
     const struct velri_tokenizer *tok;
+    const char *text_base;
+    const velri_byte_range *untrusted;
+    size_t num_untrusted;
+    bool untrusted_sorted;
     int32_t *out_ids;
     size_t out_cap;
     size_t count;
     bool prepend_prefix;
     bool parse_special;
+    bool cur_piece_allow_special;
 
     char *work_buf;
     size_t work_cap;
@@ -1614,6 +1619,30 @@ typedef struct {
     size_t heap_len;
     size_t heap_cap;
 } encode_ctx;
+
+static bool span_overlaps_untrusted(size_t start, size_t end, const velri_byte_range *ranges,
+                                    size_t num_ranges, bool sorted) {
+    if (num_ranges == 0U || start >= end) return false;
+    if (sorted) {
+        size_t lo = 0U;
+        size_t hi = num_ranges;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2U;
+            if (ranges[mid].end <= start) {
+                lo = mid + 1U;
+            } else {
+                hi = mid;
+            }
+        }
+        return (lo < num_ranges && ranges[lo].start < end);
+    }
+    for (size_t i = 0U; i < num_ranges; ++i) {
+        if (ranges[i].start < ranges[i].end && ranges[i].start < end && ranges[i].end > start) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static inline bool heap_item_better(bpe_heap_item a, bpe_heap_item b) {
     if (a.rank != b.rank) return a.rank < b.rank;
@@ -1677,7 +1706,7 @@ static velri_rc bpe_try_push_pair(encode_ctx *ec, uint32_t left, int32_t right) 
     if (!merge_lookup(ec->tok, ec->nodes[left].id, ec->nodes[right].id, &rank, &mid)) {
         return VELRI_RC_OK;
     }
-    if (!ec->parse_special && mid >= 0 && (uint32_t)mid < ec->tok->vocab_cap &&
+    if (!ec->cur_piece_allow_special && mid >= 0 && (uint32_t)mid < ec->tok->vocab_cap &&
         (ec->tok->pieces[mid].is_added || ec->tok->pieces[mid].is_special)) {
         return VELRI_RC_OK;
     }
@@ -1694,6 +1723,12 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
     encode_ctx *ec = (encode_ctx *)user;
     const struct velri_tokenizer *t = ec->tok;
     if (piece_len == 0U) return VELRI_RC_OK;
+
+    size_t piece_start = ec->text_base ? (size_t)(piece - ec->text_base) : 0U;
+    ec->cur_piece_allow_special =
+        ec->parse_special &&
+        !span_overlaps_untrusted(piece_start, piece_start + piece_len, ec->untrusted,
+                                 ec->num_untrusted, ec->untrusted_sorted);
 
     /* Transform raw bytes into ByteLevel or Metaspace representation in ec->work_buf. */
     size_t repl_len = t->metaspace_repl_len > 0U ? t->metaspace_repl_len : 3U;
@@ -1755,7 +1790,8 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
      * When `parse_special` is false, never emit an added/special token via fast path. */
     int32_t whole = vocab_lookup(t, ec->work_buf, wlen);
     if (whole >= 0 &&
-        (ec->parse_special || (!t->pieces[whole].is_added && !t->pieces[whole].is_special))) {
+        (ec->cur_piece_allow_special ||
+         (!t->pieces[whole].is_added && !t->pieces[whole].is_special))) {
         return emit_tok(ec, whole);
     }
 
@@ -1772,7 +1808,7 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
         size_t slen = velri_tok_utf8_char_len((uint8_t)ec->work_buf[pos]);
         if (pos + slen > wlen) slen = 1U;
         int32_t sid = vocab_lookup(t, ec->work_buf + pos, slen);
-        if (sid >= 0 && !ec->parse_special &&
+        if (sid >= 0 && !ec->cur_piece_allow_special &&
             (t->pieces[sid].is_added || t->pieces[sid].is_special)) {
             sid = -1;
         }
@@ -1850,40 +1886,59 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
 }
 
 velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t text_len,
-                        uint32_t flags, int32_t *out_ids, size_t out_cap, size_t *out_len) {
-    const uint32_t valid_flags = VELRI_TOKENIZE_ADD_BOS | VELRI_TOKENIZE_PARSE_SPECIAL |
-                                 VELRI_TOKENIZE_NO_PREFIX_SPACE;
-    if (!tok || !out_len || (text_len > 0U && !text) || (flags & ~valid_flags) != 0U) {
+                        uint32_t flags, const velri_byte_range *untrusted_ranges,
+                        size_t num_untrusted, int32_t *out_ids, size_t out_cap, size_t *out_len) {
+    const uint32_t valid_flags = VELRI_TOKENIZE_ADD_BOS | VELRI_TOKENIZE_PARSE_SPECIAL;
+    if (!tok || !out_len || (text_len > 0U && !text) || (num_untrusted > 0U && !untrusted_ranges) ||
+        (flags & ~valid_flags) != 0U) {
         return VELRI_RC_ERR_INVALID;
+    }
+    bool untrusted_sorted = true;
+    size_t prev_end = 0U;
+    for (size_t i = 0U; i < num_untrusted; ++i) {
+        size_t s = untrusted_ranges[i].start;
+        size_t e = untrusted_ranges[i].end;
+        if (s > e || e > text_len) {
+            return VELRI_RC_ERR_INVALID;
+        }
+        if (s == e || (i > 0U && s < prev_end)) {
+            untrusted_sorted = false;
+        }
+        prev_end = e;
     }
     *out_len = 0U;
 
     const bool add_bos = (flags & VELRI_TOKENIZE_ADD_BOS) != 0U;
     const bool parse_special = (flags & VELRI_TOKENIZE_PARSE_SPECIAL) != 0U;
-    const bool no_prefix_space = (flags & VELRI_TOKENIZE_NO_PREFIX_SPACE) != 0U;
 
     encode_ctx ec = {
         .tok = tok,
+        .text_base = text,
+        .untrusted = untrusted_ranges,
+        .num_untrusted = num_untrusted,
+        .untrusted_sorted = untrusted_sorted,
         .out_ids = out_ids,
         .out_cap = out_cap,
         .count = 0U,
-        .prepend_prefix = tok->add_prefix_space && !no_prefix_space,
+        .prepend_prefix = tok->add_prefix_space,
         .parse_special = parse_special,
+        .cur_piece_allow_special = parse_special && num_untrusted == 0U,
     };
 
     if (add_bos && tok->bos_id >= 0) {
         emit_tok(&ec, tok->bos_id);
     }
 
-    /* Split around added/special tokens via 256-bucket first-byte index (longest match first)
-     * ONLY when `VELRI_TOKENIZE_PARSE_SPECIAL` is set. */
+    /* Split around added/special tokens via 256-bucket first-byte index (longest match first):
+     * non-special added tokens match everywhere; special tokens match only when
+     * `VELRI_TOKENIZE_PARSE_SPECIAL` is set and the whole match lies outside `untrusted_ranges`. */
     size_t pos = 0U;
     velri_rc rc = VELRI_RC_OK;
     while (pos < text_len && rc == VELRI_RC_OK) {
         size_t next_hit = text_len;
         const velri_tok_added *hit_tok = nullptr;
 
-        if (parse_special && tok->num_added > 0U) {
+        if (tok->num_added > 0U) {
             for (size_t p = pos; p < text_len; ++p) {
                 uint32_t idx = tok->added_head[(uint8_t)text[p]];
                 while (idx != UINT32_MAX) {
@@ -1891,9 +1946,15 @@ velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t tex
                     if (p + at->len <= text_len &&
                         (at->len <= 1U ||
                          memcmp(text + p + 1U, at->content + 1U, at->len - 1U) == 0)) {
-                        next_hit = p;
-                        hit_tok = at;
-                        break;
+                        bool allowed = !at->special ||
+                                       (parse_special &&
+                                        !span_overlaps_untrusted(p, p + at->len, untrusted_ranges,
+                                                                 num_untrusted, untrusted_sorted));
+                        if (allowed) {
+                            next_hit = p;
+                            hit_tok = at;
+                            break;
+                        }
                     }
                     idx = tok->added_next[idx];
                 }

@@ -742,9 +742,11 @@ static void test_special_token_safety(void) {
         CHECK_RC(oai_encode_trusted_prompt(st, &out, false, ids, 512U, &n_ids),
                  "span-encode injection prompt");
 
-        /* Count exact special/added token IDs:
-         * Template emitted 4x <|im_start|> (id 23), 3x <|im_end|> (id 24), 1x <think> (id 25), 0x </think> (id 26).
-         * The 3 injected copies inside system/user/tool content MUST produce ZERO extra special/added IDs! */
+        /* Count exact special vs non-special added token IDs:
+         * - Special tokens (`special: true`): template emitted 4x <|im_start|> (23) and 3x <|im_end|> (24);
+         *   the 3 injected copies in untrusted system/user/tool content MUST produce ZERO extra special IDs.
+         * - Non-special added tokens (`special: false`): <think> (25) and </think> (26) behave like HF
+         *   everywhere (1 template + 3 content = 4x id 25, 0 template + 3 content = 3x id 26). */
         int c23 = 0, c24 = 0, c25 = 0, c26 = 0;
         for (size_t i = 0U; i < n_ids; ++i) {
             if (ids[i] == 23) c23++;
@@ -752,8 +754,8 @@ static void test_special_token_safety(void) {
             else if (ids[i] == 25) c25++;
             else if (ids[i] == 26) c26++;
         }
-        CHECK(c23 == 4 && c24 == 3 && c25 == 1 && c26 == 0,
-              "injected special/added tokens stay literal; template-emitted specials stay special");
+        CHECK(c23 == 4 && c24 == 3 && c25 == 4 && c26 == 3,
+              "injected special tokens stay literal; template specials and non-special added tokens match like HF");
 
         velri_tokenizer_destroy(st);
     }
@@ -1494,25 +1496,33 @@ static void test_hf_template_goldens_and_injection(void) {
 
         size_t full_special_count = 0U;
         for (size_t k = 0U; k < full_n; ++k) {
-            if ((uint32_t)full_ids[k] >= first_special_id) full_special_count++;
+            if ((uint32_t)full_ids[k] >= first_special_id &&
+                (uint32_t)full_ids[k] - first_special_id < fm->num_specials &&
+                fm->is_special[(uint32_t)full_ids[k] - first_special_id]) {
+                full_special_count++;
+            }
         }
 
-        /* Verify every untrusted span emits 0 special/added IDs, and trusted spans account for
-         * 100% of special/added IDs in `full_ids` (and > 0)! */
+        /* Verify every untrusted span emits 0 `special: true` IDs, and trusted spans account for
+         * 100% of `special: true` IDs in `full_ids` (and > 0)! */
         size_t trusted_special_count = 0U;
         size_t off = 0U;
         for (size_t si = 0U; si < out.num_spans; ++si) {
             size_t slen = out.spans[si].len;
             uint32_t fl = out.spans[si].trusted ? VELRI_TOKENIZE_PARSE_SPECIAL : VELRI_TOKENIZE_NONE;
             size_t sn = 0U;
-            CHECK_RC(velri_tokenize(ftok, out.text.data + off, slen, fl, nullptr, 0U, &sn),
+            CHECK_RC(velri_tokenize(ftok, out.text.data + off, slen, fl, nullptr, 0U, nullptr, 0U,
+                                    &sn),
                      "size span");
             int32_t *sids = (int32_t *)malloc((sn ? sn : 1U) * sizeof(int32_t));
             CHECK(sids != nullptr, "alloc sids");
-            CHECK_RC(velri_tokenize(ftok, out.text.data + off, slen, fl, sids, sn, &sn),
+            CHECK_RC(velri_tokenize(ftok, out.text.data + off, slen, fl, nullptr, 0U, sids, sn,
+                                    &sn),
                      "encode span");
             for (size_t k = 0U; k < sn; ++k) {
-                if ((uint32_t)sids[k] >= first_special_id) {
+                if ((uint32_t)sids[k] >= first_special_id &&
+                    (uint32_t)sids[k] - first_special_id < fm->num_specials &&
+                    fm->is_special[(uint32_t)sids[k] - first_special_id]) {
                     if (!out.spans[si].trusted) {
                         fprintf(stderr, "INJECTION LEAK in %s: untrusted span emitted special id %d\n",
                                 fm->name, sids[k]);
@@ -1639,8 +1649,8 @@ static void test_wave7a_hardening(velri_program *prog, const velri_tokenizer *to
         const char *long_prompt = "hello hello hello world";
         int32_t ref_ids[64];
         size_t ref_n = 0U;
-        CHECK_RC(velri_tokenize(tok, long_prompt, strlen(long_prompt), VELRI_TOKENIZE_NONE, ref_ids,
-                                64U, &ref_n),
+        CHECK_RC(velri_tokenize(tok, long_prompt, strlen(long_prompt), VELRI_TOKENIZE_NONE, nullptr,
+                                0U, ref_ids, 64U, &ref_n),
                  "encode ref prompt");
         velri_sampling_params greedy = {.temperature = 0.0f, .skip_logits = true};
         velri_step_result sres;
@@ -1770,7 +1780,7 @@ static void test_wave7a_hardening(velri_program *prog, const velri_tokenizer *to
             int32_t ids[64];
             size_t n = 0U;
             CHECK_RC(velri_tokenize(tok, batch_prompts[i], strlen(batch_prompts[i]),
-                                    VELRI_TOKENIZE_NONE, ids, 64U, &n),
+                                    VELRI_TOKENIZE_NONE, nullptr, 0U, ids, 64U, &n),
                      "w7b encode ref");
             velri_sampling_params greedy = {.temperature = 0.0f, .skip_logits = true};
             velri_step_result sr;

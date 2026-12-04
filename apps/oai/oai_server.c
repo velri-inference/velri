@@ -1291,7 +1291,7 @@ static bool handle_tokenize_endpoint(const velri_oai_server *srv, oai_conn *c, b
                      (treq.parse_special ? VELRI_TOKENIZE_PARSE_SPECIAL : VELRI_TOKENIZE_NONE);
     size_t n_toks = 0U;
     velri_rc rc = velri_tokenize(srv->tok, treq.content, treq.content_len, flags, nullptr, 0U,
-                                 &n_toks);
+                                 nullptr, 0U, &n_toks);
     if (rc != VELRI_RC_OK) {
         oai_tokenize_request_free(&treq);
         return send_oai_error(c->sock, 500, "server_error", "tokenization failed", ka);
@@ -1302,7 +1302,8 @@ static bool handle_tokenize_endpoint(const velri_oai_server *srv, oai_conn *c, b
         return send_oai_error(c->sock, 500, "server_error", "out of memory", ka);
     }
     if (n_toks > 0U) {
-        rc = velri_tokenize(srv->tok, treq.content, treq.content_len, flags, ids, n_toks, &n_toks);
+        rc = velri_tokenize(srv->tok, treq.content, treq.content_len, flags, nullptr, 0U, ids,
+                            n_toks, &n_toks);
     }
     if (rc != VELRI_RC_OK) {
         free(ids);

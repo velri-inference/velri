@@ -2,6 +2,7 @@
 #include "oai_jinja.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void append_extra_stop(char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN], uint32_t *io_num,
@@ -321,84 +322,52 @@ velri_rc oai_encode_trusted_prompt(const velri_tokenizer *tok, const oai_tbuf *p
     if (!tok || !prompt || !out_len) return VELRI_RC_ERR_INVALID;
     *out_len = 0U;
 
-    size_t total = 0U;
-    bool overflowed = false;
-    bool saw_normal_text = false;
-
-    if (add_bos && velri_tokenizer_bos_id(tok) >= 0) {
-        if (out_ids && total < out_cap) {
-            out_ids[total] = velri_tokenizer_bos_id(tok);
-        } else if (out_ids) {
-            overflowed = true;
-        }
-        total++;
-    }
-
     const char *base = prompt->text.data ? prompt->text.data : "";
+    size_t text_len = prompt->text.len;
+
+    velri_byte_range stack_ranges[64];
+    velri_byte_range *ranges = stack_ranges;
+    size_t cap = 64U;
+    size_t n_ranges = 0U;
+
     size_t off = 0U;
-    for (size_t i = 0U; i < prompt->num_spans; ++i) {
+    for (size_t i = 0U; i < prompt->num_spans && off < text_len; ++i) {
         size_t slen = prompt->spans[i].len;
-        if (off + slen > prompt->text.len) slen = prompt->text.len - off;
+        if (slen > text_len - off) slen = text_len - off;
         if (slen == 0U) continue;
-
-        uint32_t flags = prompt->spans[i].trusted ? VELRI_TOKENIZE_PARSE_SPECIAL : VELRI_TOKENIZE_NONE;
-        if (saw_normal_text) flags |= VELRI_TOKENIZE_NO_PREFIX_SPACE;
-
-        int32_t *dst = (out_ids && !overflowed && total < out_cap) ? (out_ids + total) : nullptr;
-        size_t rem = (out_ids && !overflowed && total < out_cap) ? (out_cap - total) : 0U;
-        size_t span_n = 0U;
-        velri_rc rc = velri_tokenize(tok, base + off, slen, flags, dst, rem, &span_n);
-        if (rc == VELRI_RC_ERR_OVERFLOW) {
-            overflowed = true;
-        } else if (rc != VELRI_RC_OK) {
-            return rc;
-        }
-
-        if (!saw_normal_text) {
-            if (!prompt->spans[i].trusted) {
-                saw_normal_text = true;
-            } else if (dst && !overflowed && span_n > 0U) {
-                /* Check if any emitted token in this trusted span decoded to non-special text. */
-                char tmp[16];
-                for (size_t k = 0U; k < span_n; ++k) {
-                    size_t dl = 0U;
-                    velri_rc drc = velri_tokenizer_decode_piece(tok, dst[k], true, false, tmp,
-                                                                sizeof(tmp), &dl);
-                    if ((drc == VELRI_RC_OK || drc == VELRI_RC_ERR_OVERFLOW) && dl > 0U) {
-                        saw_normal_text = true;
-                        break;
+        if (!prompt->spans[i].trusted) {
+            size_t r_start = off;
+            size_t r_end = off + slen;
+            if (n_ranges > 0U && ranges[n_ranges - 1U].end == r_start) {
+                ranges[n_ranges - 1U].end = r_end;
+            } else {
+                if (n_ranges == cap) {
+                    size_t ncap = cap * 2U;
+                    velri_byte_range *nr = (ranges == stack_ranges)
+                                               ? (velri_byte_range *)malloc(ncap * sizeof(*nr))
+                                               : (velri_byte_range *)realloc(ranges, ncap * sizeof(*nr));
+                    if (!nr) {
+                        if (ranges != stack_ranges) free(ranges);
+                        return VELRI_RC_ERR_NOMEM;
                     }
-                }
-            } else if (!dst && span_n > 0U) {
-                /* Sizing pass without output buffer: check with a tiny stack encode if small. */
-                int32_t probe[16];
-                size_t pn = 0U;
-                velri_rc prc = velri_tokenize(tok, base + off, slen, flags, probe, 16U, &pn);
-                size_t check_n = (pn < 16U) ? pn : 16U;
-                if (prc == VELRI_RC_OK || prc == VELRI_RC_ERR_OVERFLOW) {
-                    char tmp[16];
-                    for (size_t k = 0U; k < check_n; ++k) {
-                        size_t dl = 0U;
-                        velri_rc drc = velri_tokenizer_decode_piece(tok, probe[k], true, false, tmp,
-                                                                    sizeof(tmp), &dl);
-                        if ((drc == VELRI_RC_OK || drc == VELRI_RC_ERR_OVERFLOW) && dl > 0U) {
-                            saw_normal_text = true;
-                            break;
-                        }
+                    if (ranges == stack_ranges) {
+                        memcpy(nr, stack_ranges, n_ranges * sizeof(*nr));
                     }
+                    ranges = nr;
+                    cap = ncap;
                 }
+                ranges[n_ranges++] = (velri_byte_range){.start = r_start, .end = r_end};
             }
         }
-
-        total += span_n;
         off += slen;
     }
 
-    *out_len = total;
-    if (out_ids && (overflowed || total > out_cap)) {
-        return VELRI_RC_ERR_OVERFLOW;
-    }
-    return VELRI_RC_OK;
+    uint32_t flags = VELRI_TOKENIZE_PARSE_SPECIAL |
+                     (add_bos ? VELRI_TOKENIZE_ADD_BOS : VELRI_TOKENIZE_NONE);
+    velri_rc rc = velri_tokenize(tok, base, text_len, flags, n_ranges ? ranges : nullptr, n_ranges,
+                                 out_ids, out_cap, out_len);
+    if (ranges != stack_ranges) free(ranges);
+    return rc;
 }
 
 size_t oai_utf8_complete_prefix(const char *s, size_t len) {
