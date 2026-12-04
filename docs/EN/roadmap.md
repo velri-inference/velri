@@ -57,6 +57,18 @@ Replace per-backend pattern matchers (including the order-dependent fast-W8 laye
 
 ---
 
+### Parallel Track — Tokenizer by Specification
+Independent of Stages 7–11; starts after the OpenAI-compatible API phase 1 lands. Goal: any current or future HuggingFace `tokenizer.json` works without per-model code. Today the pre-tokenizer regex is not executed but guessed by substring into one of a few handwritten splitters, special-token roles are guessed by name, and unsupported options are silently ignored.
+- Every HF `tokenizers` component is implemented generically: models (BPE, Unigram, WordPiece, WordLevel), normalizers, pre-tokenizers, post-processors, decoders, added-token options.
+- Regexes are executed by **Oniguruma**, the same engine HF `tokenizers` uses, as a vendored C dependency. Handwritten splitters stay only as fast paths, selected by exact regex string and checked against Oniguruma in tests.
+- An unknown component or option is a load error, never silently skipped.
+- Special-token roles come from `post_processor`, `tokenizer_config.json`, and `generation_config.json`, not from token names.
+- tiktoken, SentencePiece, and GGUF tokenizers are converted into the same pipeline.
+
+**Acceptance:** differential fuzzing of encode and decode against HF `tokenizers` over ~30 real tokenizers covering every component type shows 0 mismatches; the fuzz procedure lives in `tools/` and runs before every merge that touches `src/tokenizer/`.
+
+---
+
 ### Stage 7 — Vulkan Kernels: Slang → GLSL
 Port Vulkan kernels batch by kernel family.
 
