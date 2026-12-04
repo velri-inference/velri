@@ -1757,6 +1757,99 @@ static void test_typed_tokenizer_source(void) {
     printf("  [PASS] typed tokenizer source (ByteLevel, Metaspace, added/special flags, zero-JSON metadata)\n");
 }
 
+/* weight_type detection: only main-decoder projections decide W8A8. I8 n-gram/PLE tables and
+ * I8 MTP / vision weights (listed first in the footer) must not flip a dense model to W8A8,
+ * while I8 decoder projections still detect W8A8. */
+static velri_type vtq_detect_weight_type(const char *dir, const char *proj_dtype) {
+    enum { VOCAB = 8, MAX_POS = 8, HIDDEN = 8, LAYERS = 1, HEADS = 1, KV_HEADS = 1, HD = 8, FF = 8 };
+    alloc_bag bag = {0};
+    test_tensor_list list = {0};
+    const bool i8_proj = strcmp(proj_dtype, "i8") == 0;
+    float *emb = (float *)bag_alloc(&bag, (size_t)VOCAB * HIDDEN * sizeof(float));
+    fill_det_f32(emb, (size_t)VOCAB * HIDDEN, 41U, 0.1f);
+    float *ones = (float *)bag_alloc(&bag, HIDDEN * sizeof(float));
+    for (int k = 0; k < HIDDEN; ++k) ones[k] = 1.0f;
+    int8_t *w8 = (int8_t *)bag_alloc(&bag, (size_t)4U * VOCAB * HIDDEN);
+    memset(w8, 3, (size_t)4U * VOCAB * HIDDEN);
+    uint16_t *wbf = (uint16_t *)bag_alloc(&bag, (size_t)HIDDEN * HIDDEN * sizeof(uint16_t));
+    for (size_t i = 0U; i < (size_t)HIDDEN * HIDDEN; ++i) wbf[i] = f32_to_bf16_bits(0.01f);
+    float *sc = (float *)bag_alloc(&bag, (size_t)4U * VOCAB * sizeof(float));
+    for (int k = 0; k < 4 * VOCAB; ++k) sc[k] = 0.01f;
+
+    size_t d_tab[2] = {4U * VOCAB, HIDDEN};
+    size_t d_tab_sc[2] = {4U * VOCAB, 1U};
+    size_t d_emb[2] = {VOCAB, HIDDEN};
+    size_t d_1d[2] = {HIDDEN, 1U};
+    size_t d_sq[2] = {HIDDEN, HIDDEN};
+    add_tensor(&list, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+               "i8", 2U, d_tab, w8, (size_t)4U * VOCAB * HIDDEN);
+    add_tensor(&list,
+               "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale",
+               "f32", 2U, d_tab_sc, sc, (size_t)4U * VOCAB * sizeof(float));
+    add_tensor(&list, "mtp.layers.0.self_attn.q_proj.weight", "i8", 2U, d_sq, w8,
+               (size_t)HIDDEN * HIDDEN);
+    add_tensor(&list, "model.visual.blocks.0.attn.qkv.weight", "i8", 2U, d_sq, w8,
+               (size_t)HIDDEN * HIDDEN);
+    add_tensor(&list, "model.embed_tokens.weight", "f32", 2U, d_emb, emb,
+               (size_t)VOCAB * HIDDEN * sizeof(float));
+    add_tensor(&list, "model.layers.0.input_layernorm.weight", "f32", 1U, d_1d, ones,
+               HIDDEN * sizeof(float));
+    add_tensor(&list, "model.layers.0.post_attention_layernorm.weight", "f32", 1U, d_1d, ones,
+               HIDDEN * sizeof(float));
+    add_tensor(&list, "model.norm.weight", "f32", 1U, d_1d, ones, HIDDEN * sizeof(float));
+    const char *projs[] = {
+        "model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.k_proj",
+        "model.layers.0.self_attn.v_proj", "model.layers.0.self_attn.o_proj",
+        "model.layers.0.mlp.gate_proj",    "model.layers.0.mlp.up_proj",
+        "model.layers.0.mlp.down_proj",
+    };
+    for (size_t i = 0U; i < sizeof(projs) / sizeof(projs[0]); ++i) {
+        char *wn = (char *)bag_alloc(&bag, 96U);
+        snprintf(wn, 96U, "%s.weight", projs[i]);
+        if (i8_proj) {
+            char *sn = (char *)bag_alloc(&bag, 96U);
+            snprintf(sn, 96U, "%s.weight_scale", projs[i]);
+            add_tensor(&list, wn, "i8", 2U, d_sq, w8, (size_t)HIDDEN * HIDDEN);
+            add_tensor(&list, sn, "f32", 1U, d_1d, sc, HIDDEN * sizeof(float));
+        } else {
+            add_tensor(&list, wn, proj_dtype, 2U, d_sq, wbf,
+                       (size_t)HIDDEN * HIDDEN * sizeof(uint16_t));
+        }
+    }
+    char footer[4096];
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+             "\"rope_theta\":10000.0,\"tie_word_embeddings\":true},%s",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF, k_mini_tok_json);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/wtype_%s_i8_tables.vtq", dir, proj_dtype);
+    write_vtq_v2(path, footer, &list);
+
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "weight_type ctx");
+    velri_model *m = nullptr;
+    CHECK_RC(velri_model_load_file(ctx, path, &m), "load weight_type vtq");
+    velri_model_desc md;
+    CHECK_RC(velri_model_get_desc(m, &md), "weight_type desc");
+    CHECK_RC(velri_model_destroy(m), "destroy weight_type model");
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy weight_type ctx");
+    free(list.items);
+    bag_free(&bag);
+    remove(path);
+    return md.weight_type;
+}
+
+static void test_vtq_weight_type_ignores_i8_aux_tables(const char *dir) {
+    CHECK(vtq_detect_weight_type(dir, "i8") == VELRI_TYPE_W8A8,
+          "I8 decoder projections + I8 aux tables => W8A8");
+    CHECK(vtq_detect_weight_type(dir, "bf16") == VELRI_TYPE_BF16,
+          "BF16 projections + I8 ngram/MTP/vision tables => BF16 (no W8A8 flip)");
+    printf("  [PASS] weight_type ignores I8 n-gram/MTP/vision tables\n");
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -1857,6 +1950,7 @@ int main(void) {
     test_vtq_validation_rejections(dir);
     test_gpt2_sharded_and_config_placement(dir);
     test_vtq_direct_stream_sharded();
+    test_vtq_weight_type_ignores_i8_aux_tables(dir);
     test_wave2_vtq_metadata_and_mixed_dtypes(dir);
     test_canonical_tensor_name_contract();
     test_typed_tokenizer_source();

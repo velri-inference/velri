@@ -976,6 +976,17 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
     return VELRI_RC_OK;
 }
 
+/* Canonical decoder projection weight (`_proj.weight` / `.c_attn.weight`) of the main model.
+ * Auxiliary subtrees (MTP draft head `mtp.*`, vision tower `model.visual.*` / `visual.*`) may
+ * be stored in another precision and never decide the model-wide weight_type. */
+static bool vtq_is_decoder_proj_weight(const char *name) {
+    if (strncmp(name, "mtp.", 4U) == 0 || strncmp(name, "model.visual.", 13U) == 0 ||
+        strncmp(name, "visual.", 7U) == 0) {
+        return false;
+    }
+    return has_suffix(name, "_proj.weight") || has_suffix(name, ".c_attn.weight");
+}
+
 static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_desc *out_desc,
                             char *err_msg, size_t err_cap) {
     if (!reader || !out_desc) {
@@ -1027,8 +1038,10 @@ static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_des
     }
 
     /* Deterministic weight_type detection independent of footer JSON key / shard ordering:
-     *   1) Any 2D I8 `.weight` projection => VELRI_TYPE_W8A8;
-     *   2) Otherwise lexicographically smallest canonical projection (`_proj.weight` / `.c_attn.weight`);
+     *   1) Any 2D I8 decoder projection (see `vtq_is_decoder_proj_weight`) => VELRI_TYPE_W8A8;
+     *      I8 non-projection tables (embeddings, n-gram/PLE) and auxiliary MTP / vision
+     *      subtrees never flip it;
+     *   2) Otherwise lexicographically smallest dense decoder projection;
      *   3) Fallback: lexicographically smallest 2D dense (`F32`/`F16`/`BF16`) tensor. */
     d.weight_type = VELRI_TYPE_F32;
     d.is_quantized = (reader->num_codecs > 0U);
@@ -1042,17 +1055,16 @@ static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_des
         if (td->rank < 2U) {
             continue;
         }
-        if (td->raw_dtype == VELRI_FMT_DTYPE_I8 && has_suffix(td->name, ".weight")) {
+        const bool is_proj = vtq_is_decoder_proj_weight(td->name);
+        if (td->raw_dtype == VELRI_FMT_DTYPE_I8 && is_proj) {
             found_w8a8 = true;
             break;
         }
         if (td->raw_dtype == VELRI_FMT_DTYPE_F16 || td->raw_dtype == VELRI_FMT_DTYPE_BF16 ||
             td->raw_dtype == VELRI_FMT_DTYPE_F32) {
-            if (has_suffix(td->name, "_proj.weight") || has_suffix(td->name, ".c_attn.weight")) {
-                if (!best_proj_name || strcmp(td->name, best_proj_name) < 0) {
-                    best_proj_name = td->name;
-                    best_proj_type = td->type;
-                }
+            if (is_proj && (!best_proj_name || strcmp(td->name, best_proj_name) < 0)) {
+                best_proj_name = td->name;
+                best_proj_type = td->type;
             }
             if (!best_any_name || strcmp(td->name, best_any_name) < 0) {
                 best_any_name = td->name;

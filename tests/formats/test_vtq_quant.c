@@ -1173,7 +1173,7 @@ static velri_graph *qtest_make_custom_probe_graph(velri_ext_op_id op_id, velri_d
     return g;
 }
 
-static void qtest_build_synth_llama_vtq(const char *vpath) {
+static void qtest_build_synth_llama_vtq(const char *vpath, bool add_i8_tables) {
     enum {
         VOCAB = 30, MAX_POS = 32, HIDDEN = 256, LAYERS = 2, HEADS = 4, KV_HEADS = 2, HD = 64,
         FF = 240
@@ -1263,6 +1263,22 @@ static void qtest_build_synth_llama_vtq(const char *vpath) {
              "67,71,75,79,83,87,91,95,99,103,107,111,115,119,123,127]}}]}",
              VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
 
+    if (add_i8_tables) {
+        /* Qwen4-style I8 n-gram/PLE table and I8 MTP projection next to Trellis projections. */
+        size_t dtab[2] = {4U * VOCAB, 128U};
+        size_t dmtp[2] = {HIDDEN, HIDDEN};
+        int8_t *tab = (int8_t *)malloc(dtab[0] * dtab[1]);
+        int8_t *mtp = (int8_t *)malloc(dmtp[0] * dmtp[1]);
+        CHECK(tab && mtp, "malloc i8 tables");
+        memset(tab, 5, dtab[0] * dtab[1]);
+        memset(mtp, 7, dmtp[0] * dmtp[1]);
+        qtest_push_tensor(&list,
+                          "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+                          "i8", 2U, dtab, tab, dtab[0] * dtab[1]);
+        qtest_push_tensor(&list, "mtp.layers.0.self_attn.q_proj.weight", "i8", 2U, dmtp, mtp,
+                          dmtp[0] * dmtp[1]);
+    }
+
     qtest_write_vtq(vpath, footer, &list);
     for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);
     free(list.items);
@@ -1336,7 +1352,7 @@ static int run_vtq_probe_error_only(void) {
 #ifdef VELRI_TEST_WRAP_PROBE
     char vpath[256];
     snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_probe_err_%ld.vtq", (long)getpid());
-    qtest_build_synth_llama_vtq(vpath);
+    qtest_build_synth_llama_vtq(vpath, false);
     CHECK(qtest_run_probe_error_propagation(vpath), "probe error propagation ran");
     remove(vpath);
     printf("  [PASS] vtq_probe_error: attach_builder propagates non-UNSUPPORTED linear/gather "
@@ -1364,7 +1380,7 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
              1L
 #endif
     );
-    qtest_build_synth_llama_vtq(vpath);
+    qtest_build_synth_llama_vtq(vpath, false);
 
     velri_ctx *ectx = nullptr;
     velri_ctx *fb_ctx = nullptr;
@@ -1766,6 +1782,35 @@ static void test_vtq_trellis_custom_op_fallback_parity(void) {
     remove(vpath);
 }
 
+/* I8 non-projection tables (n-gram/PLE) and I8 MTP weights next to Trellis projections must
+ * leave weight_type / is_quantized exactly as detected without them (never flip to W8A8). */
+static void test_vtq_weight_type_ignores_i8_tables(void) {
+    velri_model_desc descs[2];
+    for (int with_tables = 0; with_tables < 2; ++with_tables) {
+        char vpath[256];
+        snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_wtype_%d_%ld.vtq", with_tables,
+#if !defined(_WIN32)
+                 (long)getpid()
+#else
+                 1L
+#endif
+        );
+        qtest_build_synth_llama_vtq(vpath, with_tables != 0);
+        velri_ctx *ectx = nullptr;
+        CHECK_RC(velri_ctx_create(nullptr, &ectx), "create ctx for weight_type");
+        velri_model *model = nullptr;
+        CHECK_RC(velri_model_load_file(ectx, vpath, &model), "load trellis vtq for weight_type");
+        CHECK_RC(velri_model_get_desc(model, &descs[with_tables]), "trellis weight_type desc");
+        CHECK_RC(velri_model_destroy(model), "destroy weight_type model");
+        CHECK_RC(velri_ctx_destroy(ectx), "destroy weight_type ctx");
+        remove(vpath);
+    }
+    CHECK(descs[1].weight_type == descs[0].weight_type && descs[1].weight_type != VELRI_TYPE_W8A8,
+          "I8 tables keep Trellis model weight_type unchanged");
+    CHECK(descs[1].is_quantized && descs[0].is_quantized, "Trellis model stays is_quantized");
+    printf("  [PASS] Trellis .vtq weight_type unchanged by I8 n-gram/MTP tables\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--verify-vtq") == 0) {
         verify_vtq_file_against_ref(argv[2], argv[3]);
@@ -1804,6 +1849,7 @@ int main(int argc, char **argv) {
     test_trellis_negative_validation(ctx, trellis_id, gather_id);
     velri_context_destroy(ctx);
     test_vtq_trellis_custom_op_fallback_parity();
+    test_vtq_weight_type_ignores_i8_tables();
     printf("ALL Stage 1+2+3+F4 VTQ plugin, quantization & fallback tests PASSED!\n");
     return 0;
 }
