@@ -483,7 +483,7 @@ static bool append_json_indent(oai_tbuf *out, int indent, uint32_t depth, bool t
 }
 
 static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, int indent) {
-    if (depth > 16U) return false;
+    if (depth > 64U) return false;
     bool tr = !v.untrusted;
     char nbuf[64];
     switch (v.kind) {
@@ -757,10 +757,11 @@ typedef enum {
 
 typedef struct {
     j_arena arena;
-    jv_dict *scopes[OAI_JINJA_MAX_DEPTH + 4U];
+    jv_dict *scopes[OAI_JINJA_MAX_SCOPES];
     uint32_t num_scopes;
     uint32_t steps;
     uint32_t depth;
+    uint32_t macro_depth;
     bool failed;
     j_flow_kind flow;
     jv_macro *pending_caller;
@@ -790,12 +791,14 @@ static bool vm_tick(j_vm *vm) {
 }
 
 static bool vm_push_scope(j_vm *vm) {
-    if (vm->num_scopes >= OAI_JINJA_MAX_DEPTH + 2U) {
+    if (vm->num_scopes >= OAI_JINJA_MAX_SCOPES) {
+        vm_set_err(vm, "chat template scope depth limit exceeded");
         vm->failed = true;
         return false;
     }
     jv_dict *d = jv_dict_new(&vm->arena, 8U);
     if (!d) {
+        vm_set_err(vm, "chat template arena limit exceeded");
         vm->failed = true;
         return false;
     }
@@ -825,10 +828,12 @@ static bool vm_set_var(j_vm *vm, const char *name, size_t len, jv val) {
 static bool vm_emit_trusted(j_vm *vm, const char *s, size_t len) {
     if (len == 0U) return true;
     if (vm->out->text.len + len > OAI_JINJA_MAX_OUTPUT) {
+        vm_set_err(vm, "chat template output size limit exceeded");
         vm->failed = true;
         return false;
     }
     if (!oai_tbuf_append(vm->out, s, len, true)) {
+        vm_set_err(vm, "chat template output allocation failed");
         vm->failed = true;
         return false;
     }
@@ -838,10 +843,12 @@ static bool vm_emit_trusted(j_vm *vm, const char *s, size_t len) {
 static bool vm_emit_jv_str(j_vm *vm, jv_str s) {
     if (s.len == 0U) return true;
     if (vm->out->text.len + s.len > OAI_JINJA_MAX_OUTPUT) {
+        vm_set_err(vm, "chat template output size limit exceeded");
         vm->failed = true;
         return false;
     }
     if (!oai_tbuf_append_spans(vm->out, s.ptr, s.len, s.spans, s.num_spans, s.trusted)) {
+        vm_set_err(vm, "chat template output allocation failed");
         vm->failed = true;
         return false;
     }
@@ -1105,8 +1112,8 @@ static jv jv_get_attr_path(jv obj, const char *path, size_t plen) {
 
 static jv eval_macro_call(j_vm *vm, const jv_macro *m, const j_call_args *args,
                           jv_macro *caller_or_null) {
-    if (!m || vm->depth >= OAI_JINJA_MAX_DEPTH) {
-        vm_set_err(vm, "macro recursion depth exceeded");
+    if (!m || vm->macro_depth >= OAI_JINJA_MAX_MACRO_DEPTH) {
+        vm_set_err(vm, "chat template macro recursion depth limit exceeded");
         return jv_fail(vm);
     }
     if (!vm_push_scope(vm)) return jv_none();
@@ -1146,9 +1153,14 @@ static jv eval_macro_call(j_vm *vm, const jv_macro *m, const j_call_args *args,
     oai_tbuf_init(&cap);
     oai_tbuf *saved_out = vm->out;
     j_flow_kind saved_flow = vm->flow;
+    uint32_t saved_depth = vm->depth;
     vm->out = &cap;
     vm->flow = JFLOW_NONE;
+    vm->depth = 0U;
+    vm->macro_depth++;
     bool ok = exec_range(vm, m->toks, m->body_start, m->body_end);
+    vm->macro_depth--;
+    vm->depth = saved_depth;
     vm->out = saved_out;
     vm->flow = saved_flow;
     vm_pop_scope(vm);
@@ -1955,8 +1967,12 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
         oai_tbuf tmp;
         oai_tbuf_init(&tmp);
         bool ok = jv_to_json(val, &tmp, 0U, indent);
-        jv res = ok ? jv_str_from_tbuf_consume(&vm->arena, &tmp) : (oai_tbuf_free(&tmp), jv_fail(vm));
-        return res;
+        if (!ok) {
+            oai_tbuf_free(&tmp);
+            vm_set_err(vm, "chat template JSON serialization depth or memory limit exceeded");
+            return jv_fail(vm);
+        }
+        return jv_str_from_tbuf_consume(&vm->arena, &tmp);
     }
     vm_set_err(vm, "unsupported filter in chat template");
     return jv_fail(vm);
@@ -2379,15 +2395,22 @@ static int64_t py_mod_i64(int64_t a, int64_t b) {
     return r;
 }
 
-static jv str_repeat(j_arena *a, jv_str s, int64_t count) {
+static jv str_repeat(j_vm *vm, jv_str s, int64_t count) {
     if (count <= 0 || s.len == 0U) return jv_str_view_t("", 0U, s.trusted);
-    if ((size_t)count > OAI_JINJA_MAX_OUTPUT / s.len) return jv_none();
+    if ((size_t)count > OAI_JINJA_MAX_OUTPUT / s.len) {
+        vm_set_err(vm, "chat template output size limit exceeded");
+        return jv_fail(vm);
+    }
     oai_tbuf tmp;
     oai_tbuf_init(&tmp);
     for (int64_t i = 0; i < count; ++i) {
-        if (!oai_tbuf_append_spans(&tmp, s.ptr, s.len, s.spans, s.num_spans, s.trusted)) break;
+        if (!oai_tbuf_append_spans(&tmp, s.ptr, s.len, s.spans, s.num_spans, s.trusted)) {
+            oai_tbuf_free(&tmp);
+            vm_set_err(vm, "chat template output allocation failed");
+            return jv_fail(vm);
+        }
     }
-    return jv_str_from_tbuf_consume(a, &tmp);
+    return jv_str_from_tbuf_consume(&vm->arena, &tmp);
 }
 
 static jv parse_mul(j_expr *e) {
@@ -2420,10 +2443,10 @@ static jv parse_mul(j_expr *e) {
             }
         } else if (ex_match_op(e, "*")) {
             jv rhs = parse_unary(e);
-            if (lhs.kind == JV_STR && rhs.kind == JV_INT) {
-                lhs = str_repeat(&e->vm->arena, lhs.u.s, rhs.u.i);
-            } else if (lhs.kind == JV_INT && rhs.kind == JV_STR) {
-                lhs = str_repeat(&e->vm->arena, rhs.u.s, lhs.u.i);
+            if (!e->skip && lhs.kind == JV_STR && rhs.kind == JV_INT) {
+                lhs = str_repeat(e->vm, lhs.u.s, rhs.u.i);
+            } else if (!e->skip && lhs.kind == JV_INT && rhs.kind == JV_STR) {
+                lhs = str_repeat(e->vm, rhs.u.s, lhs.u.i);
             } else if (jv_is_num(lhs) && jv_is_num(rhs)) {
                 if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
                     lhs = jv_float(jv_as_double(lhs) * jv_as_double(rhs));
@@ -2595,7 +2618,12 @@ static jv parse_cmp(j_expr *e) {
             lhs = jv_bool(ok && c > 0);
         } else if (ex_match_kw(e, "in")) {
             jv rhs = parse_add(e);
-            lhs = jv_bool(eval_in(lhs, rhs));
+            if (!e->skip && rhs.kind != JV_STR && rhs.kind != JV_LIST && rhs.kind != JV_DICT &&
+                rhs.kind != JV_UNDEF) {
+                vm_set_err(e->vm, "argument of 'in' is not iterable");
+                return jv_fail(e->vm);
+            }
+            lhs = jv_bool(e->skip ? false : eval_in(lhs, rhs));
         } else if (ex_match_kw(e, "is")) {
             bool neg = ex_match_kw(e, "not");
             const char *test = nullptr;
@@ -2624,7 +2652,12 @@ static jv parse_cmp(j_expr *e) {
             size_t save = e->pos;
             if (ex_match_kw(e, "not") && ex_match_kw(e, "in")) {
                 jv rhs = parse_add(e);
-                lhs = jv_bool(!eval_in(lhs, rhs));
+                if (!e->skip && rhs.kind != JV_STR && rhs.kind != JV_LIST && rhs.kind != JV_DICT &&
+                    rhs.kind != JV_UNDEF) {
+                    vm_set_err(e->vm, "argument of 'not in' is not iterable");
+                    return jv_fail(e->vm);
+                }
+                lhs = jv_bool(e->skip ? false : !eval_in(lhs, rhs));
             } else {
                 e->pos = save;
                 break;
@@ -2667,6 +2700,7 @@ static jv parse_or(j_expr *e) {
 
 static jv parse_expr(j_expr *e) {
     if (e->vm->depth >= OAI_JINJA_MAX_DEPTH) {
+        vm_set_err(e->vm, "chat template expression nesting depth limit exceeded");
         e->vm->failed = true;
         return jv_none();
     }
@@ -3206,7 +3240,7 @@ static bool exec_set(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
 
 static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end) {
     if (vm->depth >= OAI_JINJA_MAX_DEPTH) {
-        vm_set_err(vm, "chat template recursion depth exceeded");
+        vm_set_err(vm, "chat template block nesting depth limit exceeded");
         vm->failed = true;
         return false;
     }
@@ -3280,7 +3314,7 @@ void oai_jinja_free(oai_jinja_prog *prog) {
 
 static jv jv_from_json_reader(j_arena *a, velri_json_reader *r, bool untrusted, uint32_t depth,
                                bool *out_ok) {
-    if (depth > 32U || a->oom) {
+    if (depth > 64U || a->oom) {
         *out_ok = false;
         return jv_none();
     }

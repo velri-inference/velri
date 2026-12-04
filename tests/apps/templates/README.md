@@ -14,6 +14,7 @@ This directory contains verbatim `chat_template` strings extracted from real Hug
 | `gemma3.jinja` | `unsloth/gemma-3-4b-it` (ungated mirror) | `bf46152c47f56301b952a3222749573594a71758` | Gemma Terms of Use |
 | `deepseek_r1.jinja` | `deepseek-ai/DeepSeek-R1` | `56d4cbbb4d29f4355bab4b9a39ccb717a14ad5ad` | MIT |
 | `phi4.jinja` | `microsoft/phi-4` | `2db69c1c3e91620919c8789892602921c27a340b` | MIT |
+| `gpt_oss.jinja` | `openai/gpt-oss-20b` | `6cee5e81ee83917806bbde320786a8fb61efebee` | Apache-2.0 |
 
 ## Regenerating Golden Outputs
 

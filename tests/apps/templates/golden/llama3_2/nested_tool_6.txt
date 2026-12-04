@@ -1,0 +1,92 @@
+<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+
+Environment: ipython
+Cutting Knowledge Date: December 2023
+Today Date: 01 Jan 2026
+
+<|eot_id|><|start_header_id|>user<|end_header_id|>
+
+Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.
+
+Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}.Do not use variables.
+
+{
+    "type": "function",
+    "function": {
+        "name": "submit_nested",
+        "description": "Submit a 6-level nested configuration object.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "level_1": {
+                    "type": "object",
+                    "properties": {
+                        "level_2": {
+                            "type": "object",
+                            "properties": {
+                                "level_3": {
+                                    "type": "object",
+                                    "properties": {
+                                        "level_4": {
+                                            "type": "object",
+                                            "properties": {
+                                                "level_5": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "leaf_val": {
+                                                            "type": "string",
+                                                            "description": "Deepest leaf value"
+                                                        },
+                                                        "leaf_num": {
+                                                            "type": "integer"
+                                                        }
+                                                    },
+                                                    "required": [
+                                                        "leaf_val"
+                                                    ]
+                                                },
+                                                "tag_5": {
+                                                    "type": "string"
+                                                }
+                                            },
+                                            "required": [
+                                                "level_5"
+                                            ]
+                                        },
+                                        "tag_4": {
+                                            "type": "string"
+                                        }
+                                    },
+                                    "required": [
+                                        "level_4"
+                                    ]
+                                },
+                                "tag_3": {
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "level_3"
+                            ]
+                        },
+                        "tag_2": {
+                            "type": "string"
+                        }
+                    },
+                    "required": [
+                        "level_2"
+                    ]
+                },
+                "tag_1": {
+                    "type": "string"
+                }
+            },
+            "required": [
+                "level_1"
+            ]
+        }
+    }
+}
+
+Call submit_nested with defaults.<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+

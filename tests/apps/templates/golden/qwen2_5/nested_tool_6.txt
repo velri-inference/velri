@@ -1,0 +1,19 @@
+<|im_start|>system
+You are Qwen, created by Alibaba Cloud. You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "submit_nested", "description": "Submit a 6-level nested configuration object.", "parameters": {"type": "object", "properties": {"level_1": {"type": "object", "properties": {"level_2": {"type": "object", "properties": {"level_3": {"type": "object", "properties": {"level_4": {"type": "object", "properties": {"level_5": {"type": "object", "properties": {"leaf_val": {"type": "string", "description": "Deepest leaf value"}, "leaf_num": {"type": "integer"}}, "required": ["leaf_val"]}, "tag_5": {"type": "string"}}, "required": ["level_5"]}, "tag_4": {"type": "string"}}, "required": ["level_4"]}, "tag_3": {"type": "string"}}, "required": ["level_3"]}, "tag_2": {"type": "string"}}, "required": ["level_2"]}, "tag_1": {"type": "string"}}, "required": ["level_1"]}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+<|im_start|>user
+Call submit_nested with defaults.<|im_end|>
+<|im_start|>assistant

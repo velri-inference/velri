@@ -1100,6 +1100,63 @@ static void test_jinja_completeness(void) {
               "Jinja tests exact");
     }
 
+    /* Depth & limit error messages: macro recursion (>32 works up to 64, >64 fails with specific
+     * message); expression/block/output/step limits each set a specific error message. */
+    {
+        char derr[256] = {0};
+        const char *rec_tpl =
+            "{%- macro cd(n) -%}{%- if n > 0 -%}{{ cd(n - 1) }}{%- else -%}ok{%- endif -%}{%- endmacro -%}"
+            "{{ cd(40) }}";
+        oai_jinja_prog *rp = oai_jinja_compile(rec_tpl, strlen(rec_tpl));
+        CHECK(rp != nullptr, "compile macro depth 40");
+        const oai_chat_message dm = {
+            .role = "user", .content = (char *)"hi", .content_len = 2U, .has_content = true,
+        };
+        oai_jinja_inputs din = {.messages = &dm, .num_messages = 1U};
+        CHECK(oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
+                  strcmp(out.text.data, "ok") == 0,
+              "macro recursion depth 40 succeeds (separate from expr/block limit 32)");
+        oai_jinja_free(rp);
+
+        const char *rec_ov =
+            "{%- macro cd(n) -%}{%- if n > 0 -%}{{ cd(n - 1) }}{%- else -%}ok{%- endif -%}{%- endmacro -%}"
+            "{{ cd(70) }}";
+        rp = oai_jinja_compile(rec_ov, strlen(rec_ov));
+        CHECK(rp != nullptr, "compile macro depth 70");
+        derr[0] = '\0';
+        CHECK(!oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
+                  strstr(derr, "macro recursion depth") != nullptr,
+              "macro recursion > 64 sets specific error message");
+        oai_jinja_free(rp);
+
+        /* Expression nesting > 32 -> specific error message */
+        char expr_ov[256];
+        size_t ep = 0U;
+        expr_ov[ep++] = '{'; expr_ov[ep++] = '{';
+        for (int k = 0; k < 40; ++k) expr_ov[ep++] = '(';
+        expr_ov[ep++] = '1';
+        for (int k = 0; k < 40; ++k) expr_ov[ep++] = ')';
+        expr_ov[ep++] = '}'; expr_ov[ep++] = '}';
+        expr_ov[ep] = '\0';
+        rp = oai_jinja_compile(expr_ov, ep);
+        CHECK(rp != nullptr, "compile expr depth 40");
+        derr[0] = '\0';
+        CHECK(!oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
+                  strstr(derr, "expression nesting depth") != nullptr,
+              "expression nesting > 32 sets specific error message");
+        oai_jinja_free(rp);
+
+        /* Output size limit -> specific error message */
+        const char *out_ov = "{{ 'a' * 5000000 }}";
+        rp = oai_jinja_compile(out_ov, strlen(out_ov));
+        CHECK(rp != nullptr, "compile output overflow");
+        derr[0] = '\0';
+        CHECK(!oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
+                  strstr(derr, "output size limit") != nullptr,
+              "output size overflow sets specific error message");
+        oai_jinja_free(rp);
+    }
+
     oai_tbuf_free(&out);
     printf("  [PASS] Jinja completeness (macro/call, block set, break/continue, loop filter, floats/**//, all filters & tests, HF trim/lstrip)\n");
 }
@@ -1376,7 +1433,7 @@ static void test_hf_template_goldens_and_injection(void) {
 
     test_fixture_meta fixtures[16];
     size_t n_fix = load_fixtures_meta(tpl_dir, fixtures, 16U);
-    CHECK(n_fix == 8U, "loaded all 8 real HF template fixtures");
+    CHECK(n_fix == 9U, "loaded all 9 real HF template fixtures (incl. gpt_oss)");
 
     int64_t now_ts = 0;
     test_conv_case convs[16];
@@ -1633,8 +1690,8 @@ static void test_hf_template_goldens_and_injection(void) {
     oai_tbuf_free(&out);
     free_conv_cases(convs, n_conv);
     free_fixtures_meta(fixtures, n_fix);
-    printf("  [PASS] 8 real HF templates x %zu conversations (%zu byte-identical goldens + %zu exact error matches) + full special-token injection suite\n",
-           n_conv, passed_renders, passed_errors);
+    printf("  [PASS] %zu real HF templates x %zu conversations (%zu byte-identical goldens + %zu exact error matches) + full special-token injection suite\n",
+           n_fix, n_conv, passed_renders, passed_errors);
 }
 
 static void extract_json_text_field(const char *resp, char *out, size_t out_cap) {
