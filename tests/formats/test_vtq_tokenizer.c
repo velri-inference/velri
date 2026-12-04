@@ -1717,7 +1717,7 @@ static void test_typed_tokenizer_source(void) {
         .num_merges = sizeof(mmerges) / sizeof(mmerges[0]),
         .pretok_mode = VELRI_PRETOK_METASPACE,
         .dec_mode = VELRI_DEC_METASPACE,
-        .add_prefix_space = true,
+        .prefix_scheme = VELRI_PREFIX_FIRST,
         .dec_strip_prefix = true,
         .bos_id = -1,
         .unk_id = 0,
@@ -1805,7 +1805,6 @@ static void test_typed_tokenizer_source(void) {
             .num_merges = sizeof(gmerges) / sizeof(gmerges[0]),
             .pretok_mode = VELRI_PRETOK_NONE,
             .dec_mode = VELRI_DEC_METASPACE,
-            .add_prefix_space = false,
             .bos_id = -1,
             .unk_id = -1,
         };
@@ -1984,6 +1983,214 @@ static void test_typed_tokenizer_source(void) {
     printf("  [PASS] typed tokenizer source (ByteLevel, Metaspace, added/special flags, zero-JSON metadata)\n");
 }
 
+/* ---- Implicit prefix scheme per text segment (goldens generated with HuggingFace `tokenizers`) ----
+ * `<s>`, `</s>` and `[INST]` are special tokens; `\n` has only a byte-fallback piece (id 11). */
+
+typedef struct {
+    const char *text;
+    size_t n_ids;
+    int32_t ids[8];
+} prefix_case;
+
+static const char k_prefix_prepend_json[] =
+    "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[{\"id\":0,"
+    "\"content\":\"<unk>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,"
+    "\"normalized\":false,\"special\":true},{\"id\":1,\"content\":\"<s>\","
+    "\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,"
+    "\"special\":true},{\"id\":2,\"content\":\"</s>\",\"single_word\":false,\"lstrip\":false,"
+    "\"rstrip\":false,\"normalized\":false,\"special\":true},{\"id\":3,"
+    "\"content\":\"[INST]\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,"
+    "\"normalized\":false,\"special\":true}],\"normalizer\":{\"type\":\"Sequence\","
+    "\"normalizers\":[{\"type\":\"Prepend\",\"prepend\":\"\\u2581\"},{\"type\":\"Replace\","
+    "\"pattern\":{\"String\":\" \"},\"content\":\"\\u2581\"}]},\"pre_tokenizer\":null,"
+    "\"post_processor\":null,\"decoder\":{\"type\":\"Sequence\","
+    "\"decoders\":[{\"type\":\"Replace\",\"pattern\":{\"String\":\"\\u2581\"},"
+    "\"content\":\" \"},{\"type\":\"ByteFallback\"},{\"type\":\"Fuse\"},{\"type\":\"Strip\","
+    "\"content\":\" \",\"start\":1,\"stop\":0}]},\"model\":{\"type\":\"BPE\","
+    "\"dropout\":null,\"unk_token\":\"<unk>\",\"continuing_subword_prefix\":null,"
+    "\"end_of_word_suffix\":null,\"fuse_unk\":false,\"byte_fallback\":true,"
+    "\"vocab\":{\"<unk>\":0,\"<s>\":1,\"</s>\":2,\"[INST]\":3,\"\\u2581\":4,\"h\":5,\"i\":6,"
+    "\"x\":7,\"\\u2581h\":8,\"\\u2581hi\":9,\"hi\":10,\"<0x0A>\":11,\"\\u2581\\u2581\":12,"
+    "\"a\":13},\"merges\":[\"\\u2581 h\",\"\\u2581h i\",\"h i\",\"\\u2581 \\u2581\"]}}";
+static const prefix_case k_prefix_prepend_cases[] = {
+    {"<s>hi", 2, {1, 9}},
+    {"[INST]hi", 2, {3, 9}},
+    {"<s>\n", 3, {1, 4, 11}},
+    {"</s><s>[INST] hi", 5, {2, 1, 3, 4, 9}},
+    {"hi</s>hi", 3, {9, 2, 9}},
+    {" hi", 2, {4, 9}},
+    {"<s> hi", 3, {1, 4, 9}},
+    {"a</s>\xE2\x96\x81" "hi", 5, {4, 13, 2, 4, 9}},
+    {"hi[INST]", 2, {9, 3}},
+    {"<s></s>x", 4, {1, 2, 4, 7}},
+};
+
+static const char k_prefix_always_json[] =
+    "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[{\"id\":0,"
+    "\"content\":\"<unk>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,"
+    "\"normalized\":false,\"special\":true},{\"id\":1,\"content\":\"<s>\","
+    "\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,"
+    "\"special\":true},{\"id\":2,\"content\":\"</s>\",\"single_word\":false,\"lstrip\":false,"
+    "\"rstrip\":false,\"normalized\":false,\"special\":true},{\"id\":3,"
+    "\"content\":\"[INST]\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,"
+    "\"normalized\":false,\"special\":true}],\"normalizer\":null,"
+    "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\","
+    "\"prepend_scheme\":\"always\",\"split\":false},\"post_processor\":null,"
+    "\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\","
+    "\"prepend_scheme\":\"always\",\"split\":false},\"model\":{\"type\":\"BPE\","
+    "\"dropout\":null,\"unk_token\":\"<unk>\",\"continuing_subword_prefix\":null,"
+    "\"end_of_word_suffix\":null,\"fuse_unk\":false,\"byte_fallback\":true,"
+    "\"vocab\":{\"<unk>\":0,\"<s>\":1,\"</s>\":2,\"[INST]\":3,\"\\u2581\":4,\"h\":5,\"i\":6,"
+    "\"x\":7,\"\\u2581h\":8,\"\\u2581hi\":9,\"hi\":10,\"<0x0A>\":11,\"\\u2581\\u2581\":12,"
+    "\"a\":13},\"merges\":[\"\\u2581 h\",\"\\u2581h i\",\"h i\",\"\\u2581 \\u2581\"]}}";
+static const prefix_case k_prefix_always_cases[] = {
+    {"<s>hi", 2, {1, 9}},
+    {"[INST]hi", 2, {3, 9}},
+    {"<s>\n", 3, {1, 4, 11}},
+    {"</s><s>[INST] hi", 4, {2, 1, 3, 9}},
+    {"hi</s>hi", 3, {9, 2, 9}},
+    {" hi", 1, {9}},
+    {"<s> hi", 2, {1, 9}},
+    {"a</s>\xE2\x96\x81" "hi", 4, {4, 13, 2, 9}},
+    {"hi[INST]", 2, {9, 3}},
+    {"<s></s>x", 4, {1, 2, 4, 7}},
+};
+
+static const char k_prefix_first_json[] =
+    "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[{\"id\":0,"
+    "\"content\":\"<unk>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,"
+    "\"normalized\":false,\"special\":true},{\"id\":1,\"content\":\"<s>\","
+    "\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,"
+    "\"special\":true},{\"id\":2,\"content\":\"</s>\",\"single_word\":false,\"lstrip\":false,"
+    "\"rstrip\":false,\"normalized\":false,\"special\":true},{\"id\":3,"
+    "\"content\":\"[INST]\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,"
+    "\"normalized\":false,\"special\":true}],\"normalizer\":null,"
+    "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\","
+    "\"prepend_scheme\":\"first\",\"split\":false},\"post_processor\":null,"
+    "\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\","
+    "\"prepend_scheme\":\"first\",\"split\":false},\"model\":{\"type\":\"BPE\","
+    "\"dropout\":null,\"unk_token\":\"<unk>\",\"continuing_subword_prefix\":null,"
+    "\"end_of_word_suffix\":null,\"fuse_unk\":false,\"byte_fallback\":true,"
+    "\"vocab\":{\"<unk>\":0,\"<s>\":1,\"</s>\":2,\"[INST]\":3,\"\\u2581\":4,\"h\":5,\"i\":6,"
+    "\"x\":7,\"\\u2581h\":8,\"\\u2581hi\":9,\"hi\":10,\"<0x0A>\":11,\"\\u2581\\u2581\":12,"
+    "\"a\":13},\"merges\":[\"\\u2581 h\",\"\\u2581h i\",\"h i\",\"\\u2581 \\u2581\"]}}";
+static const prefix_case k_prefix_first_cases[] = {
+    {"<s>hi", 2, {1, 10}},
+    {"[INST]hi", 2, {3, 10}},
+    {"<s>\n", 2, {1, 11}},
+    {"</s><s>[INST] hi", 4, {2, 1, 3, 9}},
+    {"hi</s>hi", 3, {9, 2, 10}},
+    {" hi", 1, {9}},
+    {"<s> hi", 2, {1, 9}},
+    {"a</s>\xE2\x96\x81" "hi", 4, {4, 13, 2, 9}},
+    {"hi[INST]", 2, {9, 3}},
+    {"<s></s>x", 3, {1, 2, 7}},
+};
+
+static void check_prefix_cases(const velri_tokenizer *tok, const prefix_case *cases, size_t n,
+                               const char *what) {
+    for (size_t i = 0U; i < n; ++i) {
+        int32_t ids[16];
+        size_t len = 0U;
+        CHECK_RC(velri_tokenize(tok, cases[i].text, strlen(cases[i].text),
+                                VELRI_TOKENIZE_PARSE_SPECIAL, nullptr, 0U, ids, 16U, &len),
+                 what);
+        bool same = len == cases[i].n_ids;
+        for (size_t k = 0U; same && k < len; ++k) same = ids[k] == cases[i].ids[k];
+        if (!same) {
+            fprintf(stderr, "FAIL: %s: case %zu (%s): got %zu ids [", what, i, cases[i].text, len);
+            for (size_t k = 0U; k < len; ++k) fprintf(stderr, " %d", ids[k]);
+            fprintf(stderr, " ]\n");
+            exit(1);
+        }
+    }
+}
+
+static void test_prefix_schemes(void) {
+    char err[256];
+    struct {
+        const char *json;
+        const prefix_case *cases;
+        size_t n;
+        velri_prefix_scheme scheme;
+        const char *name;
+    } fixtures[] = {
+        {k_prefix_prepend_json, k_prefix_prepend_cases,
+         sizeof(k_prefix_prepend_cases) / sizeof(k_prefix_prepend_cases[0]), VELRI_PREFIX_PREPEND,
+         "normalizer Prepend+Replace (Llama-2 style)"},
+        {k_prefix_always_json, k_prefix_always_cases,
+         sizeof(k_prefix_always_cases) / sizeof(k_prefix_always_cases[0]), VELRI_PREFIX_ALWAYS,
+         "Metaspace always"},
+        {k_prefix_first_json, k_prefix_first_cases,
+         sizeof(k_prefix_first_cases) / sizeof(k_prefix_first_cases[0]), VELRI_PREFIX_FIRST,
+         "Metaspace first"},
+    };
+
+    static const velri_tok_vocab_entry vocab[] = {
+        {0, "<unk>", 5U, VELRI_TOK_FLAG_ADDED | VELRI_TOK_FLAG_SPECIAL},
+        {1, "<s>", 3U, VELRI_TOK_FLAG_ADDED | VELRI_TOK_FLAG_SPECIAL},
+        {2, "</s>", 4U, VELRI_TOK_FLAG_ADDED | VELRI_TOK_FLAG_SPECIAL},
+        {3, "[INST]", 6U, VELRI_TOK_FLAG_ADDED | VELRI_TOK_FLAG_SPECIAL},
+        {4, "\xE2\x96\x81", 3U, 0U},
+        {5, "h", 1U, 0U},
+        {6, "i", 1U, 0U},
+        {7, "x", 1U, 0U},
+        {8, "\xE2\x96\x81" "h", 4U, 0U},
+        {9, "\xE2\x96\x81" "hi", 5U, 0U},
+        {10, "hi", 2U, 0U},
+        {11, "<0x0A>", 6U, 0U},
+        {12, "\xE2\x96\x81\xE2\x96\x81", 6U, 0U},
+        {13, "a", 1U, 0U},
+    };
+    static const velri_tok_merge_entry merges[] = {
+        {"\xE2\x96\x81", 3U, "h", 1U, 0U},
+        {"\xE2\x96\x81" "h", 4U, "i", 1U, 0U},
+        {"h", 1U, "i", 1U, 0U},
+        {"\xE2\x96\x81", 3U, "\xE2\x96\x81", 3U, 0U},
+    };
+
+    for (size_t f = 0U; f < sizeof(fixtures) / sizeof(fixtures[0]); ++f) {
+        velri_tokenizer *tok = nullptr;
+        CHECK_RC(velri_tokenizer_load_from_json(fixtures[f].json, strlen(fixtures[f].json), &tok,
+                                                err, sizeof(err)),
+                 "load prefix-scheme tokenizer JSON");
+        CHECK(tok->prefix_scheme == fixtures[f].scheme, "JSON producer sets the prefix scheme");
+        check_prefix_cases(tok, fixtures[f].cases, fixtures[f].n, fixtures[f].name);
+        velri_tokenizer_destroy(tok);
+
+        const velri_tokenizer_source src = {
+            .vocab = vocab,
+            .num_vocab = sizeof(vocab) / sizeof(vocab[0]),
+            .merges = merges,
+            .num_merges = sizeof(merges) / sizeof(merges[0]),
+            .pretok_mode = VELRI_PRETOK_METASPACE,
+            .dec_mode = VELRI_DEC_METASPACE,
+            .prefix_scheme = fixtures[f].scheme,
+            .byte_fallback = true,
+            .bos_id = -1,
+            .unk_id = 0,
+        };
+        CHECK_RC(velri_tokenizer_build_from_source(&src, &tok, err, sizeof(err)),
+                 "build typed prefix-scheme tokenizer");
+        check_prefix_cases(tok, fixtures[f].cases, fixtures[f].n, fixtures[f].name);
+        velri_tokenizer_destroy(tok);
+    }
+
+    const velri_tokenizer_source bad = {
+        .vocab = vocab,
+        .num_vocab = sizeof(vocab) / sizeof(vocab[0]),
+        .prefix_scheme = (velri_prefix_scheme)99,
+        .bos_id = -1,
+        .unk_id = -1,
+    };
+    velri_tokenizer *btok = nullptr;
+    CHECK(velri_tokenizer_build_from_source(&bad, &btok, err, sizeof(err)) == VELRI_RC_ERR_INVALID &&
+              btok == nullptr,
+          "out-of-range prefix scheme rejected");
+
+    printf("  [PASS] prefix scheme per segment (Prepend / Metaspace always / first; JSON + typed)\n");
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -2001,6 +2208,7 @@ int main(void) {
 
     printf("Testing .vtq v2 weight loader and BPE tokenizer:\n");
     test_vtq_roundtrip_and_dtypes(dir);
+    test_prefix_schemes();
     /* Verify W8A8 `.vtq` container loads cleanly and `"bos_token_id": null` clears `<|endoftext|>` BOS. */
     {
         enum { VOCAB = 8, MAX_POS = 8, HIDDEN = 8, LAYERS = 1, HEADS = 1, KV_HEADS = 1, HD = 8, FF = 8 };

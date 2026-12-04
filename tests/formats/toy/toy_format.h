@@ -73,7 +73,7 @@ typedef struct {
     uint32_t num_merges;
     uint32_t pretok_mode;
     uint32_t dec_mode;
-    uint32_t flags; /* bit0: explicit_ranks, bit1: split_digits, bit2: add_prefix, bit3: strip_prefix, bit4: byte_fb */
+    uint32_t flags; /* bit0: explicit_ranks, bit1: split_digits, bit3: strip_prefix, bit4: byte_fb */
     int32_t bos_id;
     int32_t unk_id;
     uint32_t num_eos_ids;
@@ -81,13 +81,12 @@ typedef struct {
     uint32_t metaspace_repl_len;
     char metaspace_repl[16];
     uint32_t chat_template_len;
-    uint32_t reserved;
+    uint32_t prefix_scheme; /* velri_prefix_scheme */
 } toy_tok_section_header;
 
 enum {
     TOY_TOK_FLAG_EXPLICIT_RANKS = 1U << 0,
     TOY_TOK_FLAG_SPLIT_DIGITS = 1U << 1,
-    TOY_TOK_FLAG_ADD_PREFIX_SPACE = 1U << 2,
     TOY_TOK_FLAG_DEC_STRIP_PREFIX = 1U << 3,
     TOY_TOK_FLAG_BYTE_FALLBACK = 1U << 4
 };

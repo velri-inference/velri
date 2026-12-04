@@ -82,6 +82,21 @@ typedef enum {
     VELRI_DEC_METASPACE = 2
 } velri_dec_mode;
 
+/* Implicit prefix inserted at the start of every text segment (the text between the start,
+ * the end, and the added/special tokens matched in it), mirroring the HuggingFace pipeline:
+ *  - NONE: nothing is inserted.
+ *  - FIRST: Metaspace `prepend_scheme: "first"`; only the segment starting at byte 0 of the text,
+ *    and only if it does not already start with a space / the replacement.
+ *  - ALWAYS: Metaspace `prepend_scheme: "always"` and ByteLevel `add_prefix_space: true`; every
+ *    segment that does not already start with a space / the replacement.
+ *  - PREPEND: normalizer `Prepend`; every segment, unconditionally. */
+typedef enum {
+    VELRI_PREFIX_NONE = 0,
+    VELRI_PREFIX_FIRST = 1,
+    VELRI_PREFIX_ALWAYS = 2,
+    VELRI_PREFIX_PREPEND = 3
+} velri_prefix_scheme;
+
 enum {
     VELRI_TOK_FLAG_ADDED = 1U << 0,   /* Match literally before pre-tokenization */
     VELRI_TOK_FLAG_SPECIAL = 1U << 1, /* Omitted by decode(..., skip_special=true) */
@@ -117,7 +132,7 @@ typedef struct {
     bool split_digits_individual;
     const char *metaspace_repl; /* Optional; nullptr/0 => UTF-8 U+2581 */
     size_t metaspace_repl_len;
-    bool add_prefix_space;
+    velri_prefix_scheme prefix_scheme;
     bool dec_strip_prefix;
     bool byte_fallback;
 

@@ -282,8 +282,7 @@ typedef struct {
     bool split_digits_individual;
     char metaspace_repl[16];
     size_t metaspace_repl_len;
-    bool add_prefix_space;
-    bool prepend_prefix_always;
+    velri_prefix_scheme prefix_scheme;
     bool dec_strip_prefix;
     bool byte_fallback;
 
@@ -897,8 +896,9 @@ static void reconcile_tok_modes(hf_tok_source_buf *b, const norm_parse_info *nor
         b->dec_mode = VELRI_DEC_BYTELEVEL;
         b->pretok_mode = (pretok->regex_mode != VELRI_PRETOK_NONE) ? pretok->regex_mode
                                                                    : VELRI_PRETOK_GPT2;
-        b->add_prefix_space =
-            pretok->saw_add_prefix_space ? pretok->add_prefix_space_val : false;
+        b->prefix_scheme = (pretok->saw_add_prefix_space && pretok->add_prefix_space_val)
+                               ? VELRI_PREFIX_ALWAYS
+                               : VELRI_PREFIX_NONE;
         b->dec_strip_prefix = false;
     } else if (pretok->saw_metaspace || norm->saw_replace_space || dec->saw_metaspace ||
                dec->saw_replace_to_space) {
@@ -908,14 +908,14 @@ static void reconcile_tok_modes(hf_tok_source_buf *b, const norm_parse_info *nor
         if (pretok->saw_metaspace) {
             bool disabled = pretok->saw_prepend_never ||
                             (pretok->saw_add_prefix_space && !pretok->add_prefix_space_val);
-            b->add_prefix_space = !disabled;
-            b->prepend_prefix_always =
-                !disabled && (pretok->saw_prepend_always || !pretok->saw_prepend_first);
+            b->prefix_scheme = disabled ? VELRI_PREFIX_NONE
+                               : (pretok->saw_prepend_first && !pretok->saw_prepend_always)
+                                   ? VELRI_PREFIX_FIRST
+                                   : VELRI_PREFIX_ALWAYS;
             b->dec_strip_prefix = !disabled;
         } else {
             /* SentencePiece style (pre_tokenizer: null + normalizer Replace/Prepend + decoder). */
-            b->add_prefix_space = norm->saw_prepend;
-            b->prepend_prefix_always = false;
+            b->prefix_scheme = norm->saw_prepend ? VELRI_PREFIX_PREPEND : VELRI_PREFIX_NONE;
             b->dec_strip_prefix = dec->saw_strip_leading_space || norm->saw_prepend;
         }
         if (dec->saw_meta_no_strip) {
@@ -986,7 +986,8 @@ velri_rc velri_tokenizer_build_from_source(const velri_tokenizer_source *src,
     if (!src->vocab || src->num_vocab == 0U || (src->num_merges > 0U && !src->merges) ||
         src->num_eos_ids > VELRI_TOK_MAX_EOS_IDS || (src->num_eos_ids > 0U && !src->eos_ids) ||
         (unsigned)src->pretok_mode > (unsigned)VELRI_PRETOK_METASPACE ||
-        (unsigned)src->dec_mode > (unsigned)VELRI_DEC_METASPACE) {
+        (unsigned)src->dec_mode > (unsigned)VELRI_DEC_METASPACE ||
+        (unsigned)src->prefix_scheme > (unsigned)VELRI_PREFIX_PREPEND) {
         velri_set_errf(err_msg, err_cap, "tokenizer: invalid typed tokenizer source");
         return VELRI_RC_ERR_INVALID;
     }
@@ -998,7 +999,7 @@ velri_rc velri_tokenizer_build_from_source(const velri_tokenizer_source *src,
     t->pretok_mode = src->pretok_mode;
     t->dec_mode = src->dec_mode;
     t->split_digits_individual = src->split_digits_individual;
-    t->add_prefix_space = src->add_prefix_space;
+    t->prefix_scheme = src->prefix_scheme;
     t->dec_strip_prefix = src->dec_strip_prefix;
     t->byte_fallback = src->byte_fallback;
     memcpy(t->metaspace_repl, "\xE2\x96\x81", 4U);
@@ -1465,7 +1466,7 @@ static velri_rc hf_parse_tokenizer_source(const velri_format_metadata *meta, hf_
         .split_digits_individual = b->split_digits_individual,
         .metaspace_repl = b->metaspace_repl,
         .metaspace_repl_len = b->metaspace_repl_len,
-        .add_prefix_space = b->add_prefix_space,
+        .prefix_scheme = b->prefix_scheme,
         .dec_strip_prefix = b->dec_strip_prefix,
         .byte_fallback = b->byte_fallback,
         .bos_id = b->bos_id,
@@ -1495,9 +1496,6 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
     velri_rc rc = hf_parse_tokenizer_source(&meta, &buf, err_msg, err_cap);
     if (rc == VELRI_RC_OK) {
         rc = velri_tokenizer_build_from_source(&buf.src, out_tok, err_msg, err_cap);
-        if (rc == VELRI_RC_OK && *out_tok) {
-            (*out_tok)->prepend_prefix_always = buf.prepend_prefix_always;
-        }
     }
     hf_tok_source_free(&buf);
     return rc;
@@ -1529,9 +1527,6 @@ velri_rc velri_tokenizer_load_from_metadata(const velri_format_metadata *meta,
     velri_rc rc = hf_parse_tokenizer_source(meta, &buf, err_msg, err_cap);
     if (rc == VELRI_RC_OK) {
         rc = velri_tokenizer_build_from_source(&buf.src, out_tok, err_msg, err_cap);
-        if (rc == VELRI_RC_OK && *out_tok) {
-            (*out_tok)->prepend_prefix_always = buf.prepend_prefix_always;
-        }
     }
     hf_tok_source_free(&buf);
     return rc;
@@ -1628,7 +1623,7 @@ typedef struct {
     int32_t *out_ids;
     size_t out_cap;
     size_t count;
-    bool prepend_prefix;
+    bool prefix_pending; /* the next piece starts a segment that gets the implicit prefix */
     bool parse_special;
     bool cur_piece_allow_special;
 
@@ -1764,9 +1759,9 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
 
     size_t wlen = 0U;
     if (t->dec_mode == VELRI_DEC_BYTELEVEL) {
-        if (ec->prepend_prefix) {
-            ec->prepend_prefix = false;
-            if (piece[0] != ' ') {
+        if (ec->prefix_pending) {
+            ec->prefix_pending = false;
+            if (t->prefix_scheme == VELRI_PREFIX_PREPEND || piece[0] != ' ') {
                 char tmp[2];
                 size_t tl = 0U;
                 velri_tok_byte_to_utf8((uint8_t)' ', tmp, &tl);
@@ -1783,12 +1778,12 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
         }
     } else if (t->dec_mode == VELRI_DEC_METASPACE) {
         const char *repl = t->metaspace_repl_len > 0U ? t->metaspace_repl : "\xE2\x96\x81";
-        if (ec->prepend_prefix) {
-            ec->prepend_prefix = false;
+        if (ec->prefix_pending) {
+            ec->prefix_pending = false;
             bool starts_meta =
                 (piece[0] == ' ') ||
                 (piece_len >= repl_len && memcmp(piece, repl, repl_len) == 0);
-            if (!starts_meta) {
+            if (t->prefix_scheme == VELRI_PREFIX_PREPEND || !starts_meta) {
                 memcpy(ec->work_buf + wlen, repl, repl_len);
                 wlen += repl_len;
             }
@@ -1802,7 +1797,7 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
             }
         }
     } else {
-        ec->prepend_prefix = false;
+        ec->prefix_pending = false;
         memcpy(ec->work_buf, piece, piece_len);
         wlen = piece_len;
     }
@@ -1939,7 +1934,6 @@ velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t tex
         .out_ids = out_ids,
         .out_cap = out_cap,
         .count = 0U,
-        .prepend_prefix = tok->add_prefix_space,
         .parse_special = parse_special,
         .cur_piece_allow_special = parse_special && num_untrusted == 0U,
     };
@@ -1989,9 +1983,9 @@ velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t tex
             }
         }
         if (span_end > pos) {
-            if (tok->dec_mode == VELRI_DEC_METASPACE) {
-                ec.prepend_prefix = tok->add_prefix_space && (tok->prepend_prefix_always || pos == 0U);
-            }
+            ec.prefix_pending = tok->prefix_scheme == VELRI_PREFIX_ALWAYS ||
+                                tok->prefix_scheme == VELRI_PREFIX_PREPEND ||
+                                (tok->prefix_scheme == VELRI_PREFIX_FIRST && pos == 0U);
             rc = velri_pretok_split(tok->pretok_mode, tok->split_digits_individual, text + pos,
                                     span_end - pos, bpe_encode_piece, &ec);
         }
