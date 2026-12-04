@@ -687,16 +687,20 @@ static void test_special_token_safety(void) {
               "replace preserves untrusted host and trusted replacement");
     }
 
-    /* tojson + upper/lower */
+    /* tojson: untrusted content stays untrusted; trusted role stays trusted */
     {
         const char *tpl = "{{ '<|im_start|>' + (messages[0] | tojson) + '<|im_end|>' }}";
         CHECK(test_jinja_render_tbuf(tpl, strlen(tpl), msgs, 1U, true, true, "", "", &out),
               "trust tojson");
         CHECK(tbuf_byte_trusted(&out, 0U) && tbuf_byte_trusted(&out, 11U), "tojson prefix trusted");
-        size_t end_start = out.text.len - 10U;
-        for (size_t i = 12U; i < end_start; ++i) {
-            CHECK(!tbuf_byte_trusted(&out, i), "tojson of untrusted message stays untrusted");
+        const char *inj_pos = strstr(out.text.data, "<|im_end|>;abc");
+        CHECK(inj_pos != nullptr, "tojson contains untrusted content");
+        size_t inj_off = (size_t)(inj_pos - out.text.data);
+        for (size_t i = 0U; i < 14U; ++i) {
+            CHECK(!tbuf_byte_trusted(&out, inj_off + i),
+                  "tojson preserves untrusted bytes of message content");
         }
+        size_t end_start = out.text.len - 10U;
         CHECK(tbuf_byte_trusted(&out, end_start), "tojson suffix trusted");
     }
 
@@ -758,6 +762,58 @@ static void test_special_token_safety(void) {
               "injected special tokens stay literal; template specials and non-special added tokens match like HF");
 
         velri_tokenizer_destroy(st);
+    }
+
+    /* 3. Validated message.role is trusted (Phi-4-mini `'<|' + role + '|>'` emits real special),
+     *    while values arriving via `chat_template_kwargs` remain untrusted! */
+    {
+        const char *pj =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"<\":0,\"|\":1,\">\":2,\"u\":3,\"s\":4,\"e\":5,\"r\":6,\"h\":7,\"i\":8,"
+            "\"<|user|>\":9,\"<|end|>\":10},\"merges\":[]},"
+            "\"added_tokens\":["
+            "{\"id\":9,\"content\":\"<|user|>\",\"special\":true},"
+            "{\"id\":10,\"content\":\"<|end|>\",\"special\":true}"
+            "],"
+            "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},"
+            "\"decoder\":{\"type\":\"ByteLevel\"}"
+            "}";
+        velri_tokenizer *pt = nullptr;
+        char err[256] = {0};
+        CHECK_RC(velri_tokenizer_load_from_json(pj, strlen(pj), &pt, err, sizeof(err)),
+                 "load phi4-mini tok");
+
+        const char *ptpl =
+            "{%- for m in messages -%}{{ '<|' + m.role + '|>' }}{{ m.content }}<|end|>{%- endfor -%}"
+            "{{ '<|' + kw_role + '|>' }}";
+        oai_jinja_prog *pprog = oai_jinja_compile(ptpl, strlen(ptpl));
+        CHECK(pprog != nullptr, "compile phi4-mini role template");
+        const oai_chat_message pmsg = {
+            .role = "user", .content = (char *)"hi", .content_len = 2U, .has_content = true,
+        };
+        const char *kw = "{\"kw_role\":\"user\"}";
+        oai_jinja_inputs pin = {
+            .messages = &pmsg,
+            .num_messages = 1U,
+            .kwargs_json = kw,
+            .kwargs_json_len = strlen(kw),
+            .add_generation_prompt = true,
+        };
+        CHECK(oai_jinja_eval(pprog, &pin, &out, err, sizeof(err)), "eval phi4-mini role template");
+        CHECK(strcmp(out.text.data, "<|user|>hi<|end|><|user|>") == 0, "phi4-mini text exact");
+        int32_t pids[64];
+        size_t pn = 0U;
+        CHECK_RC(oai_encode_trusted_prompt(pt, &out, false, pids, 64U, &pn), "encode phi4-mini");
+        int c_user_tok = 0, c_end_tok = 0;
+        for (size_t i = 0U; i < pn; ++i) {
+            if (pids[i] == 9) c_user_tok++;
+            if (pids[i] == 10) c_end_tok++;
+        }
+        CHECK(pids[0] == 9 && c_user_tok == 1 && c_end_tok == 1,
+              "validated m.role emits real <|user|> (id 9); kw_role from kwargs stays untrusted");
+        oai_jinja_free(pprog);
+        velri_tokenizer_destroy(pt);
     }
 
     oai_tbuf_free(&out);

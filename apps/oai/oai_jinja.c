@@ -3411,9 +3411,11 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, 
             vm.failed = true;
             break;
         }
-        /* Every value originating from the request is marked untrusted. */
-        jv_dict_set_t(&vm.arena, md, "role", 4U, false,
-                      jv_str_view_t(msgs[i].role, strlen(msgs[i].role), false));
+        /* Validated message roles come from the closed allowlist and are trusted so templates
+         * like Phi-4-mini (`'<|' + message['role'] + '|>'`) emit real special tokens. Every
+         * other request field and all `chat_template_kwargs` values stay untrusted. */
+        jv_dict_set_t(&vm.arena, md, "role", 4U, true,
+                      jv_str_view_t(msgs[i].role, strlen(msgs[i].role), true));
         if (msgs[i].content != nullptr || msgs[i].has_content) {
             jv_dict_set_t(&vm.arena, md, "content", 7U, false,
                           jv_str_view_t(msgs[i].content ? msgs[i].content : "", msgs[i].content_len,
