@@ -1573,6 +1573,80 @@ static bool id_in_list(int32_t id, const int32_t *list, size_t n) {
     return false;
 }
 
+typedef struct {
+    char fixture[64];
+    char name[64];
+    char *text;
+    size_t text_len;
+    bool parse_special;
+    int32_t *ids;
+    size_t num_ids;
+} test_raw_tok_sample;
+
+static size_t load_raw_token_samples(const char *jtxt, size_t jlen, test_raw_tok_sample *out,
+                                     size_t cap) {
+    velri_json_reader r;
+    velri_json_init(&r, jtxt, jlen);
+    velri_json_iter root;
+    CHECK_RC(velri_json_begin_object(&r, &root), "tokens.json root");
+    velri_json_str k;
+    bool more = false;
+    size_t count = 0U;
+    while (velri_json_next_member(&r, &root, &k, &more) == VELRI_RC_OK && more) {
+        if (velri_json_str_eq(k, "raw_samples")) {
+            velri_json_iter ait;
+            CHECK_RC(velri_json_begin_array(&r, &ait), "raw_samples arr");
+            bool am = false;
+            while (velri_json_next_elem(&r, &ait, &am) == VELRI_RC_OK && am) {
+                CHECK(count < cap, "raw_samples cap");
+                test_raw_tok_sample *s = &out[count++];
+                memset(s, 0, sizeof(*s));
+                velri_json_iter oit;
+                CHECK_RC(velri_json_begin_object(&r, &oit), "sample obj");
+                velri_json_str sk;
+                bool sm = false;
+                while (velri_json_next_member(&r, &oit, &sk, &sm) == VELRI_RC_OK && sm) {
+                    if (velri_json_str_eq(sk, "fixture")) {
+                        size_t fl = 0U;
+                        CHECK_RC(velri_json_read_string_buf(&r, s->fixture, sizeof(s->fixture), &fl),
+                                 "sample fixture");
+                    } else if (velri_json_str_eq(sk, "name")) {
+                        size_t nl = 0U;
+                        CHECK_RC(velri_json_read_string_buf(&r, s->name, sizeof(s->name), &nl),
+                                 "sample name");
+                    } else if (velri_json_str_eq(sk, "text")) {
+                        s->text = test_dup_json_str(&r, &s->text_len);
+                    } else if (velri_json_str_eq(sk, "parse_special")) {
+                        CHECK_RC(velri_json_read_bool(&r, &s->parse_special), "sample parse_sp");
+                    } else if (velri_json_str_eq(sk, "ids")) {
+                        velri_json_iter iit;
+                        CHECK_RC(velri_json_begin_array(&r, &iit), "sample ids arr");
+                        size_t icap = 32U;
+                        s->ids = (int32_t *)malloc(icap * sizeof(int32_t));
+                        CHECK(s->ids != nullptr, "alloc sample ids");
+                        bool im = false;
+                        while (velri_json_next_elem(&r, &iit, &im) == VELRI_RC_OK && im) {
+                            int64_t v = 0;
+                            CHECK_RC(velri_json_read_i64(&r, &v), "sample id");
+                            if (s->num_ids == icap) {
+                                icap *= 2U;
+                                s->ids = (int32_t *)realloc(s->ids, icap * sizeof(int32_t));
+                                CHECK(s->ids != nullptr, "realloc sample ids");
+                            }
+                            s->ids[s->num_ids++] = (int32_t)v;
+                        }
+                    } else {
+                        CHECK_RC(velri_json_skip(&r), "skip sample field");
+                    }
+                }
+            }
+        } else {
+            CHECK_RC(velri_json_skip(&r), "skip tokens.json field");
+        }
+    }
+    return count;
+}
+
 static bool load_token_golden_ids(const char *jtxt, size_t jlen, const char *fix_name,
                                   const char *conv_name, int32_t **out_ids, size_t *out_n) {
     *out_ids = nullptr;
@@ -1584,37 +1658,7 @@ static bool load_token_golden_ids(const char *jtxt, size_t jlen, const char *fix
     velri_json_str k;
     bool more = false;
     while (velri_json_next_member(&r, &root, &k, &more) == VELRI_RC_OK && more) {
-        if (fix_name == nullptr && velri_json_str_eq(k, "gemma3_code_sample")) {
-            velri_json_iter sit;
-            CHECK_RC(velri_json_begin_object(&r, &sit), "gemma3_code_sample obj");
-            velri_json_str sk;
-            bool sm = false;
-            while (velri_json_next_member(&r, &sit, &sk, &sm) == VELRI_RC_OK && sm) {
-                if (velri_json_str_eq(sk, "ids")) {
-                    velri_json_iter ait;
-                    CHECK_RC(velri_json_begin_array(&r, &ait), "gemma ids arr");
-                    size_t cap = 32U, cnt = 0U;
-                    int32_t *arr = (int32_t *)malloc(cap * sizeof(int32_t));
-                    CHECK(arr != nullptr, "alloc gemma ids");
-                    bool am = false;
-                    while (velri_json_next_elem(&r, &ait, &am) == VELRI_RC_OK && am) {
-                        int64_t v = 0;
-                        CHECK_RC(velri_json_read_i64(&r, &v), "gemma id");
-                        if (cnt == cap) {
-                            cap *= 2U;
-                            arr = (int32_t *)realloc(arr, cap * sizeof(int32_t));
-                            CHECK(arr != nullptr, "realloc gemma ids");
-                        }
-                        arr[cnt++] = (int32_t)v;
-                    }
-                    *out_ids = arr;
-                    *out_n = cnt;
-                    return true;
-                } else {
-                    CHECK_RC(velri_json_skip(&r), "skip gemma sample field");
-                }
-            }
-        } else if (fix_name != nullptr && velri_json_str_eq(k, "fixtures")) {
+        if (fix_name != nullptr && velri_json_str_eq(k, "fixtures")) {
             velri_json_iter fit;
             CHECK_RC(velri_json_begin_object(&r, &fit), "fixtures obj");
             velri_json_str fk;
@@ -1680,6 +1724,10 @@ static void test_hf_template_goldens_and_injection(void) {
     size_t tok_golden_len = 0U;
     char *tok_golden_txt = read_file_all(tok_golden_path, &tok_golden_len);
     CHECK(tok_golden_txt != nullptr && tok_golden_len > 0U, "read golden/tokens.json");
+
+    test_raw_tok_sample raw_samples[64];
+    size_t n_raw_samples = load_raw_token_samples(tok_golden_txt, tok_golden_len, raw_samples, 64U);
+    CHECK(n_raw_samples >= 5U, "loaded raw HF token samples");
 
     oai_tbuf out, out_neu;
     oai_tbuf_init(&out);
@@ -1809,26 +1857,32 @@ static void test_hf_template_goldens_and_injection(void) {
             }
         }
 
-        /* Explicit Gemma 3 code sample token parity ("def f():\n    return 1" untrusted -> HF IDs). */
-        if (strcmp(fm->name, "gemma3") == 0) {
-            const char *gcode = "def f():\n    return 1";
-            int32_t *exp_g = nullptr;
-            size_t exp_gn = 0U;
-            CHECK(load_token_golden_ids(tok_golden_txt, tok_golden_len, nullptr, nullptr, &exp_g,
-                                        &exp_gn),
-                  "load gemma3_code_sample golden");
-            velri_byte_range all_u = {.start = 0U, .end = strlen(gcode)};
-            int32_t got_g[64];
-            size_t got_gn = 0U;
-            CHECK_RC(velri_tokenize(ftok, gcode, strlen(gcode), VELRI_TOKENIZE_PARSE_SPECIAL,
-                                    &all_u, 1U, got_g, 64U, &got_gn),
-                     "encode gemma3 code sample");
-            if (got_gn != exp_gn || memcmp(got_g, exp_g, exp_gn * sizeof(int32_t)) != 0) {
-                fprintf(stderr, "GEMMA3 CODE PARITY MISMATCH: got_n=%zu exp_n=%zu\n", got_gn,
-                        exp_gn);
+        /* Raw-text HF token parity samples (Gemma 3 code, DeepSeek digits/CJK, Mistral Metaspace, etc.). */
+        for (size_t ri = 0U; ri < n_raw_samples; ++ri) {
+            const test_raw_tok_sample *rs = &raw_samples[ri];
+            if (strcmp(rs->fixture, fm->name) != 0) continue;
+            velri_byte_range all_u = {.start = 0U, .end = rs->text_len};
+            int32_t got_r[128];
+            size_t got_rn = 0U;
+            velri_rc rrc = rs->parse_special
+                               ? velri_tokenize(ftok, rs->text, rs->text_len,
+                                                VELRI_TOKENIZE_PARSE_SPECIAL, nullptr, 0U, got_r,
+                                                128U, &got_rn)
+                               : velri_tokenize(ftok, rs->text, rs->text_len,
+                                                VELRI_TOKENIZE_PARSE_SPECIAL, &all_u, 1U, got_r,
+                                                128U, &got_rn);
+            CHECK_RC(rrc, rs->name);
+            if (got_rn != rs->num_ids ||
+                memcmp(got_r, rs->ids, rs->num_ids * sizeof(int32_t)) != 0) {
+                fprintf(stderr, "RAW TOKEN PARITY MISMATCH %s/%s: got_n=%zu exp_n=%zu", fm->name,
+                        rs->name, got_rn, rs->num_ids);
+                fprintf(stderr, " got=[");
+                for (size_t k = 0U; k < got_rn; ++k) fprintf(stderr, "%s%d", k ? "," : "", got_r[k]);
+                fprintf(stderr, "] exp=[");
+                for (size_t k = 0U; k < rs->num_ids; ++k) fprintf(stderr, "%s%d", k ? "," : "", rs->ids[k]);
+                fprintf(stderr, "]\n");
                 exit(1);
             }
-            free(exp_g);
             passed_tok_parity++;
         }
 
@@ -1974,6 +2028,10 @@ static void test_hf_template_goldens_and_injection(void) {
         free(tpl_src);
     }
 
+    for (size_t ri = 0U; ri < n_raw_samples; ++ri) {
+        free(raw_samples[ri].text);
+        free(raw_samples[ri].ids);
+    }
     free(tok_golden_txt);
     oai_tbuf_free(&out_neu);
     oai_tbuf_free(&out);

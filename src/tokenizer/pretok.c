@@ -381,6 +381,150 @@ static velri_rc split_modern_regex(const char *text, size_t len, int max_digits,
     return VELRI_RC_OK;
 }
 
+static bool is_cp_ds_cjk(uint32_t cp) {
+    return (cp >= 0x4E00U && cp <= 0x9FA5U) || (cp >= 0x3040U && cp <= 0x309FU) ||
+           (cp >= 0x30A0U && cp <= 0x30FFU);
+}
+
+static bool is_cp_ascii_punct(uint32_t cp) {
+    return (cp >= 0x21U && cp <= 0x2FU) || (cp >= 0x3AU && cp <= 0x40U) ||
+           (cp >= 0x5BU && cp <= 0x60U) || (cp >= 0x7BU && cp <= 0x7EU);
+}
+
+static bool is_cp_ascii_letter(uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+}
+
+static bool is_cp_ds_letter_or_mark(uint32_t cp) {
+    return is_cp_letter(cp) || (cp >= 0x0300U && cp <= 0x036FU);
+}
+
+static velri_rc split_deepseek_main(const char *text, size_t len, velri_pretok_emit_fn emit,
+                                    void *user) {
+    /* DeepSeek stage 3 regex (on non-digit, non-CJK slices):
+     * [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+     * | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+     * |  ?[\p{P}\p{S}]+[\r\n]*
+     * | \s*[\r\n]+ | \s+(?!\S) | \s+ */
+    size_t pos = 0U;
+    while (pos < len) {
+        size_t rem = len - pos;
+        const char *p = text + pos;
+        uint32_t cp0 = 0U;
+        size_t step0 = 0U;
+        peek_cp(p, rem, &cp0, &step0);
+        size_t emit_len = 0U;
+
+        /* Alt 1: [ASCII punct][A-Za-z]+ */
+        if (is_cp_ascii_punct(cp0) && rem > step0) {
+            uint32_t cp1 = 0U;
+            size_t step1 = 0U;
+            peek_cp(p + step0, rem - step0, &cp1, &step1);
+            if (is_cp_ascii_letter(cp1)) {
+                emit_len = scan_cp_run(p, rem, step0 + step1, is_cp_ascii_letter, 0);
+            }
+        }
+
+        /* Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ */
+        if (emit_len == 0U) {
+            if (is_cp_ds_letter_or_mark(cp0)) {
+                emit_len = scan_cp_run(p, rem, step0, is_cp_ds_letter_or_mark, 0);
+            } else if (cp0 != '\r' && cp0 != '\n' && !is_cp_symbol(cp0) && rem > step0) {
+                uint32_t cp1 = 0U;
+                size_t step1 = 0U;
+                peek_cp(p + step0, rem - step0, &cp1, &step1);
+                if (is_cp_ds_letter_or_mark(cp1)) {
+                    emit_len = scan_cp_run(p, rem, step0 + step1, is_cp_ds_letter_or_mark, 0);
+                }
+            }
+        }
+
+        /* Alt 3:  ?[\p{P}\p{S}]+[\r\n]* */
+        if (emit_len == 0U && (!is_cp_space(cp0) || (cp0 == ' ' && rem > 1U))) {
+            size_t start_sym = 0U;
+            uint32_t sym_cp = cp0;
+            size_t sym_step = step0;
+            if (cp0 == ' ') {
+                start_sym = 1U;
+                peek_cp(p + 1U, rem - 1U, &sym_cp, &sym_step);
+            }
+            if (is_cp_symbol(sym_cp)) {
+                size_t end = scan_cp_run(p, rem, start_sym + sym_step, is_cp_symbol, 0);
+                while (end < rem && (p[end] == '\r' || p[end] == '\n')) end++;
+                emit_len = end;
+            }
+        }
+
+        /* Alt 4-6: \s*[\r\n]+|\s+(?!\S)|\s+ */
+        if (emit_len == 0U) {
+            emit_len = scan_ws_run(p, rem, cp0, step0, true);
+        }
+
+        velri_rc rc = emit(p, emit_len, user);
+        if (rc != VELRI_RC_OK) return rc;
+        pos += emit_len;
+    }
+    return VELRI_RC_OK;
+}
+
+static velri_rc split_deepseek_cjk(const char *text, size_t len, velri_pretok_emit_fn emit,
+                                   void *user) {
+    /* DeepSeek stage 2: Split(Regex="[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+", Isolated). */
+    size_t pos = 0U;
+    size_t run_start = 0U;
+    while (pos < len) {
+        uint32_t cp = 0U;
+        size_t step = 0U;
+        peek_cp(text + pos, len - pos, &cp, &step);
+        if (is_cp_ds_cjk(cp)) {
+            if (pos > run_start) {
+                velri_rc rc = split_deepseek_main(text + run_start, pos - run_start, emit, user);
+                if (rc != VELRI_RC_OK) return rc;
+            }
+            size_t end = scan_cp_run(text + pos, len - pos, step, is_cp_ds_cjk, 0);
+            velri_rc rc = emit(text + pos, end, user);
+            if (rc != VELRI_RC_OK) return rc;
+            pos += end;
+            run_start = pos;
+        } else {
+            pos += step;
+        }
+    }
+    if (len > run_start) {
+        return split_deepseek_main(text + run_start, len - run_start, emit, user);
+    }
+    return VELRI_RC_OK;
+}
+
+static velri_rc split_deepseek_regex(const char *text, size_t len, velri_pretok_emit_fn emit,
+                                     void *user) {
+    /* DeepSeek stage 1: Split(Regex="\p{N}{1,3}", Isolated), before CJK and main regex. */
+    size_t pos = 0U;
+    size_t run_start = 0U;
+    while (pos < len) {
+        uint32_t cp = 0U;
+        size_t step = 0U;
+        peek_cp(text + pos, len - pos, &cp, &step);
+        if (is_cp_digit(cp)) {
+            if (pos > run_start) {
+                velri_rc rc = split_deepseek_cjk(text + run_start, pos - run_start, emit, user);
+                if (rc != VELRI_RC_OK) return rc;
+            }
+            size_t end = scan_cp_run(text + pos, len - pos, step, is_cp_digit, 2);
+            velri_rc rc = emit(text + pos, end, user);
+            if (rc != VELRI_RC_OK) return rc;
+            pos += end;
+            run_start = pos;
+        } else {
+            pos += step;
+        }
+    }
+    if (len > run_start) {
+        return split_deepseek_cjk(text + run_start, len - run_start, emit, user);
+    }
+    return VELRI_RC_OK;
+}
+
 typedef struct {
     velri_pretok_emit_fn emit;
     void *user;
@@ -430,8 +574,9 @@ velri_rc velri_pretok_split(velri_pretok_mode mode, bool individual_digits, cons
     case VELRI_PRETOK_LLAMA3:
         return split_modern_regex(text, len, 3, false, eff_emit, eff_user);
     case VELRI_PRETOK_QWEN2:
-    case VELRI_PRETOK_DEEPSEEK:
         return split_modern_regex(text, len, 1, false, eff_emit, eff_user);
+    case VELRI_PRETOK_DEEPSEEK:
+        return split_deepseek_regex(text, len, eff_emit, eff_user);
     case VELRI_PRETOK_O200K:
         return split_modern_regex(text, len, 3, true, eff_emit, eff_user);
     case VELRI_PRETOK_METASPACE:

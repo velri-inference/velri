@@ -24,7 +24,13 @@ from tokenizers import Tokenizer
 
 ROOT = Path(__file__).resolve().parent / "templates"
 DEFAULT_CACHE = Path("/home/daniil/projects/velri-work/oai/hf-tokenizers")
-GEMMA_CODE_SAMPLE = "def f():\n    return 1"
+RAW_TOKEN_SAMPLES: list[dict[str, object]] = [
+    {"fixture": "gemma3", "name": "gemma3_code", "text": "def f():\n    return 1", "parse_special": False},
+    {"fixture": "deepseek_r1", "name": "ds_spaces_digits", "text": "  123456", "parse_special": False},
+    {"fixture": "deepseek_r1", "name": "ds_newlines_cjk", "text": "\n\n  日本", "parse_special": False},
+    {"fixture": "deepseek_r1", "name": "ds_mixed_digits_cjk", "text": "foo  1234\n\n  日本bar", "parse_special": False},
+    {"fixture": "deepseek_r1", "name": "ds_embedded_digits", "text": "abc123456def", "parse_special": False},
+]
 
 
 def ensure_hf_tokenizer(cache_dir: Path, name: str, info: dict) -> Path:
@@ -156,10 +162,7 @@ def main() -> None:
     golden_dir = ROOT / "golden"
 
     token_goldens: dict[str, object] = {
-        "gemma3_code_sample": {
-            "text": GEMMA_CODE_SAMPLE,
-            "ids": [],
-        },
+        "raw_samples": [],
         "fixtures": {},
     }
 
@@ -173,9 +176,8 @@ def main() -> None:
         for txt_path in sorted(fix_golden_dir.glob("*.txt")):
             conv_texts[txt_path.stem] = txt_path.read_text(encoding="utf-8")
 
-        all_texts = list(conv_texts.values())
-        if fix_name == "gemma3":
-            all_texts.append(GEMMA_CODE_SAMPLE)
+        fix_samples = [s for s in RAW_TOKEN_SAMPLES if s["fixture"] == fix_name]
+        all_texts = list(conv_texts.values()) + [str(s["text"]) for s in fix_samples]
         # Also include all special token strings so their literal BPE subwords are present.
         for sp in fix_info.get("special_tokens", []):
             all_texts.append(sp["content"])
@@ -195,12 +197,19 @@ def main() -> None:
                 )
             fix_ids[cname] = full_ids
 
-        if fix_name == "gemma3":
-            full_gc = full_tok.encode(GEMMA_CODE_SAMPLE, add_special_tokens=False).ids
-            sub_gc = sub_tok.encode(GEMMA_CODE_SAMPLE, add_special_tokens=False).ids
-            if full_gc != sub_gc:
-                raise RuntimeError(f"Subset mismatch for gemma3 code sample: {full_gc} != {sub_gc}")
-            token_goldens["gemma3_code_sample"]["ids"] = full_gc
+        for s in fix_samples:
+            stext = str(s["text"])
+            full_s = full_tok.encode(stext, add_special_tokens=False).ids
+            sub_s = sub_tok.encode(stext, add_special_tokens=False).ids
+            if full_s != sub_s:
+                raise RuntimeError(f"Subset mismatch for sample {s['name']}: {full_s} != {sub_s}")
+            token_goldens["raw_samples"].append({
+                "fixture": fix_name,
+                "name": s["name"],
+                "text": stext,
+                "parse_special": bool(s["parse_special"]),
+                "ids": full_s,
+            })
 
         (tok_out_dir / f"{fix_name}.json").write_text(sub_json, encoding="utf-8")
         token_goldens["fixtures"][fix_name] = fix_ids

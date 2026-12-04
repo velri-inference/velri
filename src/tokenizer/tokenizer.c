@@ -677,6 +677,9 @@ static velri_pretok_mode classify_pretok_regex(const char *pat) {
     if (strstr(pat, "\\p{Lu}") != nullptr && strstr(pat, "\\p{Ll}") != nullptr) {
         return VELRI_PRETOK_O200K;
     }
+    if (strcmp(pat, "\\p{N}{1,3}") == 0 || strstr(pat, "\\p{P}\\p{S}") != nullptr) {
+        return VELRI_PRETOK_DEEPSEEK;
+    }
     if (strstr(pat, "\\p{N}{1,3}") != nullptr) return VELRI_PRETOK_LLAMA3;
     if (strstr(pat, "(?i:") != nullptr) {
         if (strstr(pat, "\\p{N}+") == nullptr && strstr(pat, "\\p{N}") != nullptr) {
