@@ -840,12 +840,13 @@ static bool parse_tools_field(velri_json_reader *r, oai_gen_request *req) {
                         }
                     } else if (velri_json_str_eq(fk, "parameters")) {
                         if (!j_try_null(r)) {
-                            if (velri_json_peek(r) != VELRI_JSON_OBJECT ||
-                                velri_json_skip(r) != VELRI_RC_OK) {
+                            if (velri_json_peek(r) != VELRI_JSON_OBJECT) {
                                 r->err_msg[0] = '\0';
                                 j_set_err(r, "tool.function.parameters must be a JSON object or null");
                                 return false;
                             }
+                            /* Keep the reader's own error (e.g. maximum nesting depth) on failure. */
+                            if (velri_json_skip(r) != VELRI_RC_OK) return false;
                         }
                     } else if (velri_json_skip(r) != VELRI_RC_OK) {
                         return false;

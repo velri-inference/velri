@@ -546,9 +546,9 @@ static void test_chat_templates(void) {
 
         oai_buf deep_tpl;
         oai_buf_init(&deep_tpl);
-        for (int k = 0; k < 40; ++k) oai_buf_append_cstr(&deep_tpl, "{% if true %}");
+        for (int k = 0; k < 70; ++k) oai_buf_append_cstr(&deep_tpl, "{% if true %}");
         oai_buf_append_cstr(&deep_tpl, "ok");
-        for (int k = 0; k < 40; ++k) oai_buf_append_cstr(&deep_tpl, "{% endif %}");
+        for (int k = 0; k < 70; ++k) oai_buf_append_cstr(&deep_tpl, "{% endif %}");
         CHECK(!test_jinja_render(deep_tpl.data, deep_tpl.len, jmsgs, 1U, true, true, "", "", &out),
               "jinja depth-limit DoS rejected cleanly");
         oai_buf_free(&deep_tpl);
@@ -968,6 +968,22 @@ static void test_full_messages_and_template_vars(void) {
               "invalid chat request rejected with 400");
     }
 
+    /* A tool schema nested beyond the JSON reader's depth keeps the reader's specific message. */
+    {
+        char deep[1024];
+        size_t dp = (size_t)snprintf(deep, sizeof(deep),
+                                     "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{"
+                                     "\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":");
+        for (int k = 0; k < 70; ++k) dp += (size_t)snprintf(deep + dp, sizeof(deep) - dp, "{\"a\":");
+        dp += (size_t)snprintf(deep + dp, sizeof(deep) - dp, "1");
+        for (int k = 0; k < 70; ++k) deep[dp++] = '}';
+        dp += (size_t)snprintf(deep + dp, sizeof(deep) - dp, "}}]}");
+        perr[0] = '\0';
+        CHECK(!oai_parse_gen_request(deep, dp, true, nullptr, &req, perr, sizeof(perr)) &&
+                  strstr(perr, "maximum JSON nesting depth exceeded") != nullptr,
+              "deep tool schema reports JSON nesting depth error");
+    }
+
     oai_tbuf_free(&out);
     printf("  [PASS] full messages (5 roles, name/tool_calls/tool_call_id/reasoning_content), content parts, tools, kwargs, strftime_now, raise_exception\n");
 }
@@ -1115,7 +1131,7 @@ static void test_jinja_completeness(void) {
         oai_jinja_inputs din = {.messages = &dm, .num_messages = 1U};
         CHECK(oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
                   strcmp(out.text.data, "ok") == 0,
-              "macro recursion depth 40 succeeds (separate from expr/block limit 32)");
+              "macro recursion depth 40 succeeds (separate from expr limit 32 / block limit 64)");
         oai_jinja_free(rp);
 
         const char *rec_ov =
@@ -1154,6 +1170,46 @@ static void test_jinja_completeness(void) {
         CHECK(!oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
                   strstr(derr, "output size limit") != nullptr,
               "output size overflow sets specific error message");
+        oai_jinja_free(rp);
+
+        /* Block nesting has its own limit (64), independent of expression nesting (32). */
+        char blk[2048];
+        size_t bp = 0U;
+        for (int k = 0; k < 40; ++k) bp += (size_t)snprintf(blk + bp, sizeof(blk) - bp, "{%%if 1%%}");
+        bp += (size_t)snprintf(blk + bp, sizeof(blk) - bp, "{{ ((((1)))) }}");
+        for (int k = 0; k < 40; ++k) bp += (size_t)snprintf(blk + bp, sizeof(blk) - bp, "{%%endif%%}");
+        rp = oai_jinja_compile(blk, bp);
+        CHECK(rp != nullptr, "compile block depth 40");
+        CHECK(oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) && strcmp(out.text.data, "1") == 0,
+              "40 nested blocks with an inner expression succeed");
+        oai_jinja_free(rp);
+        bp = 0U;
+        for (int k = 0; k < 70; ++k) bp += (size_t)snprintf(blk + bp, sizeof(blk) - bp, "{%%if 1%%}");
+        for (int k = 0; k < 70; ++k) bp += (size_t)snprintf(blk + bp, sizeof(blk) - bp, "{%%endif%%}");
+        rp = oai_jinja_compile(blk, bp);
+        CHECK(rp != nullptr, "compile block depth 70");
+        derr[0] = '\0';
+        CHECK(!oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
+                  strstr(derr, "block nesting depth") != nullptr,
+              "block nesting > 64 sets specific error message");
+        oai_jinja_free(rp);
+
+        /* Arena exhaustion while building range() -> specific error message. */
+        const char *rng_ov = "{% set xs = range(150000) %}x";
+        rp = oai_jinja_compile(rng_ov, strlen(rng_ov));
+        CHECK(rp != nullptr, "compile range overflow");
+        derr[0] = '\0';
+        CHECK(!oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
+                  strstr(derr, "arena limit exceeded in range()") != nullptr,
+              "range() arena exhaustion sets specific error message");
+        oai_jinja_free(rp);
+        const char *rng_zero = "{{ range(0, 5, 0) }}";
+        rp = oai_jinja_compile(rng_zero, strlen(rng_zero));
+        CHECK(rp != nullptr, "compile range step 0");
+        derr[0] = '\0';
+        CHECK(!oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
+                  strstr(derr, "must not be zero") != nullptr,
+              "range() step 0 sets specific error message");
         oai_jinja_free(rp);
     }
 

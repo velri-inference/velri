@@ -1128,6 +1128,7 @@ typedef struct {
     uint32_t num_scopes;
     uint32_t steps;
     uint32_t depth;
+    uint32_t block_depth;
     uint32_t macro_depth;
     bool failed;
     j_flow_kind flow;
@@ -1690,13 +1691,16 @@ static jv eval_macro_call(j_vm *vm, const jv_macro *m, const j_call_args *args,
     oai_tbuf *saved_out = vm->out;
     j_flow_kind saved_flow = vm->flow;
     uint32_t saved_depth = vm->depth;
+    uint32_t saved_block_depth = vm->block_depth;
     vm->out = &cap;
     vm->flow = JFLOW_NONE;
     vm->depth = 0U;
+    vm->block_depth = 0U;
     vm->macro_depth++;
     bool ok = exec_range(vm, m->toks, m->body_start, m->body_end);
     vm->macro_depth--;
     vm->depth = saved_depth;
+    vm->block_depth = saved_block_depth;
     vm->out = saved_out;
     vm->flow = saved_flow;
     vm_pop_scope(vm);
@@ -2881,12 +2885,22 @@ static jv parse_primary(j_expr *e) {
                 r_stop = args.pos_args[1].u.i;
                 if (args.n_pos >= 3U && args.pos_args[2].kind == JV_INT) r_step = args.pos_args[2].u.i;
             }
-            if (r_step == 0) return jv_fail(e->vm);
+            if (r_step == 0) {
+                vm_set_err(e->vm, "range() arg 3 must not be zero");
+                return jv_fail(e->vm);
+            }
             jv_list *l = jv_list_new(&e->vm->arena, 8U);
-            if (!l) return jv_fail(e->vm);
+            if (!l) {
+                vm_set_err(e->vm, "chat template arena limit exceeded in range()");
+                return jv_fail(e->vm);
+            }
             int64_t x = r_start;
             while (r_step > 0 ? x < r_stop : x > r_stop) {
-                if (!vm_tick(e->vm) || !jv_list_push(&e->vm->arena, l, jv_int(x))) return jv_none();
+                if (!vm_tick(e->vm)) return jv_none();
+                if (!jv_list_push(&e->vm->arena, l, jv_int(x))) {
+                    vm_set_err(e->vm, "chat template arena limit exceeded in range()");
+                    return jv_fail(e->vm);
+                }
                 int64_t next_x = 0;
                 if (!i64_add_checked(x, r_step, &next_x)) break;
                 x = next_x;
@@ -3847,7 +3861,7 @@ static jv parse_or(j_expr *e) {
 }
 
 static jv parse_expr(j_expr *e) {
-    if (e->vm->depth >= OAI_JINJA_MAX_DEPTH) {
+    if (e->vm->depth >= OAI_JINJA_MAX_EXPR_DEPTH) {
         vm_set_err(e->vm, "chat template expression nesting depth limit exceeded");
         e->vm->failed = true;
         return jv_none();
@@ -4393,12 +4407,12 @@ static bool exec_set(j_vm *vm, const j_tpl_tok *toks, size_t n, size_t *io_i) {
 }
 
 static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end) {
-    if (vm->depth >= OAI_JINJA_MAX_DEPTH) {
+    if (vm->block_depth >= OAI_JINJA_MAX_BLOCK_DEPTH) {
         vm_set_err(vm, "chat template block nesting depth limit exceeded");
         vm->failed = true;
         return false;
     }
-    vm->depth++;
+    vm->block_depth++;
     bool ok = true;
     for (size_t i = start; ok && i < end && vm->flow == JFLOW_NONE; ++i) {
         if (!vm_tick(vm)) { ok = false; break; }
@@ -4437,7 +4451,7 @@ static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end
             ok = false;
         }
     }
-    vm->depth--;
+    vm->block_depth--;
     return ok;
 }
 
@@ -4711,8 +4725,12 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, 
     bool ok =
         !vm.failed && exec_range(&vm, prog->toks, 0U, prog->n_toks) && !vm.failed && !vm.arena.oom;
     if (!ok && err_msg && err_cap > 0U) {
+        /* Arena exhaustion is the root cause of any later failure (allocators return null and
+         * callers degrade), so it wins over whatever message a downstream check recorded. */
         snprintf(err_msg, err_cap, "%s",
-                 vm.err_msg[0] ? vm.err_msg : "chat template evaluation failed");
+                 vm.arena.oom && !strstr(vm.err_msg, "arena limit") ? "chat template arena limit exceeded"
+                 : vm.err_msg[0]                                    ? vm.err_msg
+                                                                    : "chat template evaluation failed");
     }
     j_arena_free(&vm.arena);
     if (!ok) {
