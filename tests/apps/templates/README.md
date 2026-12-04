@@ -18,8 +18,9 @@ This directory contains verbatim `chat_template` strings extracted from real Hug
 
 ## Regenerating Golden Outputs
 
-`ctest` does NOT run Python `jinja2`. To regenerate golden files after intentionally changing `conversations.json`:
+`ctest` does NOT run Python `jinja2` or `tokenizers`. To regenerate template goldens and compact HF subset tokenizers + token-ID goldens after intentionally changing `conversations.json`:
 
 ```bash
 /home/daniil/projects/velri-work/oai/venv/bin/python tests/apps/gen_template_golden.py
+/home/daniil/projects/velri-work/oai/venv/bin/python tests/apps/gen_token_golden.py
 ```

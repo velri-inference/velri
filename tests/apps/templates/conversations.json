@@ -348,6 +348,113 @@
           "content": "Call submit_nested with defaults."
         }
       ]
+    },
+    {
+      "name": "reasoning_two_tools",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get weather for a city",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get current time for a timezone",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "tz": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tz"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be helpful and use tools."
+        },
+        {
+          "role": "user",
+          "content": "Weather and local time in Tokyo?"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "I should call both get_weather and get_time for Tokyo.",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call00001",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Tokyo"
+                }
+              }
+            },
+            {
+              "id": "call00002",
+              "type": "function",
+              "function": {
+                "name": "get_time",
+                "arguments": {
+                  "tz": "Asia/Tokyo"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call00001",
+          "name": "get_weather",
+          "content": "{\"temp\": 18}"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call00002",
+          "name": "get_time",
+          "content": "{\"time\": \"09:00\"}"
+        }
+      ]
+    },
+    {
+      "name": "no_gen_prompt",
+      "add_generation_prompt": false,
+      "enable_thinking": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Say hello."
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        }
+      ]
     }
   ]
 }

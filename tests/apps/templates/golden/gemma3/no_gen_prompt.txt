@@ -1,0 +1,4 @@
+<bos><start_of_turn>user
+Say hello.<end_of_turn>
+<start_of_turn>model
+Hello!<end_of_turn>

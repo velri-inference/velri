@@ -1525,6 +1525,143 @@ static size_t load_conversations(const char *tpl_dir, int64_t *out_ts, test_conv
     return count;
 }
 
+static size_t load_special_ids_from_tok_json(const char *jtxt, size_t jlen, int32_t *out_ids,
+                                             size_t cap) {
+    velri_json_reader r;
+    velri_json_init(&r, jtxt, jlen);
+    velri_json_iter root;
+    CHECK_RC(velri_json_begin_object(&r, &root), "tok json obj");
+    velri_json_str k;
+    bool more = false;
+    size_t n = 0U;
+    while (velri_json_next_member(&r, &root, &k, &more) == VELRI_RC_OK && more) {
+        if (velri_json_str_eq(k, "added_tokens")) {
+            velri_json_iter ait;
+            CHECK_RC(velri_json_begin_array(&r, &ait), "added_tokens arr");
+            bool am = false;
+            while (velri_json_next_elem(&r, &ait, &am) == VELRI_RC_OK && am) {
+                velri_json_iter oit;
+                CHECK_RC(velri_json_begin_object(&r, &oit), "added_token obj");
+                int64_t tid = -1;
+                bool is_sp = false;
+                velri_json_str ak;
+                bool akm = false;
+                while (velri_json_next_member(&r, &oit, &ak, &akm) == VELRI_RC_OK && akm) {
+                    if (velri_json_str_eq(ak, "id")) {
+                        CHECK_RC(velri_json_read_i64(&r, &tid), "added id");
+                    } else if (velri_json_str_eq(ak, "special")) {
+                        CHECK_RC(velri_json_read_bool(&r, &is_sp), "added special");
+                    } else {
+                        CHECK_RC(velri_json_skip(&r), "skip added field");
+                    }
+                }
+                if (is_sp && tid >= 0 && n < cap) {
+                    out_ids[n++] = (int32_t)tid;
+                }
+            }
+        } else {
+            CHECK_RC(velri_json_skip(&r), "skip tok json field");
+        }
+    }
+    return n;
+}
+
+static bool id_in_list(int32_t id, const int32_t *list, size_t n) {
+    for (size_t i = 0U; i < n; ++i) {
+        if (list[i] == id) return true;
+    }
+    return false;
+}
+
+static bool load_token_golden_ids(const char *jtxt, size_t jlen, const char *fix_name,
+                                  const char *conv_name, int32_t **out_ids, size_t *out_n) {
+    *out_ids = nullptr;
+    *out_n = 0U;
+    velri_json_reader r;
+    velri_json_init(&r, jtxt, jlen);
+    velri_json_iter root;
+    if (velri_json_begin_object(&r, &root) != VELRI_RC_OK) return false;
+    velri_json_str k;
+    bool more = false;
+    while (velri_json_next_member(&r, &root, &k, &more) == VELRI_RC_OK && more) {
+        if (fix_name == nullptr && velri_json_str_eq(k, "gemma3_code_sample")) {
+            velri_json_iter sit;
+            CHECK_RC(velri_json_begin_object(&r, &sit), "gemma3_code_sample obj");
+            velri_json_str sk;
+            bool sm = false;
+            while (velri_json_next_member(&r, &sit, &sk, &sm) == VELRI_RC_OK && sm) {
+                if (velri_json_str_eq(sk, "ids")) {
+                    velri_json_iter ait;
+                    CHECK_RC(velri_json_begin_array(&r, &ait), "gemma ids arr");
+                    size_t cap = 32U, cnt = 0U;
+                    int32_t *arr = (int32_t *)malloc(cap * sizeof(int32_t));
+                    CHECK(arr != nullptr, "alloc gemma ids");
+                    bool am = false;
+                    while (velri_json_next_elem(&r, &ait, &am) == VELRI_RC_OK && am) {
+                        int64_t v = 0;
+                        CHECK_RC(velri_json_read_i64(&r, &v), "gemma id");
+                        if (cnt == cap) {
+                            cap *= 2U;
+                            arr = (int32_t *)realloc(arr, cap * sizeof(int32_t));
+                            CHECK(arr != nullptr, "realloc gemma ids");
+                        }
+                        arr[cnt++] = (int32_t)v;
+                    }
+                    *out_ids = arr;
+                    *out_n = cnt;
+                    return true;
+                } else {
+                    CHECK_RC(velri_json_skip(&r), "skip gemma sample field");
+                }
+            }
+        } else if (fix_name != nullptr && velri_json_str_eq(k, "fixtures")) {
+            velri_json_iter fit;
+            CHECK_RC(velri_json_begin_object(&r, &fit), "fixtures obj");
+            velri_json_str fk;
+            bool fm = false;
+            while (velri_json_next_member(&r, &fit, &fk, &fm) == VELRI_RC_OK && fm) {
+                if (velri_json_str_eq(fk, fix_name)) {
+                    velri_json_iter cit;
+                    CHECK_RC(velri_json_begin_object(&r, &cit), "conv map obj");
+                    velri_json_str ck;
+                    bool cm = false;
+                    while (velri_json_next_member(&r, &cit, &ck, &cm) == VELRI_RC_OK && cm) {
+                        if (velri_json_str_eq(ck, conv_name)) {
+                            velri_json_iter ait;
+                            CHECK_RC(velri_json_begin_array(&r, &ait), "tok ids arr");
+                            size_t cap = 128U, cnt = 0U;
+                            int32_t *arr = (int32_t *)malloc(cap * sizeof(int32_t));
+                            CHECK(arr != nullptr, "alloc tok ids");
+                            bool am = false;
+                            while (velri_json_next_elem(&r, &ait, &am) == VELRI_RC_OK && am) {
+                                int64_t v = 0;
+                                CHECK_RC(velri_json_read_i64(&r, &v), "tok id");
+                                if (cnt == cap) {
+                                    cap *= 2U;
+                                    arr = (int32_t *)realloc(arr, cap * sizeof(int32_t));
+                                    CHECK(arr != nullptr, "realloc tok ids");
+                                }
+                                arr[cnt++] = (int32_t)v;
+                            }
+                            *out_ids = arr;
+                            *out_n = cnt;
+                            return true;
+                        } else {
+                            CHECK_RC(velri_json_skip(&r), "skip conv ids");
+                        }
+                    }
+                    return false;
+                } else {
+                    CHECK_RC(velri_json_skip(&r), "skip fixture ids");
+                }
+            }
+        } else {
+            CHECK_RC(velri_json_skip(&r), "skip tokens.json field");
+        }
+    }
+    return false;
+}
+
 static void test_hf_template_goldens_and_injection(void) {
     char tpl_dir[1024];
     make_templates_dir(tpl_dir, sizeof(tpl_dir));
@@ -1536,12 +1673,20 @@ static void test_hf_template_goldens_and_injection(void) {
     int64_t now_ts = 0;
     test_conv_case convs[16];
     size_t n_conv = load_conversations(tpl_dir, &now_ts, convs, 16U);
-    CHECK(n_conv >= 8U, "loaded conversation suite");
+    CHECK(n_conv >= 12U, "loaded full conversation suite (incl. reasoning_two_tools & no_gen_prompt)");
 
-    oai_tbuf out;
+    char tok_golden_path[1200];
+    snprintf(tok_golden_path, sizeof(tok_golden_path), "%s/golden/tokens.json", tpl_dir);
+    size_t tok_golden_len = 0U;
+    char *tok_golden_txt = read_file_all(tok_golden_path, &tok_golden_len);
+    CHECK(tok_golden_txt != nullptr && tok_golden_len > 0U, "read golden/tokens.json");
+
+    oai_tbuf out, out_neu;
     oai_tbuf_init(&out);
+    oai_tbuf_init(&out_neu);
     size_t passed_renders = 0U;
     size_t passed_errors = 0U;
+    size_t passed_tok_parity = 0U;
 
     for (size_t fi = 0U; fi < n_fix; ++fi) {
         const test_fixture_meta *fm = &fixtures[fi];
@@ -1554,7 +1699,23 @@ static void test_hf_template_goldens_and_injection(void) {
         oai_jinja_prog *prog = oai_jinja_compile(tpl_src, tpl_len);
         CHECK(prog != nullptr, fm->name);
 
-        /* A. Byte-for-byte golden comparison across every conversation. */
+        /* Load the real-HF subset tokenizer for this fixture. */
+        char tok_path[1200];
+        snprintf(tok_path, sizeof(tok_path), "%s/tokenizers/%s.json", tpl_dir, fm->name);
+        size_t tj_len = 0U;
+        char *tj_txt = read_file_all(tok_path, &tj_len);
+        CHECK(tj_txt != nullptr && tj_len > 0U, tok_path);
+        velri_tokenizer *ftok = nullptr;
+        char terr[256] = {0};
+        CHECK_RC(velri_tokenizer_load_from_json(tj_txt, tj_len, &ftok, terr, sizeof(terr)),
+                 fm->name);
+        int32_t special_ids[1024];
+        size_t n_special_ids =
+            load_special_ids_from_tok_json(tj_txt, tj_len, special_ids, 1024U);
+        CHECK(n_special_ids > 0U, "fixture tokenizer has special ids");
+        free(tj_txt);
+
+        /* A. Byte-for-byte template golden AND exact HF token-ID parity across every conversation. */
         for (size_t ci = 0U; ci < n_conv; ++ci) {
             const test_conv_case *cc = &convs[ci];
             oai_jinja_inputs jin = {
@@ -1598,6 +1759,35 @@ static void test_hf_template_goldens_and_injection(void) {
                 }
                 free(gtxt);
                 passed_renders++;
+
+                /* Exact HF token-ID parity via whole-text trust-aware `oai_encode_trusted_prompt`! */
+                int32_t *exp_ids = nullptr;
+                size_t exp_n = 0U;
+                CHECK(load_token_golden_ids(tok_golden_txt, tok_golden_len, fm->name, cc->name,
+                                            &exp_ids, &exp_n),
+                      "token golden entry must exist");
+                size_t got_n = 0U;
+                CHECK_RC(oai_encode_trusted_prompt(ftok, &out, false, nullptr, 0U, &got_n),
+                         "size parity encode");
+                int32_t *got_ids = (int32_t *)malloc((got_n ? got_n : 1U) * sizeof(int32_t));
+                CHECK(got_ids != nullptr, "alloc got_ids");
+                CHECK_RC(oai_encode_trusted_prompt(ftok, &out, false, got_ids, got_n, &got_n),
+                         "encode parity");
+                if (got_n != exp_n ||
+                    (exp_n > 0U && memcmp(got_ids, exp_ids, exp_n * sizeof(int32_t)) != 0)) {
+                    size_t d = 0U;
+                    size_t m = got_n < exp_n ? got_n : exp_n;
+                    while (d < m && got_ids[d] == exp_ids[d]) d++;
+                    fprintf(stderr,
+                            "TOKEN PARITY MISMATCH %s/%s: got_n=%zu exp_n=%zu first_diff=%zu "
+                            "(got=%d exp=%d)\n",
+                            fm->name, cc->name, got_n, exp_n, d,
+                            d < got_n ? got_ids[d] : -1, d < exp_n ? exp_ids[d] : -1);
+                    exit(1);
+                }
+                free(got_ids);
+                free(exp_ids);
+                passed_tok_parity++;
             } else {
                 char *gerr = read_file_all(gerr_path, &glen);
                 CHECK(gerr != nullptr, "either .txt or .err golden file must exist");
@@ -1619,177 +1809,178 @@ static void test_hf_template_goldens_and_injection(void) {
             }
         }
 
-        /* B. Special-token injection test for this fixture tokenizer:
-         *    Build a tokenizer containing EVERY special/added token of this fixture + full
-         *    256-byte ByteLevel single-byte vocab, inject ALL special/added tokens into
-         *    system/user/tool content AND names, render the real template, and verify:
-         *    (1) untrusted spans emit ZERO special/added token IDs,
-         *    (2) full span-encoded prompt emits the EXACT same special/added token IDs as
-         *        the trusted template framing spans alone (and > 0). */
-        oai_buf tj;
-        oai_buf_init(&tj);
-        oai_buf_append_cstr(&tj, "{\"model\":{\"type\":\"BPE\",\"vocab\":{");
-        /* Insert single-byte ByteLevel tokens for all 256 byte values so ANY UTF-8 special token
-         * encodes cleanly as literal bytes without needing unk_id! */
-        uint32_t next_id = 0U;
-        for (uint32_t b = 0U; b < 256U; ++b) {
-            if (b > 0U) oai_buf_append_cstr(&tj, ",");
-            /* Standard GPT-2 ByteLevel mapping for byte b -> Unicode codepoint. */
-            uint32_t cp = b;
-            if (!((b >= 33U && b <= 126U) || (b >= 161U && b <= 172U) || (b >= 174U && b <= 255U))) {
-                uint32_t idx = 0U;
-                for (uint32_t k = 0U; k < b; ++k) {
-                    if (!((k >= 33U && k <= 126U) || (k >= 161U && k <= 172U) ||
-                          (k >= 174U && k <= 255U))) {
-                        idx++;
-                    }
-                }
-                cp = 256U + idx;
+        /* Explicit Gemma 3 code sample token parity ("def f():\n    return 1" untrusted -> HF IDs). */
+        if (strcmp(fm->name, "gemma3") == 0) {
+            const char *gcode = "def f():\n    return 1";
+            int32_t *exp_g = nullptr;
+            size_t exp_gn = 0U;
+            CHECK(load_token_golden_ids(tok_golden_txt, tok_golden_len, nullptr, nullptr, &exp_g,
+                                        &exp_gn),
+                  "load gemma3_code_sample golden");
+            velri_byte_range all_u = {.start = 0U, .end = strlen(gcode)};
+            int32_t got_g[64];
+            size_t got_gn = 0U;
+            CHECK_RC(velri_tokenize(ftok, gcode, strlen(gcode), VELRI_TOKENIZE_PARSE_SPECIAL,
+                                    &all_u, 1U, got_g, 64U, &got_gn),
+                     "encode gemma3 code sample");
+            if (got_gn != exp_gn || memcmp(got_g, exp_g, exp_gn * sizeof(int32_t)) != 0) {
+                fprintf(stderr, "GEMMA3 CODE PARITY MISMATCH: got_n=%zu exp_n=%zu\n", got_gn,
+                        exp_gn);
+                exit(1);
             }
-            char u8[4];
-            size_t u8l = 0U;
-            if (cp < 0x80U) { u8[0] = (char)cp; u8l = 1U; }
-            else { u8[0] = (char)(0xC0U | (cp >> 6U)); u8[1] = (char)(0x80U | (cp & 0x3FU)); u8l = 2U; }
-            oai_buf_append_json_str(&tj, u8, u8l);
-            oai_buf_appendf(&tj, ":%u", next_id++);
+            free(exp_g);
+            passed_tok_parity++;
         }
-        uint32_t first_special_id = next_id;
-        for (size_t si = 0U; si < fm->num_specials; ++si) {
-            oai_buf_append_cstr(&tj, ",");
-            oai_buf_append_json_str(&tj, fm->specials[si], strlen(fm->specials[si]));
-            oai_buf_appendf(&tj, ":%u", next_id++);
-        }
-        oai_buf_append_cstr(&tj, "},\"merges\":[]},\"added_tokens\":[");
-        for (size_t si = 0U; si < fm->num_specials; ++si) {
-            if (si > 0U) oai_buf_append_cstr(&tj, ",");
-            oai_buf_appendf(&tj, "{\"id\":%u,\"content\":", first_special_id + (uint32_t)si);
-            oai_buf_append_json_str(&tj, fm->specials[si], strlen(fm->specials[si]));
-            oai_buf_appendf(&tj, ",\"special\":%s}", fm->is_special[si] ? "true" : "false");
-        }
-        oai_buf_append_cstr(
-            &tj, "],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},"
-                 "\"decoder\":{\"type\":\"ByteLevel\"}}");
 
-        velri_tokenizer *ftok = nullptr;
-        char terr[256] = {0};
-        CHECK_RC(velri_tokenizer_load_from_json(tj.data, tj.len, &ftok, terr, sizeof(terr)),
-                 fm->name);
-        oai_buf_free(&tj);
-
-        /* Build payload containing EVERY special/added token of this fixture tokenizer. */
+        /* B. Strict 3-part special-token injection test using the real-HF fixture tokenizer:
+         *    (a) every byte of every payload occurrence lies in an untrusted range,
+         *    (b) no special token ID is emitted at any untrusted payload byte offset,
+         *    (c) total special-ID count (and ordered sequence of special IDs) equals the
+         *        exact same render with a neutral payload. */
         oai_buf payload;
         oai_buf_init(&payload);
         for (size_t si = 0U; si < fm->num_specials; ++si) {
-            if (si > 0U) oai_buf_append_cstr(&payload, " ");
+            if (!fm->is_special[si]) continue;
+            if (payload.len > 0U) oai_buf_append_cstr(&payload, " ");
             oai_buf_append_cstr(&payload, fm->specials[si]);
         }
+        CHECK(payload.len > 0U, "fixture has at least one special:true token");
 
-        /* Include system + user (+ tool where the template accepts tool messages) with all specials
-         * in BOTH content AND name! */
-        oai_chat_message imsgs[3];
+        const char *neutral = "ordinary neutral text";
+        oai_chat_message imsgs[3], nmsgs[3];
         memset(imsgs, 0, sizeof(imsgs));
+        memset(nmsgs, 0, sizeof(nmsgs));
         snprintf(imsgs[0].role, sizeof(imsgs[0].role), "system");
-        imsgs[0].content = payload.data;
-        imsgs[0].content_len = payload.len;
-        imsgs[0].has_content = true;
-        imsgs[0].name = payload.data;
-        imsgs[0].name_len = payload.len;
+        imsgs[0].content = payload.data; imsgs[0].content_len = payload.len; imsgs[0].has_content = true;
+        imsgs[0].name = payload.data; imsgs[0].name_len = payload.len;
         snprintf(imsgs[1].role, sizeof(imsgs[1].role), "user");
-        imsgs[1].content = payload.data;
-        imsgs[1].content_len = payload.len;
-        imsgs[1].has_content = true;
-        imsgs[1].name = payload.data;
-        imsgs[1].name_len = payload.len;
+        imsgs[1].content = payload.data; imsgs[1].content_len = payload.len; imsgs[1].has_content = true;
+        imsgs[1].name = payload.data; imsgs[1].name_len = payload.len;
+
+        snprintf(nmsgs[0].role, sizeof(nmsgs[0].role), "system");
+        nmsgs[0].content = (char *)neutral; nmsgs[0].content_len = strlen(neutral); nmsgs[0].has_content = true;
+        nmsgs[0].name = (char *)neutral; nmsgs[0].name_len = strlen(neutral);
+        snprintf(nmsgs[1].role, sizeof(nmsgs[1].role), "user");
+        nmsgs[1].content = (char *)neutral; nmsgs[1].content_len = strlen(neutral); nmsgs[1].has_content = true;
+        nmsgs[1].name = (char *)neutral; nmsgs[1].name_len = strlen(neutral);
+
         size_t n_imsgs = 2U;
         if (strcmp(fm->name, "qwen2_5") == 0 || strcmp(fm->name, "qwen3") == 0 ||
             strcmp(fm->name, "llama3_1") == 0 || strcmp(fm->name, "llama3_2") == 0 ||
             strcmp(fm->name, "deepseek_r1") == 0) {
             snprintf(imsgs[2].role, sizeof(imsgs[2].role), "tool");
-            imsgs[2].content = payload.data;
-            imsgs[2].content_len = payload.len;
-            imsgs[2].has_content = true;
-            imsgs[2].name = payload.data;
-            imsgs[2].name_len = payload.len;
-            imsgs[2].tool_call_id = (char *)"call12345";
-            imsgs[2].tool_call_id_len = 9U;
+            imsgs[2].content = payload.data; imsgs[2].content_len = payload.len; imsgs[2].has_content = true;
+            imsgs[2].name = payload.data; imsgs[2].name_len = payload.len;
+            imsgs[2].tool_call_id = (char *)"call12345"; imsgs[2].tool_call_id_len = 9U;
+
+            snprintf(nmsgs[2].role, sizeof(nmsgs[2].role), "tool");
+            nmsgs[2].content = (char *)neutral; nmsgs[2].content_len = strlen(neutral); nmsgs[2].has_content = true;
+            nmsgs[2].name = (char *)neutral; nmsgs[2].name_len = strlen(neutral);
+            nmsgs[2].tool_call_id = (char *)"call12345"; nmsgs[2].tool_call_id_len = 9U;
             n_imsgs = 3U;
         }
 
         oai_jinja_inputs ijin = {
-            .messages = imsgs,
-            .num_messages = n_imsgs,
-            .add_generation_prompt = true,
-            .enable_thinking = true,
-            .bos_token = fm->bos,
-            .eos_token = fm->eos,
+            .messages = imsgs, .num_messages = n_imsgs, .add_generation_prompt = true,
+            .enable_thinking = true, .bos_token = fm->bos, .eos_token = fm->eos,
             .now_unix_sec = now_ts,
         };
+        oai_jinja_inputs njin = ijin;
+        njin.messages = nmsgs;
         char ierr[256] = {0};
         CHECK(oai_jinja_eval(prog, &ijin, &out, ierr, sizeof(ierr)), fm->name);
+        CHECK(oai_jinja_eval(prog, &njin, &out_neu, ierr, sizeof(ierr)), fm->name);
 
-        size_t full_n = 0U;
-        CHECK_RC(oai_encode_trusted_prompt(ftok, &out, false, nullptr, 0U, &full_n),
-                 "size span-encoded fixture prompt");
-        int32_t *full_ids = (int32_t *)malloc(full_n * sizeof(int32_t));
-        CHECK(full_ids != nullptr, "alloc full_ids");
-        CHECK_RC(oai_encode_trusted_prompt(ftok, &out, false, full_ids, full_n, &full_n),
-                 "encode fixture prompt");
-
-        size_t full_special_count = 0U;
-        for (size_t k = 0U; k < full_n; ++k) {
-            if ((uint32_t)full_ids[k] >= first_special_id &&
-                (uint32_t)full_ids[k] - first_special_id < fm->num_specials &&
-                fm->is_special[(uint32_t)full_ids[k] - first_special_id]) {
-                full_special_count++;
-            }
-        }
-
-        /* Verify every untrusted span emits 0 `special: true` IDs, and trusted spans account for
-         * 100% of `special: true` IDs in `full_ids` (and > 0)! */
-        size_t trusted_special_count = 0U;
-        size_t off = 0U;
-        for (size_t si = 0U; si < out.num_spans; ++si) {
-            size_t slen = out.spans[si].len;
-            uint32_t fl = out.spans[si].trusted ? VELRI_TOKENIZE_PARSE_SPECIAL : VELRI_TOKENIZE_NONE;
-            size_t sn = 0U;
-            CHECK_RC(velri_tokenize(ftok, out.text.data + off, slen, fl, nullptr, 0U, nullptr, 0U,
-                                    &sn),
-                     "size span");
-            int32_t *sids = (int32_t *)malloc((sn ? sn : 1U) * sizeof(int32_t));
-            CHECK(sids != nullptr, "alloc sids");
-            CHECK_RC(velri_tokenize(ftok, out.text.data + off, slen, fl, nullptr, 0U, sids, sn,
-                                    &sn),
-                     "encode span");
-            for (size_t k = 0U; k < sn; ++k) {
-                if ((uint32_t)sids[k] >= first_special_id &&
-                    (uint32_t)sids[k] - first_special_id < fm->num_specials &&
-                    fm->is_special[(uint32_t)sids[k] - first_special_id]) {
-                    if (!out.spans[si].trusted) {
-                        fprintf(stderr, "INJECTION LEAK in %s: untrusted span emitted special id %d\n",
-                                fm->name, sids[k]);
-                        exit(1);
-                    }
-                    trusted_special_count++;
+        /* (a) Locate every occurrence of `payload` in `out.text` and verify every byte is untrusted. */
+        velri_byte_range occs[16];
+        size_t n_occs = 0U;
+        size_t scan = 0U;
+        while (scan + payload.len <= out.text.len) {
+            const char *found = strstr(out.text.data + scan, payload.data);
+            if (!found) break;
+            size_t pos = (size_t)(found - out.text.data);
+            CHECK(n_occs < 16U, "occurrence cap");
+            occs[n_occs++] = (velri_byte_range){.start = pos, .end = pos + payload.len};
+            for (size_t b = pos; b < pos + payload.len; ++b) {
+                if (tbuf_byte_trusted(&out, b)) {
+                    fprintf(stderr, "INJECTION TRUST LEAK in %s: payload byte %zu marked trusted\n",
+                            fm->name, b);
+                    exit(1);
                 }
             }
-            free(sids);
-            off += slen;
+            scan = pos + payload.len;
         }
-        CHECK(trusted_special_count > 0U && full_special_count == trusted_special_count,
-              "template specials stayed special; all injected specials stayed literal");
+        CHECK(n_occs >= 2U, "injected payload appeared in rendered prompt (system + user)");
 
-        free(full_ids);
+        /* Encode injected and neutral prompts through the production whole-text path. */
+        size_t inj_n = 0U, neu_n = 0U;
+        CHECK_RC(oai_encode_trusted_prompt(ftok, &out, false, nullptr, 0U, &inj_n), "size inj");
+        CHECK_RC(oai_encode_trusted_prompt(ftok, &out_neu, false, nullptr, 0U, &neu_n), "size neu");
+        int32_t *inj_ids = (int32_t *)malloc((inj_n ? inj_n : 1U) * sizeof(int32_t));
+        int32_t *neu_ids = (int32_t *)malloc((neu_n ? neu_n : 1U) * sizeof(int32_t));
+        CHECK(inj_ids != nullptr && neu_ids != nullptr, "alloc inj/neu ids");
+        CHECK_RC(oai_encode_trusted_prompt(ftok, &out, false, inj_ids, inj_n, &inj_n), "enc inj");
+        CHECK_RC(oai_encode_trusted_prompt(ftok, &out_neu, false, neu_ids, neu_n, &neu_n), "enc neu");
+
+        /* (b) Walk decoded byte offsets of `inj_ids` and assert NO special ID lands inside any
+         *     untrusted payload range; also collect the ordered list of emitted special IDs. */
+        int32_t inj_sp[256], neu_sp[256];
+        size_t n_inj_sp = 0U, n_neu_sp = 0U;
+        size_t dec_byte_off = 0U;
+        char pbuf[256];
+        for (size_t k = 0U; k < inj_n; ++k) {
+            size_t plen = 0U;
+            velri_rc drc = velri_tokenizer_decode_piece(ftok, inj_ids[k], false, k == 0U, pbuf,
+                                                        sizeof(pbuf), &plen);
+            CHECK(drc == VELRI_RC_OK || drc == VELRI_RC_ERR_OVERFLOW, "decode piece inj");
+            if (id_in_list(inj_ids[k], special_ids, n_special_ids)) {
+                size_t tok_end = dec_byte_off + plen;
+                for (size_t oi = 0U; oi < n_occs; ++oi) {
+                    if (dec_byte_off < occs[oi].end && tok_end > occs[oi].start) {
+                        fprintf(stderr,
+                                "INJECTION OFFSET LEAK in %s: special id %d at [%zu,%zu) overlaps "
+                                "payload [%zu,%zu)\n",
+                                fm->name, inj_ids[k], dec_byte_off, tok_end, occs[oi].start,
+                                occs[oi].end);
+                        exit(1);
+                    }
+                }
+                CHECK(n_inj_sp < 256U, "inj_sp cap");
+                inj_sp[n_inj_sp++] = inj_ids[k];
+            }
+            dec_byte_off += plen;
+        }
+        for (size_t k = 0U; k < neu_n; ++k) {
+            if (id_in_list(neu_ids[k], special_ids, n_special_ids)) {
+                CHECK(n_neu_sp < 256U, "neu_sp cap");
+                neu_sp[n_neu_sp++] = neu_ids[k];
+            }
+        }
+
+        /* (c) Special-ID count AND exact ordered special-ID sequence match neutral render! */
+        if (n_inj_sp == 0U || n_inj_sp != n_neu_sp ||
+            memcmp(inj_sp, neu_sp, n_inj_sp * sizeof(int32_t)) != 0) {
+            fprintf(stderr,
+                    "INJECTION COUNT/SEQ MISMATCH in %s: inj_special=%zu neu_special=%zu\n",
+                    fm->name, n_inj_sp, n_neu_sp);
+            exit(1);
+        }
+
+        free(inj_ids);
+        free(neu_ids);
         oai_buf_free(&payload);
         velri_tokenizer_destroy(ftok);
         oai_jinja_free(prog);
         free(tpl_src);
     }
 
+    free(tok_golden_txt);
+    oai_tbuf_free(&out_neu);
     oai_tbuf_free(&out);
     free_conv_cases(convs, n_conv);
     free_fixtures_meta(fixtures, n_fix);
-    printf("  [PASS] %zu real HF templates x %zu conversations (%zu byte-identical goldens + %zu exact error matches) + full special-token injection suite\n",
-           n_fix, n_conv, passed_renders, passed_errors);
+    printf("  [PASS] %zu real HF templates x %zu conversations (%zu byte-identical goldens + %zu exact error matches + %zu exact HF token-ID parities) + strict 3-part injection suite\n",
+           n_fix, n_conv, passed_renders, passed_errors, passed_tok_parity);
 }
 
 static void extract_json_text_field(const char *resp, char *out, size_t out_cap) {

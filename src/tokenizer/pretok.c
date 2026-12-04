@@ -359,7 +359,12 @@ static velri_rc split_modern_regex(const char *text, size_t len, int max_digits,
                 }
                 if (is_cp_symbol(sym_cp)) {
                     size_t end = scan_cp_run(p, rem, start_sym + sym_step, is_cp_symbol, 0);
-                    while (end < rem && (p[end] == '\r' || p[end] == '\n')) end++;
+                    /* o200k uses `[\r\n/]*`; cl100k/Llama3/Qwen2 use `[\r\n]*`. */
+                    while (end < rem &&
+                           (p[end] == '\r' || p[end] == '\n' ||
+                            (case_aware_words && p[end] == '/'))) {
+                        end++;
+                    }
                     emit_len = end;
                 }
             }
