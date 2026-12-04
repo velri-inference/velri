@@ -2257,6 +2257,130 @@ static jv_list *jv_to_iter_list(j_vm *vm, jv val) {
     return jv_list_new(&vm->arena, 1U);
 }
 
+/* ---- round() with CPython semantics ---- */
+
+/* Number of fractional decimal digits in the exact expansion of the finite, non-zero `ax` > 0. */
+static int py_frac_digits(double ax) {
+    int e = 0;
+    double fr = frexp(ax, &e); /* ax = fr * 2^e, fr in [0.5, 1) */
+    uint64_t m = (uint64_t)ldexp(fr, 53); /* ax = m * 2^(e - 53), m != 0 */
+    int tz = 0;
+    while ((m & 1U) == 0U) {
+        m >>= 1U;
+        tz++;
+    }
+    int low = e - 53 + tz; /* ax = odd * 2^low */
+    return low < 0 ? -low : 0;
+}
+
+/* `float.__round__(x, p)`: round the exact binary value to p decimal places, ties to even, then
+ * convert the decimal string back to the nearest double. Returns an error message or nullptr. */
+static const char *py_float_round(double x, int64_t p, double *out) {
+    if (!isfinite(x) || p > 323 || x == 0.0) {
+        *out = x;
+        return nullptr;
+    }
+    if (p < -308) {
+        *out = copysign(0.0, x);
+        return nullptr;
+    }
+    const double ax = fabs(x);
+    const int fd = py_frac_digits(ax);
+    if (p >= fd) { /* nothing below the requested place */
+        *out = x;
+        return nullptr;
+    }
+    char text[1500];
+    int tn = snprintf(text, sizeof(text), "%.*f", fd, ax);
+    const char *dot = memchr(text, '.', (size_t)tn);
+    const size_t intlen = dot ? (size_t)(dot - text) : (size_t)tn;
+    /* digs = leading '0' (absorbs a carry) + integer digits + fractional digits. */
+    char digs[1500];
+    size_t total = 0U;
+    digs[total++] = '0';
+    memcpy(digs + total, text, intlen);
+    total += intlen;
+    if (dot) {
+        memcpy(digs + total, dot + 1, (size_t)tn - intlen - 1U);
+        total += (size_t)tn - intlen - 1U;
+    }
+    const int64_t kept = (int64_t)intlen + 1 + p; /* digits that survive rounding */
+    if (kept <= 0) { /* below a tenth of the rounding unit */
+        *out = copysign(0.0, x);
+        return nullptr;
+    }
+    const size_t k = (size_t)kept;
+    bool rest_nonzero = false;
+    for (size_t i = k + 1U; i < total; ++i) {
+        if (digs[i] != '0') {
+            rest_nonzero = true;
+            break;
+        }
+    }
+    const bool up = digs[k] > '5' || (digs[k] == '5' && (rest_nonzero || ((digs[k - 1U] - '0') & 1) != 0));
+    if (up) {
+        size_t i = k;
+        while (i > 0U) {
+            --i;
+            if (digs[i] == '9') {
+                digs[i] = '0';
+            } else {
+                digs[i]++;
+                break;
+            }
+        }
+    }
+    snprintf(digs + k, sizeof(digs) - k, "e%lld", (long long)(-p));
+    double r = strtod(digs, nullptr);
+    if (!isfinite(r)) return "rounded value too large to represent";
+    *out = copysign(r, x);
+    return nullptr;
+}
+
+/* Jinja2 `round(value, p, 'ceil'|'floor')`: `func(value * 10**p) / 10**p` evaluated with
+ * CPython's int/float rules. Returns an error message or nullptr. */
+static const char *py_round_ceil_floor(jv val, int64_t p, bool want_ceil, double *out) {
+    static const double exact_pow10[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                         1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                         1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    const bool is_int = (val.kind == JV_INT || val.kind == JV_BOOL);
+    if (is_int && p >= 0) { /* exact integer arithmetic: the quotient is the value itself */
+        *out = (double)((val.kind == JV_BOOL) ? (int64_t)val.u.b : val.u.i);
+        return nullptr;
+    }
+    const double x = jv_as_double(val);
+    double scale = 0.0;
+    if (p < 0) {
+        scale = pow(10.0, (double)p);
+        if (scale == 0.0) return "division by zero";
+    } else if (p <= 22) {
+        scale = exact_pow10[p];
+    } else if (p <= 308) {
+        char ebuf[16];
+        snprintf(ebuf, sizeof(ebuf), "1e%d", (int)p);
+        scale = strtod(ebuf, nullptr);
+    } else {
+        return "int too large to convert to float";
+    }
+    const double prod = x * scale;
+    if (!isfinite(prod)) return "cannot convert float infinity or NaN to integer";
+    const double n = want_ceil ? ceil(prod) : floor(prod); /* integral, exact */
+    if (p < 0) { /* int / float: float division (zero is +0.0, as int 0 converts) */
+        *out = (n == 0.0) ? 0.0 : n / scale;
+        return nullptr;
+    }
+    if (n == 0.0) {
+        *out = 0.0;
+        return nullptr;
+    }
+    /* int / 10**p is correctly rounded: n * 10^-p as an exact decimal string. */
+    char text[400];
+    int tn = snprintf(text, sizeof(text), "%.0f", fabs(n));
+    snprintf(text + tn, sizeof(text) - (size_t)tn, "e%lld", (long long)(-p));
+    *out = copysign(strtod(text, nullptr), n);
+    return nullptr;
+}
+
 static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_args *args) {
     jv common;
     if (eval_str_common_op(&vm->arena, val, f, fl, args, true, &common)) return common;
@@ -2690,9 +2814,21 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
             return jv_fail(vm);
         }
         int64_t prec = 0;
-        if (args->n_pos >= 1U && args->pos_args[0].kind == JV_INT) prec = args->pos_args[0].u.i;
+        jv pv = jv_none();
+        bool has_p = false;
+        if (args->n_pos >= 1U) { pv = args->pos_args[0]; has_p = true; }
         jv kw;
-        if (call_args_get_kw(args, "precision", &kw) && kw.kind == JV_INT) prec = kw.u.i;
+        if (call_args_get_kw(args, "precision", &kw)) { pv = kw; has_p = true; }
+        if (has_p) {
+            if (pv.kind == JV_INT) {
+                prec = pv.u.i;
+            } else if (pv.kind == JV_BOOL) {
+                prec = pv.u.b ? 1 : 0;
+            } else {
+                vm_set_err(vm, "round precision must be an integer");
+                return jv_fail(vm);
+            }
+        }
         int rmode = 0; /* 0=common, 1=ceil, 2=floor */
         jv mval = jv_none();
         bool has_m = false;
@@ -2710,7 +2846,16 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
         if (rmode == 0 && (val.kind == JV_INT || val.kind == JV_BOOL)) {
             int64_t iv = (val.kind == JV_BOOL) ? (int64_t)val.u.b : val.u.i;
             if (prec >= 0) return jv_int(iv);
-            if (prec <= -19) return jv_int(0);
+            if (prec < -18) {
+                /* |iv| < 10^19: rounds to 0, except beyond 5*10^18 at -19 where the result
+                 * (+-10^19) does not fit an int64. */
+                if (prec == -19 && (iv > INT64_C(5000000000000000000) ||
+                                    iv < -INT64_C(5000000000000000000))) {
+                    vm_set_err(vm, "integer overflow");
+                    return jv_fail(vm);
+                }
+                return jv_int(0);
+            }
             int64_t scale = 1;
             for (int64_t k = 0; k < -prec; ++k) scale *= 10;
             int64_t q = iv / scale;
@@ -2727,19 +2872,14 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
             }
             return jv_int(res);
         }
-        double x = jv_as_double(val);
-        double scaled = x;
-        double factor = 1.0;
-        if (prec > 0) {
-            factor = pow(10.0, (double)(prec > 300 ? 300 : prec));
-            scaled = x * factor;
-        } else if (prec < 0) {
-            factor = pow(10.0, (double)(prec < -300 ? 300 : -prec));
-            scaled = x / factor;
+        double res = 0.0;
+        const char *rerr = (rmode == 0) ? py_float_round(jv_as_double(val), prec, &res)
+                                        : py_round_ceil_floor(val, prec, rmode == 1, &res);
+        if (rerr) {
+            vm_set_err(vm, rerr);
+            return jv_fail(vm);
         }
-        double rounded = (rmode == 1) ? ceil(scaled) : (rmode == 2) ? floor(scaled) : rint(scaled);
-        double out = (prec > 0) ? (rounded / factor) : (prec < 0) ? (rounded * factor) : rounded;
-        return jv_float(out);
+        return jv_float(res);
     }
     if (eq_s(f, fl, "tojson")) {
         /* HF signature: tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False)

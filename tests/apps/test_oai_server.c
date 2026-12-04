@@ -1520,6 +1520,44 @@ static void test_jinja_fix3(void) {
         oai_jinja_free(p);
     }
 
+    /* J3: round/ceil/floor are CPython's `round(x, n)` / `func(x * 10**n) / 10**n` (correctly
+     * rounded on the exact binary value, ties to even); 3000-value random runs against jinja2
+     * showed 0 diffs. Expected strings from jinja2 3.1.6. */
+    static const struct {
+        const char *tpl;
+        const char *expected;
+    } round_rows[] = {
+        {"{{ 2.675|round(2) }}|{{ 94.245|round(2) }}|{{ 45.315|round(2) }}|{{ 0.125|round(2) }}|{{ 0.375|round(2) }}|{{ 2.5|round }}|{{ 3.5|round }}|{{ (-2.5)|round }}|{{ (-0.4)|round }}|{{ 0.5|round }}",
+         "2.67|94.25|45.31|0.12|0.38|2.0|4.0|-2.0|-0.0|0.0"},
+        {"{{ 1234.5678|round(-2) }}|{{ 150.0|round(-2) }}|{{ 250.0|round(-2) }}|{{ 125.0|round(-1) }}|{{ 135.0|round(-1) }}|{{ 0.0|round(-3) }}|{{ (-0.0)|round(2) }}",
+         "1200.0|200.0|200.0|120.0|140.0|0.0|-0.0"},
+        {"{{ 1e300|round(-300) }}|{{ 1.7e308|round(-309) }}|{{ 5e-324|round(323) }}|{{ 5e-324|round(324) }}|{{ 1e-300|round(400) }}|{{ 1.7e308|round(-307) }}",
+         "1e+300|0.0|0.0|5e-324|1e-300|1.7e+308"},
+        {"{{ 123.456|round(2,'ceil') }}|{{ 123.456|round(2,'floor') }}|{{ (-123.456)|round(2,'ceil') }}|{{ (-123.456)|round(2,'floor') }}|{{ 0.1|round(1,'ceil') }}|{{ 0.7|round(1,'ceil') }}|{{ 2.675|round(2,'ceil') }}|{{ 2.675|round(2,'floor') }}",
+         "123.46|123.45|-123.45|-123.46|0.1|0.7|2.68|2.67"},
+        {"{{ 5|round(2,'ceil') }}|{{ 5|round(0,'floor') }}|{{ 123|round(-1,'ceil') }}|{{ 123|round(-1,'floor') }}|{{ 123.4|round(-1,'ceil') }}|{{ 123.4|round(-2,'floor') }}|{{ (-0.3)|round(0,'ceil') }}",
+         "5.0|5.0|130.0|120.0|130.0|100.0|0.0"},
+        {"{{ 9007199254740993|round(2,'ceil') }}|{{ 9007199254740993|round(0,'floor') }}|{{ 1e20|round(2,'ceil') }}|{{ 1e22|round(3,'floor') }}|{{ 1e300|round(2,'ceil') }}",
+         "9007199254740992.0|9007199254740992.0|1e+20|1e+22|1e+300"},
+        {"{{ 1.5|round(30,'ceil') }}|{{ 1.5|round(25,'floor') }}|{{ 0.3|round(23,'ceil') }}",
+         "1.5000000000000002|1.5000000000000002|0.29999999999999993"},
+        {"{{ 123|round(-19) }}|{{ 5000000000000000000|round(-19) }}|{{ 123|round(-20) }}|{{ 15|round(-1) }}|{{ 25|round(-1) }}|{{ (-15)|round(-1) }}|{{ (-25)|round(-1) }}|{{ 999|round(-3) }}|{{ 4999|round(-4) }}|{{ 5000|round(-4) }}|{{ 15000|round(-4) }}",
+         "0|0|0|20|20|-20|-20|1000|0|0|20000"},
+        {"{{ 2.5|round(true) }}|{{ 3.14159|round(precision=3) }}|{{ 3.14159|round(method='ceil', precision=3) }}|{{ (1e308*10)|round(2) }}",
+         "2.5|3.142|3.142|inf"},
+    };
+    for (size_t i = 0U; i < sizeof(round_rows) / sizeof(round_rows[0]); ++i) {
+        jinja_expect(round_rows[i].tpl, round_rows[i].expected);
+    }
+    /* Python raises for these (OverflowError / ZeroDivisionError / TypeError / FilterArgumentError);
+     * a result beyond int64 is reported as "integer overflow". */
+    jinja_expect_err("{{ 1.7e308|round(-308) }}", "too large");
+    jinja_expect_err("{{ 1e300|round(10, 'ceil') }}", "integer");
+    jinja_expect_err("{{ 5|round(-400, 'ceil') }}", "division by zero");
+    jinja_expect_err("{{ 2.5|round(1.0) }}", "precision");
+    jinja_expect_err("{{ 5|round(0, 'bogus') }}", "method");
+    jinja_expect_err("{{ 5000000000000000001|round(-19) }}", "integer overflow");
+
     printf("  [PASS] Jinja fix round 3\n");
 }
 
