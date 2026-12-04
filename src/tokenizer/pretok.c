@@ -185,47 +185,42 @@ static size_t scan_ws_run(const char *p, size_t rem, uint32_t cp0, size_t step0,
     return (ws_end < rem && prev_ws > 0U) ? prev_ws : ws_end;
 }
 
-static velri_rc split_gpt2_regex(const char *text, size_t len, velri_pretok_emit_fn emit,
-                                 void *user) {
-    /* 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+ */
-    size_t pos = 0U;
-    while (pos < len) {
-        size_t rem = len - pos;
-        const char *p = text + pos;
-        size_t emit_len = match_contraction(p, rem, false);
-        if (emit_len == 0U) {
-            uint32_t cp0 = 0U;
-            size_t step0 = 0U;
-            peek_cp(p, rem, &cp0, &step0);
+/* A regex Split step is a matcher: the length of the match starting exactly at `p`, 0 if none. */
+typedef size_t (*pretok_match_fn)(const char *p, size_t rem);
 
-            size_t off = 0U;
-            uint32_t cp = cp0;
-            size_t step = step0;
-            if (cp0 == ' ' && rem > 1U) {
-                uint32_t cp1 = 0U;
-                size_t step1 = 0U;
-                peek_cp(p + 1U, rem - 1U, &cp1, &step1);
-                if (!is_cp_space(cp1)) {
-                    off = 1U;
-                    cp = cp1;
-                    step = step1;
-                }
-            }
-            if (is_cp_letter(cp)) {
-                emit_len = scan_cp_run(p, rem, off + step, is_cp_letter, 0);
-            } else if (is_cp_digit(cp)) {
-                emit_len = scan_cp_run(p, rem, off + step, is_cp_digit, 0);
-            } else if (!is_cp_space(cp)) {
-                emit_len = scan_cp_run(p, rem, off + step, is_cp_symbol, 0);
-            } else {
-                emit_len = scan_ws_run(p, rem, cp0, step0, false);
-            }
-        }
-        velri_rc rc = emit(p, emit_len, user);
-        if (rc != VELRI_RC_OK) return rc;
-        pos += emit_len;
+static size_t match_gpt2(const char *p, size_t rem) {
+    /* 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+ */
+    size_t emit_len = match_contraction(p, rem, false);
+    if (emit_len != 0U) {
+        return emit_len;
     }
-    return VELRI_RC_OK;
+    uint32_t cp0 = 0U;
+    size_t step0 = 0U;
+    peek_cp(p, rem, &cp0, &step0);
+
+    size_t off = 0U;
+    uint32_t cp = cp0;
+    size_t step = step0;
+    if (cp0 == ' ' && rem > 1U) {
+        uint32_t cp1 = 0U;
+        size_t step1 = 0U;
+        peek_cp(p + 1U, rem - 1U, &cp1, &step1);
+        if (!is_cp_space(cp1)) {
+            off = 1U;
+            cp = cp1;
+            step = step1;
+        }
+    }
+    if (is_cp_letter(cp)) {
+        return scan_cp_run(p, rem, off + step, is_cp_letter, 0);
+    }
+    if (is_cp_digit(cp)) {
+        return scan_cp_run(p, rem, off + step, is_cp_digit, 0);
+    }
+    if (!is_cp_space(cp)) {
+        return scan_cp_run(p, rem, off + step, is_cp_symbol, 0);
+    }
+    return scan_ws_run(p, rem, cp0, step0, false);
 }
 
 /* o200k word classes: the "upper" part is [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}], the "lower" part is
@@ -288,74 +283,69 @@ static size_t match_o200k_word(const char *p, size_t rem, uint32_t cp0, size_t s
     return 0U;
 }
 
-static velri_rc split_modern_regex(const char *text, size_t len, int max_digits,
-                                   bool case_aware_words, velri_pretok_emit_fn emit, void *user) {
-    /* Unified matcher for Llama3 (max_digits=3), Qwen2/DeepSeek (max_digits=1),
-     * and o200k (max_digits=3, case_aware_words=true). */
-    size_t pos = 0U;
-    while (pos < len) {
-        size_t rem = len - pos;
-        const char *p = text + pos;
-        size_t emit_len = case_aware_words ? 0U : match_contraction(p, rem, true);
+static size_t match_modern(const char *p, size_t rem, int max_digits, bool case_aware_words) {
+    /* Unified matcher for Llama3 (max_digits=3), Qwen2 (max_digits=1) and o200k
+     * (max_digits=3, case_aware_words=true). */
+    size_t emit_len = case_aware_words ? 0U : match_contraction(p, rem, true);
 
-        if (emit_len == 0U) {
-            uint32_t cp0 = 0U;
-            size_t step0 = 0U;
-            peek_cp(p, rem, &cp0, &step0);
+    if (emit_len == 0U) {
+        uint32_t cp0 = 0U;
+        size_t step0 = 0U;
+        peek_cp(p, rem, &cp0, &step0);
 
-            /* [^\r\n\p{L}\p{N}]?<letter-run> */
-            if (case_aware_words) {
-                emit_len = match_o200k_word(p, rem, cp0, step0);
-            } else if (is_cp_letter(cp0)) {
-                emit_len = scan_cp_run(p, rem, step0, is_cp_letter, 0);
-            } else if (cp0 != '\r' && cp0 != '\n' && !is_cp_digit(cp0) && rem > step0) {
-                uint32_t cp1 = 0U;
-                size_t step1 = 0U;
-                peek_cp(p + step0, rem - step0, &cp1, &step1);
-                if (is_cp_letter(cp1)) {
-                    emit_len = scan_cp_run(p, rem, step0 + step1, is_cp_letter, 0);
-                }
-            }
-
-            /* \p{N}{1,max_digits} */
-            if (emit_len == 0U && is_cp_digit(cp0)) {
-                emit_len = (max_digits > 1)
-                               ? scan_cp_run(p, rem, step0, is_cp_digit, max_digits - 1)
-                               : step0;
-            }
-
-            /*  ?[^\s\p{L}\p{N}]+[\r\n]* */
-            if (emit_len == 0U && (!is_cp_space(cp0) || (cp0 == ' ' && rem > 1U))) {
-                size_t start_sym = 0U;
-                uint32_t sym_cp = cp0;
-                size_t sym_step = step0;
-                if (cp0 == ' ') {
-                    start_sym = 1U;
-                    peek_cp(p + 1U, rem - 1U, &sym_cp, &sym_step);
-                }
-                if (is_cp_symbol(sym_cp)) {
-                    size_t end = scan_cp_run(p, rem, start_sym + sym_step, is_cp_symbol, 0);
-                    /* o200k uses `[\r\n/]*`; cl100k/Llama3/Qwen2 use `[\r\n]*`. */
-                    while (end < rem &&
-                           (p[end] == '\r' || p[end] == '\n' ||
-                            (case_aware_words && p[end] == '/'))) {
-                        end++;
-                    }
-                    emit_len = end;
-                }
-            }
-
-            /* \s*[\r\n]+|\s+(?!\S)|\s+ */
-            if (emit_len == 0U) {
-                emit_len = scan_ws_run(p, rem, cp0, step0, true);
+        /* [^\r\n\p{L}\p{N}]?<letter-run> */
+        if (case_aware_words) {
+            emit_len = match_o200k_word(p, rem, cp0, step0);
+        } else if (is_cp_letter(cp0)) {
+            emit_len = scan_cp_run(p, rem, step0, is_cp_letter, 0);
+        } else if (cp0 != '\r' && cp0 != '\n' && !is_cp_digit(cp0) && rem > step0) {
+            uint32_t cp1 = 0U;
+            size_t step1 = 0U;
+            peek_cp(p + step0, rem - step0, &cp1, &step1);
+            if (is_cp_letter(cp1)) {
+                emit_len = scan_cp_run(p, rem, step0 + step1, is_cp_letter, 0);
             }
         }
-        velri_rc rc = emit(p, emit_len, user);
-        if (rc != VELRI_RC_OK) return rc;
-        pos += emit_len;
+
+        /* \p{N}{1,max_digits} */
+        if (emit_len == 0U && is_cp_digit(cp0)) {
+            emit_len = (max_digits > 1)
+                           ? scan_cp_run(p, rem, step0, is_cp_digit, max_digits - 1)
+                           : step0;
+        }
+
+        /*  ?[^\s\p{L}\p{N}]+[\r\n]* */
+        if (emit_len == 0U && (!is_cp_space(cp0) || (cp0 == ' ' && rem > 1U))) {
+            size_t start_sym = 0U;
+            uint32_t sym_cp = cp0;
+            size_t sym_step = step0;
+            if (cp0 == ' ') {
+                start_sym = 1U;
+                peek_cp(p + 1U, rem - 1U, &sym_cp, &sym_step);
+            }
+            if (is_cp_symbol(sym_cp)) {
+                size_t end = scan_cp_run(p, rem, start_sym + sym_step, is_cp_symbol, 0);
+                /* o200k uses `[\r\n/]*`; cl100k/Llama3/Qwen2 use `[\r\n]*`. */
+                while (end < rem &&
+                       (p[end] == '\r' || p[end] == '\n' ||
+                        (case_aware_words && p[end] == '/'))) {
+                    end++;
+                }
+                emit_len = end;
+            }
+        }
+
+        /* \s*[\r\n]+|\s+(?!\S)|\s+ */
+        if (emit_len == 0U) {
+            emit_len = scan_ws_run(p, rem, cp0, step0, true);
+        }
     }
-    return VELRI_RC_OK;
+    return emit_len;
 }
+
+static size_t match_llama3(const char *p, size_t rem) { return match_modern(p, rem, 3, false); }
+static size_t match_qwen2(const char *p, size_t rem) { return match_modern(p, rem, 1, false); }
+static size_t match_o200k(const char *p, size_t rem) { return match_modern(p, rem, 3, true); }
 
 static bool is_cp_ds_cjk(uint32_t cp) {
     return (cp >= 0x4E00U && cp <= 0x9FA5U) || (cp >= 0x3040U && cp <= 0x309FU) ||
@@ -439,99 +429,160 @@ static size_t match_deepseek_main(const char *p, size_t rem) {
     return 0U;
 }
 
-static velri_rc split_deepseek_main(const char *text, size_t len, velri_pretok_emit_fn emit,
-                                    void *user) {
-    /* DeepSeek stage 3 regex (on non-digit, non-CJK slices):
-     * [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
-     * | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
-     * |  ?[\p{P}\p{S}]+[\r\n]*
-     * | \s*[\r\n]+ | \s+(?!\S) | \s+
-     * Isolated: text no alternative matches (controls, format and unassigned characters) is
-     * emitted as one piece between the matches. */
+/* DeepSeek stage 1: Split(Regex="\p{N}{1,3}"). */
+static size_t match_deepseek_digits(const char *p, size_t rem) {
+    uint32_t cp = 0U;
+    size_t step = 0U;
+    peek_cp(p, rem, &cp, &step);
+    return is_cp_digit(cp) ? scan_cp_run(p, rem, step, is_cp_digit, 2) : 0U;
+}
+
+/* DeepSeek stage 2: Split(Regex="[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"). */
+static size_t match_deepseek_cjk(const char *p, size_t rem) {
+    uint32_t cp = 0U;
+    size_t step = 0U;
+    peek_cp(p, rem, &cp, &step);
+    return is_cp_ds_cjk(cp) ? scan_cp_run(p, rem, step, is_cp_ds_cjk, 0) : 0U;
+}
+
+/* HF `Split` semantics. The matcher partitions the text into matches and the gaps between
+ * them; `invert` swaps the two roles; the behavior then decides which pieces survive and how
+ * neighbours merge (tokenizers: NormalizedString::split). */
+typedef struct {
+    const pretok_match_fn *steps;
+    size_t num_steps;
+    size_t step;
+    velri_split_behavior behavior;
+    bool invert;
+    velri_pretok_emit_fn emit;
+    void *user;
+} pretok_chain;
+
+typedef struct {
+    const char *text;
+    const pretok_chain *chain;
+    bool has_open;
+    bool open_flag;
+    bool prev_flag;
+    size_t open_start;
+    size_t open_end;
+} split_state;
+
+static velri_rc split_flush(split_state *st) {
+    if (!st->has_open) {
+        return VELRI_RC_OK;
+    }
+    st->has_open = false;
+    return st->chain->emit(st->text + st->open_start, st->open_end - st->open_start,
+                           st->chain->user);
+}
+
+static void split_open(split_state *st, size_t start, size_t end, bool flag) {
+    st->has_open = true;
+    st->open_flag = flag;
+    st->open_start = start;
+    st->open_end = end;
+}
+
+/* `flag` is true for a segment HF treats as a match (after inversion). */
+static velri_rc split_feed(split_state *st, size_t start, size_t end, bool is_match) {
+    const pretok_chain *c = st->chain;
+    bool flag = is_match != c->invert;
+    velri_rc rc = VELRI_RC_OK;
+    switch (c->behavior) {
+    case VELRI_SPLIT_REMOVED:
+        if (!flag) {
+            rc = c->emit(st->text + start, end - start, c->user);
+        }
+        break;
+    case VELRI_SPLIT_CONTIGUOUS:
+        if (st->has_open && st->open_flag == flag) {
+            st->open_end = end;
+        } else {
+            rc = split_flush(st);
+            split_open(st, start, end, flag);
+        }
+        break;
+    case VELRI_SPLIT_MERGED_WITH_PREVIOUS:
+        if (flag && !st->prev_flag && st->has_open) {
+            st->open_end = end;
+        } else {
+            rc = split_flush(st);
+            split_open(st, start, end, flag);
+        }
+        break;
+    case VELRI_SPLIT_MERGED_WITH_NEXT:
+        if (st->has_open && st->open_flag && !flag) {
+            st->open_end = end;
+            rc = split_flush(st);
+        } else {
+            rc = split_flush(st);
+            if (rc == VELRI_RC_OK) {
+                if (flag) {
+                    split_open(st, start, end, true);
+                } else {
+                    rc = c->emit(st->text + start, end - start, c->user);
+                }
+            }
+        }
+        break;
+    case VELRI_SPLIT_ISOLATED:
+    default:
+        rc = c->emit(st->text + start, end - start, c->user);
+        break;
+    }
+    st->prev_flag = flag;
+    return rc;
+}
+
+static velri_rc chain_run(const pretok_chain *c, const char *text, size_t len);
+
+static velri_rc chain_piece(const char *piece, size_t piece_len, void *user) {
+    return chain_run((const pretok_chain *)user, piece, piece_len);
+}
+
+static velri_rc chain_run(const pretok_chain *c, const char *text, size_t len) {
+    if (c->step == c->num_steps) {
+        return c->emit(text, len, c->user);
+    }
+    pretok_chain inner = *c;
+    inner.step = c->step + 1U;
+    pretok_chain step = *c;
+    step.emit = chain_piece;
+    step.user = &inner;
+    split_state st = {.text = text, .chain = &step};
+    pretok_match_fn match = c->steps[c->step];
     size_t pos = 0U;
     size_t gap_start = 0U;
     while (pos < len) {
-        size_t rem = len - pos;
-        const char *p = text + pos;
-        size_t emit_len = match_deepseek_main(p, rem);
-        if (emit_len == 0U) {
+        size_t m = match(text + pos, len - pos);
+        if (m == 0U) {
             uint32_t cp = 0U;
-            size_t step = 0U;
-            peek_cp(p, rem, &cp, &step);
-            pos += step;
+            size_t cp_step = 0U;
+            peek_cp(text + pos, len - pos, &cp, &cp_step);
+            pos += cp_step;
             continue;
         }
+        velri_rc rc = VELRI_RC_OK;
         if (pos > gap_start) {
-            velri_rc rc = emit(text + gap_start, pos - gap_start, user);
-            if (rc != VELRI_RC_OK) return rc;
+            rc = split_feed(&st, gap_start, pos, false);
         }
-        velri_rc rc = emit(p, emit_len, user);
-        if (rc != VELRI_RC_OK) return rc;
-        pos += emit_len;
+        if (rc == VELRI_RC_OK) {
+            rc = split_feed(&st, pos, pos + m, true);
+        }
+        if (rc != VELRI_RC_OK) {
+            return rc;
+        }
+        pos += m;
         gap_start = pos;
     }
     if (len > gap_start) {
-        return emit(text + gap_start, len - gap_start, user);
-    }
-    return VELRI_RC_OK;
-}
-
-static velri_rc split_deepseek_cjk(const char *text, size_t len, velri_pretok_emit_fn emit,
-                                   void *user) {
-    /* DeepSeek stage 2: Split(Regex="[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+", Isolated). */
-    size_t pos = 0U;
-    size_t run_start = 0U;
-    while (pos < len) {
-        uint32_t cp = 0U;
-        size_t step = 0U;
-        peek_cp(text + pos, len - pos, &cp, &step);
-        if (is_cp_ds_cjk(cp)) {
-            if (pos > run_start) {
-                velri_rc rc = split_deepseek_main(text + run_start, pos - run_start, emit, user);
-                if (rc != VELRI_RC_OK) return rc;
-            }
-            size_t end = scan_cp_run(text + pos, len - pos, step, is_cp_ds_cjk, 0);
-            velri_rc rc = emit(text + pos, end, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += end;
-            run_start = pos;
-        } else {
-            pos += step;
+        velri_rc rc = split_feed(&st, gap_start, len, false);
+        if (rc != VELRI_RC_OK) {
+            return rc;
         }
     }
-    if (len > run_start) {
-        return split_deepseek_main(text + run_start, len - run_start, emit, user);
-    }
-    return VELRI_RC_OK;
-}
-
-static velri_rc split_deepseek_regex(const char *text, size_t len, velri_pretok_emit_fn emit,
-                                     void *user) {
-    /* DeepSeek stage 1: Split(Regex="\p{N}{1,3}", Isolated), before CJK and main regex. */
-    size_t pos = 0U;
-    size_t run_start = 0U;
-    while (pos < len) {
-        uint32_t cp = 0U;
-        size_t step = 0U;
-        peek_cp(text + pos, len - pos, &cp, &step);
-        if (is_cp_digit(cp)) {
-            if (pos > run_start) {
-                velri_rc rc = split_deepseek_cjk(text + run_start, pos - run_start, emit, user);
-                if (rc != VELRI_RC_OK) return rc;
-            }
-            size_t end = scan_cp_run(text + pos, len - pos, step, is_cp_digit, 2);
-            velri_rc rc = emit(text + pos, end, user);
-            if (rc != VELRI_RC_OK) return rc;
-            pos += end;
-            run_start = pos;
-        } else {
-            pos += step;
-        }
-    }
-    if (len > run_start) {
-        return split_deepseek_cjk(text + run_start, len - run_start, emit, user);
-    }
-    return VELRI_RC_OK;
+    return split_flush(&st);
 }
 
 typedef struct {
@@ -566,31 +617,55 @@ static velri_rc emit_split_digits(const char *piece, size_t piece_len, void *use
     return VELRI_RC_OK;
 }
 
-velri_rc velri_pretok_split(velri_pretok_mode mode, bool individual_digits, const char *text,
-                            size_t len, velri_pretok_emit_fn emit, void *user) {
-    if (!emit || (len > 0U && !text)) {
+velri_rc velri_pretok_split(const velri_pretok_config *cfg, const char *text, size_t len,
+                            velri_pretok_emit_fn emit, void *user) {
+    if (!cfg || !emit || (len > 0U && !text)) {
         return VELRI_RC_ERR_INVALID;
     }
     if (len == 0U) {
         return VELRI_RC_OK;
     }
     digit_split_ctx dctx = {.emit = emit, .user = user};
-    velri_pretok_emit_fn eff_emit = individual_digits ? emit_split_digits : emit;
-    void *eff_user = individual_digits ? (void *)&dctx : user;
-    switch (mode) {
+    velri_pretok_emit_fn eff_emit = cfg->individual_digits ? emit_split_digits : emit;
+    void *eff_user = cfg->individual_digits ? (void *)&dctx : user;
+
+    static const pretok_match_fn k_gpt2[] = {match_gpt2};
+    static const pretok_match_fn k_llama3[] = {match_llama3};
+    static const pretok_match_fn k_qwen2[] = {match_qwen2};
+    static const pretok_match_fn k_o200k[] = {match_o200k};
+    static const pretok_match_fn k_deepseek[] = {match_deepseek_digits, match_deepseek_cjk,
+                                                 match_deepseek_main};
+    pretok_chain chain = {
+        .behavior = cfg->split_behavior,
+        .invert = cfg->split_invert,
+        .emit = eff_emit,
+        .user = eff_user,
+    };
+    switch (cfg->mode) {
     case VELRI_PRETOK_GPT2:
-        return split_gpt2_regex(text, len, eff_emit, eff_user);
+        chain.steps = k_gpt2;
+        chain.num_steps = sizeof(k_gpt2) / sizeof(k_gpt2[0]);
+        break;
     case VELRI_PRETOK_LLAMA3:
-        return split_modern_regex(text, len, 3, false, eff_emit, eff_user);
+        chain.steps = k_llama3;
+        chain.num_steps = sizeof(k_llama3) / sizeof(k_llama3[0]);
+        break;
     case VELRI_PRETOK_QWEN2:
-        return split_modern_regex(text, len, 1, false, eff_emit, eff_user);
-    case VELRI_PRETOK_DEEPSEEK:
-        return split_deepseek_regex(text, len, eff_emit, eff_user);
+        chain.steps = k_qwen2;
+        chain.num_steps = sizeof(k_qwen2) / sizeof(k_qwen2[0]);
+        break;
     case VELRI_PRETOK_O200K:
-        return split_modern_regex(text, len, 3, true, eff_emit, eff_user);
+        chain.steps = k_o200k;
+        chain.num_steps = sizeof(k_o200k) / sizeof(k_o200k[0]);
+        break;
+    case VELRI_PRETOK_DEEPSEEK:
+        chain.steps = k_deepseek;
+        chain.num_steps = sizeof(k_deepseek) / sizeof(k_deepseek[0]);
+        break;
     case VELRI_PRETOK_METASPACE:
     case VELRI_PRETOK_NONE:
     default:
         return eff_emit(text, len, eff_user);
     }
+    return chain_run(&chain, text, len);
 }

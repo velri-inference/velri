@@ -1,6 +1,7 @@
 #include "formats/format.h"
 #include <velri/json.h>
 #include "tokenizer/tokenizer_internal.h"
+#include "tokenizer/unicode_tables.h"
 #include "util/errf.h"
 
 #include <limits.h>
@@ -280,6 +281,8 @@ typedef struct {
     velri_pretok_mode pretok_mode;
     velri_dec_mode dec_mode;
     bool split_digits_individual;
+    velri_split_behavior split_behavior;
+    bool split_invert;
     char metaspace_repl[16];
     size_t metaspace_repl_len;
     bool normalize_nfc;
@@ -656,6 +659,11 @@ typedef struct {
     bool saw_metaspace;
     bool saw_individual_digits;
     velri_pretok_mode regex_mode;
+    bool saw_split;
+    velri_split_behavior split_behavior;
+    bool split_invert;
+    bool split_conflict;
+    bool split_bad_behavior;
     bool saw_add_prefix_space;
     bool add_prefix_space_val;
     bool saw_prepend_never;
@@ -715,6 +723,9 @@ typedef struct {
     bool prepend_always;
     bool indiv_digits;
     velri_pretok_mode regex_mode;
+    velri_split_behavior behavior;
+    bool behavior_bad;
+    bool invert;
 } tok_pipe_fields;
 
 typedef void (*tok_pipe_visit_fn)(const tok_pipe_fields *f, void *user);
@@ -759,6 +770,18 @@ static velri_rc parse_tok_pipe_tree(velri_json_reader *r, const char *child_arra
         } else if (velri_json_str_eq(k, "add_prefix_space") && vt == VELRI_JSON_BOOL) {
             if (velri_json_read_bool(r, &f.aps_val) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
             f.aps_set = true;
+        } else if (velri_json_str_eq(k, "behavior") && vt == VELRI_JSON_STRING) {
+            char bh[32] = {0};
+            size_t bhlen = 0U;
+            if (velri_json_read_string_buf(r, bh, sizeof(bh), &bhlen) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
+            if (strcmp(bh, "Isolated") == 0) f.behavior = VELRI_SPLIT_ISOLATED;
+            else if (strcmp(bh, "Removed") == 0) f.behavior = VELRI_SPLIT_REMOVED;
+            else if (strcmp(bh, "MergedWithPrevious") == 0) f.behavior = VELRI_SPLIT_MERGED_WITH_PREVIOUS;
+            else if (strcmp(bh, "MergedWithNext") == 0) f.behavior = VELRI_SPLIT_MERGED_WITH_NEXT;
+            else if (strcmp(bh, "Contiguous") == 0) f.behavior = VELRI_SPLIT_CONTIGUOUS;
+            else f.behavior_bad = true;
+        } else if (velri_json_str_eq(k, "invert") && vt == VELRI_JSON_BOOL) {
+            if (velri_json_read_bool(r, &f.invert) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         } else if (velri_json_str_eq(k, "individual_digits") && vt == VELRI_JSON_BOOL) {
             if (velri_json_read_bool(r, &f.indiv_digits) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
         } else if (velri_json_str_eq(k, "start") && vt == VELRI_JSON_NUMBER) {
@@ -827,6 +850,18 @@ static void visit_norm_node(const tok_pipe_fields *f, void *user) {
 
 static void visit_pretok_node(const tok_pipe_fields *f, void *user) {
     pretok_parse_info *info = (pretok_parse_info *)user;
+    if (f->regex_mode != VELRI_PRETOK_NONE) {
+        /* Regex Split steps share one behavior in the typed source (a mixed pipeline is rejected). */
+        if (f->behavior_bad) {
+            info->split_bad_behavior = true;
+        } else if (!info->saw_split) {
+            info->saw_split = true;
+            info->split_behavior = f->behavior;
+            info->split_invert = f->invert;
+        } else if (info->split_behavior != f->behavior || info->split_invert != f->invert) {
+            info->split_conflict = true;
+        }
+    }
     if (f->regex_mode != VELRI_PRETOK_NONE &&
         (info->regex_mode == VELRI_PRETOK_NONE || info->regex_mode == VELRI_PRETOK_GPT2)) {
         info->regex_mode = f->regex_mode;
@@ -895,6 +930,8 @@ static void reconcile_tok_modes(hf_tok_source_buf *b, const norm_parse_info *nor
         b->split_digits_individual = true;
     }
     b->normalize_nfc = norm->saw_nfc;
+    b->split_behavior = pretok->split_behavior;
+    b->split_invert = pretok->split_invert;
 
     /* 2. Reconcile pre_tokenizer + normalizer + decoder cleanly (no premature GPT2 default!). */
     if (pretok->saw_bytelevel || dec->saw_bytelevel) {
@@ -992,6 +1029,7 @@ velri_rc velri_tokenizer_build_from_source(const velri_tokenizer_source *src,
         src->num_eos_ids > VELRI_TOK_MAX_EOS_IDS || (src->num_eos_ids > 0U && !src->eos_ids) ||
         (unsigned)src->pretok_mode > (unsigned)VELRI_PRETOK_METASPACE ||
         (unsigned)src->dec_mode > (unsigned)VELRI_DEC_METASPACE ||
+        (unsigned)src->split_behavior > (unsigned)VELRI_SPLIT_CONTIGUOUS ||
         (unsigned)src->prefix_scheme > (unsigned)VELRI_PREFIX_PREPEND) {
         velri_set_errf(err_msg, err_cap, "tokenizer: invalid typed tokenizer source");
         return VELRI_RC_ERR_INVALID;
@@ -1004,6 +1042,8 @@ velri_rc velri_tokenizer_build_from_source(const velri_tokenizer_source *src,
     t->pretok_mode = src->pretok_mode;
     t->dec_mode = src->dec_mode;
     t->split_digits_individual = src->split_digits_individual;
+    t->split_behavior = src->split_behavior;
+    t->split_invert = src->split_invert;
     t->normalize_nfc = src->normalize_nfc;
     t->prefix_scheme = src->prefix_scheme;
     t->dec_strip_prefix = src->dec_strip_prefix;
@@ -1415,6 +1455,12 @@ static velri_rc hf_parse_tokenizer_source(const velri_format_metadata *meta, hf_
         velri_set_errf(err_msg, err_cap, "tokenizer: invalid or missing BPE model/vocab");
         return VELRI_RC_ERR_INVALID;
     }
+    if (pretok_info.split_bad_behavior || pretok_info.split_conflict) {
+        velri_set_errf(err_msg, err_cap,
+                       "tokenizer: unsupported pre_tokenizer (unknown Split behavior, or regex "
+                       "Split steps with different behavior/invert)");
+        return VELRI_RC_ERR_INVALID;
+    }
     reconcile_tok_modes(b, &norm_info, &pretok_info, &dec_info);
 
     b->vocab_out = (velri_tok_vocab_entry *)calloc(b->n_vocab, sizeof(*b->vocab_out));
@@ -1470,6 +1516,8 @@ static velri_rc hf_parse_tokenizer_source(const velri_format_metadata *meta, hf_
         .pretok_mode = b->pretok_mode,
         .dec_mode = b->dec_mode,
         .split_digits_individual = b->split_digits_individual,
+        .split_behavior = b->split_behavior,
+        .split_invert = b->split_invert,
         .metaspace_repl = b->metaspace_repl,
         .metaspace_repl_len = b->metaspace_repl_len,
         .normalize_nfc = b->normalize_nfc,
@@ -1647,6 +1695,37 @@ typedef struct {
     size_t heap_len;
     size_t heap_cap;
 } encode_ctx;
+
+/* Byte length of the Unicode White_Space character (Rust `char::is_whitespace`, which HF
+ * `lstrip`/`rstrip` use) at the start of `s`, 0 if there is none. All White_Space code points
+ * are at most three UTF-8 bytes. */
+static size_t white_space_at(const char *s, size_t rem) {
+    uint8_t b0 = (uint8_t)s[0];
+    if (b0 < 0x80U) {
+        return velri_unicode_is_space(b0) ? 1U : 0U;
+    }
+    if ((b0 & 0xE0U) == 0xC0U && rem >= 2U && ((uint8_t)s[1] & 0xC0U) == 0x80U) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1FU) << 6) | ((uint8_t)s[1] & 0x3FU);
+        return (cp >= 0x80U && velri_unicode_is_space(cp)) ? 2U : 0U;
+    }
+    if ((b0 & 0xF0U) == 0xE0U && rem >= 3U && ((uint8_t)s[1] & 0xC0U) == 0x80U &&
+        ((uint8_t)s[2] & 0xC0U) == 0x80U) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0FU) << 12) | ((uint32_t)((uint8_t)s[1] & 0x3FU) << 6) |
+                      ((uint8_t)s[2] & 0x3FU);
+        return (cp >= 0x800U && velri_unicode_is_space(cp)) ? 3U : 0U;
+    }
+    return 0U;
+}
+
+/* Length of the White_Space character that ends the `len` bytes at `s`, 0 if none. */
+static size_t white_space_before(const char *s, size_t len) {
+    for (size_t n = 1U; n <= 3U && n <= len; ++n) {
+        if (white_space_at(s + len - n, n) == n) {
+            return n;
+        }
+    }
+    return 0U;
+}
 
 static bool span_overlaps_untrusted(size_t start, size_t end, const velri_byte_range *ranges,
                                     size_t num_ranges, bool sorted) {
@@ -1993,9 +2072,9 @@ velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t tex
 
         size_t span_end = next_hit;
         if (hit_tok && hit_tok->lstrip) {
-            while (span_end > pos && (text[span_end - 1U] == ' ' || text[span_end - 1U] == '\t' ||
-                                      text[span_end - 1U] == '\n' || text[span_end - 1U] == '\r')) {
-                span_end--;
+            size_t ws;
+            while (span_end > pos && (ws = white_space_before(text + pos, span_end - pos)) != 0U) {
+                span_end -= ws;
             }
         }
         if (span_end > pos) {
@@ -2014,17 +2093,22 @@ velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t tex
                                             untrusted_sorted);
             }
             if (rc == VELRI_RC_OK) {
-                rc = velri_pretok_split(tok->pretok_mode, tok->split_digits_individual, seg,
-                                        seg_len, bpe_encode_piece, &ec);
+                const velri_pretok_config pcfg = {
+                    .mode = tok->pretok_mode,
+                    .split_behavior = tok->split_behavior,
+                    .split_invert = tok->split_invert,
+                    .individual_digits = tok->split_digits_individual,
+                };
+                rc = velri_pretok_split(&pcfg, seg, seg_len, bpe_encode_piece, &ec);
             }
         }
         if (rc == VELRI_RC_OK && hit_tok) {
             emit_tok(&ec, hit_tok->id);
             pos = next_hit + hit_tok->len;
             if (hit_tok->rstrip) {
-                while (pos < text_len && (text[pos] == ' ' || text[pos] == '\t' ||
-                                          text[pos] == '\n' || text[pos] == '\r')) {
-                    pos++;
+                size_t ws;
+                while (pos < text_len && (ws = white_space_at(text + pos, text_len - pos)) != 0U) {
+                    pos += ws;
                 }
             }
         } else {

@@ -1989,7 +1989,7 @@ static void test_typed_tokenizer_source(void) {
 typedef struct {
     const char *text;
     size_t n_ids;
-    int32_t ids[8];
+    int32_t ids[12];
 } prefix_case;
 
 static const char k_prefix_prepend_json[] =
@@ -2195,6 +2195,8 @@ static void test_prefix_schemes(void) {
 
 typedef struct {
     velri_pretok_mode mode;
+    velri_split_behavior behavior;
+    bool invert;
     const char *text;
     const char *pieces; /* expected pieces joined with 0x1F */
 } pretok_golden;
@@ -2223,10 +2225,13 @@ static void test_pretok_unicode_goldens(void) {
         const pretok_golden *g = &k_pretok_goldens[i];
         pretok_collect c = {.len = 0U};
         c.buf[0] = '\0';
-        CHECK_RC(velri_pretok_split(g->mode, false, g->text, strlen(g->text), collect_piece, &c),
+        const velri_pretok_config cfg = {
+            .mode = g->mode, .split_behavior = g->behavior, .split_invert = g->invert};
+        CHECK_RC(velri_pretok_split(&cfg, g->text, strlen(g->text), collect_piece, &c),
                  "pretok split");
         if (strcmp(c.buf, g->pieces) != 0) {
-            fprintf(stderr, "FAIL: pretok golden %zu (mode %d) text:", i, (int)g->mode);
+            fprintf(stderr, "FAIL: pretok golden %zu (mode %d behavior %d invert %d) text:", i,
+                    (int)g->mode, (int)g->behavior, (int)g->invert);
             for (const char *t = g->text; *t != '\0'; ++t) fprintf(stderr, " %02x", (unsigned char)*t);
             fprintf(stderr, "\n  want:");
             for (const char *t = g->pieces; *t != '\0'; ++t) fprintf(stderr, " %02x", (unsigned char)*t);
@@ -2336,6 +2341,162 @@ static void test_nfc_normalizer(void) {
            sizeof(k_nfc_goldens) / sizeof(k_nfc_goldens[0]));
 }
 
+/* ---- Split behaviors / invert and Unicode lstrip/rstrip (goldens from HuggingFace `tokenizers`) ----
+ * Pre-tokenizers: the Llama3 regex Split (Removed + invert, as in phi4) and the three DeepSeek
+ * Splits (MergedWithNext, Contiguous), each + ByteLevel(use_regex=false). `<|x|>` is a special
+ * token with lstrip/rstrip in the first two fixtures. */
+
+static const char k_split_removed_invert_json[] =
+    "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[{\"id\":12,"
+    "\"content\":\"<|x|>\",\"single_word\":false,\"lstrip\":true,\"rstrip\":true,\"normalized\":false,"
+    "\"special\":true}],\"normalizer\":null,\"pre_tokenizer\":{\"type\":\"Sequence\","
+    "\"pretokenizers\":[{\"type\":\"Split\","
+    "\"pattern\":{\"Regex\":\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}{1,"
+    "3}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},"
+    "\"behavior\":\"Removed\",\"invert\":true},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,"
+    "\"trim_offsets\":true,\"use_regex\":false}]},\"post_processor\":null,"
+    "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"trim_offsets\":true,"
+    "\"use_regex\":true},\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,"
+    "\"continuing_subword_prefix\":null,\"end_of_word_suffix\":null,\"fuse_unk\":false,"
+    "\"byte_fallback\":false,\"vocab\":{\"\\u0120\":0,\"e\":1,\"x\":2,\"\\u00e2\":3,\"\\u0122\":4,"
+    "\"\\u00a8\":5,\"\\u00a9\":6,\"1\":7,\"2\":8,\"\\u0101\":9,\"\\u0102\":10,\"ex\":11,\"<|x|>\":12},"
+    "\"merges\":[\"e x\"]}}";
+static const prefix_case k_split_removed_invert_cases[] = {
+    {"ex e12x", 6, {11, 0, 1, 7, 8, 2}},
+    {"e\342\200\250<|x|>\342\200\251e", 3, {1, 12, 1}},
+    {"e <|x|> x", 3, {1, 12, 2}},
+    {"e\001x12", 5, {1, 9, 2, 7, 8}},
+    {"\001\002", 2, {9, 10}},
+};
+
+static const char k_split_merged_next_json[] =
+    "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[{\"id\":12,"
+    "\"content\":\"<|x|>\",\"single_word\":false,\"lstrip\":true,\"rstrip\":true,\"normalized\":false,"
+    "\"special\":true}],\"normalizer\":null,\"pre_tokenizer\":{\"type\":\"Sequence\","
+    "\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"\\\\p{N}{1,3}\"},"
+    "\"behavior\":\"MergedWithNext\",\"invert\":false},{\"type\":\"Split\","
+    "\"pattern\":{\"Regex\":\"[\\u4e00-\\u9fa5\\u3040-\\u309f\\u30a0-\\u30ff]+\"},"
+    "\"behavior\":\"MergedWithNext\",\"invert\":false},{\"type\":\"Split\","
+    "\"pattern\":{\"Regex\":\"[!\\\\\\\"#$%&'()*+,"
+    "\\\\-./:;<=>?@\\\\[\\\\\\\\\\\\]^_`{|}~][A-Za-z]+|[^\\\\r\\\\n\\\\p{L}\\\\p{P}\\\\p{S}]?[\\\\p{L}\\\\p{M}]+| ?[\\\\p{P}\\\\p{S}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},"
+    "\"behavior\":\"MergedWithNext\",\"invert\":false},{\"type\":\"ByteLevel\","
+    "\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":false}]},"
+    "\"post_processor\":null,\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,"
+    "\"trim_offsets\":true,\"use_regex\":true},\"model\":{\"type\":\"BPE\",\"dropout\":null,"
+    "\"unk_token\":null,\"continuing_subword_prefix\":null,\"end_of_word_suffix\":null,"
+    "\"fuse_unk\":false,\"byte_fallback\":false,\"vocab\":{\"\\u0120\":0,\"e\":1,\"x\":2,\"\\u00e2\":3,"
+    "\"\\u0122\":4,\"\\u00a8\":5,\"\\u00a9\":6,\"1\":7,\"2\":8,\"\\u0101\":9,\"\\u0102\":10,\"ex\":11,"
+    "\"<|x|>\":12},\"merges\":[\"e x\"]}}";
+static const prefix_case k_split_merged_next_cases[] = {
+    {"ex e12x", 6, {11, 0, 1, 7, 8, 2}},
+    {"e\342\200\250<|x|>\342\200\251e", 3, {1, 12, 1}},
+    {"e <|x|> x", 3, {1, 12, 2}},
+    {"e\001x12", 5, {1, 9, 2, 7, 8}},
+    {"\001\002", 2, {9, 10}},
+};
+
+static const char k_split_contiguous_json[] =
+    "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[{\"id\":12,"
+    "\"content\":\"<|x|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,"
+    "\"normalized\":false,\"special\":true}],\"normalizer\":null,"
+    "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\","
+    "\"pattern\":{\"Regex\":\"\\\\p{N}{1,3}\"},\"behavior\":\"Contiguous\",\"invert\":false},"
+    "{\"type\":\"Split\",\"pattern\":{\"Regex\":\"[\\u4e00-\\u9fa5\\u3040-\\u309f\\u30a0-\\u30ff]+\"},"
+    "\"behavior\":\"Contiguous\",\"invert\":false},{\"type\":\"Split\","
+    "\"pattern\":{\"Regex\":\"[!\\\\\\\"#$%&'()*+,"
+    "\\\\-./:;<=>?@\\\\[\\\\\\\\\\\\]^_`{|}~][A-Za-z]+|[^\\\\r\\\\n\\\\p{L}\\\\p{P}\\\\p{S}]?[\\\\p{L}\\\\p{M}]+| ?[\\\\p{P}\\\\p{S}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},"
+    "\"behavior\":\"Contiguous\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,"
+    "\"trim_offsets\":true,\"use_regex\":false}]},\"post_processor\":null,"
+    "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"trim_offsets\":true,"
+    "\"use_regex\":true},\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,"
+    "\"continuing_subword_prefix\":null,\"end_of_word_suffix\":null,\"fuse_unk\":false,"
+    "\"byte_fallback\":false,\"vocab\":{\"\\u0120\":0,\"e\":1,\"x\":2,\"\\u00e2\":3,\"\\u0122\":4,"
+    "\"\\u00a8\":5,\"\\u00a9\":6,\"1\":7,\"2\":8,\"\\u0101\":9,\"\\u0102\":10,\"ex\":11,\"<|x|>\":12},"
+    "\"merges\":[\"e x\"]}}";
+static const prefix_case k_split_contiguous_cases[] = {
+    {"ex e12x", 6, {11, 0, 1, 7, 8, 2}},
+    {"e\342\200\250<|x|>\342\200\251e", 9, {1, 3, 4, 5, 12, 3, 4, 6, 1}},
+    {"e <|x|> x", 5, {1, 0, 12, 0, 2}},
+    {"e\001x12", 5, {1, 9, 2, 7, 8}},
+    {"\001\002", 2, {9, 10}},
+};
+
+static void test_split_behaviors(void) {
+    char err[256];
+    static const struct {
+        const char *json;
+        const prefix_case *cases;
+        size_t n;
+        velri_split_behavior behavior;
+        bool invert;
+        const char *what;
+    } fixtures[] = {
+        {k_split_removed_invert_json, k_split_removed_invert_cases,
+         sizeof(k_split_removed_invert_cases) / sizeof(k_split_removed_invert_cases[0]),
+         VELRI_SPLIT_REMOVED, true, "Split Removed + invert (phi4) + Unicode lstrip/rstrip"},
+        {k_split_merged_next_json, k_split_merged_next_cases,
+         sizeof(k_split_merged_next_cases) / sizeof(k_split_merged_next_cases[0]),
+         VELRI_SPLIT_MERGED_WITH_NEXT, false, "Split MergedWithNext + Unicode lstrip/rstrip"},
+        {k_split_contiguous_json, k_split_contiguous_cases,
+         sizeof(k_split_contiguous_cases) / sizeof(k_split_contiguous_cases[0]),
+         VELRI_SPLIT_CONTIGUOUS, false, "Split Contiguous (no strip keeps U+2028/U+2029)"},
+    };
+    for (size_t f = 0U; f < sizeof(fixtures) / sizeof(fixtures[0]); ++f) {
+        velri_tokenizer *tok = nullptr;
+        CHECK_RC(velri_tokenizer_load_from_json(fixtures[f].json, strlen(fixtures[f].json), &tok,
+                                                err, sizeof(err)),
+                 fixtures[f].what);
+        CHECK(tok->split_behavior == fixtures[f].behavior && tok->split_invert == fixtures[f].invert,
+              "JSON producer reads Split behavior and invert");
+        check_prefix_cases(tok, fixtures[f].cases, fixtures[f].n, fixtures[f].what);
+        velri_tokenizer_destroy(tok);
+    }
+
+    /* Regex Splits with different behaviors cannot be expressed by the typed source. */
+    static const char from[] = "\"MergedWithNext\"";
+    const char *hit = strstr(k_split_merged_next_json, from);
+    CHECK(hit != nullptr, "fixture has a MergedWithNext step");
+    char mixed[sizeof(k_split_merged_next_json) + 16U];
+    int mixed_len = snprintf(mixed, sizeof(mixed), "%.*s\"Isolated\"%s",
+                             (int)(hit - k_split_merged_next_json), k_split_merged_next_json,
+                             hit + sizeof(from) - 1U);
+    CHECK(mixed_len > 0, "build mixed fixture");
+    velri_tokenizer *tok = nullptr;
+    CHECK(velri_tokenizer_load_from_json(mixed, (size_t)mixed_len, &tok, err, sizeof(err)) ==
+              VELRI_RC_ERR_INVALID,
+          "mixed Split behaviors are rejected");
+
+    static const velri_tok_vocab_entry vocab[] = {
+        {0, "<unk>", 5U, 0U},
+        {1, "ex", 2U, 0U},
+        {2, "e", 1U, 0U},
+        {3, "x", 1U, 0U},
+    };
+    velri_tokenizer_source src = {
+        .vocab = vocab,
+        .num_vocab = sizeof(vocab) / sizeof(vocab[0]),
+        .pretok_mode = VELRI_PRETOK_LLAMA3,
+        .bos_id = -1,
+        .unk_id = 0,
+    };
+    int32_t ids[8];
+    size_t n = 0U;
+    CHECK_RC(velri_tokenizer_build_from_source(&src, &tok, err, sizeof(err)), "typed isolated");
+    CHECK_RC(velri_tokenize(tok, "ex", 2U, VELRI_TOKENIZE_NONE, nullptr, 0U, ids, 8U, &n), "encode");
+    CHECK(n == 1U && ids[0] == 1, "typed source: Isolated keeps the match");
+    velri_tokenizer_destroy(tok);
+    src.split_behavior = VELRI_SPLIT_REMOVED;
+    CHECK_RC(velri_tokenizer_build_from_source(&src, &tok, err, sizeof(err)), "typed removed");
+    CHECK_RC(velri_tokenize(tok, "ex", 2U, VELRI_TOKENIZE_NONE, nullptr, 0U, ids, 8U, &n), "encode");
+    CHECK(n == 0U, "typed source: Removed drops the match");
+    velri_tokenizer_destroy(tok);
+    src.split_behavior = (velri_split_behavior)99;
+    CHECK(velri_tokenizer_build_from_source(&src, &tok, err, sizeof(err)) == VELRI_RC_ERR_INVALID,
+          "typed source rejects an unknown Split behavior");
+
+    printf("  [PASS] Split behaviors/invert (JSON + typed) and Unicode lstrip/rstrip\n");
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -2356,6 +2517,7 @@ int main(void) {
     test_prefix_schemes();
     test_pretok_unicode_goldens();
     test_nfc_normalizer();
+    test_split_behaviors();
     /* Verify W8A8 `.vtq` container loads cleanly and `"bos_token_id": null` clears `<|endoftext|>` BOS. */
     {
         enum { VOCAB = 8, MAX_POS = 8, HIDDEN = 8, LAYERS = 1, HEADS = 1, KV_HEADS = 1, HD = 8, FF = 8 };

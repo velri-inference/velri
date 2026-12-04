@@ -76,6 +76,16 @@ typedef enum {
     VELRI_PRETOK_METASPACE = 6
 } velri_pretok_mode;
 
+/* HF `Split` behavior of the pre-tokenizer's regex steps (`split_invert` swaps the roles of
+ * matches and the gaps between them; `Removed` + invert keeps only the matches). */
+typedef enum {
+    VELRI_SPLIT_ISOLATED = 0,
+    VELRI_SPLIT_REMOVED = 1,
+    VELRI_SPLIT_MERGED_WITH_PREVIOUS = 2,
+    VELRI_SPLIT_MERGED_WITH_NEXT = 3,
+    VELRI_SPLIT_CONTIGUOUS = 4
+} velri_split_behavior;
+
 typedef enum {
     VELRI_DEC_RAW = 0,
     VELRI_DEC_BYTELEVEL = 1,
@@ -130,6 +140,8 @@ typedef struct {
     velri_pretok_mode pretok_mode;
     velri_dec_mode dec_mode;
     bool split_digits_individual;
+    velri_split_behavior split_behavior; /* Applies to the regex steps of pretok_mode */
+    bool split_invert;
     const char *metaspace_repl; /* Optional; nullptr/0 => UTF-8 U+2581 */
     size_t metaspace_repl_len;
     bool normalize_nfc; /* Unicode NFC normalizer applied to every text segment */

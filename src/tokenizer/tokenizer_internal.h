@@ -55,6 +55,8 @@ struct velri_tokenizer {
     velri_pretok_mode pretok_mode;
     velri_dec_mode dec_mode;
     bool split_digits_individual;
+    velri_split_behavior split_behavior;
+    bool split_invert;
     char metaspace_repl[16];
     size_t metaspace_repl_len;
     bool normalize_nfc;
@@ -72,8 +74,15 @@ struct velri_tokenizer {
 /* Pre-tokenizer callback receives one raw UTF-8 span to run BPE over. */
 typedef velri_rc (*velri_pretok_emit_fn)(const char *piece, size_t piece_len, void *user);
 
-velri_rc velri_pretok_split(velri_pretok_mode mode, bool individual_digits, const char *text,
-                            size_t len, velri_pretok_emit_fn emit, void *user);
+typedef struct {
+    velri_pretok_mode mode;
+    velri_split_behavior split_behavior;
+    bool split_invert;
+    bool individual_digits;
+} velri_pretok_config;
+
+velri_rc velri_pretok_split(const velri_pretok_config *cfg, const char *text, size_t len,
+                            velri_pretok_emit_fn emit, void *user);
 
 /* Unicode NFC over UTF-8 (invalid bytes pass through). `velri_tok_nfc_needed` is a cheap
  * pre-check: false means NFC leaves `text` unchanged. The normalized bytes are left in
