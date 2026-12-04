@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -2299,6 +2300,43 @@ static void test_nfc_normalizer(void) {
     CHECK_RC(velri_tok_nfc(&scratch, bad, sizeof(bad) - 1U, &bad_len), "nfc invalid utf-8");
     CHECK(bad_len == 4U && memcmp(scratch.out, "\xC3\xA9\xFF\xC3", 4U) == 0,
           "invalid UTF-8 bytes pass through NFC");
+
+    /* Hostile input: 100000 combining marks in descending class order must not go quadratic.
+     * "a" + U+0300*N + U+0316*N normalizes to U+00E0 + U+0316*N + U+0300*(N-1) (as unicodedata). */
+    enum { RUN = 100000 };
+    char *hostile = (char *)malloc(1U + 4U * RUN);
+    char *want_big = (char *)malloc(2U + 4U * RUN);
+    CHECK(hostile != nullptr && want_big != nullptr, "alloc hostile NFC input");
+    size_t hl = 0U;
+    hostile[hl++] = 'a';
+    for (int i = 0; i < RUN; ++i) {
+        memcpy(hostile + hl, "\xCC\x80", 2U);
+        hl += 2U;
+    }
+    for (int i = 0; i < RUN; ++i) {
+        memcpy(hostile + hl, "\xCC\x96", 2U);
+        hl += 2U;
+    }
+    size_t wl = 0U;
+    memcpy(want_big, "\xC3\xA0", 2U);
+    wl += 2U;
+    for (int i = 0; i < RUN; ++i) {
+        memcpy(want_big + wl, "\xCC\x96", 2U);
+        wl += 2U;
+    }
+    for (int i = 0; i < RUN - 1; ++i) {
+        memcpy(want_big + wl, "\xCC\x80", 2U);
+        wl += 2U;
+    }
+    clock_t t0 = clock();
+    size_t big_len = 0U;
+    CHECK_RC(velri_tok_nfc(&scratch, hostile, hl, &big_len), "nfc hostile run");
+    double secs = (double)(clock() - t0) / (double)CLOCKS_PER_SEC;
+    CHECK(big_len == wl && memcmp(scratch.out, want_big, wl) == 0,
+          "hostile NFC run matches unicodedata");
+    CHECK(secs < 2.0, "NFC of 200000 reverse-ordered combining marks stays linear");
+    free(hostile);
+    free(want_big);
     velri_tok_nfc_free(&scratch);
 
     char err[256];

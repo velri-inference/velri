@@ -90,6 +90,8 @@ velri_rc velri_pretok_split(const velri_pretok_config *cfg, const char *text, si
 typedef struct {
     uint32_t *cps;
     size_t cps_cap;
+    uint32_t *tmp; /* counting-sort scratch for long non-starter runs */
+    size_t tmp_cap;
     char *out;
     size_t out_cap;
 } velri_tok_nfc_scratch;

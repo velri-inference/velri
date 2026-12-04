@@ -2,6 +2,7 @@
 #include "tokenizer/unicode_tables.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 /* Unicode NFC (canonical decomposition, canonical ordering, canonical composition) over UTF-8.
  * Bytes that are not valid UTF-8 pass through unchanged. */
@@ -98,8 +99,42 @@ bool velri_tok_nfc_needed(const char *text, size_t len) {
 
 void velri_tok_nfc_free(velri_tok_nfc_scratch *s) {
     free(s->cps);
+    free(s->tmp);
     free(s->out);
     *s = (velri_tok_nfc_scratch){0};
+}
+
+/* Runs up to this length are ordered by insertion sort; longer ones by a counting sort, which
+ * keeps hostile input (thousands of combining marks in descending class order) linear. */
+#define NFC_INSERTION_SORT_MAX 32U
+
+/* Stable sort of `n` non-starters by combining class. */
+static velri_rc order_run(velri_tok_nfc_scratch *s, uint32_t *run, size_t n) {
+    if (n <= NFC_INSERTION_SORT_MAX) {
+        for (size_t i = 1U; i < n; ++i) {
+            uint32_t cp = run[i];
+            uint8_t cls = velri_unicode_ccc(cp);
+            size_t j = i;
+            while (j > 0U && velri_unicode_ccc(run[j - 1U]) > cls) {
+                run[j] = run[j - 1U];
+                --j;
+            }
+            run[j] = cp;
+        }
+        return VELRI_RC_OK;
+    }
+    if (n > s->tmp_cap) {
+        uint32_t *nt = (uint32_t *)realloc(s->tmp, n * sizeof(uint32_t));
+        if (!nt) return VELRI_RC_ERR_NOMEM;
+        s->tmp = nt;
+        s->tmp_cap = n;
+    }
+    size_t start[257] = {0};
+    for (size_t i = 0U; i < n; ++i) ++start[(size_t)velri_unicode_ccc(run[i]) + 1U];
+    for (size_t c = 0U; c < 256U; ++c) start[c + 1U] += start[c];
+    for (size_t i = 0U; i < n; ++i) s->tmp[start[velri_unicode_ccc(run[i])]++] = run[i];
+    memcpy(run, s->tmp, n * sizeof(uint32_t));
+    return VELRI_RC_OK;
 }
 
 velri_rc velri_tok_nfc(velri_tok_nfc_scratch *s, const char *text, size_t len, size_t *out_len) {
@@ -131,19 +166,17 @@ velri_rc velri_tok_nfc(velri_tok_nfc_scratch *s, const char *text, size_t len, s
         pos += step;
     }
 
-    /* Canonical ordering: stable insertion sort of each run of non-starters by combining class. */
-    for (size_t i = 0U; i < m; ++i) {
-        if (velri_unicode_ccc(cps[i]) == 0U) continue;
-        size_t j = i;
-        while (j > 0U) {
-            uint8_t prev = velri_unicode_ccc(cps[j - 1U]);
-            uint8_t cur = velri_unicode_ccc(cps[j]);
-            if (prev == 0U || prev <= cur) break;
-            uint32_t tmp = cps[j];
-            cps[j] = cps[j - 1U];
-            cps[j - 1U] = tmp;
-            --j;
+    /* Canonical ordering: stable sort of each run of non-starters by combining class. */
+    for (size_t i = 0U; i < m;) {
+        if (velri_unicode_ccc(cps[i]) == 0U) {
+            ++i;
+            continue;
         }
+        size_t end = i + 1U;
+        while (end < m && velri_unicode_ccc(cps[end]) != 0U) ++end;
+        velri_rc rc = order_run(s, cps + i, end - i);
+        if (rc != VELRI_RC_OK) return rc;
+        i = end;
     }
 
     /* Canonical composition (UAX #15 reference algorithm), in place. */
