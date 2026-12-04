@@ -5,6 +5,7 @@
 #endif
 
 #include "oai_jinja.h"
+#include "oai_jinja_casemap.h"
 
 #include <velri/json.h>
 
@@ -1386,70 +1387,97 @@ static size_t j_utf8_encode(uint32_t cp, char u[4]) {
     return 0U;
 }
 
-static uint32_t j_cp_tolower(uint32_t cp) {
-    if (cp >= 'A' && cp <= 'Z') return cp + 0x20U;
-    if ((cp >= 0x00C0U && cp <= 0x00D6U) || (cp >= 0x00D8U && cp <= 0x00DEU)) return cp + 0x20U;
-    if (cp == 0x0178U) return 0x00FFU;
-    if (cp == 0x0130U) return 'i';
-    if ((cp >= 0x0100U && cp <= 0x012EU && (cp & 1U) == 0U) ||
-        (cp >= 0x0132U && cp <= 0x0136U && (cp & 1U) == 0U) ||
-        (cp >= 0x014AU && cp <= 0x0176U && (cp & 1U) == 0U)) {
-        return cp + 1U;
+/* ---- Python-identical Unicode case semantics (data: oai_jinja_casemap.c) ---- */
+
+typedef enum { JCASE_LOWER, JCASE_UPPER, JCASE_TITLE } j_case_map;
+
+/* Decode the code point that ends at `end` (> lo). Returns its start; invalid bytes decode as
+ * U+FFFD, which has no case properties. */
+static size_t j_utf8_prev(const char *s, size_t lo, size_t end, uint32_t *cp) {
+    size_t i = end - 1U;
+    while (i > lo && end - i < 4U && ((unsigned char)s[i] & 0xC0U) == 0x80U) i--;
+    uint32_t c = 0U;
+    if (j_utf8_decode(s, end, i, &c) != end - i) {
+        *cp = 0xFFFDU;
+        return end - 1U;
     }
-    if ((cp >= 0x0139U && cp <= 0x0147U && (cp & 1U) == 1U) ||
-        (cp >= 0x0179U && cp <= 0x017DU && (cp & 1U) == 1U)) {
-        return cp + 1U;
-    }
-    if (cp == 0x0386U) return 0x03ACU;
-    if (cp >= 0x0388U && cp <= 0x038AU) return cp + 0x25U;
-    if (cp == 0x038CU) return 0x03CCU;
-    if (cp >= 0x038EU && cp <= 0x038FU) return cp + 0x3FU;
-    if ((cp >= 0x0391U && cp <= 0x03A1U) || (cp >= 0x03A3U && cp <= 0x03ABU)) return cp + 0x20U;
-    if (cp >= 0x0400U && cp <= 0x040FU) return cp + 0x50U;
-    if (cp >= 0x0410U && cp <= 0x042FU) return cp + 0x20U;
-    if ((cp >= 0x0460U && cp <= 0x0480U && (cp & 1U) == 0U) ||
-        (cp >= 0x048AU && cp <= 0x04BEU && (cp & 1U) == 0U) ||
-        (cp >= 0x04D0U && cp <= 0x04FEU && (cp & 1U) == 0U)) {
-        return cp + 1U;
-    }
-    if (cp >= 0x04C1U && cp <= 0x04CDU && (cp & 1U) == 1U) return cp + 1U;
-    return cp;
+    *cp = c;
+    return i;
 }
 
-static uint32_t j_cp_toupper(uint32_t cp) {
-    if (cp >= 'a' && cp <= 'z') return cp - 0x20U;
-    if ((cp >= 0x00E0U && cp <= 0x00F6U) || (cp >= 0x00F8U && cp <= 0x00FEU)) return cp - 0x20U;
-    if (cp == 0x00FFU) return 0x0178U;
-    if (cp == 0x0131U) return 'I';
-    if ((cp >= 0x0101U && cp <= 0x012FU && (cp & 1U) == 1U) ||
-        (cp >= 0x0133U && cp <= 0x0137U && (cp & 1U) == 1U) ||
-        (cp >= 0x014BU && cp <= 0x0177U && (cp & 1U) == 1U)) {
-        return cp - 1U;
+/* CPython `handle_capital_sigma`: the sigma at s[off, off + cplen) lowers to the final form when
+ * a cased letter precedes it (skipping case-ignorables) and none follows, within s[lo, hi). */
+static bool j_final_sigma(const char *s, size_t lo, size_t hi, size_t off, size_t cplen) {
+    bool cased_before = false;
+    for (size_t i = off; i > lo;) {
+        uint32_t c = 0U;
+        i = j_utf8_prev(s, lo, i, &c);
+        uint8_t f = oai_uc_flags(c);
+        if ((f & OAI_UC_CASE_IGNORABLE) != 0U) continue;
+        cased_before = (f & OAI_UC_CASED) != 0U;
+        break;
     }
-    if ((cp >= 0x013AU && cp <= 0x0148U && (cp & 1U) == 0U) ||
-        (cp >= 0x017AU && cp <= 0x017EU && (cp & 1U) == 0U)) {
-        return cp - 1U;
+    if (!cased_before) return false;
+    for (size_t j = off + cplen; j < hi;) {
+        uint32_t c = 0U;
+        size_t st = j_utf8_decode(s, hi, j, &c);
+        if (st == 0U) return true;
+        uint8_t f = oai_uc_flags(c);
+        if ((f & OAI_UC_CASE_IGNORABLE) == 0U) return (f & OAI_UC_CASED) == 0U;
+        j += st;
     }
-    if (cp == 0x03ACU) return 0x0386U;
-    if (cp >= 0x03ADU && cp <= 0x03AFU) return cp - 0x25U;
-    if (cp == 0x03CCU) return 0x038CU;
-    if (cp >= 0x03CDU && cp <= 0x03CEU) return cp - 0x3FU;
-    if (cp == 0x03C2U) return 0x03A3U;
-    if ((cp >= 0x03B1U && cp <= 0x03C1U) || (cp >= 0x03C3U && cp <= 0x03CBU)) return cp - 0x20U;
-    if (cp >= 0x0450U && cp <= 0x045FU) return cp - 0x50U;
-    if (cp >= 0x0430U && cp <= 0x044FU) return cp - 0x20U;
-    if ((cp >= 0x0461U && cp <= 0x0481U && (cp & 1U) == 1U) ||
-        (cp >= 0x048BU && cp <= 0x04BFU && (cp & 1U) == 1U) ||
-        (cp >= 0x04D1U && cp <= 0x04FFU && (cp & 1U) == 1U)) {
-        return cp - 1U;
-    }
-    if (cp >= 0x04C2U && cp <= 0x04CEU && (cp & 1U) == 0U) return cp - 1U;
-    return cp;
+    return true;
 }
 
-static bool j_cp_is_upper(uint32_t cp) { return j_cp_tolower(cp) != cp; }
-static bool j_cp_is_lower(uint32_t cp) { return j_cp_toupper(cp) != cp; }
-static bool j_cp_is_cased(uint32_t cp) { return j_cp_is_upper(cp) || j_cp_is_lower(cp); }
+/* Append the full case mapping of the code point `cp` (UTF-8 at s[off, off + step)) with the
+ * trust of its first byte. Lowercasing sees final-sigma context within s[lo, hi). */
+static bool j_case_cp(oai_tbuf *t, jv_str s, size_t lo, size_t hi, size_t off, size_t step,
+                      uint32_t cp, j_case_map map) {
+    uint32_t m[3];
+    size_t n = 1U;
+    if (cp < 0x80U) {
+        /* ASCII: lowercase maps A-Z, uppercase and titlecase map a-z. */
+        const bool lower_map = (map == JCASE_LOWER);
+        const bool hit = lower_map ? (cp >= 'A' && cp <= 'Z') : (cp >= 'a' && cp <= 'z');
+        m[0] = hit ? (lower_map ? cp + 0x20U : cp - 0x20U) : cp;
+    } else if (map == JCASE_LOWER && cp == 0x3A3U) {
+        m[0] = j_final_sigma(s.ptr, lo, hi, off, step) ? 0x3C2U : 0x3C3U;
+    } else if (map == JCASE_LOWER) {
+        n = oai_uc_map_lower(cp, m);
+    } else if (map == JCASE_UPPER) {
+        n = oai_uc_map_upper(cp, m);
+    } else {
+        n = oai_uc_map_title(cp, m);
+    }
+    bool tr = jv_str_byte_trusted(s, off);
+    for (size_t k = 0U; k < n; ++k) {
+        char u8[4];
+        size_t un = j_utf8_encode(m[k], u8);
+        if (un == 0U || !oai_tbuf_append(t, u8, un, tr)) return false;
+    }
+    return true;
+}
+
+/* `str.islower` (want_lower) / `str.isupper`: no code point of the opposite case or titlecase,
+ * and at least one of the wanted case. Bytes that are not valid UTF-8 are ignored. */
+static bool j_str_is_case(jv_str s, bool want_lower) {
+    const unsigned reject = want_lower ? (OAI_UC_UPPER | OAI_UC_TITLE) : (OAI_UC_LOWER | OAI_UC_TITLE);
+    const unsigned want = want_lower ? OAI_UC_LOWER : OAI_UC_UPPER;
+    bool seen = false;
+    for (size_t off = 0U; off < s.len;) {
+        uint32_t cp = 0U;
+        size_t step = j_utf8_decode(s.ptr, s.len, off, &cp);
+        if (step == 0U) {
+            off++;
+            continue;
+        }
+        uint8_t f = oai_uc_flags(cp);
+        if ((f & reject) != 0U) return false;
+        if ((f & want) != 0U) seen = true;
+        off += step;
+    }
+    return seen;
+}
 
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -1712,7 +1740,6 @@ static jv eval_macro_call(j_vm *vm, const jv_macro *m, const j_call_args *args,
 }
 
 static bool eval_test(j_vm *vm, jv lhs, const char *test, size_t tl, const j_call_args *args) {
-    (void)vm;
     if (eq_s(test, tl, "defined")) return lhs.kind != JV_UNDEF;
     if (eq_s(test, tl, "undefined")) return lhs.kind == JV_UNDEF;
     if (eq_s(test, tl, "none") || eq_s(test, tl, "None")) return lhs.kind == JV_NONE;
@@ -1733,38 +1760,8 @@ static bool eval_test(j_vm *vm, jv lhs, const char *test, size_t tl, const j_cal
     if (eq_s(test, tl, "odd")) return lhs.kind == JV_INT && (lhs.u.i & 1) != 0;
     if (eq_s(test, tl, "even")) return lhs.kind == JV_INT && (lhs.u.i & 1) == 0;
     if (eq_s(test, tl, "callable")) return lhs.kind == JV_MACRO;
-    if (eq_s(test, tl, "lower")) {
-        if (lhs.kind != JV_STR || lhs.u.s.len == 0U) return false;
-        bool has_c = false;
-        for (size_t off = 0U; off < lhs.u.s.len;) {
-            uint32_t cp = 0U;
-            size_t step = j_utf8_decode(lhs.u.s.ptr, lhs.u.s.len, off, &cp);
-            if (step == 0U) {
-                off++;
-                continue;
-            }
-            if (j_cp_is_upper(cp)) return false;
-            if (j_cp_is_lower(cp)) has_c = true;
-            off += step;
-        }
-        return has_c;
-    }
-    if (eq_s(test, tl, "upper")) {
-        if (lhs.kind != JV_STR || lhs.u.s.len == 0U) return false;
-        bool has_c = false;
-        for (size_t off = 0U; off < lhs.u.s.len;) {
-            uint32_t cp = 0U;
-            size_t step = j_utf8_decode(lhs.u.s.ptr, lhs.u.s.len, off, &cp);
-            if (step == 0U) {
-                off++;
-                continue;
-            }
-            if (j_cp_is_lower(cp)) return false;
-            if (j_cp_is_upper(cp)) has_c = true;
-            off += step;
-        }
-        return has_c;
-    }
+    if (eq_s(test, tl, "lower")) return j_str_is_case(jv_to_str(&vm->arena, lhs).u.s, true);
+    if (eq_s(test, tl, "upper")) return j_str_is_case(jv_to_str(&vm->arena, lhs).u.s, false);
     if ((eq_s(test, tl, "equalto") || eq_s(test, tl, "eq") || eq_s(test, tl, "sameas")) &&
         args && args->n_pos >= 1U) {
         return jv_equal(lhs, args->pos_args[0]);
@@ -1820,51 +1817,130 @@ static jv str_strip_impl(j_arena *a, jv s, const char *chars, size_t clen, bool 
     return jv_str_slice_t(a, s.u.s, st, en - st);
 }
 
-static jv str_case_impl(j_arena *a, jv s, int mode) {
-    /* mode: 0=lower, 1=upper, 2=title, 3=capitalize */
-    if (s.kind != JV_STR) s = jv_to_str(a, s);
-    if (s.u.s.len == 0U) return s;
-    oai_tbuf tmp;
-    oai_tbuf_init(&tmp);
-    bool word_start = true;
-    bool first_cp = true;
-    for (size_t off = 0U; off < s.u.s.len;) {
-        bool tr = jv_str_byte_trusted(s.u.s, off);
+typedef enum {
+    JCASE_OP_LOWER,
+    JCASE_OP_UPPER,
+    JCASE_OP_CAPITALIZE,
+    JCASE_OP_SWAPCASE,
+    JCASE_OP_STR_TITLE,   /* Python `str.title()` */
+    JCASE_OP_FILTER_TITLE /* Jinja2 `|title` (`do_title`) */
+} j_case_op;
+
+/* Map s[from, hi) code point by code point; final-sigma context spans s[ctx_lo, hi). Bytes that
+ * are not valid UTF-8 are copied verbatim. */
+static bool j_case_range(oai_tbuf *t, jv_str s, size_t ctx_lo, size_t from, size_t hi,
+                         j_case_map map) {
+    for (size_t off = from; off < hi;) {
         uint32_t cp = 0U;
-        size_t step = j_utf8_decode(s.u.s.ptr, s.u.s.len, off, &cp);
+        size_t step = j_utf8_decode(s.ptr, hi, off, &cp);
         if (step == 0U) {
-            if (!oai_tbuf_append(&tmp, s.u.s.ptr + off, 1U, tr)) {
-                oai_tbuf_free(&tmp);
-                return jv_none();
-            }
-            word_start = true;
-            first_cp = false;
+            if (!oai_tbuf_append(t, s.ptr + off, 1U, jv_str_byte_trusted(s, off))) return false;
             off++;
             continue;
         }
-        uint32_t mapped = cp;
-        if (mode == 0) {
-            mapped = j_cp_tolower(cp);
-        } else if (mode == 1) {
-            mapped = j_cp_toupper(cp);
-        } else if (mode == 3) {
-            mapped = first_cp ? j_cp_toupper(cp) : j_cp_tolower(cp);
-        } else {
-            if (j_cp_is_cased(cp)) {
-                mapped = word_start ? j_cp_toupper(cp) : j_cp_tolower(cp);
-                word_start = false;
-            } else {
-                word_start = true;
-            }
-        }
-        char u8[4];
-        size_t un = j_utf8_encode(mapped, u8);
-        if (un == 0U || !oai_tbuf_append(&tmp, u8, un, tr)) {
-            oai_tbuf_free(&tmp);
-            return jv_none();
-        }
-        first_cp = false;
+        if (!j_case_cp(t, s, ctx_lo, hi, off, step, cp, map)) return false;
         off += step;
+    }
+    return true;
+}
+
+/* Characters Jinja2's `title` filter splits words on: the regex `[-\s({\[<]`. */
+static bool j_is_title_delim(uint32_t cp) {
+    return cp == '-' || cp == '(' || cp == '{' || cp == '[' || cp == '<' ||
+           (oai_uc_flags(cp) & OAI_UC_SPACE) != 0U;
+}
+
+static bool j_case_title_filter(oai_tbuf *t, jv_str s) {
+    for (size_t off = 0U; off < s.len;) {
+        uint32_t cp = 0U;
+        size_t step = j_utf8_decode(s.ptr, s.len, off, &cp);
+        if (step != 0U && j_is_title_delim(cp)) {
+            if (!oai_tbuf_append(t, s.ptr + off, step, jv_str_byte_trusted(s, off))) return false;
+            off += step;
+            continue;
+        }
+        /* One word: first code point uppercased, the rest lowercased as its own string. */
+        size_t first_end = off + (step != 0U ? step : 1U);
+        size_t end = first_end;
+        while (end < s.len) {
+            uint32_t c = 0U;
+            size_t st = j_utf8_decode(s.ptr, s.len, end, &c);
+            if (st != 0U && j_is_title_delim(c)) break;
+            end += (st != 0U ? st : 1U);
+        }
+        if (step == 0U) {
+            if (!oai_tbuf_append(t, s.ptr + off, 1U, jv_str_byte_trusted(s, off))) return false;
+        } else if (!j_case_cp(t, s, off, end, off, step, cp, JCASE_UPPER)) {
+            return false;
+        }
+        if (!j_case_range(t, s, first_end, first_end, end, JCASE_LOWER)) return false;
+        off = end;
+    }
+    return true;
+}
+
+static jv str_case_impl(j_arena *a, jv s, j_case_op op) {
+    if (s.kind != JV_STR) s = jv_to_str(a, s);
+    if (s.u.s.len == 0U) return s;
+    const jv_str str = s.u.s;
+    oai_tbuf tmp;
+    oai_tbuf_init(&tmp);
+    bool ok = true;
+    switch (op) {
+    case JCASE_OP_LOWER:
+        ok = j_case_range(&tmp, str, 0U, 0U, str.len, JCASE_LOWER);
+        break;
+    case JCASE_OP_UPPER:
+        ok = j_case_range(&tmp, str, 0U, 0U, str.len, JCASE_UPPER);
+        break;
+    case JCASE_OP_CAPITALIZE: {
+        uint32_t cp = 0U;
+        size_t step = j_utf8_decode(str.ptr, str.len, 0U, &cp);
+        if (step == 0U) {
+            step = 1U;
+            ok = oai_tbuf_append(&tmp, str.ptr, 1U, jv_str_byte_trusted(str, 0U));
+        } else {
+            ok = j_case_cp(&tmp, str, 0U, str.len, 0U, step, cp, JCASE_TITLE);
+        }
+        ok = ok && j_case_range(&tmp, str, 0U, step, str.len, JCASE_LOWER);
+        break;
+    }
+    case JCASE_OP_SWAPCASE:
+    case JCASE_OP_STR_TITLE: {
+        bool prev_cased = false;
+        for (size_t off = 0U; ok && off < str.len;) {
+            uint32_t cp = 0U;
+            size_t step = j_utf8_decode(str.ptr, str.len, off, &cp);
+            const bool valid = (step != 0U);
+            const uint8_t f = valid ? oai_uc_flags(cp) : 0U;
+            if (!valid) step = 1U;
+            if (op == JCASE_OP_SWAPCASE) {
+                if ((f & OAI_UC_UPPER) != 0U) {
+                    ok = j_case_cp(&tmp, str, 0U, str.len, off, step, cp, JCASE_LOWER);
+                } else if ((f & OAI_UC_LOWER) != 0U) {
+                    ok = j_case_cp(&tmp, str, 0U, str.len, off, step, cp, JCASE_UPPER);
+                } else {
+                    ok = oai_tbuf_append(&tmp, str.ptr + off, step, jv_str_byte_trusted(str, off));
+                }
+            } else if (!valid) {
+                ok = oai_tbuf_append(&tmp, str.ptr + off, 1U, jv_str_byte_trusted(str, off));
+                prev_cased = false;
+            } else {
+                ok = j_case_cp(&tmp, str, 0U, str.len, off, step, cp,
+                               prev_cased ? JCASE_LOWER : JCASE_TITLE);
+                prev_cased = (f & OAI_UC_CASED) != 0U;
+            }
+            off += step;
+        }
+        break;
+    }
+    case JCASE_OP_FILTER_TITLE:
+        ok = j_case_title_filter(&tmp, str);
+        break;
+    }
+    if (!ok) {
+        oai_tbuf_free(&tmp);
+        return jv_none();
     }
     return jv_str_from_tbuf_consume(a, &tmp);
 }
@@ -1909,20 +1985,27 @@ static jv str_replace_impl(j_arena *a, jv s, jv old_s, jv new_s, int64_t max_cou
 }
 
 static bool eval_str_common_op(j_arena *a, jv val, const char *op, size_t ol,
-                               const j_call_args *args, bool allow_trim_alias, jv *out) {
+                               const j_call_args *args, bool is_filter, jv *out) {
     const bool has_cs = (args->n_pos > 0U && args->pos_args[0].kind == JV_STR);
     const char *cs = has_cs ? args->pos_args[0].u.s.ptr : nullptr;
     size_t cl = has_cs ? args->pos_args[0].u.s.len : 0U;
-    if (eq_s(op, ol, "strip") || (allow_trim_alias && eq_s(op, ol, "trim"))) {
+    if (eq_s(op, ol, "strip") || (is_filter && eq_s(op, ol, "trim"))) {
         *out = str_strip_impl(a, val, cs, cl, true, true);
         return true;
     }
     if (eq_s(op, ol, "lstrip")) { *out = str_strip_impl(a, val, cs, cl, true, false); return true; }
     if (eq_s(op, ol, "rstrip")) { *out = str_strip_impl(a, val, cs, cl, false, true); return true; }
-    if (eq_s(op, ol, "lower"))  { *out = str_case_impl(a, val, 0); return true; }
-    if (eq_s(op, ol, "upper"))  { *out = str_case_impl(a, val, 1); return true; }
-    if (eq_s(op, ol, "title"))  { *out = str_case_impl(a, val, 2); return true; }
-    if (eq_s(op, ol, "capitalize")) { *out = str_case_impl(a, val, 3); return true; }
+    if (eq_s(op, ol, "lower"))  { *out = str_case_impl(a, val, JCASE_OP_LOWER); return true; }
+    if (eq_s(op, ol, "upper"))  { *out = str_case_impl(a, val, JCASE_OP_UPPER); return true; }
+    if (eq_s(op, ol, "capitalize")) { *out = str_case_impl(a, val, JCASE_OP_CAPITALIZE); return true; }
+    if (eq_s(op, ol, "title")) {
+        *out = str_case_impl(a, val, is_filter ? JCASE_OP_FILTER_TITLE : JCASE_OP_STR_TITLE);
+        return true;
+    }
+    if (!is_filter && eq_s(op, ol, "swapcase")) {
+        *out = str_case_impl(a, val, JCASE_OP_SWAPCASE);
+        return true;
+    }
     if (eq_s(op, ol, "replace") && args->n_pos >= 2U) {
         int64_t cnt = -1;
         if (args->n_pos >= 3U && args->pos_args[2].kind == JV_INT) cnt = args->pos_args[2].u.i;

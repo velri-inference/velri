@@ -1460,6 +1460,66 @@ static void test_jinja_fix3(void) {
     /* The taken branch is still evaluated (and fails) as before. */
     jinja_expect_err("{{ undef.foo if true else 'k' }}", "undefined");
 
+    /* J2: Unicode case == Python `str` methods / Jinja2 `do_title`, for multi-char expansions,
+     * final sigma, titlecase digraphs and the `title` filter's word splitting. Expected strings
+     * were produced by jinja2 3.1.6 on CPython 3.14 (Unicode 16.0). */
+    static const struct {
+        const char *tpl;
+        const char *expected;
+    } case_rows[] = {
+        {"{{ \"it's a dog's life\" | title }}", "It's A Dog's Life"},
+        {"{{ \"hello_world\" | title }}", "Hello_world"},
+        {"{{ \"3rd\" | title }}", "3rd"},
+        {"{{ \"hello-world (foo) [bar] {baz} <qux> a.b\" | title }}",
+         "Hello-World (Foo) [Bar] {Baz} <Qux> A.b"},
+        {"{{ \"\u0391\u03A3\" | lower }}|{{ \"\u0391\u03A3 \u03A3 \u0391\u03A3\u0391\" | lower }}|{{ \"\u03A3\" | lower }}|{{ \"\u0391\u03A3.\" | lower }}|{{ \"\u0391\u03A3'\u0391\" | lower }}",
+         "\u03B1\u03C2|\u03B1\u03C2 \u03C3 \u03B1\u03C3\u03B1|\u03C3|\u03B1\u03C2.|\u03B1\u03C3'\u03B1"},
+        {"{{ \"\u0391\u03A3\" | title }}|{{ \"\u0391\u03A3\" | capitalize }}|{{ \"\u0391\u03A3\".title() }}",
+         "\u0391\u03C3|\u0391\u03C2|\u0391\u03C2"},
+        {"{{ \"stra\u00DFe\" | upper }}|{{ \"\u00DF\" | upper }}|{{ \"\u0149\" | upper }}|{{ \"\u01F0\" | upper }}|{{ \"\uFB03\" | upper }}",
+         "STRASSE|SS|\u02BCN|J\u030C|FFI"},
+        {"{{ \"\u01C6\" | upper }}|{{ \"\u01C6\" | capitalize }}|{{ \"\u01C6\" | title }}|{{ \"\u01C6\".title() }}|{{ \"\u01C6\".swapcase() }}",
+         "\u01C4|\u01C5|\u01C4|\u01C5|\u01C4"},
+        {"{{ \"\u0130\" | lower }}|{{ \"\u0130\" | lower | length }}|{{ \"\u00DF\" | capitalize }}|{{ \"\u00DFa\" | title }}",
+         "i\u0307|2|Ss|SSa"},
+        {"{{ \"\u01C5\" is lower }}|{{ \"\u01C5\" is upper }}|{{ \"\u01C5A\" is upper }}|{{ \"\u01C5a\" is lower }}|{{ \"\u00AA\" is lower }}|{{ \"\u2167\" is upper }}|{{ \"\u2177\" is lower }}|{{ \"\u24B6\" is upper }}",
+         "False|False|False|False|True|True|True|True"},
+        {"{{ \"ABc\" is upper }}|{{ \"abC\" is lower }}|{{ \"\" is lower }}|{{ \"123\" is lower }}|{{ \"a1\" is lower }}|{{ \"A1\" is upper }}",
+         "False|False|False|False|True|True"},
+        {"{{ 5 is lower }}|{{ \"x\".swapcase() }}|{{ \"Hello W\u00F6rld \u01C6 \u00DF \u0391\u03A3\".swapcase() }}",
+         "False|X|hELLO w\u00D6RLD \u01C4 SS \u03B1\u03C2"},
+        {"{{ \"hELLO wORLD\".capitalize() }}|{{ \"hello world\".title() }}|{{ \"it's\".title() }}|{{ \"3rd\".title() }}",
+         "Hello world|Hello World|It'S|3Rd"},
+        {"{{ \"\uAB70\" | upper }}|{{ \"\u13A0\" | lower }}|{{ \"\u1C80\" | upper }}|{{ \"\u1FB3\" | upper }}|{{ \"\u1F88\" | lower }}|{{ \"\u1F88\" | upper }}",
+         "\u13A0|\uAB70|\u0412|\u0391\u0399|\u1F80|\u1F08\u0399"},
+        {"{{ \"\U00010428\" | upper }}|{{ \"\U00010400\" | lower }}|{{ \"\\u0345\" | upper }}",
+         "\U00010400|\U00010428|\u0399"},
+        {"{{ \"\u00C0\u00C9\u00CE \u00D5\u00DC\" | lower }}|{{ \"\u00E0\u00E9\u00EE \u00F5\u00FC\" | upper }}|{{ \"\u043F\u0440\u0438\u0432\u0435\u0442 \u043C\u0438\u0440\" | title }}",
+         "\u00E0\u00E9\u00EE \u00F5\u00FC|\u00C0\u00C9\u00CE \u00D5\u00DC|\u041F\u0440\u0438\u0432\u0435\u0442 \u041C\u0438\u0440"},
+    };
+    for (size_t i = 0U; i < sizeof(case_rows) / sizeof(case_rows[0]); ++i) {
+        jinja_expect(case_rows[i].tpl, case_rows[i].expected);
+    }
+    /* Case mapping keeps the trust of each source code point, also across expansions. */
+    {
+        const oai_chat_message um = {.role = "user", .content = (char *)"\xC3\x9F<|x|>",
+                                     .content_len = 7U, .has_content = true};
+        const char *tpl = "{{ 'ab' ~ (messages[0].content | upper) }}";
+        oai_jinja_prog *p = oai_jinja_compile(tpl, strlen(tpl));
+        CHECK(p != nullptr, "compile trust case");
+        oai_jinja_inputs in = {.messages = &um, .num_messages = 1U};
+        oai_tbuf out;
+        oai_tbuf_init(&out);
+        CHECK(oai_jinja_eval(p, &in, &out, nullptr, 0U) && strcmp(out.text.data, "abSS<|X|>") == 0,
+              "upper expands sharp s");
+        CHECK(tbuf_byte_trusted(&out, 0U) && tbuf_byte_trusted(&out, 1U) &&
+                  !tbuf_byte_trusted(&out, 2U) && !tbuf_byte_trusted(&out, 3U) &&
+                  !tbuf_byte_trusted(&out, 8U),
+              "case mapping preserves untrusted spans");
+        oai_tbuf_free(&out);
+        oai_jinja_free(p);
+    }
+
     printf("  [PASS] Jinja fix round 3\n");
 }
 
