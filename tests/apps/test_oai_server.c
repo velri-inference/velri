@@ -1656,58 +1656,155 @@ static void test_jinja_fix3(void) {
     jinja_expect_err("{{ -[1,2]|length }}", "unary -");
     jinja_expect_err("{{ -'a'|length }}", "unary -");
     jinja_expect_err("{{ 2 ** 62 ** 2 }}", "integer overflow");
-    /* J6: expression, block and macro recursion share one native stack budget. The reviewer's
-     * repros (62 macro levels x 22 parens, 60..63 levels x 60..62 blocks x 28..30 parens) each
-     * overflowed the stack; now every mix fails with a clean error (also under ASan), while the
-     * same shapes at ordinary depth render. */
-    static const struct {
-        int ifs;
-        int parens;
-        bool wrap_call;
-        int rec;
-    } deep_cases[] = {
-        {0, 22, true, 62},   /* review d.j2 */
-        {60, 0, false, 60},  /* deep1 */
-        {60, 28, false, 60}, /* deep2 */
-        {62, 30, false, 63}, /* deep3 */
-        {62, 30, true, 62},  /* deep4 */
-    };
-    for (size_t i = 0U; i < sizeof(deep_cases) / sizeof(deep_cases[0]); ++i) {
-        char *t = deep_macro_tpl(deep_cases[i].ifs, deep_cases[i].parens, deep_cases[i].wrap_call,
-                                 deep_cases[i].rec);
-        jinja_expect_err(t, "native stack budget");
-        free(t);
-    }
+    /* J6: expression, block and macro recursion share one native stack budget (the reviewer's
+     * deep shapes are checked against a small thread stack in test_jinja_fix4). */
     {
         char *t = deep_macro_tpl(2, 6, false, 6);
         jinja_expect(t, "654321");
         free(t);
     }
     {
-        /* Chains without parentheses or blocks (`- - -`, `not not`) recurse natively too. */
+        /* Chains without parentheses or blocks (`- - -`, `not not`) count as expression nesting. */
         const size_t reps = 20000U;
         char *t = (char *)malloc(16U + reps * 4U);
         if (!t) exit(1);
         size_t n = (size_t)snprintf(t, 16U, "{{ ");
         for (size_t k = 0U; k < reps; ++k) t[n++] = '-';
         n += (size_t)snprintf(t + n, 16U, "1 }}");
-        jinja_expect_err(t, "native stack budget");
+        jinja_expect_err(t, "expression nesting depth limit");
         n = (size_t)snprintf(t, 16U, "{{ ");
         for (size_t k = 0U; k < reps; ++k) {
             memcpy(t + n, "not ", 4U);
             n += 4U;
         }
         (void)snprintf(t + n, 16U, "true }}");
-        jinja_expect_err(t, "native stack budget");
+        jinja_expect_err(t, "expression nesting depth limit");
         free(t);
     }
 
     printf("  [PASS] Jinja fix round 3\n");
 }
 
+/* Evaluates one template on a thread with a given native stack: the budget follows the stack the
+ * evaluating thread really has, whatever its size. */
+typedef struct {
+    const char *tpl;
+    bool ok;
+    char err[256];
+    char *out;
+} jinja_stack_job;
+
+static void jinja_stack_job_main(void *raw) {
+    jinja_stack_job *job = (jinja_stack_job *)raw;
+    static const oai_chat_message m = {.role = "user"};
+    oai_jinja_prog *p = oai_jinja_compile(job->tpl, strlen(job->tpl));
+    if (!p) {
+        snprintf(job->err, sizeof(job->err), "compile failed");
+        return;
+    }
+    oai_jinja_inputs in = {.messages = &m, .num_messages = 1U};
+    oai_tbuf out;
+    oai_tbuf_init(&out);
+    job->ok = oai_jinja_eval(p, &in, &out, job->err, sizeof(job->err));
+    if (job->ok) {
+        const size_t len = out.text.len;
+        job->out = (char *)malloc(len + 1U);
+        if (job->out) {
+            if (len > 0U) memcpy(job->out, out.text.data, len);
+            job->out[len] = '\0';
+        }
+    }
+    oai_tbuf_free(&out);
+    oai_jinja_free(p);
+}
+
+/* `expected` non-null: must render exactly that; otherwise must fail with `err_needle`. */
+static void jinja_expect_on_stack(size_t stack_bytes, const char *tpl, const char *expected,
+                                  const char *err_needle) {
+    jinja_stack_job job = {.tpl = tpl};
+    oai_thread *t = nullptr;
+    CHECK(oai_thread_spawn_sized(&t, jinja_stack_job_main, &job, stack_bytes),
+          "spawn jinja eval thread");
+    oai_thread_join(t);
+    if (expected) {
+        if (!job.ok || !job.out || strcmp(job.out, expected) != 0) {
+            fprintf(stderr, "FAIL: stack %zu KiB: expected render '%.60s' got ok=%d '%.60s' err '%s'\n  tpl: %.200s\n",
+                    stack_bytes / 1024U, expected, job.ok, job.out ? job.out : "", job.err, tpl);
+            exit(1);
+        }
+    } else if (job.ok || strstr(job.err, err_needle) == nullptr) {
+        fprintf(stderr, "FAIL: stack %zu KiB: expected error '%s' got ok=%d err '%s'\n  tpl: %.200s\n",
+                stack_bytes / 1024U, err_needle, job.ok, job.err, tpl);
+        exit(1);
+    }
+    free(job.out);
+}
+
+/* "60,59,...,1," / "6059...1": the output of `m(n)` / of deep_macro_tpl(.., wrap_call=false, n). */
+static char *countdown_str(int n, const char *sep) {
+    char *s = (char *)malloc((size_t)n * 8U + 1U);
+    if (!s) exit(1);
+    size_t len = 0U;
+    for (int i = n; i > 0; --i) len += (size_t)sprintf(s + len, "%d%s", i, sep);
+    s[len] = '\0';
+    return s;
+}
+
 static void test_jinja_fix4(void) {
+    enum { SMALL_STACK = 512U * 1024U };
+    /* J8: request threads get an explicit 8 MiB stack and the budget follows it, so macro depth
+     * 60 with a realistic body renders in Release and under ASan; beyond 64 levels the counter
+     * gives its own clean error. */
+    {
+        const char *mt = "{% macro m(n) %}{% if n > 0 %}{{ n }},{{ m(n-1) }}{% endif %}{% endmacro %}";
+        char tpl[256];
+        char *exp60 = countdown_str(60, ",");
+        snprintf(tpl, sizeof(tpl), "%s{{ m(60) }}", mt);
+        jinja_expect_on_stack(OAI_THREAD_STACK_BYTES, tpl, exp60, nullptr);
+        snprintf(tpl, sizeof(tpl), "%s{{ m(64) }}", mt);
+        jinja_expect_on_stack(OAI_THREAD_STACK_BYTES, tpl, nullptr, "macro recursion depth limit");
+        /* The same template on a 512 KiB stack (macOS secondary threads, `ulimit -s 512`): the
+         * budget shrinks with the stack and the evaluation fails cleanly instead of overflowing. */
+        snprintf(tpl, sizeof(tpl), "%s{{ m(60) }}", mt);
+        jinja_expect_on_stack(SMALL_STACK, tpl, nullptr, "native stack budget");
+        char *exp20 = countdown_str(20, ",");
+        snprintf(tpl, sizeof(tpl), "%s{{ m(20) }}", mt);
+        jinja_expect_on_stack(SMALL_STACK, tpl, exp20, nullptr);
+        free(exp20);
+        free(exp60);
+    }
+    {
+        /* 60 macro levels x 60 nested blocks renders on a request thread. */
+        char *t = deep_macro_tpl(60, 0, false, 60);
+        char *exp = countdown_str(60, "");
+        jinja_expect_on_stack(OAI_THREAD_STACK_BYTES, t, exp, nullptr);
+        free(exp);
+        free(t);
+    }
+    {
+        /* The round-3 reviewer's overflow repros (62 macro levels x 22 parens, 60..63 levels x
+         * 60..62 blocks x 28..30 parens) fail cleanly on a 512 KiB stack (also under ASan). */
+        static const struct {
+            int ifs;
+            int parens;
+            bool wrap_call;
+            int rec;
+        } deep_cases[] = {
+            {0, 22, true, 62},   /* review d.j2 */
+            {60, 0, false, 60},  /* deep1 */
+            {60, 28, false, 60}, /* deep2 */
+            {62, 30, false, 63}, /* deep3 */
+            {62, 30, true, 62},  /* deep4 */
+        };
+        for (size_t i = 0U; i < sizeof(deep_cases) / sizeof(deep_cases[0]); ++i) {
+            char *t = deep_macro_tpl(deep_cases[i].ifs, deep_cases[i].parens,
+                                     deep_cases[i].wrap_call, deep_cases[i].rec);
+            jinja_expect_on_stack(SMALL_STACK, t, nullptr, "native stack budget");
+            free(t);
+        }
+    }
     /* J7: walks over values (==, in, tests, ordering, sort/unique, str/repr, tojson) are bounded
-     * by nesting depth, so a value nested 20000 deep fails cleanly instead of overflowing. */
+     * by nesting depth, so a value nested 20000 deep fails cleanly even on a 512 KiB stack. */
     {
         static const char nest[] = "{% set ns = namespace(x=[]) %}{% for i in range(20000) %}"
                                    "{% set ns.x = [ns.x] %}{% endfor %}";
@@ -1729,10 +1826,11 @@ static void test_jinja_fix4(void) {
         char tpl[256];
         for (size_t i = 0U; i < sizeof(vcases) / sizeof(vcases[0]); ++i) {
             snprintf(tpl, sizeof(tpl), "%s%s", nest, vcases[i].expr);
+            jinja_expect_on_stack(SMALL_STACK, tpl, nullptr, vcases[i].needle);
             jinja_expect_err(tpl, vcases[i].needle);
         }
         snprintf(tpl, sizeof(tpl), "%s{{ ns.x | length }}", nest);
-        jinja_expect(tpl, "1");
+        jinja_expect_on_stack(SMALL_STACK, tpl, "1", nullptr);
         /* Ordinary nesting still compares and prints as jinja2. */
         jinja_expect("{% set ns = namespace(x=[]) %}{% for i in range(3) %}{% set ns.x = [ns.x] %}"
                      "{% endfor %}{{ ns.x == ns.x }}{{ ns.x }}{{ [ns.x, [[[]]]] | sort | first }}",

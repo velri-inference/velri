@@ -1149,6 +1149,7 @@ typedef struct {
     uint32_t block_depth;
     uint32_t macro_depth;
     uintptr_t stack_base; /* frame address of oai_jinja_eval: origin of the native stack budget */
+    size_t stack_budget;  /* bytes below stack_base this evaluation may use (oai_jinja.h) */
     bool failed;
     j_flow_kind flow;
     jv_macro *pending_caller;
@@ -1166,15 +1167,25 @@ static void vm_set_err(j_vm *vm, const char *msg) {
 /* Expression, block and macro recursion share one native stack budget, measured in bytes from the
  * evaluation's entry frame. Counting levels per kind cannot bound the sum (a macro restarts the
  * expression and block counters) and frame sizes differ per build (ASan inflates them); the bytes
- * actually used bound every mix, so a request thread with a small stack (512 KiB on macOS) never
- * overflows. */
+ * actually used bound every mix. The budget comes from the stack the calling thread really has
+ * left (`vm_stack_budget`), so it is far above what realistic templates need on a request thread
+ * and still below the stack that exists on any thread, whatever its size. */
 static bool vm_stack_ok(j_vm *vm) {
     const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
     const uintptr_t used = (here > vm->stack_base) ? (here - vm->stack_base) : (vm->stack_base - here);
-    if (used <= OAI_JINJA_MAX_STACK_BYTES) return true;
+    if (used <= vm->stack_budget) return true;
     vm_set_err(vm, "chat template nesting exceeds the native stack budget");
     vm->failed = true;
     return false;
+}
+
+static size_t vm_stack_budget(void) {
+    size_t left = 0U;
+    if (!oai_thread_stack_remaining(&left)) return OAI_JINJA_FALLBACK_STACK_BYTES;
+    const size_t headroom =
+        (left / 2U < OAI_JINJA_STACK_HEADROOM_BYTES) ? left / 2U : OAI_JINJA_STACK_HEADROOM_BYTES;
+    const size_t budget = left - headroom;
+    return (budget < OAI_JINJA_MAX_STACK_BYTES) ? budget : OAI_JINJA_MAX_STACK_BYTES;
 }
 
 static bool vm_equal(j_vm *vm, jv a, jv b) {
@@ -3677,6 +3688,23 @@ static jv parse_postfix_from(j_expr *e, jv v, bool with_filter) {
     return v;
 }
 
+/* One level of expression nesting (parentheses, brackets, `not`, a unary sign): bounded by the
+ * expression depth limit and by the native stack budget. Pair with `ex_leave`. */
+static bool ex_enter(j_expr *e) {
+    if (e->vm->depth >= OAI_JINJA_MAX_EXPR_DEPTH) {
+        vm_set_err(e->vm, "chat template expression nesting depth limit exceeded");
+        e->vm->failed = true;
+        return false;
+    }
+    if (!vm_stack_ok(e->vm)) return false;
+    e->vm->depth++;
+    return true;
+}
+
+static void ex_leave(j_expr *e) {
+    e->vm->depth--;
+}
+
 static jv parse_unary(j_expr *e, bool with_filter);
 
 static jv eval_pow(j_vm *vm, jv lhs, jv rhs) {
@@ -3736,7 +3764,9 @@ static jv parse_unary(j_expr *e, bool with_filter) {
     if (ex_match_op(e, "-")) {
         ex_ws(e);
         e->neg_lit = e->pos < e->len && e->src[e->pos] >= '0' && e->src[e->pos] <= '9';
+        if (!ex_enter(e)) return jv_none();
         v = parse_unary(e, false);
+        ex_leave(e);
         if (e->min_lit) { /* `-9223372036854775808`: the literal already carries its sign */
             e->min_lit = false;
         } else if (!e->vm->failed && !e->skip) {
@@ -3760,7 +3790,9 @@ static jv parse_unary(j_expr *e, bool with_filter) {
             }
         }
     } else if (ex_match_op(e, "+")) {
+        if (!ex_enter(e)) return jv_none();
         v = parse_unary(e, false);
+        ex_leave(e);
         if (!e->vm->failed && !e->skip && v.kind == JV_UNDEF) {
             vm_set_err(e->vm, "unsupported unary '+' on Undefined");
             return jv_fail(e->vm);
@@ -4386,8 +4418,10 @@ static jv parse_cmp(j_expr *e) {
 
 static jv parse_not(j_expr *e) {
     if (ex_match_kw(e, "not")) {
-        if (!vm_stack_ok(e->vm)) return jv_none();
-        return jv_bool(!jv_truthy(parse_not(e)));
+        if (!ex_enter(e)) return jv_none();
+        const jv inner = parse_not(e);
+        ex_leave(e);
+        return jv_bool(!jv_truthy(inner));
     }
     return parse_cmp(e);
 }
@@ -4458,13 +4492,7 @@ static bool expr_has_inline_if(const j_expr *e) {
  * re-parsed live afterwards if `C` selects it. A missing `else` yields Undefined, as in Jinja2.
  */
 static jv parse_expr(j_expr *e) {
-    if (e->vm->depth >= OAI_JINJA_MAX_EXPR_DEPTH) {
-        vm_set_err(e->vm, "chat template expression nesting depth limit exceeded");
-        e->vm->failed = true;
-        return jv_none();
-    }
-    if (!vm_stack_ok(e->vm)) return jv_none();
-    e->vm->depth++;
+    if (!ex_enter(e)) return jv_none();
     const bool outer_skip = e->skip;
     const size_t start = e->pos;
     const bool maybe_cond = !outer_skip && expr_has_inline_if(e);
@@ -4492,7 +4520,7 @@ static jv parse_expr(j_expr *e) {
         e->pos = start;
         val = parse_or(e);
     }
-    e->vm->depth--;
+    ex_leave(e);
     return val;
 }
 
@@ -5219,6 +5247,7 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, 
     memset(&vm, 0, sizeof(vm));
     vm.out = out;
     vm.stack_base = (uintptr_t)__builtin_frame_address(0);
+    vm.stack_budget = vm_stack_budget();
     vm.now_unix_sec = inputs->now_unix_sec;
 
     if (!vm_push_scope(&vm)) {

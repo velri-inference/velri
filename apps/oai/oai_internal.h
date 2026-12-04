@@ -108,7 +108,17 @@ void oai_wakeup_drain(oai_wakeup *w);
 
 int64_t oai_unix_time_sec(void);
 
+/* Stack size of every thread `oai_thread_spawn` creates (a reservation, committed lazily). The
+ * default differs per platform (8 MiB glibc, 512 KiB macOS secondary threads, 1 MiB Windows), and
+ * the chat-template evaluator sizes its recursion budget from this value (`oai_jinja.h`). */
+enum { OAI_THREAD_STACK_BYTES = 8U * 1024U * 1024U };
+
 bool oai_thread_spawn(oai_thread **out_t, oai_thread_fn fn, void *arg);
+/* `oai_thread_spawn` with an explicit stack size in bytes (tests use small stacks). */
+bool oai_thread_spawn_sized(oai_thread **out_t, oai_thread_fn fn, void *arg, size_t stack_bytes);
+/* Bytes of native stack left below the caller's frame on the current thread (stacks grow down on
+ * every supported target). False when the platform cannot report the current thread's stack. */
+bool oai_thread_stack_remaining(size_t *out_bytes);
 void oai_thread_join(oai_thread *t);
 bool oai_mutex_create(oai_mutex **out_m);
 void oai_mutex_destroy(oai_mutex *m);
