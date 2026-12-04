@@ -1,4 +1,5 @@
 #include "tokenizer/tokenizer_internal.h"
+#include "tokenizer/unicode_tables.h"
 
 #include <string.h>
 
@@ -107,62 +108,14 @@ bool velri_tok_utf8_to_byte(const char *s, size_t len, size_t *consumed, uint8_t
     return false;
 }
 
-static bool is_cp_space(uint32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' ||
-           cp == 0x00A0U || cp == 0x1680U || (cp >= 0x2000U && cp <= 0x200AU) ||
-           cp == 0x2028U || cp == 0x2029U || cp == 0x202FU || cp == 0x205FU || cp == 0x3000U;
-}
+/* Exact Unicode classes (generated tables, see tools/gen_unicode_tables.py). */
+static inline uint32_t cp_category_bit(uint32_t cp) { return 1U << velri_unicode_category(cp); }
 
-static bool is_cp_digit(uint32_t cp) {
-    if (cp >= '0' && cp <= '9') return true;
-    if (cp < 0x0660U) return false;
-    return (cp >= 0x0660U && cp <= 0x0669U) || /* Arabic-Indic */
-           (cp >= 0x06F0U && cp <= 0x06F9U) || /* Extended Arabic-Indic */
-           (cp >= 0x0966U && cp <= 0x096FU) || /* Devanagari */
-           (cp >= 0x09E6U && cp <= 0x09EFU) || /* Bengali */
-           (cp >= 0x0A66U && cp <= 0x0A6FU) || /* Gurmukhi */
-           (cp >= 0x0AE6U && cp <= 0x0AEFU) || /* Gujarati */
-           (cp >= 0x0B66U && cp <= 0x0B6FU) || /* Oriya */
-           (cp >= 0x0BE6U && cp <= 0x0BEFU) || /* Tamil */
-           (cp >= 0x0C66U && cp <= 0x0C6FU) || /* Telugu */
-           (cp >= 0x0CE6U && cp <= 0x0CEFU) || /* Kannada */
-           (cp >= 0x0D66U && cp <= 0x0D6FU) || /* Malayalam */
-           (cp >= 0x0E50U && cp <= 0x0E59U) || /* Thai */
-           (cp >= 0x0ED0U && cp <= 0x0ED9U) || /* Lao */
-           (cp >= 0x0F20U && cp <= 0x0F29U) || /* Tibetan */
-           (cp >= 0x1040U && cp <= 0x1049U) || /* Myanmar */
-           (cp >= 0xFF10U && cp <= 0xFF19U);   /* Fullwidth digits */
-}
+static bool is_cp_space(uint32_t cp) { return velri_unicode_is_space(cp); }
 
-static bool is_cp_letter(uint32_t cp) {
-    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
-    if (cp < 0x80U || is_cp_digit(cp)) return false;
-    if (cp >= 0x00C0U && cp <= 0x02FFU) return cp != 0x00D7U && cp != 0x00F7U; /* Latin + Ext */
-    if (cp >= 0x0370U && cp <= 0x052FU) return true; /* Greek, Cyrillic, Armenian */
-    if (cp >= 0x0531U && cp <= 0x0587U) return true; /* Armenian letters */
-    if (cp >= 0x0590U && cp <= 0x06FFU) return cp != 0x060CU && cp != 0x061BU && cp != 0x061FU;
-    if (cp >= 0x0900U && cp <= 0x137FU) {
-        /* Exclude common Indic/Thai/Tibetan punctuation (danda, currency, section marks). */
-        if (cp == 0x0964U || cp == 0x0965U || cp == 0x0E3FU || cp == 0x0E4FU ||
-            cp == 0x0E5AU || cp == 0x0E5BU || (cp >= 0x0F04U && cp <= 0x0F12U)) {
-            return false;
-        }
-        return true;
-    }
-    if (cp >= 0x1E00U && cp <= 0x1FFFU) return true; /* Latin Ext Additional / Greek Ext */
-    if (cp >= 0x2C60U && cp <= 0x2C7FU) return true; /* Latin Ext-C */
-    if (cp >= 0x2DE0U && cp <= 0x2DFFU) return true; /* Cyrillic Ext-A */
-    if (cp >= 0x3040U && cp <= 0x30FFU) return cp != 0x30FBU; /* Hiragana & Katakana */
-    if (cp >= 0x3400U && cp <= 0x9FFFU) return true; /* CJK Unified Ideographs */
-    if (cp >= 0xA640U && cp <= 0xA69FU) return true; /* Cyrillic Ext-B */
-    if (cp >= 0xA720U && cp <= 0xA7FFU) return true; /* Latin Ext-D */
-    if (cp >= 0xAC00U && cp <= 0xD7AFU) return true; /* Hangul Syllables */
-    if (cp >= 0xF900U && cp <= 0xFAFFU) return true; /* CJK Compatibility Ideographs */
-    if ((cp >= 0xFF21U && cp <= 0xFF3AU) || (cp >= 0xFF41U && cp <= 0xFF5AU)) return true; /* Fullwidth Latin */
-    if (cp >= 0xFF66U && cp <= 0xFF9FU) return true; /* Halfwidth Katakana */
-    if (cp >= 0x20000U && cp <= 0x2FA1FU) return true; /* CJK Ext-B..F + Compat Supp */
-    return false;
-}
+static bool is_cp_digit(uint32_t cp) { return (cp_category_bit(cp) & VELRI_UCM_N) != 0U; }
+
+static bool is_cp_letter(uint32_t cp) { return (cp_category_bit(cp) & VELRI_UCM_L) != 0U; }
 
 static size_t match_contraction(const char *s, size_t rem, bool case_insensitive) {
     if (rem < 2U || s[0] != '\'') return 0U;
@@ -179,6 +132,10 @@ static size_t match_contraction(const char *s, size_t rem, bool case_insensitive
     if (lc1 == 's' || lc1 == 't' || lc1 == 'm' || lc1 == 'd') {
         return 2U;
     }
+    /* `(?i:'s)` also matches U+017F LATIN SMALL LETTER LONG S, which case-folds to `s`. */
+    if (case_insensitive && rem >= 3U && (uint8_t)c1 == 0xC5U && (uint8_t)s[2] == 0xBFU) {
+        return 3U;
+    }
     return 0U;
 }
 
@@ -191,6 +148,7 @@ static void peek_cp(const char *s, size_t rem, uint32_t *out_cp, size_t *out_ste
     (void)velri_tok_utf8_decode_cp(s, rem, out_cp, out_step);
 }
 
+/* [^\s\p{L}\p{N}] */
 static bool is_cp_symbol(uint32_t cp) {
     return !is_cp_space(cp) && !is_cp_letter(cp) && !is_cp_digit(cp);
 }
@@ -270,44 +228,64 @@ static velri_rc split_gpt2_regex(const char *text, size_t len, velri_pretok_emit
     return VELRI_RC_OK;
 }
 
-static bool is_cp_upper(uint32_t cp) {
-    if (cp >= 'A' && cp <= 'Z') return true;
-    if (cp >= 0x00C0U && cp <= 0x00DEU && cp != 0x00D7U) return true;
-    if (cp >= 0x0391U && cp <= 0x03ABU && cp != 0x03A2U) return true;
-    if (cp >= 0x0400U && cp <= 0x042FU) return true;
-    return false;
-}
+/* o200k word classes: the "upper" part is [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}], the "lower" part is
+ * [\p{Ll}\p{Lm}\p{Lo}\p{M}]. Lm, Lo and M belong to both. */
+enum {
+    O200K_UPPER = (1U << VELRI_UC_Lu) | (1U << VELRI_UC_Lt) | (1U << VELRI_UC_Lm) |
+                  (1U << VELRI_UC_Lo) | VELRI_UCM_M,
+    O200K_LOWER = (1U << VELRI_UC_Ll) | (1U << VELRI_UC_Lm) | (1U << VELRI_UC_Lo) | VELRI_UCM_M
+};
 
-static bool is_cp_lower(uint32_t cp) {
-    if (cp >= 'a' && cp <= 'z') return true;
-    if (cp >= 0x00DFU && cp <= 0x00FFU && cp != 0x00F7U) return true;
-    if (cp >= 0x03B1U && cp <= 0x03CBU) return true;
-    if (cp >= 0x0430U && cp <= 0x045FU) return true;
-    return false;
-}
+static bool is_cp_o200k_upper(uint32_t cp) { return (cp_category_bit(cp) & O200K_UPPER) != 0U; }
 
-static size_t match_o200k_word(const char *p, size_t rem, size_t start_off) {
-    size_t pos = start_off;
-    size_t n_upper = 0U;
+static bool is_cp_o200k_lower(uint32_t cp) { return (cp_category_bit(cp) & O200K_LOWER) != 0U; }
+
+/* Matches `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?` (lower_first)
+ * or `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?` at `off`, with the
+ * backtracking semantics of the regex. Returns the end offset or 0 when there is no match. */
+static size_t match_o200k_alt(const char *p, size_t rem, size_t off, bool lower_first) {
+    size_t pos = off;
+    size_t last_lowerable = SIZE_MAX; /* start of the last upper-run char that is also lower */
     while (pos < rem) {
         uint32_t c = 0U;
         size_t st = 0U;
         peek_cp(p + pos, rem - pos, &c, &st);
-        if (!is_cp_letter(c) || is_cp_lower(c)) break;
+        if (!is_cp_o200k_upper(c)) break;
+        if (is_cp_o200k_lower(c)) last_lowerable = pos;
         pos += st;
-        n_upper++;
     }
-    size_t n_lower = 0U;
-    while (pos < rem) {
+    size_t end = 0U;
+    if (lower_first) {
+        /* Greedy upper run, then backtrack until a lower char follows it. */
+        size_t k = SIZE_MAX;
         uint32_t c = 0U;
         size_t st = 0U;
-        peek_cp(p + pos, rem - pos, &c, &st);
-        if (!is_cp_letter(c) || is_cp_upper(c)) break;
-        pos += st;
-        n_lower++;
+        if (pos < rem) {
+            peek_cp(p + pos, rem - pos, &c, &st);
+            if (is_cp_o200k_lower(c)) k = pos;
+        }
+        if (k == SIZE_MAX) k = last_lowerable;
+        if (k == SIZE_MAX) return 0U;
+        end = scan_cp_run(p, rem, k, is_cp_o200k_lower, 0);
+    } else {
+        if (pos == off) return 0U;
+        end = scan_cp_run(p, rem, pos, is_cp_o200k_lower, 0);
     }
-    if (n_upper == 0U && n_lower == 0U) return 0U;
-    return pos + match_contraction(p + pos, rem - pos, true);
+    return end + match_contraction(p + end, rem - end, true);
+}
+
+/* `[^\r\n\p{L}\p{N}]?` + one of the two word alternatives; returns match length or 0. */
+static size_t match_o200k_word(const char *p, size_t rem, uint32_t cp0, size_t step0) {
+    bool prefix_ok = cp0 != '\r' && cp0 != '\n' && !is_cp_letter(cp0) && !is_cp_digit(cp0);
+    for (int alt = 0; alt < 2; ++alt) {
+        if (prefix_ok && rem > step0) {
+            size_t end = match_o200k_alt(p, rem, step0, alt == 0);
+            if (end > 0U) return end;
+        }
+        size_t end = match_o200k_alt(p, rem, 0U, alt == 0);
+        if (end > 0U) return end;
+    }
+    return 0U;
 }
 
 static velri_rc split_modern_regex(const char *text, size_t len, int max_digits,
@@ -326,18 +304,16 @@ static velri_rc split_modern_regex(const char *text, size_t len, int max_digits,
             peek_cp(p, rem, &cp0, &step0);
 
             /* [^\r\n\p{L}\p{N}]?<letter-run> */
-            if (is_cp_letter(cp0)) {
-                emit_len = case_aware_words ? match_o200k_word(p, rem, 0U)
-                                            : scan_cp_run(p, rem, step0, is_cp_letter, 0);
+            if (case_aware_words) {
+                emit_len = match_o200k_word(p, rem, cp0, step0);
+            } else if (is_cp_letter(cp0)) {
+                emit_len = scan_cp_run(p, rem, step0, is_cp_letter, 0);
             } else if (cp0 != '\r' && cp0 != '\n' && !is_cp_digit(cp0) && rem > step0) {
                 uint32_t cp1 = 0U;
                 size_t step1 = 0U;
                 peek_cp(p + step0, rem - step0, &cp1, &step1);
                 if (is_cp_letter(cp1)) {
-                    size_t wend =
-                        case_aware_words ? match_o200k_word(p, rem, step0)
-                                         : scan_cp_run(p, rem, step0 + step1, is_cp_letter, 0);
-                    if (wend > step0) emit_len = wend;
+                    emit_len = scan_cp_run(p, rem, step0 + step1, is_cp_letter, 0);
                 }
             }
 
@@ -395,8 +371,72 @@ static bool is_cp_ascii_letter(uint32_t cp) {
     return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
 }
 
-static bool is_cp_ds_letter_or_mark(uint32_t cp) {
-    return is_cp_letter(cp) || (cp >= 0x0300U && cp <= 0x036FU);
+/* [\p{L}\p{M}] */
+static bool is_cp_letter_or_mark(uint32_t cp) {
+    return (cp_category_bit(cp) & (VELRI_UCM_L | VELRI_UCM_M)) != 0U;
+}
+
+/* [\p{P}\p{S}] */
+static bool is_cp_punct_or_symbol(uint32_t cp) {
+    return (cp_category_bit(cp) & (VELRI_UCM_P | VELRI_UCM_S)) != 0U;
+}
+
+/* [^\r\n\p{L}\p{P}\p{S}] */
+static bool is_cp_ds_word_prefix(uint32_t cp) {
+    return cp != '\r' && cp != '\n' &&
+           (cp_category_bit(cp) & (VELRI_UCM_L | VELRI_UCM_P | VELRI_UCM_S)) == 0U;
+}
+
+/* Length of the DeepSeek stage-3 match at `p`, or 0 when no alternative matches there. */
+static size_t match_deepseek_main(const char *p, size_t rem) {
+    uint32_t cp0 = 0U;
+    size_t step0 = 0U;
+    peek_cp(p, rem, &cp0, &step0);
+
+    /* Alt 1: [ASCII punct][A-Za-z]+ */
+    if (is_cp_ascii_punct(cp0) && rem > step0) {
+        uint32_t cp1 = 0U;
+        size_t step1 = 0U;
+        peek_cp(p + step0, rem - step0, &cp1, &step1);
+        if (is_cp_ascii_letter(cp1)) {
+            return scan_cp_run(p, rem, step0 + step1, is_cp_ascii_letter, 0);
+        }
+    }
+
+    /* Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ */
+    if (is_cp_ds_word_prefix(cp0) && rem > step0) {
+        uint32_t cp1 = 0U;
+        size_t step1 = 0U;
+        peek_cp(p + step0, rem - step0, &cp1, &step1);
+        if (is_cp_letter_or_mark(cp1)) {
+            return scan_cp_run(p, rem, step0 + step1, is_cp_letter_or_mark, 0);
+        }
+    }
+    if (is_cp_letter_or_mark(cp0)) {
+        return scan_cp_run(p, rem, step0, is_cp_letter_or_mark, 0);
+    }
+
+    /* Alt 3:  ?[\p{P}\p{S}]+[\r\n]* */
+    {
+        size_t start_sym = 0U;
+        uint32_t sym_cp = cp0;
+        size_t sym_step = step0;
+        if (cp0 == ' ' && rem > 1U) {
+            start_sym = 1U;
+            peek_cp(p + 1U, rem - 1U, &sym_cp, &sym_step);
+        }
+        if (is_cp_punct_or_symbol(sym_cp)) {
+            size_t end = scan_cp_run(p, rem, start_sym + sym_step, is_cp_punct_or_symbol, 0);
+            while (end < rem && (p[end] == '\r' || p[end] == '\n')) end++;
+            return end;
+        }
+    }
+
+    /* Alt 4-6: \s*[\r\n]+|\s+(?!\S)|\s+ */
+    if (is_cp_space(cp0)) {
+        return scan_ws_run(p, rem, cp0, step0, true);
+    }
+    return 0U;
 }
 
 static velri_rc split_deepseek_main(const char *text, size_t len, velri_pretok_emit_fn emit,
@@ -405,64 +445,33 @@ static velri_rc split_deepseek_main(const char *text, size_t len, velri_pretok_e
      * [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
      * | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
      * |  ?[\p{P}\p{S}]+[\r\n]*
-     * | \s*[\r\n]+ | \s+(?!\S) | \s+ */
+     * | \s*[\r\n]+ | \s+(?!\S) | \s+
+     * Isolated: text no alternative matches (controls, format and unassigned characters) is
+     * emitted as one piece between the matches. */
     size_t pos = 0U;
+    size_t gap_start = 0U;
     while (pos < len) {
         size_t rem = len - pos;
         const char *p = text + pos;
-        uint32_t cp0 = 0U;
-        size_t step0 = 0U;
-        peek_cp(p, rem, &cp0, &step0);
-        size_t emit_len = 0U;
-
-        /* Alt 1: [ASCII punct][A-Za-z]+ */
-        if (is_cp_ascii_punct(cp0) && rem > step0) {
-            uint32_t cp1 = 0U;
-            size_t step1 = 0U;
-            peek_cp(p + step0, rem - step0, &cp1, &step1);
-            if (is_cp_ascii_letter(cp1)) {
-                emit_len = scan_cp_run(p, rem, step0 + step1, is_cp_ascii_letter, 0);
-            }
-        }
-
-        /* Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ */
+        size_t emit_len = match_deepseek_main(p, rem);
         if (emit_len == 0U) {
-            if (is_cp_ds_letter_or_mark(cp0)) {
-                emit_len = scan_cp_run(p, rem, step0, is_cp_ds_letter_or_mark, 0);
-            } else if (cp0 != '\r' && cp0 != '\n' && !is_cp_symbol(cp0) && rem > step0) {
-                uint32_t cp1 = 0U;
-                size_t step1 = 0U;
-                peek_cp(p + step0, rem - step0, &cp1, &step1);
-                if (is_cp_ds_letter_or_mark(cp1)) {
-                    emit_len = scan_cp_run(p, rem, step0 + step1, is_cp_ds_letter_or_mark, 0);
-                }
-            }
+            uint32_t cp = 0U;
+            size_t step = 0U;
+            peek_cp(p, rem, &cp, &step);
+            pos += step;
+            continue;
         }
-
-        /* Alt 3:  ?[\p{P}\p{S}]+[\r\n]* */
-        if (emit_len == 0U && (!is_cp_space(cp0) || (cp0 == ' ' && rem > 1U))) {
-            size_t start_sym = 0U;
-            uint32_t sym_cp = cp0;
-            size_t sym_step = step0;
-            if (cp0 == ' ') {
-                start_sym = 1U;
-                peek_cp(p + 1U, rem - 1U, &sym_cp, &sym_step);
-            }
-            if (is_cp_symbol(sym_cp)) {
-                size_t end = scan_cp_run(p, rem, start_sym + sym_step, is_cp_symbol, 0);
-                while (end < rem && (p[end] == '\r' || p[end] == '\n')) end++;
-                emit_len = end;
-            }
+        if (pos > gap_start) {
+            velri_rc rc = emit(text + gap_start, pos - gap_start, user);
+            if (rc != VELRI_RC_OK) return rc;
         }
-
-        /* Alt 4-6: \s*[\r\n]+|\s+(?!\S)|\s+ */
-        if (emit_len == 0U) {
-            emit_len = scan_ws_run(p, rem, cp0, step0, true);
-        }
-
         velri_rc rc = emit(p, emit_len, user);
         if (rc != VELRI_RC_OK) return rc;
         pos += emit_len;
+        gap_start = pos;
+    }
+    if (len > gap_start) {
+        return emit(text + gap_start, len - gap_start, user);
     }
     return VELRI_RC_OK;
 }

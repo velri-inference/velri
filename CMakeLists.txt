@@ -233,6 +233,7 @@ endif()
 
 add_library(velri_engine_rt OBJECT
     src/tokenizer/pretok.c
+    src/tokenizer/unicode_tables.c
     src/tokenizer/tokenizer.c
     src/runtime/sampler.c
     src/runtime/context.c

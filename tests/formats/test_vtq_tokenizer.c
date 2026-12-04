@@ -2191,6 +2191,55 @@ static void test_prefix_schemes(void) {
     printf("  [PASS] prefix scheme per segment (Prepend / Metaspace always / first; JSON + typed)\n");
 }
 
+/* ---- Pre-tokenizer splits on exact Unicode classes (goldens from HuggingFace `tokenizers`) ---- */
+
+typedef struct {
+    velri_pretok_mode mode;
+    const char *text;
+    const char *pieces; /* expected pieces joined with 0x1F */
+} pretok_golden;
+
+static const pretok_golden k_pretok_goldens[] = {
+#include "pretok_golden.inc"
+};
+
+typedef struct {
+    char buf[1024];
+    size_t len;
+} pretok_collect;
+
+static velri_rc collect_piece(const char *piece, size_t piece_len, void *user) {
+    pretok_collect *c = (pretok_collect *)user;
+    if (c->len + piece_len + 1U >= sizeof(c->buf)) return VELRI_RC_ERR_OVERFLOW;
+    if (c->len > 0U) c->buf[c->len++] = '\x1f';
+    memcpy(c->buf + c->len, piece, piece_len);
+    c->len += piece_len;
+    c->buf[c->len] = '\0';
+    return VELRI_RC_OK;
+}
+
+static void test_pretok_unicode_goldens(void) {
+    for (size_t i = 0U; i < sizeof(k_pretok_goldens) / sizeof(k_pretok_goldens[0]); ++i) {
+        const pretok_golden *g = &k_pretok_goldens[i];
+        pretok_collect c = {.len = 0U};
+        c.buf[0] = '\0';
+        CHECK_RC(velri_pretok_split(g->mode, false, g->text, strlen(g->text), collect_piece, &c),
+                 "pretok split");
+        if (strcmp(c.buf, g->pieces) != 0) {
+            fprintf(stderr, "FAIL: pretok golden %zu (mode %d) text:", i, (int)g->mode);
+            for (const char *t = g->text; *t != '\0'; ++t) fprintf(stderr, " %02x", (unsigned char)*t);
+            fprintf(stderr, "\n  want:");
+            for (const char *t = g->pieces; *t != '\0'; ++t) fprintf(stderr, " %02x", (unsigned char)*t);
+            fprintf(stderr, "\n  got: ");
+            for (const char *t = c.buf; *t != '\0'; ++t) fprintf(stderr, " %02x", (unsigned char)*t);
+            fprintf(stderr, "\n");
+            exit(1);
+        }
+    }
+    printf("  [PASS] pre-tokenizer splits on exact Unicode classes (%zu goldens vs HF)\n",
+           sizeof(k_pretok_goldens) / sizeof(k_pretok_goldens[0]));
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -2209,6 +2258,7 @@ int main(void) {
     printf("Testing .vtq v2 weight loader and BPE tokenizer:\n");
     test_vtq_roundtrip_and_dtypes(dir);
     test_prefix_schemes();
+    test_pretok_unicode_goldens();
     /* Verify W8A8 `.vtq` container loads cleanly and `"bos_token_id": null` clears `<|endoftext|>` BOS. */
     {
         enum { VOCAB = 8, MAX_POS = 8, HIDDEN = 8, LAYERS = 1, HEADS = 1, KV_HEADS = 1, HD = 8, FF = 8 };
