@@ -3860,6 +3860,47 @@ static jv parse_or(j_expr *e) {
     return lhs;
 }
 
+/*
+ * True when the expression starting at `e->pos` contains a top-level inline-if keyword before
+ * it ends (unmatched closer, top-level `,` or `:`). A conservative scan: it may only be wrong
+ * in the "yes" direction, which merely costs one extra skip-mode pass.
+ */
+static bool expr_has_inline_if(const j_expr *e) {
+    int depth = 0;
+    char in_q = '\0';
+    for (size_t i = e->pos; i < e->len; ++i) {
+        char c = e->src[i];
+        if (in_q != '\0') {
+            if (c == '\\' && i + 1U < e->len) {
+                i++;
+            } else if (c == in_q) {
+                in_q = '\0';
+            }
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            in_q = c;
+        } else if (c == '(' || c == '[' || c == '{') {
+            depth++;
+        } else if (c == ')' || c == ']' || c == '}') {
+            if (depth == 0) return false;
+            depth--;
+        } else if (depth == 0 && (c == ',' || c == ':')) {
+            return false;
+        } else if (depth == 0 && c == 'i' && i + 1U < e->len && e->src[i + 1U] == 'f' &&
+                   (i == e->pos || !is_id_cont(e->src[i - 1U])) &&
+                   (i + 2U == e->len || !is_id_cont(e->src[i + 2U]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * `X if C else Y`: only the taken branch is evaluated. `X` precedes `C` in the source, so when an
+ * inline-if follows it is first parsed in skip mode (no evaluation, no semantic errors) and
+ * re-parsed live afterwards if `C` selects it. A missing `else` yields Undefined, as in Jinja2.
+ */
 static jv parse_expr(j_expr *e) {
     if (e->vm->depth >= OAI_JINJA_MAX_EXPR_DEPTH) {
         vm_set_err(e->vm, "chat template expression nesting depth limit exceeded");
@@ -3867,17 +3908,32 @@ static jv parse_expr(j_expr *e) {
         return jv_none();
     }
     e->vm->depth++;
+    const bool outer_skip = e->skip;
+    const size_t start = e->pos;
+    const bool maybe_cond = !outer_skip && expr_has_inline_if(e);
+    if (maybe_cond) e->skip = true;
     jv val = parse_or(e);
+    e->skip = outer_skip;
     if (!e->vm->failed && ex_match_kw(e, "if")) {
         jv cond = parse_or(e);
-        jv alt = jv_str_view("", 0U);
-        if (ex_match_kw(e, "else")) {
-            bool saved = e->skip;
-            if (jv_truthy(cond)) e->skip = true;
+        const bool take_val = jv_truthy(cond);
+        jv alt = jv_undef();
+        size_t end_pos = e->pos;
+        if (!e->vm->failed && ex_match_kw(e, "else")) {
+            e->skip = outer_skip || take_val;
             alt = parse_expr(e);
-            e->skip = saved;
+            e->skip = outer_skip;
+            end_pos = e->pos;
         }
-        val = jv_truthy(cond) ? val : alt;
+        if (maybe_cond && take_val && !e->vm->failed) {
+            e->pos = start;
+            val = parse_or(e);
+            e->pos = end_pos;
+        }
+        val = take_val ? val : alt;
+    } else if (maybe_cond && !e->vm->failed) {
+        e->pos = start;
+        val = parse_or(e);
     }
     e->vm->depth--;
     return val;

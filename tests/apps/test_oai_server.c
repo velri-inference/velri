@@ -1388,6 +1388,81 @@ static void test_jinja_completeness(void) {
     printf("  [PASS] Jinja completeness (macro/call, block set, break/continue, loop filter, floats/**//, all filters & tests, HF trim/lstrip)\n");
 }
 
+/* Render `tpl` against one tool-less user message; expected strings come from jinja2 3.x
+ * (`ImmutableSandboxedEnvironment`, trim_blocks, lstrip_blocks), never from memory. */
+static void jinja_expect(const char *tpl, const char *expected) {
+    static const oai_chat_message m = {.role = "user"};
+    oai_jinja_prog *p = oai_jinja_compile(tpl, strlen(tpl));
+    if (!p) {
+        fprintf(stderr, "FAIL: compile: %s\n", tpl);
+        exit(1);
+    }
+    oai_jinja_inputs in = {.messages = &m, .num_messages = 1U, .bos_token = "<s>",
+                           .eos_token = "</s>"};
+    oai_tbuf out;
+    oai_tbuf_init(&out);
+    char err[256] = {0};
+    if (!oai_jinja_eval(p, &in, &out, err, sizeof(err))) {
+        fprintf(stderr, "FAIL: eval error '%s' for: %s\n", err, tpl);
+        exit(1);
+    }
+    const char *got = out.text.data ? out.text.data : "";
+    if (strcmp(got, expected) != 0) {
+        fprintf(stderr, "FAIL: jinja mismatch for: %s\n  got:      %s\n  expected: %s\n", tpl, got,
+                expected);
+        exit(1);
+    }
+    oai_tbuf_free(&out);
+    oai_jinja_free(p);
+}
+
+/* The template must compile and fail at eval with an error containing `needle`. */
+static void jinja_expect_err(const char *tpl, const char *needle) {
+    static const oai_chat_message m = {.role = "user"};
+    oai_jinja_prog *p = oai_jinja_compile(tpl, strlen(tpl));
+    if (!p) {
+        fprintf(stderr, "FAIL: compile: %s\n", tpl);
+        exit(1);
+    }
+    oai_jinja_inputs in = {.messages = &m, .num_messages = 1U};
+    oai_tbuf out;
+    oai_tbuf_init(&out);
+    char err[256] = {0};
+    if (oai_jinja_eval(p, &in, &out, err, sizeof(err)) || strstr(err, needle) == nullptr) {
+        fprintf(stderr, "FAIL: expected error '%s' for: %s (got '%s')\n", needle, tpl, err);
+        exit(1);
+    }
+    oai_tbuf_free(&out);
+    oai_jinja_free(p);
+}
+
+static void test_jinja_fix3(void) {
+    /* J1: the untaken branch of `X if C else Y` / `and` / `or` is never evaluated. */
+    jinja_expect("{{ x + 1 if x is defined else 0 }}", "0");
+    jinja_expect("{% for m in messages %}{{ m.tool_calls | tojson if m.tool_calls else '[]' }}{% endfor %}",
+                 "[]");
+    jinja_expect("{% for m in [{'role': 'a'}] %}{{ m.content + '\\n' if m.content is defined else '' }}{% endfor %}",
+                 "");
+    jinja_expect("{{ 'a' if true else raise_exception('boom') }}", "a");
+    jinja_expect("{{ raise_exception('boom') if false else 'ok' }}", "ok");
+    jinja_expect_err("{{ raise_exception('boom') if true else 'ok' }}", "boom");
+    jinja_expect("{{ (x is defined and x + 1) if x is defined else 'q' }}", "q");
+    jinja_expect("{{ undef.foo if false else 'k' }}", "k");
+    jinja_expect("{{ undef | tojson if false else 'z' }}", "z");
+    jinja_expect("{{ undef() if false else 'k' }}", "k");
+    jinja_expect("{{ 9223372036854775807 + 1 if false else 'k' }}", "k");
+    jinja_expect("{{ ('a' if (1 if false else 0) else 'b' + undef) if false else 'q' }}", "q");
+    jinja_expect("{{ 1 if false else 2 if true else 3 }}", "2");
+    jinja_expect("{{ [1 if true else 2, 3 if false else 4] }}", "[1, 4]");
+    jinja_expect("{{ x is defined and x + 1 }}|{{ x is not defined or x + 1 }}", "False|True");
+    /* A missing `else` yields Undefined, not an empty string. */
+    jinja_expect("{{ (1 if false) is defined }}", "False");
+    /* The taken branch is still evaluated (and fails) as before. */
+    jinja_expect_err("{{ undef.foo if true else 'k' }}", "undefined");
+
+    printf("  [PASS] Jinja fix round 3\n");
+}
+
 static char *read_file_all(const char *path, size_t *out_len) {
     FILE *f = fopen(path, "rb");
     if (!f) return nullptr;
@@ -2504,6 +2579,7 @@ int main(void) {
     test_special_token_safety();
     test_full_messages_and_template_vars();
     test_jinja_completeness();
+    test_jinja_fix3();
     test_hf_template_goldens_and_injection();
 
     /* Build a tiny deterministic GPT-2 + BPE tokenizer for end-to-end HTTP/SSE testing. */
