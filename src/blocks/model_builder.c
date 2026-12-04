@@ -124,7 +124,7 @@ void velri_blocks_defer_add(velri_model_builder *mb, velri_tensor res, velri_ten
     mb->pending_dev = dev;
 }
 
-void velri_blocks_flush_pending_add(velri_model_builder *mb) {
+void velri_blocks_flush_pending_add_for(velri_model_builder *mb, velri_tensor *io_x) {
     if (!mb || !mb->has_pending_add) {
         return;
     }
@@ -142,8 +142,16 @@ void velri_blocks_flush_pending_add(velri_model_builder *mb) {
     velri_device_id prev_store = mb->cur_store_dev;
     velri_device_id prev_compute = mb->cur_compute_dev;
     velri_b_set_devices(mb->gb, prev_store, dev);
-    (void)velri_b_add_inplace(mb->gb, res, delta);
+    velri_tensor updated = velri_b_add_inplace(mb->gb, res, delta);
     velri_b_set_devices(mb->gb, prev_store, prev_compute);
+    if (io_x && updated.valid && io_x->valid && io_x->storage_id == res.storage_id &&
+        io_x->view_id == res.view_id) {
+        *io_x = updated;
+    }
+}
+
+void velri_blocks_flush_pending_add(velri_model_builder *mb) {
+    velri_blocks_flush_pending_add_for(mb, nullptr);
 }
 
 void velri_mb_destroy(velri_model_builder *mb) {

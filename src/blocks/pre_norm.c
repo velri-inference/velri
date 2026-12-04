@@ -56,7 +56,7 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
         x.dtype == VELRI_DTYPE_F32;
     velri_tensor q_h = VELRI_TENSOR_NONE;
     velri_tensor s_h = VELRI_TENSOR_NONE;
-    velri_tensor h = velri_blocks_norm_or_add_norm_quant(mb, x, layer_pfx, spec->norm1_name,
+    velri_tensor h = velri_blocks_norm_or_add_norm_quant(mb, &x, layer_pfx, spec->norm1_name,
                                                          &spec->norm, attn_want_quant, &q_h, &s_h);
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
@@ -84,7 +84,6 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
         h.dtype == VELRI_DTYPE_F32 && x.device_id == mb->cur_compute_dev &&
         x.storage_id != h.storage_id && x.dims[0] == h.dims[0] && x.dims[1] == h.dims[1];
     if (can_defer_attn_add) {
-        x.is_seq_dynamic = x.is_seq_dynamic || h.is_seq_dynamic;
         velri_blocks_defer_add(mb, x, h, mb->cur_compute_dev);
     } else {
         x = velri_b_add_inplace(add_gb, x, h);
@@ -115,7 +114,7 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
         spec->mlp.dtype == VELRI_DTYPE_I8 && !mb->custom_linear_fn && x.dtype == VELRI_DTYPE_F32;
     q_h = VELRI_TENSOR_NONE;
     s_h = VELRI_TENSOR_NONE;
-    h = velri_blocks_norm_or_add_norm_quant(mb, x, layer_pfx, spec->norm2_name, &spec->norm,
+    h = velri_blocks_norm_or_add_norm_quant(mb, &x, layer_pfx, spec->norm2_name, &spec->norm,
                                             mlp_want_quant, &q_h, &s_h);
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
@@ -143,7 +142,6 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
         h.dtype == VELRI_DTYPE_F32 && x.device_id == mb->cur_compute_dev &&
         x.storage_id != h.storage_id && x.dims[0] == h.dims[0] && x.dims[1] == h.dims[1];
     if (can_defer_mlp_add) {
-        x.is_seq_dynamic = x.is_seq_dynamic || h.is_seq_dynamic;
         velri_blocks_defer_add(mb, x, h, mb->cur_compute_dev);
     } else {
         x = velri_b_add_inplace(add_gb, x, h);
