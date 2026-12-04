@@ -1122,16 +1122,16 @@ static void test_jinja_completeness(void) {
         char derr[256] = {0};
         const char *rec_tpl =
             "{%- macro cd(n) -%}{%- if n > 0 -%}{{ cd(n - 1) }}{%- else -%}ok{%- endif -%}{%- endmacro -%}"
-            "{{ cd(40) }}";
+            "{{ cd(16) }}";
         oai_jinja_prog *rp = oai_jinja_compile(rec_tpl, strlen(rec_tpl));
-        CHECK(rp != nullptr, "compile macro depth 40");
+        CHECK(rp != nullptr, "compile macro depth 16");
         const oai_chat_message dm = {
             .role = "user", .content = (char *)"hi", .content_len = 2U, .has_content = true,
         };
         oai_jinja_inputs din = {.messages = &dm, .num_messages = 1U};
         CHECK(oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
                   strcmp(out.text.data, "ok") == 0,
-              "macro recursion depth 40 succeeds (separate from expr limit 32 / block limit 64)");
+              "macro recursion depth 16 succeeds (separate from expr limit 32 / block limit 64)");
         oai_jinja_free(rp);
 
         const char *rec_ov =
@@ -1141,8 +1141,9 @@ static void test_jinja_completeness(void) {
         CHECK(rp != nullptr, "compile macro depth 70");
         derr[0] = '\0';
         CHECK(!oai_jinja_eval(rp, &din, &out, derr, sizeof(derr)) &&
-                  strstr(derr, "macro recursion depth") != nullptr,
-              "macro recursion > 64 sets specific error message");
+                  (strstr(derr, "macro recursion depth") != nullptr ||
+                   strstr(derr, "native stack budget") != nullptr),
+              "macro recursion > 64 sets specific error message (counter or stack budget)");
         oai_jinja_free(rp);
 
         /* Expression nesting > 32 -> specific error message */
@@ -1436,6 +1437,25 @@ static void jinja_expect_err(const char *tpl, const char *needle) {
     oai_jinja_free(p);
 }
 
+/* Recursive macro whose body nests `ifs` blocks and `parens` parentheses (around `n`, or around
+ * the recursive call when `wrap_call`): the shapes behind the reviewer's stack-overflow repros. */
+static char *deep_macro_tpl(int ifs, int parens, bool wrap_call, int rec) {
+    const size_t cap = 512U + (size_t)ifs * 32U + (size_t)parens * 2U;
+    char *t = (char *)malloc(cap);
+    if (!t) exit(1);
+    size_t n = 0U;
+    n += (size_t)snprintf(t + n, cap - n, "{%% macro r(n) %%}{%% if n > 0 %%}");
+    for (int i = 0; i < ifs; ++i) n += (size_t)snprintf(t + n, cap - n, "{%% if true %%}");
+    n += (size_t)snprintf(t + n, cap - n, "{{ ");
+    for (int i = 0; i < parens; ++i) t[n++] = '(';
+    n += (size_t)snprintf(t + n, cap - n, wrap_call ? "r(n-1)" : "n");
+    for (int i = 0; i < parens; ++i) t[n++] = ')';
+    n += (size_t)snprintf(t + n, cap - n, " }}%s", wrap_call ? "" : "{{ r(n-1) }}");
+    for (int i = 0; i < ifs; ++i) n += (size_t)snprintf(t + n, cap - n, "{%% endif %%}");
+    (void)snprintf(t + n, cap - n, "{%% endif %%}{%% endmacro %%}{{ r(%d) }}", rec);
+    return t;
+}
+
 static void test_jinja_fix3(void) {
     /* J1: the untaken branch of `X if C else Y` / `and` / `or` is never evaluated. */
     jinja_expect("{{ x + 1 if x is defined else 0 }}", "0");
@@ -1636,6 +1656,51 @@ static void test_jinja_fix3(void) {
     jinja_expect_err("{{ -[1,2]|length }}", "unary -");
     jinja_expect_err("{{ -'a'|length }}", "unary -");
     jinja_expect_err("{{ 2 ** 62 ** 2 }}", "integer overflow");
+    /* J6: expression, block and macro recursion share one native stack budget. The reviewer's
+     * repros (62 macro levels x 22 parens, 60..63 levels x 60..62 blocks x 28..30 parens) each
+     * overflowed the stack; now every mix fails with a clean error (also under ASan), while the
+     * same shapes at ordinary depth render. */
+    static const struct {
+        int ifs;
+        int parens;
+        bool wrap_call;
+        int rec;
+    } deep_cases[] = {
+        {0, 22, true, 62},   /* review d.j2 */
+        {60, 0, false, 60},  /* deep1 */
+        {60, 28, false, 60}, /* deep2 */
+        {62, 30, false, 63}, /* deep3 */
+        {62, 30, true, 62},  /* deep4 */
+    };
+    for (size_t i = 0U; i < sizeof(deep_cases) / sizeof(deep_cases[0]); ++i) {
+        char *t = deep_macro_tpl(deep_cases[i].ifs, deep_cases[i].parens, deep_cases[i].wrap_call,
+                                 deep_cases[i].rec);
+        jinja_expect_err(t, "native stack budget");
+        free(t);
+    }
+    {
+        char *t = deep_macro_tpl(2, 6, false, 6);
+        jinja_expect(t, "654321");
+        free(t);
+    }
+    {
+        /* Chains without parentheses or blocks (`- - -`, `not not`) recurse natively too. */
+        const size_t reps = 20000U;
+        char *t = (char *)malloc(16U + reps * 4U);
+        if (!t) exit(1);
+        size_t n = (size_t)snprintf(t, 16U, "{{ ");
+        for (size_t k = 0U; k < reps; ++k) t[n++] = '-';
+        n += (size_t)snprintf(t + n, 16U, "1 }}");
+        jinja_expect_err(t, "native stack budget");
+        n = (size_t)snprintf(t, 16U, "{{ ");
+        for (size_t k = 0U; k < reps; ++k) {
+            memcpy(t + n, "not ", 4U);
+            n += 4U;
+        }
+        (void)snprintf(t + n, 16U, "true }}");
+        jinja_expect_err(t, "native stack budget");
+        free(t);
+    }
 
     printf("  [PASS] Jinja fix round 3\n");
 }

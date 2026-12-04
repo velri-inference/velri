@@ -1131,6 +1131,7 @@ typedef struct {
     uint32_t depth;
     uint32_t block_depth;
     uint32_t macro_depth;
+    uintptr_t stack_base; /* frame address of oai_jinja_eval: origin of the native stack budget */
     bool failed;
     j_flow_kind flow;
     jv_macro *pending_caller;
@@ -1143,6 +1144,20 @@ static void vm_set_err(j_vm *vm, const char *msg) {
     if (vm->err_msg[0] == '\0' && msg && msg[0]) {
         snprintf(vm->err_msg, sizeof(vm->err_msg), "%s", msg);
     }
+}
+
+/* Expression, block and macro recursion share one native stack budget, measured in bytes from the
+ * evaluation's entry frame. Counting levels per kind cannot bound the sum (a macro restarts the
+ * expression and block counters) and frame sizes differ per build (ASan inflates them); the bytes
+ * actually used bound every mix, so a request thread with a small stack (512 KiB on macOS) never
+ * overflows. */
+static bool vm_stack_ok(j_vm *vm) {
+    const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    const uintptr_t used = (here > vm->stack_base) ? (here - vm->stack_base) : (vm->stack_base - here);
+    if (used <= OAI_JINJA_MAX_STACK_BYTES) return true;
+    vm_set_err(vm, "chat template nesting exceeds the native stack budget");
+    vm->failed = true;
+    return false;
 }
 
 static bool vm_tick(j_vm *vm) {
@@ -1683,6 +1698,7 @@ static jv eval_macro_call(j_vm *vm, const jv_macro *m, const j_call_args *args,
         vm_set_err(vm, "chat template macro recursion depth limit exceeded");
         return jv_fail(vm);
     }
+    if (!vm_stack_ok(vm)) return jv_none();
     if (!vm_push_scope(vm)) return jv_none();
 
     bool bound[16] = {false};
@@ -3150,6 +3166,107 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
     return jv_fail(vm);
 }
 
+/* `name(...)` in primary position: builtins, then user macros and `caller`. Kept out of
+ * parse_primary so the large argument array is not part of every nested-expression frame. */
+[[gnu::noinline]] static jv parse_named_call(j_expr *e, const char *id, size_t il) {
+    j_call_args args;
+    if (!parse_call_args(e, &args)) return jv_none();
+    if (e->skip) return jv_none();
+    if (eq_s(id, il, "namespace")) {
+        jv_dict *ns = jv_dict_new(&e->vm->arena, args.n_kw > 0U ? args.n_kw : 4U);
+        if (!ns) return jv_fail(e->vm);
+        for (size_t i = 0U; i < args.n_kw; ++i) {
+            if (!jv_dict_set(&e->vm->arena, ns, args.kw_names[i], args.kw_lens[i],
+                             args.kw_vals[i])) {
+                return jv_fail(e->vm);
+            }
+        }
+        return (jv){.kind = JV_DICT, .u.dict = ns};
+    }
+    if (eq_s(id, il, "range")) {
+        int64_t r_start = 0, r_stop = 0, r_step = 1;
+        if (args.n_pos == 1U && args.pos_args[0].kind == JV_INT) {
+            r_stop = args.pos_args[0].u.i;
+        } else if (args.n_pos >= 2U && args.pos_args[0].kind == JV_INT &&
+                   args.pos_args[1].kind == JV_INT) {
+            r_start = args.pos_args[0].u.i;
+            r_stop = args.pos_args[1].u.i;
+            if (args.n_pos >= 3U && args.pos_args[2].kind == JV_INT) r_step = args.pos_args[2].u.i;
+        }
+        if (r_step == 0) {
+            vm_set_err(e->vm, "range() arg 3 must not be zero");
+            return jv_fail(e->vm);
+        }
+        jv_list *l = jv_list_new(&e->vm->arena, 8U);
+        if (!l) {
+            vm_set_err(e->vm, "chat template arena limit exceeded in range()");
+            return jv_fail(e->vm);
+        }
+        int64_t x = r_start;
+        while (r_step > 0 ? x < r_stop : x > r_stop) {
+            if (!vm_tick(e->vm)) return jv_none();
+            if (!jv_list_push(&e->vm->arena, l, jv_int(x))) {
+                vm_set_err(e->vm, "chat template arena limit exceeded in range()");
+                return jv_fail(e->vm);
+            }
+            int64_t next_x = 0;
+            if (!i64_add_checked(x, r_step, &next_x)) break;
+            x = next_x;
+        }
+        return (jv){.kind = JV_LIST, .u.list = l};
+    }
+    if (eq_s(id, il, "len") && args.n_pos >= 1U) return jv_int((int64_t)jv_len(args.pos_args[0]));
+    if (eq_s(id, il, "strftime_now")) {
+        jv fmt_v = (args.n_pos >= 1U) ? jv_to_str(&e->vm->arena, args.pos_args[0])
+                                      : jv_str_view("%Y-%m-%d", 8U);
+        bool fmt_trusted = !fmt_v.untrusted && fmt_v.u.s.trusted;
+        if (fmt_trusted && fmt_v.u.s.spans) {
+            for (size_t si = 0U; si < fmt_v.u.s.num_spans; ++si) {
+                if (fmt_v.u.s.spans[si].len > 0U && !fmt_v.u.s.spans[si].trusted) {
+                    fmt_trusted = false;
+                    break;
+                }
+            }
+        }
+        char *fmt_z = j_strdup_n(&e->vm->arena, fmt_v.u.s.ptr, fmt_v.u.s.len);
+        if (!fmt_z) return jv_fail(e->vm);
+        time_t tt = (e->vm->now_unix_sec != 0) ? (time_t)e->vm->now_unix_sec : time(nullptr);
+        struct tm tmv;
+        memset(&tmv, 0, sizeof(tmv));
+#if defined(_WIN32)
+        (void)gmtime_s(&tmv, &tt);
+#else
+        (void)gmtime_r(&tt, &tmv);
+#endif
+        char tbuf[256];
+        size_t tlen = strftime(tbuf, sizeof(tbuf), fmt_z, &tmv);
+        return jv_str_copy_t(&e->vm->arena, tbuf, tlen, fmt_trusted);
+    }
+    if (eq_s(id, il, "raise_exception")) {
+        if (args.n_pos >= 1U) {
+            jv ms = jv_to_str(&e->vm->arena, args.pos_args[0]);
+            if (ms.u.s.len > 0U) {
+                snprintf(e->vm->err_msg, sizeof(e->vm->err_msg), "%.*s", (int)ms.u.s.len,
+                         ms.u.s.ptr);
+            }
+        }
+        if (e->vm->err_msg[0] == '\0') {
+            vm_set_err(e->vm, "chat template raised an exception");
+        }
+        return jv_fail(e->vm);
+    }
+    /* User-defined macro or `caller(...)` call! */
+    jv mv = vm_get_var(e->vm, id, il);
+    if (mv.kind == JV_MACRO && mv.u.macro) {
+        jv_macro *caller = e->vm->pending_caller;
+        e->vm->pending_caller = nullptr;
+        return eval_macro_call(e->vm, mv.u.macro, &args, caller);
+    }
+    /* Unknown callable aborts template cleanly. */
+    vm_set_err(e->vm, "unknown callable in chat template");
+    return jv_fail(e->vm);
+}
+
 static jv parse_primary(j_expr *e) {
     if (!vm_tick(e->vm)) return jv_none();
     ex_ws(e);
@@ -3272,104 +3389,7 @@ static jv parse_primary(j_expr *e) {
     if (eq_s(id, il, "none") || eq_s(id, il, "None")) return jv_none();
 
     ex_ws(e);
-    if (e->pos < e->len && e->src[e->pos] == '(') {
-        j_call_args args;
-        if (!parse_call_args(e, &args)) return jv_none();
-        if (e->skip) return jv_none();
-        if (eq_s(id, il, "namespace")) {
-            jv_dict *ns = jv_dict_new(&e->vm->arena, args.n_kw > 0U ? args.n_kw : 4U);
-            if (!ns) return jv_fail(e->vm);
-            for (size_t i = 0U; i < args.n_kw; ++i) {
-                if (!jv_dict_set(&e->vm->arena, ns, args.kw_names[i], args.kw_lens[i],
-                                 args.kw_vals[i])) {
-                    return jv_fail(e->vm);
-                }
-            }
-            return (jv){.kind = JV_DICT, .u.dict = ns};
-        }
-        if (eq_s(id, il, "range")) {
-            int64_t r_start = 0, r_stop = 0, r_step = 1;
-            if (args.n_pos == 1U && args.pos_args[0].kind == JV_INT) {
-                r_stop = args.pos_args[0].u.i;
-            } else if (args.n_pos >= 2U && args.pos_args[0].kind == JV_INT &&
-                       args.pos_args[1].kind == JV_INT) {
-                r_start = args.pos_args[0].u.i;
-                r_stop = args.pos_args[1].u.i;
-                if (args.n_pos >= 3U && args.pos_args[2].kind == JV_INT) r_step = args.pos_args[2].u.i;
-            }
-            if (r_step == 0) {
-                vm_set_err(e->vm, "range() arg 3 must not be zero");
-                return jv_fail(e->vm);
-            }
-            jv_list *l = jv_list_new(&e->vm->arena, 8U);
-            if (!l) {
-                vm_set_err(e->vm, "chat template arena limit exceeded in range()");
-                return jv_fail(e->vm);
-            }
-            int64_t x = r_start;
-            while (r_step > 0 ? x < r_stop : x > r_stop) {
-                if (!vm_tick(e->vm)) return jv_none();
-                if (!jv_list_push(&e->vm->arena, l, jv_int(x))) {
-                    vm_set_err(e->vm, "chat template arena limit exceeded in range()");
-                    return jv_fail(e->vm);
-                }
-                int64_t next_x = 0;
-                if (!i64_add_checked(x, r_step, &next_x)) break;
-                x = next_x;
-            }
-            return (jv){.kind = JV_LIST, .u.list = l};
-        }
-        if (eq_s(id, il, "len") && args.n_pos >= 1U) return jv_int((int64_t)jv_len(args.pos_args[0]));
-        if (eq_s(id, il, "strftime_now")) {
-            jv fmt_v = (args.n_pos >= 1U) ? jv_to_str(&e->vm->arena, args.pos_args[0])
-                                          : jv_str_view("%Y-%m-%d", 8U);
-            bool fmt_trusted = !fmt_v.untrusted && fmt_v.u.s.trusted;
-            if (fmt_trusted && fmt_v.u.s.spans) {
-                for (size_t si = 0U; si < fmt_v.u.s.num_spans; ++si) {
-                    if (fmt_v.u.s.spans[si].len > 0U && !fmt_v.u.s.spans[si].trusted) {
-                        fmt_trusted = false;
-                        break;
-                    }
-                }
-            }
-            char *fmt_z = j_strdup_n(&e->vm->arena, fmt_v.u.s.ptr, fmt_v.u.s.len);
-            if (!fmt_z) return jv_fail(e->vm);
-            time_t tt = (e->vm->now_unix_sec != 0) ? (time_t)e->vm->now_unix_sec : time(nullptr);
-            struct tm tmv;
-            memset(&tmv, 0, sizeof(tmv));
-#if defined(_WIN32)
-            (void)gmtime_s(&tmv, &tt);
-#else
-            (void)gmtime_r(&tt, &tmv);
-#endif
-            char tbuf[256];
-            size_t tlen = strftime(tbuf, sizeof(tbuf), fmt_z, &tmv);
-            return jv_str_copy_t(&e->vm->arena, tbuf, tlen, fmt_trusted);
-        }
-        if (eq_s(id, il, "raise_exception")) {
-            if (args.n_pos >= 1U) {
-                jv ms = jv_to_str(&e->vm->arena, args.pos_args[0]);
-                if (ms.u.s.len > 0U) {
-                    snprintf(e->vm->err_msg, sizeof(e->vm->err_msg), "%.*s", (int)ms.u.s.len,
-                             ms.u.s.ptr);
-                }
-            }
-            if (e->vm->err_msg[0] == '\0') {
-                vm_set_err(e->vm, "chat template raised an exception");
-            }
-            return jv_fail(e->vm);
-        }
-        /* User-defined macro or `caller(...)` call! */
-        jv mv = vm_get_var(e->vm, id, il);
-        if (mv.kind == JV_MACRO && mv.u.macro) {
-            jv_macro *caller = e->vm->pending_caller;
-            e->vm->pending_caller = nullptr;
-            return eval_macro_call(e->vm, mv.u.macro, &args, caller);
-        }
-        /* Unknown callable aborts template cleanly. */
-        vm_set_err(e->vm, "unknown callable in chat template");
-        return jv_fail(e->vm);
-    }
+    if (e->pos < e->len && e->src[e->pos] == '(') return parse_named_call(e, id, il);
     return vm_get_var(e->vm, id, il);
 }
 
@@ -3454,6 +3474,39 @@ static jv eval_slice(j_vm *vm, jv obj, bool has_st, int64_t st, bool has_en, int
     return jv_str_from_tbuf_consume(&vm->arena, &tmp);
 }
 
+/* The suffix forms that take an argument list live in their own frames: the argument array is
+ * large and must not be part of every nested-expression frame. */
+[[gnu::noinline]] static jv postfix_method_call(j_expr *e, jv v, const char *attr, size_t al) {
+    j_call_args args;
+    if (!parse_call_args(e, &args)) return jv_none();
+    if (!e->skip && v.kind == JV_UNDEF) {
+        vm_set_err(e->vm, "attribute access on undefined value");
+        return jv_fail(e->vm);
+    }
+    return e->skip ? jv_none() : eval_method(e->vm, v, attr, al, &args);
+}
+
+[[gnu::noinline]] static jv postfix_filter(j_expr *e, jv v, const char *fn, size_t fl) {
+    j_call_args args;
+    memset(&args, 0, sizeof(args));
+    ex_ws(e);
+    if (e->pos < e->len && e->src[e->pos] == '(' && !parse_call_args(e, &args)) return jv_none();
+    return e->skip ? jv_none() : eval_filter(e->vm, v, fn, fl, &args);
+}
+
+[[gnu::noinline]] static jv postfix_call(j_expr *e, jv v) {
+    j_call_args args;
+    if (!parse_call_args(e, &args)) return jv_none();
+    if (e->skip) return jv_none();
+    if (v.kind == JV_MACRO && v.u.macro) {
+        jv_macro *caller = e->vm->pending_caller;
+        e->vm->pending_caller = nullptr;
+        return eval_macro_call(e->vm, v.u.macro, &args, caller);
+    }
+    vm_set_err(e->vm, "attempted to call non-callable value");
+    return jv_fail(e->vm);
+}
+
 /* Attribute, subscript, call and (when `with_filter`) filter suffixes applied to `v`. Jinja2
  * applies filters to a whole signed operand, but not to the operand of the sign itself. */
 static jv parse_postfix_from(j_expr *e, jv v, bool with_filter) {
@@ -3468,13 +3521,7 @@ static jv parse_postfix_from(j_expr *e, jv v, bool with_filter) {
             }
             ex_ws(e);
             if (e->pos < e->len && e->src[e->pos] == '(') {
-                j_call_args args;
-                if (!parse_call_args(e, &args)) return jv_none();
-                if (!e->skip && v.kind == JV_UNDEF) {
-                    vm_set_err(e->vm, "attribute access on undefined value");
-                    return jv_fail(e->vm);
-                }
-                v = e->skip ? jv_none() : eval_method(e->vm, v, attr, al, &args);
+                v = postfix_method_call(e, v, attr, al);
             } else if (!e->skip && v.kind == JV_UNDEF) {
                 vm_set_err(e->vm, "attribute access on undefined value");
                 return jv_fail(e->vm);
@@ -3575,28 +3622,9 @@ static jv parse_postfix_from(j_expr *e, jv v, bool with_filter) {
                 e->vm->failed = true;
                 return jv_none();
             }
-            j_call_args args;
-            memset(&args, 0, sizeof(args));
-            ex_ws(e);
-            if (e->pos < e->len && e->src[e->pos] == '(') {
-                if (!parse_call_args(e, &args)) return jv_none();
-            }
-            v = e->skip ? jv_none() : eval_filter(e->vm, v, fn, fl, &args);
+            v = postfix_filter(e, v, fn, fl);
         } else if (e->pos < e->len && e->src[e->pos] == '(') {
-            j_call_args args;
-            if (!parse_call_args(e, &args)) return jv_none();
-            if (!e->skip) {
-                if (v.kind == JV_MACRO && v.u.macro) {
-                    jv_macro *caller = e->vm->pending_caller;
-                    e->vm->pending_caller = nullptr;
-                    v = eval_macro_call(e->vm, v.u.macro, &args, caller);
-                } else {
-                    vm_set_err(e->vm, "attempted to call non-callable value");
-                    return jv_fail(e->vm);
-                }
-            } else {
-                v = jv_none();
-            }
+            v = postfix_call(e, v);
         } else {
             break;
         }
@@ -3659,6 +3687,7 @@ static jv parse_pow(j_expr *e) {
 
 static jv parse_unary(j_expr *e, bool with_filter) {
     jv v;
+    if (!vm_stack_ok(e->vm)) return jv_none();
     if (ex_match_op(e, "-")) {
         ex_ws(e);
         e->neg_lit = e->pos < e->len && e->src[e->pos] >= '0' && e->src[e->pos] <= '9';
@@ -4205,6 +4234,31 @@ static bool eval_in(jv needle, jv hay) {
     return false;
 }
 
+/* `lhs is [not] test[(args)]`; the argument array stays out of parse_cmp's frame. */
+[[gnu::noinline]] static jv cmp_is_test(j_expr *e, jv lhs) {
+    bool neg = ex_match_kw(e, "not");
+    const char *test = nullptr;
+    size_t tl = 0U;
+    if (!ex_read_ident(e, &test, &tl)) {
+        e->vm->failed = true;
+        return jv_none();
+    }
+    j_call_args targs;
+    memset(&targs, 0, sizeof(targs));
+    ex_ws(e);
+    if (e->pos < e->len && e->src[e->pos] == '(') {
+        if (!parse_call_args(e, &targs)) return jv_none();
+    } else if (eq_s(test, tl, "equalto") || eq_s(test, tl, "eq") || eq_s(test, tl, "ne") ||
+               eq_s(test, tl, "lt") || eq_s(test, tl, "lessthan") || eq_s(test, tl, "le") ||
+               eq_s(test, tl, "gt") || eq_s(test, tl, "greaterthan") || eq_s(test, tl, "ge") ||
+               eq_s(test, tl, "in") || eq_s(test, tl, "divisibleby") || eq_s(test, tl, "sameas")) {
+        targs.pos_args[0] = parse_add(e);
+        targs.n_pos = 1U;
+    }
+    bool res = e->skip ? false : eval_test(e->vm, lhs, test, tl, &targs);
+    return jv_bool(neg ? !res : res);
+}
+
 static jv parse_cmp(j_expr *e) {
     jv lhs = parse_add(e);
     if (e->vm->failed) return lhs;
@@ -4264,29 +4318,8 @@ static jv parse_cmp(j_expr *e) {
             }
             lhs = jv_bool(e->skip ? false : eval_in(lhs, rhs));
         } else if (ex_match_kw(e, "is")) {
-            bool neg = ex_match_kw(e, "not");
-            const char *test = nullptr;
-            size_t tl = 0U;
-            if (!ex_read_ident(e, &test, &tl)) {
-                e->vm->failed = true;
-                return jv_none();
-            }
-            j_call_args targs;
-            memset(&targs, 0, sizeof(targs));
-            ex_ws(e);
-            if (e->pos < e->len && e->src[e->pos] == '(') {
-                if (!parse_call_args(e, &targs)) return jv_none();
-            } else if (eq_s(test, tl, "equalto") || eq_s(test, tl, "eq") || eq_s(test, tl, "ne") ||
-                       eq_s(test, tl, "lt") || eq_s(test, tl, "lessthan") ||
-                       eq_s(test, tl, "le") || eq_s(test, tl, "gt") ||
-                       eq_s(test, tl, "greaterthan") || eq_s(test, tl, "ge") ||
-                       eq_s(test, tl, "in") || eq_s(test, tl, "divisibleby") ||
-                       eq_s(test, tl, "sameas")) {
-                targs.pos_args[0] = parse_add(e);
-                targs.n_pos = 1U;
-            }
-            bool res = e->skip ? false : eval_test(e->vm, lhs, test, tl, &targs);
-            lhs = jv_bool(neg ? !res : res);
+            lhs = cmp_is_test(e, lhs);
+            if (e->vm->failed) return jv_none();
         } else {
             size_t save = e->pos;
             if (ex_match_kw(e, "not") && ex_match_kw(e, "in")) {
@@ -4308,6 +4341,7 @@ static jv parse_cmp(j_expr *e) {
 
 static jv parse_not(j_expr *e) {
     if (ex_match_kw(e, "not")) {
+        if (!vm_stack_ok(e->vm)) return jv_none();
         return jv_bool(!jv_truthy(parse_not(e)));
     }
     return parse_cmp(e);
@@ -4384,6 +4418,7 @@ static jv parse_expr(j_expr *e) {
         e->vm->failed = true;
         return jv_none();
     }
+    if (!vm_stack_ok(e->vm)) return jv_none();
     e->vm->depth++;
     const bool outer_skip = e->skip;
     const size_t start = e->pos;
@@ -4945,6 +4980,7 @@ static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end
         vm->failed = true;
         return false;
     }
+    if (!vm_stack_ok(vm)) return false;
     vm->block_depth++;
     bool ok = true;
     for (size_t i = start; ok && i < end && vm->flow == JFLOW_NONE; ++i) {
@@ -5137,6 +5173,7 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, 
     j_vm vm;
     memset(&vm, 0, sizeof(vm));
     vm.out = out;
+    vm.stack_base = (uintptr_t)__builtin_frame_address(0);
     vm.now_unix_sec = inputs->now_unix_sec;
 
     if (!vm_push_scope(&vm)) {
