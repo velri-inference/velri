@@ -1706,6 +1706,92 @@ static void test_typed_tokenizer_source(void) {
     CHECK(strcmp(dec, "ab@tag") == 0, "non-special added token preserved on skip_special=true");
     velri_tokenizer_destroy(mtok);
 
+    /* 2b. BPE path blocks only `is_special`, never non-special `is_added` pieces (Gemma 3 style).
+     *     Tests fast path, initial-symbol lookup, and BPE merges on "def f():\n    return 1"
+     *     with non-special added pieces \n (107) and ▁▁▁▁ (140) producing [... 107 140 2060 ...]. */
+    {
+        const velri_tok_vocab_entry gvocab[] = {
+            {1, "d", 1U, 0U},
+            {2, "e", 1U, 0U},
+            {3, "f", 1U, 0U},
+            {4, "def", 3U, 0U},
+            {5, "de", 2U, 0U},
+            {6, "\xE2\x96\x81", 3U, 0U},
+            {7, "\xE2\x96\x81" "f():", 7U, 0U},
+            {8, "(", 1U, 0U},
+            {9, ")", 1U, 0U},
+            {10, ":", 1U, 0U},
+            {11, "\xE2\x96\x81" "f", 4U, 0U},
+            {12, "\xE2\x96\x81" "f(", 5U, 0U},
+            {13, "\xE2\x96\x81" "f()", 6U, 0U},
+            {14, "\xE2\x96\x81\xE2\x96\x81", 6U, VELRI_TOK_FLAG_ADDED},
+            {107, "\n", 1U, VELRI_TOK_FLAG_ADDED},
+            {140, "\xE2\x96\x81\xE2\x96\x81\xE2\x96\x81\xE2\x96\x81", 12U, VELRI_TOK_FLAG_ADDED},
+            {20, "r", 1U, 0U},
+            {21, "t", 1U, 0U},
+            {22, "u", 1U, 0U},
+            {23, "n", 1U, 0U},
+            {24, "re", 2U, 0U},
+            {25, "ret", 3U, 0U},
+            {26, "retu", 4U, 0U},
+            {27, "retur", 5U, 0U},
+            {2060, "return", 6U, 0U},
+            {30, "1", 1U, 0U},
+            {31, "\xE2\x96\x81" "1", 4U, 0U},
+            {99, "11", 2U, VELRI_TOK_FLAG_SPECIAL},
+        };
+        const velri_tok_merge_entry gmerges[] = {
+            {"d", 1U, "e", 1U, 0U},
+            {"de", 2U, "f", 1U, 1U},
+            {"\xE2\x96\x81", 3U, "f", 1U, 2U},
+            {"\xE2\x96\x81" "f", 4U, "(", 1U, 3U},
+            {"\xE2\x96\x81" "f(", 5U, ")", 1U, 4U},
+            {"\xE2\x96\x81" "f()", 6U, ":", 1U, 5U},
+            {"\xE2\x96\x81", 3U, "\xE2\x96\x81", 3U, 6U},
+            {"\xE2\x96\x81\xE2\x96\x81", 6U, "\xE2\x96\x81\xE2\x96\x81", 6U, 7U},
+            {"r", 1U, "e", 1U, 8U},
+            {"re", 2U, "t", 1U, 9U},
+            {"ret", 3U, "u", 1U, 10U},
+            {"retu", 4U, "r", 1U, 11U},
+            {"retur", 5U, "n", 1U, 12U},
+            {"\xE2\x96\x81", 3U, "1", 1U, 13U},
+            {"1", 1U, "1", 1U, 14U},
+        };
+        const velri_tokenizer_source gsrc = {
+            .vocab = gvocab,
+            .num_vocab = sizeof(gvocab) / sizeof(gvocab[0]),
+            .merges = gmerges,
+            .num_merges = sizeof(gmerges) / sizeof(gmerges[0]),
+            .pretok_mode = VELRI_PRETOK_NONE,
+            .dec_mode = VELRI_DEC_METASPACE,
+            .add_prefix_space = false,
+            .bos_id = -1,
+            .unk_id = -1,
+        };
+        velri_tokenizer *gtok = nullptr;
+        CHECK_RC(velri_tokenizer_build_from_source(&gsrc, &gtok, err, sizeof(err)),
+                 "build gemma-style non-special added tok");
+        const char *gcode = "def f():\n    return 1";
+        int32_t gids[32];
+        size_t gn = 0U;
+        velri_byte_range g_untrusted = {.start = 0U, .end = strlen(gcode)};
+        CHECK_RC(velri_tokenize(gtok, gcode, strlen(gcode), VELRI_TOKENIZE_PARSE_SPECIAL,
+                                &g_untrusted, 1U, gids, 32U, &gn),
+                 "encode gemma code untrusted");
+        CHECK(gn == 6U && gids[0] == 4 && gids[1] == 7 && gids[2] == 107 && gids[3] == 140 &&
+                  gids[4] == 2060 && gids[5] == 31,
+              "Gemma-style BPE allows non-special added pieces -> [... 107 140 2060 ...]");
+        /* Special piece (id 99 = "11", VELRI_TOK_FLAG_SPECIAL) is still blocked in BPE when untrusted. */
+        size_t spn = 0U;
+        velri_byte_range sp_u = {.start = 0U, .end = 2U};
+        CHECK_RC(velri_tokenize(gtok, "11", 2U, VELRI_TOKENIZE_PARSE_SPECIAL, &sp_u, 1U, gids, 32U,
+                                &spn),
+                 "encode special piece untrusted");
+        CHECK(spn == 2U && gids[0] == 30 && gids[1] == 30,
+              "BPE still blocks is_special token (99) in untrusted bytes -> [30, 30]");
+        velri_tokenizer_destroy(gtok);
+    }
+
     /* 3. Out-of-vocab competing merges: explicit rank swap, implicit array-order fallback,
      *    duplicate-pair minimum-rank retention, and HF tokenizer.json parity. */
     {

@@ -1707,7 +1707,7 @@ static velri_rc bpe_try_push_pair(encode_ctx *ec, uint32_t left, int32_t right) 
         return VELRI_RC_OK;
     }
     if (!ec->cur_piece_allow_special && mid >= 0 && (uint32_t)mid < ec->tok->vocab_cap &&
-        (ec->tok->pieces[mid].is_added || ec->tok->pieces[mid].is_special)) {
+        ec->tok->pieces[mid].is_special) {
         return VELRI_RC_OK;
     }
     return bpe_heap_push(ec, (bpe_heap_item){
@@ -1787,11 +1787,10 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
     }
 
     /* Fast path: whole transformed piece is already a single vocab entry!
-     * When `parse_special` is false, never emit an added/special token via fast path. */
+     * When `cur_piece_allow_special` is false, never emit a special token via fast path,
+     * while allowing non-special added pieces (e.g. Gemma 3 indentation/newline tokens). */
     int32_t whole = vocab_lookup(t, ec->work_buf, wlen);
-    if (whole >= 0 &&
-        (ec->cur_piece_allow_special ||
-         (!t->pieces[whole].is_added && !t->pieces[whole].is_special))) {
+    if (whole >= 0 && (ec->cur_piece_allow_special || !t->pieces[whole].is_special)) {
         return emit_tok(ec, whole);
     }
 
@@ -1808,8 +1807,7 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
         size_t slen = velri_tok_utf8_char_len((uint8_t)ec->work_buf[pos]);
         if (pos + slen > wlen) slen = 1U;
         int32_t sid = vocab_lookup(t, ec->work_buf + pos, slen);
-        if (sid >= 0 && !ec->cur_piece_allow_special &&
-            (t->pieces[sid].is_added || t->pieces[sid].is_special)) {
+        if (sid >= 0 && !ec->cur_piece_allow_special && t->pieces[sid].is_special) {
             sid = -1;
         }
         if (sid < 0 && t->byte_fallback) {
