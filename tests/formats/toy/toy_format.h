@@ -73,7 +73,7 @@ typedef struct {
     uint32_t num_merges;
     uint32_t pretok_mode;
     uint32_t dec_mode;
-    uint32_t flags; /* bit0: explicit_ranks, bit1: split_digits, bit3: strip_prefix, bit4: byte_fb */
+    uint32_t flags; /* bit0: explicit_ranks, bit1: split_digits, bit3: strip_prefix, bit4: byte_fb, bit5: nfc */
     int32_t bos_id;
     int32_t unk_id;
     uint32_t num_eos_ids;
@@ -88,7 +88,8 @@ enum {
     TOY_TOK_FLAG_EXPLICIT_RANKS = 1U << 0,
     TOY_TOK_FLAG_SPLIT_DIGITS = 1U << 1,
     TOY_TOK_FLAG_DEC_STRIP_PREFIX = 1U << 3,
-    TOY_TOK_FLAG_BYTE_FALLBACK = 1U << 4
+    TOY_TOK_FLAG_BYTE_FALLBACK = 1U << 4,
+    TOY_TOK_FLAG_NFC = 1U << 5
 };
 
 static inline size_t toy_q8_row_stride(size_t k) { return sizeof(float) + k; }

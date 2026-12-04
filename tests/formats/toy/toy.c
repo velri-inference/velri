@@ -278,6 +278,7 @@ static velri_rc toy_parse_tokenizer(struct velri_format_reader *rd, char *err_ms
         .split_digits_individual = (th.flags & TOY_TOK_FLAG_SPLIT_DIGITS) != 0U,
         .metaspace_repl = th.metaspace_repl_len > 0U ? (const char *)(sec + offsetof(toy_tok_section_header, metaspace_repl)) : nullptr,
         .metaspace_repl_len = th.metaspace_repl_len,
+        .normalize_nfc = (th.flags & TOY_TOK_FLAG_NFC) != 0U,
         .prefix_scheme = (velri_prefix_scheme)th.prefix_scheme,
         .dec_strip_prefix = (th.flags & TOY_TOK_FLAG_DEC_STRIP_PREFIX) != 0U,
         .byte_fallback = (th.flags & TOY_TOK_FLAG_BYTE_FALLBACK) != 0U,

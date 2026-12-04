@@ -132,6 +132,7 @@ typedef struct {
     bool split_digits_individual;
     const char *metaspace_repl; /* Optional; nullptr/0 => UTF-8 U+2581 */
     size_t metaspace_repl_len;
+    bool normalize_nfc; /* Unicode NFC normalizer applied to every text segment */
     velri_prefix_scheme prefix_scheme;
     bool dec_strip_prefix;
     bool byte_fallback;

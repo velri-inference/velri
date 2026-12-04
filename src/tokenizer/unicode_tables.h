@@ -4,6 +4,7 @@
 #define VELRI_TOKENIZER_UNICODE_TABLES_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define VELRI_UNICODE_VERSION "16.0.0"
@@ -56,5 +57,16 @@ uint8_t velri_unicode_category(uint32_t cp);
 
 /* Unicode White_Space property (`\s` in Oniguruma/Rust regex). */
 bool velri_unicode_is_space(uint32_t cp);
+
+/* Canonical_Combining_Class of `cp` (0 for starters and unassigned). */
+uint8_t velri_unicode_ccc(uint32_t cp);
+
+/* Full canonical decomposition of `cp` (excluding algorithmic Hangul syllables), or nullptr when
+ * `cp` decomposes to itself. On success `*len` is the number of code points (1..4). */
+const uint32_t *velri_unicode_decomposition(uint32_t cp, size_t *len);
+
+/* Primary composite of the pair (`first`, `second`) (composition exclusions applied,
+ * Hangul excluded), or 0 when the pair does not compose. */
+uint32_t velri_unicode_compose_pair(uint32_t first, uint32_t second);
 
 #endif /* VELRI_TOKENIZER_UNICODE_TABLES_H */

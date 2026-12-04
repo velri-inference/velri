@@ -57,6 +57,7 @@ struct velri_tokenizer {
     bool split_digits_individual;
     char metaspace_repl[16];
     size_t metaspace_repl_len;
+    bool normalize_nfc;
     velri_prefix_scheme prefix_scheme;
     bool dec_strip_prefix;
     bool byte_fallback;
@@ -73,6 +74,21 @@ typedef velri_rc (*velri_pretok_emit_fn)(const char *piece, size_t piece_len, vo
 
 velri_rc velri_pretok_split(velri_pretok_mode mode, bool individual_digits, const char *text,
                             size_t len, velri_pretok_emit_fn emit, void *user);
+
+/* Unicode NFC over UTF-8 (invalid bytes pass through). `velri_tok_nfc_needed` is a cheap
+ * pre-check: false means NFC leaves `text` unchanged. The normalized bytes are left in
+ * `scratch->out` (not NUL-terminated); the scratch buffers are reused between calls. */
+typedef struct {
+    uint32_t *cps;
+    size_t cps_cap;
+    char *out;
+    size_t out_cap;
+} velri_tok_nfc_scratch;
+
+bool velri_tok_nfc_needed(const char *text, size_t len);
+velri_rc velri_tok_nfc(velri_tok_nfc_scratch *scratch, const char *text, size_t len,
+                       size_t *out_len);
+void velri_tok_nfc_free(velri_tok_nfc_scratch *scratch);
 
 /* GPT-2 / Llama-3 ByteLevel byte <-> UTF-8 mapping & UTF-8 codepoint helpers. */
 size_t velri_tok_utf8_char_len(uint8_t first_byte);

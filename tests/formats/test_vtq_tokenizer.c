@@ -2240,6 +2240,102 @@ static void test_pretok_unicode_goldens(void) {
            sizeof(k_pretok_goldens) / sizeof(k_pretok_goldens[0]));
 }
 
+/* ---- NFC normalizer (goldens from Python `unicodedata`; tokenizer fixture from HuggingFace) ---- */
+
+typedef struct {
+    const char *in;
+    const char *nfc;
+} nfc_golden;
+
+static const nfc_golden k_nfc_goldens[] = {
+#include "nfc_golden.inc"
+};
+
+static const char k_nfc_json[] =
+    "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[{\"id\":12,"
+    "\"content\":\"<|x|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,"
+    "\"normalized\":false,\"special\":true}],\"normalizer\":{\"type\":\"NFC\"},"
+    "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,"
+    "\"use_regex\":true},\"post_processor\":null,\"decoder\":{\"type\":\"ByteLevel\","
+    "\"add_prefix_space\":true,\"trim_offsets\":true,\"use_regex\":true},\"model\":{\"type\":\"BPE\","
+    "\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":null,"
+    "\"end_of_word_suffix\":null,\"fuse_unk\":false,\"byte_fallback\":false,\"vocab\":{\"\\u0120\":0,"
+    "\"e\":1,\"x\":2,\"\\u00c3\":3,\"\\u00a9\":4,\"\\u0127\":5,\"\\u00cc\":6,\"\\u0123\":7,\"\\u00e2\":8,"
+    "\"\\u0126\":9,\"\\u00ab\":10,\"\\u00c3\\u00a9\":11,\"<|x|>\":12},\"merges\":[\"\\u00c3 \\u00a9\"]}}";
+static const prefix_case k_nfc_cases[] = {
+    {"e\314\201", 1, {11}},
+    {"\303\251", 1, {11}},
+    {"x e\314\201<|x|>e\314\201", 5, {2, 0, 11, 12, 11}},
+    {"e\314\201e\314\201", 2, {11, 11}},
+    {"\342\204\253", 2, {3, 5}},
+    {"e\314\201 e", 3, {11, 0, 1}},
+};
+
+static void test_nfc_normalizer(void) {
+    velri_tok_nfc_scratch scratch = {0};
+    for (size_t i = 0U; i < sizeof(k_nfc_goldens) / sizeof(k_nfc_goldens[0]); ++i) {
+        const char *in = k_nfc_goldens[i].in;
+        const char *want = k_nfc_goldens[i].nfc;
+        const char *got = in;
+        size_t got_len = strlen(in);
+        if (velri_tok_nfc_needed(in, got_len)) {
+            CHECK_RC(velri_tok_nfc(&scratch, in, got_len, &got_len), "nfc");
+            got = scratch.out;
+        }
+        if (got_len != strlen(want) || memcmp(got, want, got_len) != 0) {
+            fprintf(stderr, "FAIL: NFC golden %zu: got %zu bytes, want %zu bytes\n", i, got_len,
+                    strlen(want));
+            exit(1);
+        }
+    }
+    /* Invalid UTF-8 bytes pass through untouched next to composing text. */
+    const char bad[] = "e\xCC\x81\xFF\xC3";
+    size_t bad_len = 0U;
+    CHECK_RC(velri_tok_nfc(&scratch, bad, sizeof(bad) - 1U, &bad_len), "nfc invalid utf-8");
+    CHECK(bad_len == 4U && memcmp(scratch.out, "\xC3\xA9\xFF\xC3", 4U) == 0,
+          "invalid UTF-8 bytes pass through NFC");
+    velri_tok_nfc_free(&scratch);
+
+    char err[256];
+    velri_tokenizer *tok = nullptr;
+    CHECK_RC(velri_tokenizer_load_from_json(k_nfc_json, strlen(k_nfc_json), &tok, err, sizeof(err)),
+             "load NFC tokenizer JSON");
+    CHECK(tok->normalize_nfc, "JSON producer sets the NFC flag");
+    check_prefix_cases(tok, k_nfc_cases, sizeof(k_nfc_cases) / sizeof(k_nfc_cases[0]),
+                       "NFC normalizer (JSON)");
+    velri_tokenizer_destroy(tok);
+
+    static const velri_tok_vocab_entry vocab[] = {
+        {0, "<unk>", 5U, 0U},
+        {1, "e", 1U, 0U},
+        {2, "\xCC\x81", 2U, 0U},
+        {3, "\xC3\xA9", 2U, 0U},
+    };
+    velri_tokenizer_source src = {
+        .vocab = vocab,
+        .num_vocab = sizeof(vocab) / sizeof(vocab[0]),
+        .normalize_nfc = true,
+        .bos_id = -1,
+        .unk_id = 0,
+    };
+    int32_t ids[8];
+    size_t n = 0U;
+    CHECK_RC(velri_tokenizer_build_from_source(&src, &tok, err, sizeof(err)), "build typed NFC tok");
+    CHECK_RC(velri_tokenize(tok, "e\xCC\x81", 3U, VELRI_TOKENIZE_NONE, nullptr, 0U, ids, 8U, &n),
+             "typed NFC encode");
+    CHECK(n == 1U && ids[0] == 3, "typed source normalize_nfc composes e + U+0301");
+    velri_tokenizer_destroy(tok);
+    src.normalize_nfc = false;
+    CHECK_RC(velri_tokenizer_build_from_source(&src, &tok, err, sizeof(err)), "build typed no-NFC tok");
+    CHECK_RC(velri_tokenize(tok, "e\xCC\x81", 3U, VELRI_TOKENIZE_NONE, nullptr, 0U, ids, 8U, &n),
+             "typed no-NFC encode");
+    CHECK(n == 2U && ids[0] == 1 && ids[1] == 2, "without normalize_nfc the text is untouched");
+    velri_tokenizer_destroy(tok);
+
+    printf("  [PASS] NFC normalizer (%zu goldens vs unicodedata, JSON + typed)\n",
+           sizeof(k_nfc_goldens) / sizeof(k_nfc_goldens[0]));
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -2259,6 +2355,7 @@ int main(void) {
     test_vtq_roundtrip_and_dtypes(dir);
     test_prefix_schemes();
     test_pretok_unicode_goldens();
+    test_nfc_normalizer();
     /* Verify W8A8 `.vtq` container loads cleanly and `"bos_token_id": null` clears `<|endoftext|>` BOS. */
     {
         enum { VOCAB = 8, MAX_POS = 8, HIDDEN = 8, LAYERS = 1, HEADS = 1, KV_HEADS = 1, HD = 8, FF = 8 };

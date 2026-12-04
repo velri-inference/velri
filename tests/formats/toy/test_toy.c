@@ -186,7 +186,8 @@ static void write_toy_file(const char *path, const toy_file_header *hdr_in,
         th.flags = (tok_src->has_explicit_merge_ranks ? TOY_TOK_FLAG_EXPLICIT_RANKS : 0U) |
                    (tok_src->split_digits_individual ? TOY_TOK_FLAG_SPLIT_DIGITS : 0U) |
                    (tok_src->dec_strip_prefix ? TOY_TOK_FLAG_DEC_STRIP_PREFIX : 0U) |
-                   (tok_src->byte_fallback ? TOY_TOK_FLAG_BYTE_FALLBACK : 0U);
+                   (tok_src->byte_fallback ? TOY_TOK_FLAG_BYTE_FALLBACK : 0U) |
+                   (tok_src->normalize_nfc ? TOY_TOK_FLAG_NFC : 0U);
         th.prefix_scheme = (uint32_t)tok_src->prefix_scheme;
         th.bos_id = tok_src->bos_id;
         th.unk_id = tok_src->unk_id;

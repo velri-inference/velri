@@ -282,6 +282,7 @@ typedef struct {
     bool split_digits_individual;
     char metaspace_repl[16];
     size_t metaspace_repl_len;
+    bool normalize_nfc;
     velri_prefix_scheme prefix_scheme;
     bool dec_strip_prefix;
     bool byte_fallback;
@@ -644,6 +645,7 @@ static void hf_add_explicit_eos_id(hf_tok_source_buf *b, int32_t id) {
 typedef struct {
     bool saw_replace_space;
     bool saw_prepend;
+    bool saw_nfc;
     char repl[16];
     size_t repl_len;
 } norm_parse_info;
@@ -811,6 +813,8 @@ static void visit_norm_node(const tok_pipe_fields *f, void *user) {
         info->saw_replace_space = true;
         memcpy(info->repl, f->content, f->content_len + 1U);
         info->repl_len = f->content_len;
+    } else if (strcmp(f->typ, "NFC") == 0) {
+        info->saw_nfc = true;
     } else if (strcmp(f->typ, "Prepend") == 0 && f->prepend_len > 0U &&
                f->prepend_len < sizeof(info->repl)) {
         info->saw_prepend = true;
@@ -890,6 +894,7 @@ static void reconcile_tok_modes(hf_tok_source_buf *b, const norm_parse_info *nor
     if (pretok->saw_individual_digits) {
         b->split_digits_individual = true;
     }
+    b->normalize_nfc = norm->saw_nfc;
 
     /* 2. Reconcile pre_tokenizer + normalizer + decoder cleanly (no premature GPT2 default!). */
     if (pretok->saw_bytelevel || dec->saw_bytelevel) {
@@ -999,6 +1004,7 @@ velri_rc velri_tokenizer_build_from_source(const velri_tokenizer_source *src,
     t->pretok_mode = src->pretok_mode;
     t->dec_mode = src->dec_mode;
     t->split_digits_individual = src->split_digits_individual;
+    t->normalize_nfc = src->normalize_nfc;
     t->prefix_scheme = src->prefix_scheme;
     t->dec_strip_prefix = src->dec_strip_prefix;
     t->byte_fallback = src->byte_fallback;
@@ -1466,6 +1472,7 @@ static velri_rc hf_parse_tokenizer_source(const velri_format_metadata *meta, hf_
         .split_digits_individual = b->split_digits_individual,
         .metaspace_repl = b->metaspace_repl,
         .metaspace_repl_len = b->metaspace_repl_len,
+        .normalize_nfc = b->normalize_nfc,
         .prefix_scheme = b->prefix_scheme,
         .dec_strip_prefix = b->dec_strip_prefix,
         .byte_fallback = b->byte_fallback,
@@ -1626,6 +1633,11 @@ typedef struct {
     bool prefix_pending; /* the next piece starts a segment that gets the implicit prefix */
     bool parse_special;
     bool cur_piece_allow_special;
+    /* The current segment was NFC-normalized into `nfc.out`, so piece addresses no longer map to
+     * input offsets: trust is decided once per segment. */
+    bool seg_normalized;
+    bool seg_untrusted;
+    velri_tok_nfc_scratch nfc;
 
     char *work_buf;
     size_t work_cap;
@@ -1740,11 +1752,15 @@ static velri_rc bpe_encode_piece(const char *piece, size_t piece_len, void *user
     const struct velri_tokenizer *t = ec->tok;
     if (piece_len == 0U) return VELRI_RC_OK;
 
-    size_t piece_start = ec->text_base ? (size_t)(piece - ec->text_base) : 0U;
-    ec->cur_piece_allow_special =
-        ec->parse_special &&
-        !span_overlaps_untrusted(piece_start, piece_start + piece_len, ec->untrusted,
-                                 ec->num_untrusted, ec->untrusted_sorted);
+    if (ec->seg_normalized) {
+        ec->cur_piece_allow_special = ec->parse_special && !ec->seg_untrusted;
+    } else {
+        size_t piece_start = ec->text_base ? (size_t)(piece - ec->text_base) : 0U;
+        ec->cur_piece_allow_special =
+            ec->parse_special &&
+            !span_overlaps_untrusted(piece_start, piece_start + piece_len, ec->untrusted,
+                                     ec->num_untrusted, ec->untrusted_sorted);
+    }
 
     /* Transform raw bytes into ByteLevel or Metaspace representation in ec->work_buf. */
     size_t repl_len = t->metaspace_repl_len > 0U ? t->metaspace_repl_len : 3U;
@@ -1986,8 +2002,21 @@ velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t tex
             ec.prefix_pending = tok->prefix_scheme == VELRI_PREFIX_ALWAYS ||
                                 tok->prefix_scheme == VELRI_PREFIX_PREPEND ||
                                 (tok->prefix_scheme == VELRI_PREFIX_FIRST && pos == 0U);
-            rc = velri_pretok_split(tok->pretok_mode, tok->split_digits_individual, text + pos,
-                                    span_end - pos, bpe_encode_piece, &ec);
+            const char *seg = text + pos;
+            size_t seg_len = span_end - pos;
+            ec.seg_normalized = false;
+            if (tok->normalize_nfc && velri_tok_nfc_needed(seg, seg_len)) {
+                rc = velri_tok_nfc(&ec.nfc, seg, seg_len, &seg_len);
+                seg = ec.nfc.out;
+                ec.seg_normalized = true;
+                ec.seg_untrusted =
+                    span_overlaps_untrusted(pos, span_end, untrusted_ranges, num_untrusted,
+                                            untrusted_sorted);
+            }
+            if (rc == VELRI_RC_OK) {
+                rc = velri_pretok_split(tok->pretok_mode, tok->split_digits_individual, seg,
+                                        seg_len, bpe_encode_piece, &ec);
+            }
         }
         if (rc == VELRI_RC_OK && hit_tok) {
             emit_tok(&ec, hit_tok->id);
@@ -2006,6 +2035,7 @@ velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t tex
     free(ec.work_buf);
     free(ec.nodes);
     free(ec.heap);
+    velri_tok_nfc_free(&ec.nfc);
     if (rc != VELRI_RC_OK) return rc;
 
     *out_len = ec.count;
