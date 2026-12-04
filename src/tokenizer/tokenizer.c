@@ -283,6 +283,7 @@ typedef struct {
     char metaspace_repl[16];
     size_t metaspace_repl_len;
     bool add_prefix_space;
+    bool prepend_prefix_always;
     bool dec_strip_prefix;
     bool byte_fallback;
 
@@ -657,6 +658,8 @@ typedef struct {
     bool saw_add_prefix_space;
     bool add_prefix_space_val;
     bool saw_prepend_never;
+    bool saw_prepend_first;
+    bool saw_prepend_always;
     char repl[16];
     size_t repl_len;
 } pretok_parse_info;
@@ -707,6 +710,8 @@ typedef struct {
     bool aps_set;
     bool aps_val;
     bool prepend_never;
+    bool prepend_first;
+    bool prepend_always;
     bool indiv_digits;
     velri_pretok_mode regex_mode;
 } tok_pipe_fields;
@@ -748,6 +753,8 @@ static velri_rc parse_tok_pipe_tree(velri_json_reader *r, const char *child_arra
             size_t pslen = 0U;
             if (velri_json_read_string_buf(r, ps, sizeof(ps), &pslen) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
             if (strcmp(ps, "never") == 0) f.prepend_never = true;
+            else if (strcmp(ps, "first") == 0) f.prepend_first = true;
+            else if (strcmp(ps, "always") == 0) f.prepend_always = true;
         } else if (velri_json_str_eq(k, "add_prefix_space") && vt == VELRI_JSON_BOOL) {
             if (velri_json_read_bool(r, &f.aps_val) != VELRI_RC_OK) return VELRI_RC_ERR_INVALID;
             f.aps_set = true;
@@ -838,6 +845,8 @@ static void visit_pretok_node(const tok_pipe_fields *f, void *user) {
             info->add_prefix_space_val = f->aps_val;
         }
         if (f->prepend_never) info->saw_prepend_never = true;
+        if (f->prepend_first) info->saw_prepend_first = true;
+        if (f->prepend_always) info->saw_prepend_always = true;
     } else if (strcmp(f->typ, "Digits") == 0 && f->indiv_digits) {
         info->saw_individual_digits = true;
     }
@@ -900,10 +909,13 @@ static void reconcile_tok_modes(hf_tok_source_buf *b, const norm_parse_info *nor
             bool disabled = pretok->saw_prepend_never ||
                             (pretok->saw_add_prefix_space && !pretok->add_prefix_space_val);
             b->add_prefix_space = !disabled;
+            b->prepend_prefix_always =
+                !disabled && (pretok->saw_prepend_always || !pretok->saw_prepend_first);
             b->dec_strip_prefix = !disabled;
         } else {
             /* SentencePiece style (pre_tokenizer: null + normalizer Replace/Prepend + decoder). */
             b->add_prefix_space = norm->saw_prepend;
+            b->prepend_prefix_always = false;
             b->dec_strip_prefix = dec->saw_strip_leading_space || norm->saw_prepend;
         }
         if (dec->saw_meta_no_strip) {
@@ -1483,6 +1495,9 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
     velri_rc rc = hf_parse_tokenizer_source(&meta, &buf, err_msg, err_cap);
     if (rc == VELRI_RC_OK) {
         rc = velri_tokenizer_build_from_source(&buf.src, out_tok, err_msg, err_cap);
+        if (rc == VELRI_RC_OK && *out_tok) {
+            (*out_tok)->prepend_prefix_always = buf.prepend_prefix_always;
+        }
     }
     hf_tok_source_free(&buf);
     return rc;
@@ -1514,6 +1529,9 @@ velri_rc velri_tokenizer_load_from_metadata(const velri_format_metadata *meta,
     velri_rc rc = hf_parse_tokenizer_source(meta, &buf, err_msg, err_cap);
     if (rc == VELRI_RC_OK) {
         rc = velri_tokenizer_build_from_source(&buf.src, out_tok, err_msg, err_cap);
+        if (rc == VELRI_RC_OK && *out_tok) {
+            (*out_tok)->prepend_prefix_always = buf.prepend_prefix_always;
+        }
     }
     hf_tok_source_free(&buf);
     return rc;
@@ -1971,6 +1989,9 @@ velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t tex
             }
         }
         if (span_end > pos) {
+            if (tok->dec_mode == VELRI_DEC_METASPACE) {
+                ec.prepend_prefix = tok->add_prefix_space && (tok->prepend_prefix_always || pos == 0U);
+            }
             rc = velri_pretok_split(tok->pretok_mode, tok->split_digits_individual, text + pos,
                                     span_end - pos, bpe_encode_piece, &ec);
         }

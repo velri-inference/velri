@@ -957,6 +957,47 @@ static void test_tokenizer_edge_cases(void) {
         CHECK(mlen == 1U && mids[0] == 5, "Metaspace add_prefix_space=false encodes hi (id 5)");
         velri_tokenizer_destroy(mtok);
 
+        /* Metaspace prepend_scheme=first vs always after a leading special token. */
+        const char *mj_first =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"\\u2581\":0,\"h\":1,\"i\":2,\"\\u2581h\":3,\"\\u2581hi\":4,\"hi\":5,\"[INST]\":6},"
+            "\"merges\":[\"\\u2581 h\",\"\\u2581h i\",\"h i\"]},"
+            "\"added_tokens\":[{\"id\":6,\"content\":\"[INST]\",\"special\":true}],"
+            "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"first\"},"
+            "\"decoder\":{\"type\":\"Metaspace\"}"
+            "}";
+        const char *mj_always =
+            "{"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"\\u2581\":0,\"h\":1,\"i\":2,\"\\u2581h\":3,\"\\u2581hi\":4,\"hi\":5,\"[INST]\":6},"
+            "\"merges\":[\"\\u2581 h\",\"\\u2581h i\",\"h i\"]},"
+            "\"added_tokens\":[{\"id\":6,\"content\":\"[INST]\",\"special\":true}],"
+            "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"always\"},"
+            "\"decoder\":{\"type\":\"Metaspace\"}"
+            "}";
+        CHECK_RC(velri_tokenizer_load_from_json(mj_first, strlen(mj_first), &mtok, err, sizeof(err)),
+                 "load meta first tok");
+        CHECK_RC(velri_tokenize(mtok, "[INST]hi", 8U, VELRI_TOKENIZE_PARSE_SPECIAL, nullptr, 0U,
+                                mids, 4U, &mlen),
+                 "encode meta first [INST]hi");
+        CHECK(mlen == 2U && mids[0] == 6 && mids[1] == 5,
+              "Metaspace prepend_scheme=first skips ▁ after leading special -> [6, 5]");
+        CHECK_RC(velri_tokenize(mtok, "hi", 2U, VELRI_TOKENIZE_PARSE_SPECIAL, nullptr, 0U, mids, 4U,
+                                &mlen),
+                 "encode meta first hi");
+        CHECK(mlen == 1U && mids[0] == 4, "Metaspace prepend_scheme=first prepends ▁ at offset 0 -> [4]");
+        velri_tokenizer_destroy(mtok);
+
+        CHECK_RC(velri_tokenizer_load_from_json(mj_always, strlen(mj_always), &mtok, err, sizeof(err)),
+                 "load meta always tok");
+        CHECK_RC(velri_tokenize(mtok, "[INST]hi", 8U, VELRI_TOKENIZE_PARSE_SPECIAL, nullptr, 0U,
+                                mids, 4U, &mlen),
+                 "encode meta always [INST]hi");
+        CHECK(mlen == 2U && mids[0] == 6 && mids[1] == 4,
+              "Metaspace prepend_scheme=always prepends ▁ after leading special -> [6, 4]");
+        velri_tokenizer_destroy(mtok);
+
         /* Wave 2: SentencePiece (pre_tokenizer: null + normalizer Replace/Prepend + decoder Replace). */
         const char *sp_j =
             "{"

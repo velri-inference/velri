@@ -58,6 +58,7 @@ struct velri_tokenizer {
     char metaspace_repl[16];
     size_t metaspace_repl_len;
     bool add_prefix_space;
+    bool prepend_prefix_always;
     bool dec_strip_prefix;
     bool byte_fallback;
 

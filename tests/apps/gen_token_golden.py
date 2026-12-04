@@ -30,6 +30,11 @@ RAW_TOKEN_SAMPLES: list[dict[str, object]] = [
     {"fixture": "deepseek_r1", "name": "ds_newlines_cjk", "text": "\n\n  日本", "parse_special": False},
     {"fixture": "deepseek_r1", "name": "ds_mixed_digits_cjk", "text": "foo  1234\n\n  日本bar", "parse_special": False},
     {"fixture": "deepseek_r1", "name": "ds_embedded_digits", "text": "abc123456def", "parse_special": False},
+    {"fixture": "mistral", "name": "mistral_inst_hello", "text": "[INST]Hello", "parse_special": True},
+    {"fixture": "mistral", "name": "mistral_bos_inst_hello", "text": "<s>[INST]Hello", "parse_special": True},
+    {"fixture": "mistral", "name": "mistral_hello", "text": "Hello", "parse_special": False},
+    {"fixture": "mistral", "name": "mistral_inst_sp_hello", "text": "[INST] Hello", "parse_special": True},
+    {"fixture": "mistral", "name": "mistral_bos_sp_hello", "text": "<s> Hello", "parse_special": True},
 ]
 
 
