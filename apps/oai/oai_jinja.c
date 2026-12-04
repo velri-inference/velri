@@ -9,6 +9,8 @@
 #include <velri/json.h>
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,6 +99,7 @@ typedef struct {
     jv *items;
     size_t len;
     size_t cap;
+    bool is_tuple;
 } jv_list;
 
 typedef struct {
@@ -244,6 +247,7 @@ static jv_list *jv_list_new(j_arena *a, size_t cap) {
     if (!l) return nullptr;
     l->len = 0U;
     l->cap = cap > 0U ? cap : 4U;
+    l->is_tuple = false;
     l->items = (jv *)j_alloc(a, l->cap * sizeof(jv));
     return l->items ? l : nullptr;
 }
@@ -352,8 +356,6 @@ static double jv_as_double(jv v) {
 }
 
 static bool jv_equal(jv a, jv b) {
-    if (a.kind == JV_UNDEF) a.kind = JV_NONE;
-    if (b.kind == JV_UNDEF) b.kind = JV_NONE;
     if (jv_is_num(a) && jv_is_num(b)) {
         if (a.kind == JV_FLOAT || b.kind == JV_FLOAT) {
             return jv_as_double(a) == jv_as_double(b);
@@ -372,7 +374,10 @@ static bool jv_equal(jv a, jv b) {
         return a.u.s.len == b.u.s.len &&
                (a.u.s.len == 0U || memcmp(a.u.s.ptr, b.u.s.ptr, a.u.s.len) == 0);
     case JV_LIST:
-        if (!a.u.list || !b.u.list || a.u.list->len != b.u.list->len) return false;
+        if (!a.u.list || !b.u.list || a.u.list->is_tuple != b.u.list->is_tuple ||
+            a.u.list->len != b.u.list->len) {
+            return false;
+        }
         for (size_t i = 0U; i < a.u.list->len; ++i) {
             if (!jv_equal(a.u.list->items[i], b.u.list->items[i])) return false;
         }
@@ -396,7 +401,11 @@ static bool jv_equal(jv a, jv b) {
     return false;
 }
 
-static int jv_cmp_vals(jv a, jv b, bool case_sensitive, bool *out_ok) {
+static int jv_cmp_vals_depth(jv a, jv b, bool case_sensitive, bool *out_ok, uint32_t depth) {
+    if (depth > 64U) {
+        *out_ok = false;
+        return 0;
+    }
     *out_ok = true;
     if (jv_is_num(a) && jv_is_num(b)) {
         if (a.kind == JV_FLOAT || b.kind == JV_FLOAT) {
@@ -420,8 +429,30 @@ static int jv_cmp_vals(jv a, jv b, bool case_sensitive, bool *out_ok) {
         }
         return (a.u.s.len < b.u.s.len) ? -1 : (a.u.s.len > b.u.s.len ? 1 : 0);
     }
+    if (a.kind == JV_LIST && b.kind == JV_LIST && a.u.list && b.u.list &&
+        a.u.list->is_tuple == b.u.list->is_tuple) {
+        size_t n = (a.u.list->len < b.u.list->len) ? a.u.list->len : b.u.list->len;
+        for (size_t i = 0U; i < n; ++i) {
+            if (jv_equal(a.u.list->items[i], b.u.list->items[i])) continue;
+            bool elem_ok = false;
+            int c = jv_cmp_vals_depth(a.u.list->items[i], b.u.list->items[i], case_sensitive,
+                                      &elem_ok, depth + 1U);
+            if (!elem_ok) {
+                *out_ok = false;
+                return 0;
+            }
+            if (c != 0) return c;
+        }
+        return (a.u.list->len < b.u.list->len) ? -1
+             : (a.u.list->len > b.u.list->len) ? 1
+                                               : 0;
+    }
     *out_ok = false;
     return 0;
+}
+
+static int jv_cmp_vals(jv a, jv b, bool case_sensitive, bool *out_ok) {
+    return jv_cmp_vals_depth(a, b, case_sensitive, out_ok, 0U);
 }
 
 static size_t format_py_float(double f, char *buf, size_t cap) {
@@ -578,15 +609,20 @@ static bool jv_append_py_repr(jv v, oai_tbuf *out, uint32_t depth) {
         return n > 0U && oai_tbuf_append(out, tmp, n, tr);
     }
     case JV_STR: return jv_str_append_py_repr(v.u.s, out);
-    case JV_LIST:
-        if (!oai_tbuf_append_cstr(out, "[", tr)) return false;
+    case JV_LIST: {
+        bool is_tup = (v.u.list && v.u.list->is_tuple);
+        if (!oai_tbuf_append_cstr(out, is_tup ? "(" : "[", tr)) return false;
         if (v.u.list) {
             for (size_t i = 0U; i < v.u.list->len; ++i) {
                 if (i > 0U && !oai_tbuf_append_cstr(out, ", ", tr)) return false;
                 if (!jv_append_py_repr(v.u.list->items[i], out, depth + 1U)) return false;
             }
+            if (is_tup && v.u.list->len == 1U) {
+                if (!oai_tbuf_append_cstr(out, ",", tr)) return false;
+            }
         }
-        return oai_tbuf_append_cstr(out, "]", tr);
+        return oai_tbuf_append_cstr(out, is_tup ? ")" : "]", tr);
+    }
     case JV_DICT:
         if (!oai_tbuf_append_cstr(out, "{", tr)) return false;
         if (v.u.dict) {
@@ -754,13 +790,16 @@ static bool append_json_indent(oai_tbuf *out, int indent, uint32_t depth, bool t
     return true;
 }
 
-static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, const jv_json_opts *opts) {
+static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, const jv_json_opts *opts,
+                       bool *out_undef) {
     if (depth > 64U) return false;
     bool tr = !v.untrusted;
     char nbuf[64];
     switch (v.kind) {
-    case JV_NONE:
     case JV_UNDEF:
+        if (out_undef) *out_undef = true;
+        return false;
+    case JV_NONE:
     case JV_MACRO: return oai_tbuf_append_cstr(out, "null", tr);
     case JV_BOOL:  return oai_tbuf_append_cstr(out, v.u.b ? "true" : "false", tr);
     case JV_INT: {
@@ -782,7 +821,7 @@ static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, const jv_json_opts *
             if (opts->indent >= 0 && !append_json_indent(out, opts->indent, depth + 1U, tr)) {
                 return false;
             }
-            if (!jv_to_json(v.u.list->items[i], out, depth + 1U, opts)) return false;
+            if (!jv_to_json(v.u.list->items[i], out, depth + 1U, opts, out_undef)) return false;
         }
         if (opts->indent >= 0 && !append_json_indent(out, opts->indent, depth, tr)) return false;
         return oai_tbuf_append_cstr(out, "]", tr);
@@ -834,7 +873,7 @@ static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, const jv_json_opts *
                 };
                 ok = jv_str_append_json(ks, out, opts->ensure_ascii) &&
                      oai_tbuf_append(out, opts->key_sep, opts->key_sep_len, tr) &&
-                     jv_to_json(v.u.dict->entries[ei].val, out, depth + 1U, opts);
+                     jv_to_json(v.u.dict->entries[ei].val, out, depth + 1U, opts, out_undef);
             }
         }
         if (ok && opts->indent >= 0) {
@@ -1241,6 +1280,175 @@ static jv parse_expr(j_expr *e);
 static jv eval_expr_str(j_vm *vm, const char *s, size_t len);
 static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end);
 static bool eval_in(jv needle, jv hay);
+static jv py_str_percent_fmt(j_vm *vm, jv_str fmt, jv rhs);
+
+static bool i64_add_checked(int64_t a, int64_t b, int64_t *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+    *out = a + b;
+    return true;
+}
+
+static bool i64_sub_checked(int64_t a, int64_t b, int64_t *out) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return false;
+    *out = a - b;
+    return true;
+}
+
+static bool i64_mul_checked(int64_t a, int64_t b, int64_t *out) {
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return true;
+    }
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) return false;
+        } else {
+            if (b < INT64_MIN / a) return false;
+        }
+    } else {
+        if (b > 0) {
+            if (a < INT64_MIN / b) return false;
+        } else {
+            if (b < INT64_MAX / a) return false;
+        }
+    }
+    *out = a * b;
+    return true;
+}
+
+static size_t j_utf8_decode(const char *s, size_t len, size_t off, uint32_t *out_cp) {
+    if (off >= len) return 0U;
+    unsigned char b0 = (unsigned char)s[off];
+    if (b0 < 0x80U) {
+        *out_cp = (uint32_t)b0;
+        return 1U;
+    }
+    if ((b0 & 0xE0U) == 0xC0U && off + 1U < len) {
+        unsigned char b1 = (unsigned char)s[off + 1U];
+        if ((b1 & 0xC0U) == 0x80U) {
+            uint32_t cp = ((uint32_t)(b0 & 0x1FU) << 6U) | (uint32_t)(b1 & 0x3FU);
+            if (cp >= 0x80U) {
+                *out_cp = cp;
+                return 2U;
+            }
+        }
+    } else if ((b0 & 0xF0U) == 0xE0U && off + 2U < len) {
+        unsigned char b1 = (unsigned char)s[off + 1U];
+        unsigned char b2 = (unsigned char)s[off + 2U];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U) {
+            uint32_t cp = ((uint32_t)(b0 & 0x0FU) << 12U) | ((uint32_t)(b1 & 0x3FU) << 6U) |
+                          (uint32_t)(b2 & 0x3FU);
+            if (cp >= 0x800U && !(cp >= 0xD800U && cp <= 0xDFFFU)) {
+                *out_cp = cp;
+                return 3U;
+            }
+        }
+    } else if ((b0 & 0xF8U) == 0xF0U && off + 3U < len) {
+        unsigned char b1 = (unsigned char)s[off + 1U];
+        unsigned char b2 = (unsigned char)s[off + 2U];
+        unsigned char b3 = (unsigned char)s[off + 3U];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U && (b3 & 0xC0U) == 0x80U) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07U) << 18U) | ((uint32_t)(b1 & 0x3FU) << 12U) |
+                          ((uint32_t)(b2 & 0x3FU) << 6U) | (uint32_t)(b3 & 0x3FU);
+            if (cp >= 0x10000U && cp <= 0x10FFFFU) {
+                *out_cp = cp;
+                return 4U;
+            }
+        }
+    }
+    return 0U;
+}
+
+static size_t j_utf8_encode(uint32_t cp, char u[4]) {
+    if (cp <= 0x7FU) {
+        u[0] = (char)cp;
+        return 1U;
+    }
+    if (cp <= 0x7FFU) {
+        u[0] = (char)(0xC0U | (cp >> 6U));
+        u[1] = (char)(0x80U | (cp & 0x3FU));
+        return 2U;
+    }
+    if (cp <= 0xFFFFU) {
+        u[0] = (char)(0xE0U | (cp >> 12U));
+        u[1] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+        u[2] = (char)(0x80U | (cp & 0x3FU));
+        return 3U;
+    }
+    if (cp <= 0x10FFFFU) {
+        u[0] = (char)(0xF0U | (cp >> 18U));
+        u[1] = (char)(0x80U | ((cp >> 12U) & 0x3FU));
+        u[2] = (char)(0x80U | ((cp >> 6U) & 0x3FU));
+        u[3] = (char)(0x80U | (cp & 0x3FU));
+        return 4U;
+    }
+    return 0U;
+}
+
+static uint32_t j_cp_tolower(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') return cp + 0x20U;
+    if ((cp >= 0x00C0U && cp <= 0x00D6U) || (cp >= 0x00D8U && cp <= 0x00DEU)) return cp + 0x20U;
+    if (cp == 0x0178U) return 0x00FFU;
+    if (cp == 0x0130U) return 'i';
+    if ((cp >= 0x0100U && cp <= 0x012EU && (cp & 1U) == 0U) ||
+        (cp >= 0x0132U && cp <= 0x0136U && (cp & 1U) == 0U) ||
+        (cp >= 0x014AU && cp <= 0x0176U && (cp & 1U) == 0U)) {
+        return cp + 1U;
+    }
+    if ((cp >= 0x0139U && cp <= 0x0147U && (cp & 1U) == 1U) ||
+        (cp >= 0x0179U && cp <= 0x017DU && (cp & 1U) == 1U)) {
+        return cp + 1U;
+    }
+    if (cp == 0x0386U) return 0x03ACU;
+    if (cp >= 0x0388U && cp <= 0x038AU) return cp + 0x25U;
+    if (cp == 0x038CU) return 0x03CCU;
+    if (cp >= 0x038EU && cp <= 0x038FU) return cp + 0x3FU;
+    if ((cp >= 0x0391U && cp <= 0x03A1U) || (cp >= 0x03A3U && cp <= 0x03ABU)) return cp + 0x20U;
+    if (cp >= 0x0400U && cp <= 0x040FU) return cp + 0x50U;
+    if (cp >= 0x0410U && cp <= 0x042FU) return cp + 0x20U;
+    if ((cp >= 0x0460U && cp <= 0x0480U && (cp & 1U) == 0U) ||
+        (cp >= 0x048AU && cp <= 0x04BEU && (cp & 1U) == 0U) ||
+        (cp >= 0x04D0U && cp <= 0x04FEU && (cp & 1U) == 0U)) {
+        return cp + 1U;
+    }
+    if (cp >= 0x04C1U && cp <= 0x04CDU && (cp & 1U) == 1U) return cp + 1U;
+    return cp;
+}
+
+static uint32_t j_cp_toupper(uint32_t cp) {
+    if (cp >= 'a' && cp <= 'z') return cp - 0x20U;
+    if ((cp >= 0x00E0U && cp <= 0x00F6U) || (cp >= 0x00F8U && cp <= 0x00FEU)) return cp - 0x20U;
+    if (cp == 0x00FFU) return 0x0178U;
+    if (cp == 0x0131U) return 'I';
+    if ((cp >= 0x0101U && cp <= 0x012FU && (cp & 1U) == 1U) ||
+        (cp >= 0x0133U && cp <= 0x0137U && (cp & 1U) == 1U) ||
+        (cp >= 0x014BU && cp <= 0x0177U && (cp & 1U) == 1U)) {
+        return cp - 1U;
+    }
+    if ((cp >= 0x013AU && cp <= 0x0148U && (cp & 1U) == 0U) ||
+        (cp >= 0x017AU && cp <= 0x017EU && (cp & 1U) == 0U)) {
+        return cp - 1U;
+    }
+    if (cp == 0x03ACU) return 0x0386U;
+    if (cp >= 0x03ADU && cp <= 0x03AFU) return cp - 0x25U;
+    if (cp == 0x03CCU) return 0x038CU;
+    if (cp >= 0x03CDU && cp <= 0x03CEU) return cp - 0x3FU;
+    if (cp == 0x03C2U) return 0x03A3U;
+    if ((cp >= 0x03B1U && cp <= 0x03C1U) || (cp >= 0x03C3U && cp <= 0x03CBU)) return cp - 0x20U;
+    if (cp >= 0x0450U && cp <= 0x045FU) return cp - 0x50U;
+    if (cp >= 0x0430U && cp <= 0x044FU) return cp - 0x20U;
+    if ((cp >= 0x0461U && cp <= 0x0481U && (cp & 1U) == 1U) ||
+        (cp >= 0x048BU && cp <= 0x04BFU && (cp & 1U) == 1U) ||
+        (cp >= 0x04D1U && cp <= 0x04FFU && (cp & 1U) == 1U)) {
+        return cp - 1U;
+    }
+    if (cp >= 0x04C2U && cp <= 0x04CEU && (cp & 1U) == 0U) return cp - 1U;
+    return cp;
+}
+
+static bool j_cp_is_upper(uint32_t cp) { return j_cp_tolower(cp) != cp; }
+static bool j_cp_is_lower(uint32_t cp) { return j_cp_toupper(cp) != cp; }
+static bool j_cp_is_cased(uint32_t cp) { return j_cp_is_upper(cp) || j_cp_is_lower(cp); }
 
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -1524,20 +1732,32 @@ static bool eval_test(j_vm *vm, jv lhs, const char *test, size_t tl, const j_cal
     if (eq_s(test, tl, "lower")) {
         if (lhs.kind != JV_STR || lhs.u.s.len == 0U) return false;
         bool has_c = false;
-        for (size_t i = 0U; i < lhs.u.s.len; ++i) {
-            unsigned char ch = (unsigned char)lhs.u.s.ptr[i];
-            if (isupper(ch)) return false;
-            if (islower(ch)) has_c = true;
+        for (size_t off = 0U; off < lhs.u.s.len;) {
+            uint32_t cp = 0U;
+            size_t step = j_utf8_decode(lhs.u.s.ptr, lhs.u.s.len, off, &cp);
+            if (step == 0U) {
+                off++;
+                continue;
+            }
+            if (j_cp_is_upper(cp)) return false;
+            if (j_cp_is_lower(cp)) has_c = true;
+            off += step;
         }
         return has_c;
     }
     if (eq_s(test, tl, "upper")) {
         if (lhs.kind != JV_STR || lhs.u.s.len == 0U) return false;
         bool has_c = false;
-        for (size_t i = 0U; i < lhs.u.s.len; ++i) {
-            unsigned char ch = (unsigned char)lhs.u.s.ptr[i];
-            if (islower(ch)) return false;
-            if (isupper(ch)) has_c = true;
+        for (size_t off = 0U; off < lhs.u.s.len;) {
+            uint32_t cp = 0U;
+            size_t step = j_utf8_decode(lhs.u.s.ptr, lhs.u.s.len, off, &cp);
+            if (step == 0U) {
+                off++;
+                continue;
+            }
+            if (j_cp_is_lower(cp)) return false;
+            if (j_cp_is_upper(cp)) has_c = true;
+            off += step;
         }
         return has_c;
     }
@@ -1599,29 +1819,50 @@ static jv str_strip_impl(j_arena *a, jv s, const char *chars, size_t clen, bool 
 static jv str_case_impl(j_arena *a, jv s, int mode) {
     /* mode: 0=lower, 1=upper, 2=title, 3=capitalize */
     if (s.kind != JV_STR) s = jv_to_str(a, s);
-    char *dst = j_strdup_n(a, s.u.s.ptr, s.u.s.len);
-    if (!dst) return jv_none();
+    if (s.u.s.len == 0U) return s;
+    oai_tbuf tmp;
+    oai_tbuf_init(&tmp);
     bool word_start = true;
-    for (size_t i = 0U; i < s.u.s.len; ++i) {
-        unsigned char c = (unsigned char)dst[i];
+    bool first_cp = true;
+    for (size_t off = 0U; off < s.u.s.len;) {
+        bool tr = jv_str_byte_trusted(s.u.s, off);
+        uint32_t cp = 0U;
+        size_t step = j_utf8_decode(s.u.s.ptr, s.u.s.len, off, &cp);
+        if (step == 0U) {
+            if (!oai_tbuf_append(&tmp, s.u.s.ptr + off, 1U, tr)) {
+                oai_tbuf_free(&tmp);
+                return jv_none();
+            }
+            word_start = true;
+            first_cp = false;
+            off++;
+            continue;
+        }
+        uint32_t mapped = cp;
         if (mode == 0) {
-            dst[i] = (char)tolower(c);
+            mapped = j_cp_tolower(cp);
         } else if (mode == 1) {
-            dst[i] = (char)toupper(c);
+            mapped = j_cp_toupper(cp);
         } else if (mode == 3) {
-            dst[i] = (char)(i == 0U ? toupper(c) : tolower(c));
+            mapped = first_cp ? j_cp_toupper(cp) : j_cp_tolower(cp);
         } else {
-            if (isalpha(c)) {
-                dst[i] = (char)(word_start ? toupper(c) : tolower(c));
+            if (j_cp_is_cased(cp)) {
+                mapped = word_start ? j_cp_toupper(cp) : j_cp_tolower(cp);
                 word_start = false;
             } else {
                 word_start = true;
             }
         }
+        char u8[4];
+        size_t un = j_utf8_encode(mapped, u8);
+        if (un == 0U || !oai_tbuf_append(&tmp, u8, un, tr)) {
+            oai_tbuf_free(&tmp);
+            return jv_none();
+        }
+        first_cp = false;
+        off += step;
     }
-    jv res = s;
-    res.u.s.ptr = dst;
-    return res;
+    return jv_str_from_tbuf_consume(a, &tmp);
 }
 
 static jv str_replace_impl(j_arena *a, jv s, jv old_s, jv new_s, int64_t max_count) {
@@ -1808,6 +2049,10 @@ static jv eval_method(j_vm *vm, jv obj, const char *m, size_t ml, const j_call_a
         return jv_fail(vm);
     }
     if (obj.kind == JV_LIST && obj.u.list) {
+        if (obj.u.list->is_tuple) {
+            vm_set_err(vm, "tuple object does not support mutating method");
+            return jv_fail(vm);
+        }
         if (eq_s(m, ml, "append") && args->n_pos >= 1U) {
             if (!jv_list_push(&vm->arena, obj.u.list, args->pos_args[0])) return jv_fail(vm);
             return jv_none();
@@ -1889,6 +2134,7 @@ static jv eval_method(j_vm *vm, jv obj, const char *m, size_t ml, const j_call_a
                 else if (dmode == 1) jv_list_push(&vm->arena, res, kv_v);
                 else {
                     jv_list *pair = jv_list_new(&vm->arena, 2U);
+                    if (pair) pair->is_tuple = true;
                     jv_list_push(&vm->arena, pair, kv_k);
                     jv_list_push(&vm->arena, pair, kv_v);
                     jv_list_push(&vm->arena, res, (jv){.kind = JV_LIST, .untrusted = obj.untrusted, .u.list = pair});
@@ -1939,8 +2185,13 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
         if (val.kind == JV_FLOAT) return jv_int((int64_t)val.u.f);
         if (val.kind == JV_BOOL) return jv_int(val.u.b ? 1 : 0);
         if (val.kind == JV_STR) {
+            errno = 0;
             char *endp = nullptr;
             long long r = strtoll(val.u.s.ptr, &endp, base);
+            if (errno == ERANGE) {
+                vm_set_err(vm, "integer overflow");
+                return jv_fail(vm);
+            }
             if (endp && endp != val.u.s.ptr) return jv_int((int64_t)r);
         }
         return jv_int(def);
@@ -2287,6 +2538,7 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
         if (val.kind == JV_DICT && val.u.dict) {
             for (size_t i = 0U; res && i < val.u.dict->len; ++i) {
                 jv_list *pair = jv_list_new(&vm->arena, 2U);
+                if (pair) pair->is_tuple = true;
                 jv_list_push(&vm->arena, pair,
                              jv_str_view_t(val.u.dict->entries[i].key, val.u.dict->entries[i].key_len,
                                            val.u.dict->entries[i].key_trusted));
@@ -2310,6 +2562,97 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
             }
         }
         return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
+    }
+    if (eq_s(f, fl, "format")) {
+        jv sv = (val.kind == JV_STR) ? val : jv_to_str(&vm->arena, val);
+        if (args->n_kw > 0U) {
+            jv_dict *kd = jv_dict_new(&vm->arena, args->n_kw);
+            if (!kd) return jv_fail(vm);
+            for (size_t i = 0U; i < args->n_kw; ++i) {
+                if (!jv_dict_set(&vm->arena, kd, args->kw_names[i], args->kw_lens[i],
+                                 args->kw_vals[i])) {
+                    return jv_fail(vm);
+                }
+            }
+            return py_str_percent_fmt(vm, sv.u.s, (jv){.kind = JV_DICT, .u.dict = kd});
+        }
+        jv_list *tup = jv_list_new(&vm->arena, args->n_pos > 0U ? args->n_pos : 1U);
+        if (!tup) return jv_fail(vm);
+        tup->is_tuple = true;
+        for (size_t i = 0U; i < args->n_pos; ++i) {
+            if (!jv_list_push(&vm->arena, tup, args->pos_args[i])) return jv_fail(vm);
+        }
+        return py_str_percent_fmt(vm, sv.u.s, (jv){.kind = JV_LIST, .u.list = tup});
+    }
+    if (eq_s(f, fl, "abs")) {
+        if (val.kind == JV_INT) {
+            if (val.u.i == INT64_MIN) {
+                vm_set_err(vm, "integer overflow");
+                return jv_fail(vm);
+            }
+            return jv_int(val.u.i < 0 ? -val.u.i : val.u.i);
+        }
+        if (val.kind == JV_FLOAT) return jv_float(fabs(val.u.f));
+        if (val.kind == JV_BOOL) return jv_int(val.u.b ? 1 : 0);
+        vm_set_err(vm, "abs filter requires a numeric value");
+        return jv_fail(vm);
+    }
+    if (eq_s(f, fl, "round")) {
+        if (!jv_is_num(val)) {
+            vm_set_err(vm, "round filter requires a numeric value");
+            return jv_fail(vm);
+        }
+        int64_t prec = 0;
+        if (args->n_pos >= 1U && args->pos_args[0].kind == JV_INT) prec = args->pos_args[0].u.i;
+        jv kw;
+        if (call_args_get_kw(args, "precision", &kw) && kw.kind == JV_INT) prec = kw.u.i;
+        int rmode = 0; /* 0=common, 1=ceil, 2=floor */
+        jv mval = jv_none();
+        bool has_m = false;
+        if (args->n_pos >= 2U) { mval = args->pos_args[1]; has_m = true; }
+        if (call_args_get_kw(args, "method", &kw)) { mval = kw; has_m = true; }
+        if (has_m) {
+            if (mval.kind == JV_STR && eq_s(mval.u.s.ptr, mval.u.s.len, "common")) rmode = 0;
+            else if (mval.kind == JV_STR && eq_s(mval.u.s.ptr, mval.u.s.len, "ceil")) rmode = 1;
+            else if (mval.kind == JV_STR && eq_s(mval.u.s.ptr, mval.u.s.len, "floor")) rmode = 2;
+            else {
+                vm_set_err(vm, "round method must be 'common', 'ceil', or 'floor'");
+                return jv_fail(vm);
+            }
+        }
+        if (rmode == 0 && (val.kind == JV_INT || val.kind == JV_BOOL)) {
+            int64_t iv = (val.kind == JV_BOOL) ? (int64_t)val.u.b : val.u.i;
+            if (prec >= 0) return jv_int(iv);
+            if (prec <= -19) return jv_int(0);
+            int64_t scale = 1;
+            for (int64_t k = 0; k < -prec; ++k) scale *= 10;
+            int64_t q = iv / scale;
+            int64_t r = iv % scale;
+            int64_t ar = (r < 0) ? -r : r;
+            int64_t half = scale / 2;
+            if (ar > half || (ar == half && (q & 1) != 0)) {
+                q += (r > 0) ? 1 : -1;
+            }
+            int64_t res = 0;
+            if (!i64_mul_checked(q, scale, &res)) {
+                vm_set_err(vm, "integer overflow");
+                return jv_fail(vm);
+            }
+            return jv_int(res);
+        }
+        double x = jv_as_double(val);
+        double scaled = x;
+        double factor = 1.0;
+        if (prec > 0) {
+            factor = pow(10.0, (double)(prec > 300 ? 300 : prec));
+            scaled = x * factor;
+        } else if (prec < 0) {
+            factor = pow(10.0, (double)(prec < -300 ? 300 : -prec));
+            scaled = x / factor;
+        }
+        double rounded = (rmode == 1) ? ceil(scaled) : (rmode == 2) ? floor(scaled) : rint(scaled);
+        double out = (prec > 0) ? (rounded / factor) : (prec < 0) ? (rounded * factor) : rounded;
+        return jv_float(out);
     }
     if (eq_s(f, fl, "tojson")) {
         /* HF signature: tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False)
@@ -2380,10 +2723,15 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
         }
         oai_tbuf tmp;
         oai_tbuf_init(&tmp);
-        bool ok = jv_to_json(val, &tmp, 0U, &opts);
+        bool hit_undef = false;
+        bool ok = jv_to_json(val, &tmp, 0U, &opts, &hit_undef);
         if (!ok) {
             oai_tbuf_free(&tmp);
-            vm_set_err(vm, "chat template JSON serialization depth or memory limit exceeded");
+            if (hit_undef) {
+                vm_set_err(vm, "Object of type Undefined is not JSON serializable");
+            } else {
+                vm_set_err(vm, "chat template JSON serialization depth or memory limit exceeded");
+            }
             return jv_fail(vm);
         }
         return jv_str_from_tbuf_consume(&vm->arena, &tmp);
@@ -2419,17 +2767,37 @@ static jv parse_primary(j_expr *e) {
         }
         char nbuf[64];
         size_t nl = e->pos - start;
+        if (!is_float) {
+            size_t sig = start;
+            while (sig + 1U < e->pos && e->src[sig] == '0') sig++;
+            size_t sig_len = e->pos - sig;
+            if (sig_len > 19U) {
+                vm_set_err(e->vm, "integer overflow");
+                return jv_fail(e->vm);
+            }
+            memcpy(nbuf, e->src + sig, sig_len);
+            nbuf[sig_len] = '\0';
+            errno = 0;
+            char *endp = nullptr;
+            long long parsed = strtoll(nbuf, &endp, 10);
+            if (errno == ERANGE || !endp || *endp != '\0') {
+                vm_set_err(e->vm, "integer overflow");
+                return jv_fail(e->vm);
+            }
+            return jv_int((int64_t)parsed);
+        }
         if (nl >= sizeof(nbuf)) nl = sizeof(nbuf) - 1U;
         memcpy(nbuf, e->src + start, nl);
         nbuf[nl] = '\0';
-        if (is_float) return jv_float(strtod(nbuf, nullptr));
-        return jv_int((int64_t)strtoll(nbuf, nullptr, 10));
+        return jv_float(strtod(nbuf, nullptr));
     }
     if (c == '(') {
         e->pos++;
         ex_ws(e);
         if (ex_match_op(e, ")")) {
             jv_list *l = jv_list_new(&e->vm->arena, 1U);
+            if (!l) return jv_fail(e->vm);
+            l->is_tuple = true;
             return (jv){.kind = JV_LIST, .u.list = l};
         }
         jv v = parse_expr(e);
@@ -2437,6 +2805,7 @@ static jv parse_primary(j_expr *e) {
         if (ex_match_op(e, ",")) {
             jv_list *l = jv_list_new(&e->vm->arena, 4U);
             if (!l || !jv_list_push(&e->vm->arena, l, v)) return jv_fail(e->vm);
+            l->is_tuple = true;
             bool first = true;
             int st = 0;
             while ((st = ex_list_next(e, ")", &first)) > 0) {
@@ -2514,8 +2883,13 @@ static jv parse_primary(j_expr *e) {
             }
             if (r_step == 0) return jv_fail(e->vm);
             jv_list *l = jv_list_new(&e->vm->arena, 8U);
-            for (int64_t x = r_start; (r_step > 0 ? x < r_stop : x > r_stop); x += r_step) {
+            if (!l) return jv_fail(e->vm);
+            int64_t x = r_start;
+            while (r_step > 0 ? x < r_stop : x > r_stop) {
                 if (!vm_tick(e->vm) || !jv_list_push(&e->vm->arena, l, jv_int(x))) return jv_none();
+                int64_t next_x = 0;
+                if (!i64_add_checked(x, r_step, &next_x)) break;
+                x = next_x;
             }
             return (jv){.kind = JV_LIST, .u.list = l};
         }
@@ -2608,6 +2982,7 @@ static jv eval_slice(j_vm *vm, jv obj, bool has_st, int64_t st, bool has_en, int
             vm->failed = true;
             return jv_none();
         }
+        out->is_tuple = (obj.u.list && obj.u.list->is_tuple);
         for (int64_t i = a; (step > 0 ? i < b : i > b); i += step) {
             if (!vm_tick(vm)) return jv_none();
             if (i >= 0 && i < n) jv_list_push(&vm->arena, out, obj.u.list->items[i]);
@@ -2809,22 +3184,42 @@ static jv parse_pow(j_expr *e) {
     if (!e->vm->failed && ex_match_op(e, "**")) {
         jv rhs = parse_unary(e);
         if (e->vm->failed) return jv_none();
+        if (e->skip) return jv_int(0);
+        if (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF) {
+            vm_set_err(e->vm, "unsupported operand type Undefined for **");
+            return jv_fail(e->vm);
+        }
         if (jv_is_num(lhs) && jv_is_num(rhs)) {
-            if (lhs.kind == JV_INT && rhs.kind == JV_INT && rhs.u.i >= 0 && rhs.u.i <= 62) {
-                int64_t base = lhs.u.i, exp = rhs.u.i, acc = 1;
-                bool overflow = false;
-                while (exp > 0) {
-                    if (exp & 1) {
-                        if (base != 0 && llabs(acc) > INT64_MAX / llabs(base)) { overflow = true; break; }
-                        acc *= base;
+            if (lhs.kind != JV_FLOAT && rhs.kind != JV_FLOAT) {
+                int64_t base = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
+                int64_t exp = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
+                if (exp >= 0) {
+                    if (exp == 0) return jv_int(1);
+                    if (base == 0) return jv_int(0);
+                    if (base == 1) return jv_int(1);
+                    if (base == -1) return jv_int((exp & 1) ? -1 : 1);
+                    int64_t acc = 1;
+                    while (exp > 0) {
+                        if (exp & 1) {
+                            int64_t next_acc = 0;
+                            if (!i64_mul_checked(acc, base, &next_acc)) {
+                                vm_set_err(e->vm, "integer overflow");
+                                return jv_fail(e->vm);
+                            }
+                            acc = next_acc;
+                        }
+                        exp >>= 1;
+                        if (exp > 0) {
+                            int64_t next_base = 0;
+                            if (!i64_mul_checked(base, base, &next_base)) {
+                                vm_set_err(e->vm, "integer overflow");
+                                return jv_fail(e->vm);
+                            }
+                            base = next_base;
+                        }
                     }
-                    exp >>= 1;
-                    if (exp > 0) {
-                        if (base != 0 && llabs(base) > INT64_MAX / llabs(base)) { overflow = true; break; }
-                        base *= base;
-                    }
+                    return jv_int(acc);
                 }
-                if (!overflow) return jv_int(acc);
             }
             return jv_float(pow(jv_as_double(lhs), jv_as_double(rhs)));
         }
@@ -2836,12 +3231,30 @@ static jv parse_pow(j_expr *e) {
 static jv parse_unary(j_expr *e) {
     if (ex_match_op(e, "-")) {
         jv v = parse_unary(e);
+        if (e->vm->failed || e->skip) return v;
+        if (v.kind == JV_UNDEF) {
+            vm_set_err(e->vm, "unsupported unary '-' on Undefined");
+            return jv_fail(e->vm);
+        }
         if (v.kind == JV_FLOAT) return jv_float(-v.u.f);
-        if (v.kind == JV_INT) return jv_int(-v.u.i);
+        if (v.kind == JV_INT) {
+            if (v.u.i == INT64_MIN) {
+                vm_set_err(e->vm, "integer overflow");
+                return jv_fail(e->vm);
+            }
+            return jv_int(-v.u.i);
+        }
         if (v.kind == JV_BOOL) return jv_int(v.u.b ? -1 : 0);
         return jv_int(0);
     }
-    if (ex_match_op(e, "+")) return parse_unary(e);
+    if (ex_match_op(e, "+")) {
+        jv v = parse_unary(e);
+        if (!e->vm->failed && !e->skip && v.kind == JV_UNDEF) {
+            vm_set_err(e->vm, "unsupported unary '+' on Undefined");
+            return jv_fail(e->vm);
+        }
+        return v;
+    }
     return parse_pow(e);
 }
 
@@ -2881,7 +3294,7 @@ static jv py_str_percent_fmt(j_vm *vm, jv_str fmt, jv rhs) {
     oai_tbuf_init(&out);
     size_t arg_idx = 0U;
     bool used_pos = false;
-    bool is_seq = (rhs.kind == JV_LIST && rhs.u.list != nullptr);
+    bool is_seq = (rhs.kind == JV_LIST && rhs.u.list != nullptr && rhs.u.list->is_tuple);
 
     for (size_t p = 0U; p < fmt.len;) {
         bool ftr = jv_str_byte_trusted(fmt, p);
@@ -3076,6 +3489,10 @@ static jv parse_mul(j_expr *e) {
     while (!e->vm->failed) {
         if (ex_match_op(e, "//")) {
             jv rhs = parse_unary(e);
+            if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
+                vm_set_err(e->vm, "unsupported operand type Undefined for //");
+                return jv_fail(e->vm);
+            }
             if (!e->skip && jv_is_num(lhs) && jv_is_num(rhs)) {
                 if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
                     double d = jv_as_double(rhs);
@@ -3085,6 +3502,10 @@ static jv parse_mul(j_expr *e) {
                     int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
                     int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
                     if (bi == 0) { vm_set_err(e->vm, "division by zero"); return jv_fail(e->vm); }
+                    if (ai == INT64_MIN && bi == -1) {
+                        vm_set_err(e->vm, "integer overflow");
+                        return jv_fail(e->vm);
+                    }
                     lhs = jv_int(py_floordiv_i64(ai, bi));
                 }
             } else {
@@ -3092,6 +3513,10 @@ static jv parse_mul(j_expr *e) {
             }
         } else if (ex_match_op(e, "/")) {
             jv rhs = parse_unary(e);
+            if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
+                vm_set_err(e->vm, "unsupported operand type Undefined for /");
+                return jv_fail(e->vm);
+            }
             if (!e->skip && jv_is_num(lhs) && jv_is_num(rhs)) {
                 double d = jv_as_double(rhs);
                 if (d == 0.0) { vm_set_err(e->vm, "division by zero"); return jv_fail(e->vm); }
@@ -3101,23 +3526,36 @@ static jv parse_mul(j_expr *e) {
             }
         } else if (ex_match_op(e, "*")) {
             jv rhs = parse_unary(e);
+            if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
+                vm_set_err(e->vm, "unsupported operand type Undefined for *");
+                return jv_fail(e->vm);
+            }
             if (!e->skip && lhs.kind == JV_STR && rhs.kind == JV_INT) {
                 lhs = str_repeat(e->vm, lhs.u.s, rhs.u.i);
             } else if (!e->skip && lhs.kind == JV_INT && rhs.kind == JV_STR) {
                 lhs = str_repeat(e->vm, rhs.u.s, lhs.u.i);
-            } else if (jv_is_num(lhs) && jv_is_num(rhs)) {
+            } else if (!e->skip && jv_is_num(lhs) && jv_is_num(rhs)) {
                 if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
                     lhs = jv_float(jv_as_double(lhs) * jv_as_double(rhs));
                 } else {
                     int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
                     int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
-                    lhs = jv_int(ai * bi);
+                    int64_t prod = 0;
+                    if (!i64_mul_checked(ai, bi, &prod)) {
+                        vm_set_err(e->vm, "integer overflow");
+                        return jv_fail(e->vm);
+                    }
+                    lhs = jv_int(prod);
                 }
             } else {
                 lhs = jv_int(0);
             }
         } else if (ex_match_op(e, "%")) {
             jv rhs = parse_unary(e);
+            if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
+                vm_set_err(e->vm, "unsupported operand type Undefined for %");
+                return jv_fail(e->vm);
+            }
             if (!e->skip && lhs.kind == JV_STR) {
                 lhs = py_str_percent_fmt(e->vm, lhs.u.s, rhs);
             } else if (!e->skip && jv_is_num(lhs) && jv_is_num(rhs)) {
@@ -3132,7 +3570,11 @@ static jv parse_mul(j_expr *e) {
                     int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
                     int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
                     if (bi == 0) { vm_set_err(e->vm, "modulo by zero"); return jv_fail(e->vm); }
-                    lhs = jv_int(py_mod_i64(ai, bi));
+                    if (ai == INT64_MIN && bi == -1) {
+                        lhs = jv_int(0);
+                    } else {
+                        lhs = jv_int(py_mod_i64(ai, bi));
+                    }
                 }
             } else {
                 lhs = jv_int(0);
@@ -3174,22 +3616,39 @@ static jv parse_add(j_expr *e) {
             lhs = concat_strings(&e->vm->arena, lhs, rhs);
         } else if (ex_match_op(e, "+")) {
             jv rhs = parse_mul(e);
-            if (jv_is_num(lhs) && jv_is_num(rhs)) {
+            if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
+                vm_set_err(e->vm, "unsupported operand type Undefined for +");
+                return jv_fail(e->vm);
+            }
+            if (!e->skip && jv_is_num(lhs) && jv_is_num(rhs)) {
                 if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
                     lhs = jv_float(jv_as_double(lhs) + jv_as_double(rhs));
                 } else {
                     int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
                     int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
-                    lhs = jv_int(ai + bi);
+                    int64_t sum = 0;
+                    if (!i64_add_checked(ai, bi, &sum)) {
+                        vm_set_err(e->vm, "integer overflow");
+                        return jv_fail(e->vm);
+                    }
+                    lhs = jv_int(sum);
                 }
-            } else if (lhs.kind == JV_LIST && rhs.kind == JV_LIST) {
+            } else if (!e->skip && lhs.kind == JV_LIST && rhs.kind == JV_LIST) {
+                bool lt = (lhs.u.list && lhs.u.list->is_tuple);
+                bool rt = (rhs.u.list && rhs.u.list->is_tuple);
+                if (lt != rt) {
+                    vm_set_err(e->vm, "can only concatenate list to list or tuple to tuple");
+                    return jv_fail(e->vm);
+                }
                 jv_list *nl = jv_list_new(&e->vm->arena,
                                           (lhs.u.list ? lhs.u.list->len : 0U) +
                                               (rhs.u.list ? rhs.u.list->len : 0U));
-                for (size_t i = 0U; nl && lhs.u.list && i < lhs.u.list->len; ++i) {
+                if (!nl) return jv_fail(e->vm);
+                nl->is_tuple = lt;
+                for (size_t i = 0U; lhs.u.list && i < lhs.u.list->len; ++i) {
                     jv_list_push(&e->vm->arena, nl, lhs.u.list->items[i]);
                 }
-                for (size_t i = 0U; nl && rhs.u.list && i < rhs.u.list->len; ++i) {
+                for (size_t i = 0U; rhs.u.list && i < rhs.u.list->len; ++i) {
                     jv_list_push(&e->vm->arena, nl, rhs.u.list->items[i]);
                 }
                 lhs = (jv){.kind = JV_LIST, .untrusted = lhs.untrusted || rhs.untrusted, .u.list = nl};
@@ -3205,13 +3664,22 @@ static jv parse_add(j_expr *e) {
             }
         } else if (ex_match_op(e, "-")) {
             jv rhs = parse_mul(e);
-            if (jv_is_num(lhs) && jv_is_num(rhs)) {
+            if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
+                vm_set_err(e->vm, "unsupported operand type Undefined for -");
+                return jv_fail(e->vm);
+            }
+            if (!e->skip && jv_is_num(lhs) && jv_is_num(rhs)) {
                 if (lhs.kind == JV_FLOAT || rhs.kind == JV_FLOAT) {
                     lhs = jv_float(jv_as_double(lhs) - jv_as_double(rhs));
                 } else {
                     int64_t ai = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
                     int64_t bi = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
-                    lhs = jv_int(ai - bi);
+                    int64_t diff = 0;
+                    if (!i64_sub_checked(ai, bi, &diff)) {
+                        vm_set_err(e->vm, "integer overflow");
+                        return jv_fail(e->vm);
+                    }
+                    lhs = jv_int(diff);
                 }
             } else {
                 lhs = jv_int(0);

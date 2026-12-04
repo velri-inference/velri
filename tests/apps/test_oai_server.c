@@ -1206,6 +1206,45 @@ static void test_jinja_completeness(void) {
             {"{{ {'b': 1, 'a': 2} | tojson(indent=2, sort_keys=true) }}",
              "{\n  \"a\": 2,\n  \"b\": 1\n}"},
             {"{{ tools is defined }}|{{ tools is none }}|{{ tools }}", "True|True|None"},
+            /* Fix2 Item 3: tuples, none==undef, list/tuple cmp, Unicode case, format/round/abs */
+            {"{{ () }}|{{ (1,) }}|{{ (1, 2) }}", "()|(1,)|(1, 2)"},
+            {"{{ (1, 2) == [1, 2] }}|{{ (1, 2) == (1, 2) }}|{{ (1, 2) != [1, 2] }}",
+             "False|True|True"},
+            {"{{ (1, 2) + (3,) }}|{{ (1, 2)[0:1] }}|{{ (1, 2) | tojson }}",
+             "(1, 2, 3)|(1,)|[1, 2]"},
+            {"{{ {'a': 1}.items() | list }}|{{ {'b': 2, 'a': 1} | dictsort }}",
+             "[('a', 1)]|[('a', 1), ('b', 2)]"},
+            {"{{ none == undef }}|{{ none != undef }}|{{ undef == undef }}", "False|True|True"},
+            {"{{ undef ~ 'a' }}|{{ 'a' ~ undef }}", "a|a"},
+            {"{{ [1, 2] < [1, 3] }}|{{ [1, 2] < [1, 2, 0] }}|{{ [1, 2] <= [1, 2] }}|{{ [1, 3] > [1, 2] }}",
+             "True|True|True|True"},
+            {"{{ (1, 2) < (1, 3) }}|{{ (1, 2) >= (1, 2) }}", "True|True"},
+            /* Unicode-aware lower/upper/title/capitalize & is lower/upper */
+            {"{{ 'Caf\xC3\xA9 \xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2 \xD0\x81\xD0\xB6 \xCE\xA9\xCF\x89' | lower }}",
+             "caf\xC3\xA9 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xD1\x91\xD0\xB6 \xCF\x89\xCF\x89"},
+            {"{{ 'caf\xC3\xA9 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xD1\x91\xD0\xB6 \xCE\xA9\xCF\x89' | upper }}",
+             "CAF\xC3\x89 \xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2 \xD0\x81\xD0\x96 \xCE\xA9\xCE\xA9"},
+            {"{{ 'caf\xC3\xA9 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xD1\x91\xD0\xB6 world' | title }}",
+             "Caf\xC3\xA9 \xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xD0\x81\xD0\xB6 World"},
+            {"{{ 'caf\xC3\xA9 \xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2' | capitalize }}",
+             "Caf\xC3\xA9 \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82"},
+            {"{{ '\xC3\xA9' is lower }}|{{ '\xC3\x89' is upper }}", "True|True"},
+            /* Filters: format, round, abs */
+            {"{{ 'hi %s %d' | format('Bob', 3) }}|{{ '%(a)s=%(b)d' | format(a='x', b=9) }}",
+             "hi Bob 3|x=9"},
+            {"{{ '%s' | format([1, 2]) }}|{{ '%s' % [1, 2] }}|{{ 'a' | format }}",
+             "[1, 2]|[1, 2]|a"},
+            {"{{ 3.14159 | round(2) }}|{{ 3.5 | round }}|{{ 2.5 | round }}|{{ (-2.5) | round }}",
+             "3.14|4.0|2.0|-2.0"},
+            {"{{ 3.2 | round(0, 'ceil') }}|{{ 3.8 | round(0, 'floor') }}|"
+             "{{ 3.14159 | round(2, 'ceil') }}|{{ 3.14159 | round(precision=2, method='floor') }}",
+             "4.0|3.0|3.15|3.14"},
+            {"{{ 42 | round }}|{{ 42 | round(-1) }}|{{ 1234 | round(-2) }}|{{ 42 | round(0, 'ceil') }}",
+             "42|40|1200|42.0"},
+            {"{{ 123.4 | round(-1) }}|{{ 123.4 | round(-1, 'ceil') }}|{{ 123.4 | round(-1, 'floor') }}",
+             "120.0|130.0|120.0"},
+            {"{{ (-42) | abs }}|{{ (-3.5) | abs }}|{{ 0 | abs }}|{{ true | abs }}",
+             "42|3.5|0|1"},
         };
         for (size_t i = 0U; i < sizeof(py_cases) / sizeof(py_cases[0]); ++i) {
             oai_jinja_prog *p = oai_jinja_compile(py_cases[i].tpl, strlen(py_cases[i].tpl));
@@ -1234,7 +1273,7 @@ static void test_jinja_completeness(void) {
             oai_jinja_free(p);
         }
 
-        /* Error cases: Undefined attribute/item access and mixed-type < raise */
+        /* Error cases: Undefined attribute/item/op/tojson, mixed list/tuple, and integer overflow */
         const char *err_cases[] = {
             "{{ undef.foo }}",
             "{{ undef['foo'] }}",
@@ -1244,6 +1283,16 @@ static void test_jinja_completeness(void) {
             "{{ 'a' < 1 }}",
             "{{ none <= 0 }}",
             "{{ 1 > 'a' }}",
+            "{{ undef + 'a' }}",
+            "{{ 'a' + undef }}",
+            "{{ 1 + undef }}",
+            "{{ 1 - undef }}",
+            "{{ 1 * undef }}",
+            "{{ undef | tojson }}",
+            "{{ {'a': undef} | tojson }}",
+            "{{ [1, 2] < (1, 3) }}",
+            "{{ [1] + (2,) }}",
+            "{{ (1, 2).append(3) }}",
         };
         for (size_t i = 0U; i < sizeof(err_cases) / sizeof(err_cases[0]); ++i) {
             oai_jinja_prog *p = oai_jinja_compile(err_cases[i], strlen(err_cases[i]));
@@ -1251,6 +1300,30 @@ static void test_jinja_completeness(void) {
             ferr[0] = '\0';
             CHECK(!oai_jinja_eval(p, &fin, &out, ferr, sizeof(ferr)) && ferr[0] != '\0',
                   err_cases[i]);
+            oai_jinja_free(p);
+        }
+
+        /* Integer overflow raises "integer overflow" instead of saturating/wrapping */
+        const char *ovf_cases[] = {
+            "{{ 9223372036854775808 }}",
+            "{{ 99999999999999999999 }}",
+            "{{ 9223372036854775807 + 1 }}",
+            "{{ (-9223372036854775807 - 1) - 1 }}",
+            "{{ -(-9223372036854775807 - 1) }}",
+            "{{ (-9223372036854775807 - 1) | abs }}",
+            "{{ 4611686018427387904 * 2 }}",
+            "{{ (-9223372036854775807 - 1) // -1 }}",
+            "{{ 2 ** 63 }}",
+            "{{ 10 ** 20 }}",
+            "{{ '9223372036854775808' | int }}",
+        };
+        for (size_t i = 0U; i < sizeof(ovf_cases) / sizeof(ovf_cases[0]); ++i) {
+            oai_jinja_prog *p = oai_jinja_compile(ovf_cases[i], strlen(ovf_cases[i]));
+            CHECK(p != nullptr, ovf_cases[i]);
+            ferr[0] = '\0';
+            CHECK(!oai_jinja_eval(p, &fin, &out, ferr, sizeof(ferr)) &&
+                      strstr(ferr, "integer overflow") != nullptr,
+                  ovf_cases[i]);
             oai_jinja_free(p);
         }
     }
