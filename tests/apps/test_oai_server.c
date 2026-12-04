@@ -1836,6 +1836,28 @@ static void test_jinja_fix4(void) {
                      "{% endfor %}{{ ns.x == ns.x }}{{ ns.x }}{{ [ns.x, [[[]]]] | sort | first }}",
                      "True[[[[]]]][[[]]]");
     }
+    /* J9: unary plus, ** with zero/negative/complex/overflow and `**` against a filter as jinja2
+     * 3.1 (results checked in CPython: `** | string` filters the exponent, then raises TypeError). */
+    jinja_expect_err("{{ +'a' }}", "bad operand type for unary +");
+    jinja_expect_err("{{ +[1] }}", "bad operand type for unary +");
+    jinja_expect_err("{{ +none }}", "bad operand type for unary +");
+    jinja_expect("{{ +true }}|{{ +2.5 }}|{{ +(-3) }}", "1|2.5|-3");
+    jinja_expect_err("{{ 0 ** -1 }}", "zero to a negative power");
+    jinja_expect_err("{{ 0.0 ** -1 }}", "zero to a negative power");
+    jinja_expect_err("{{ -0.0 ** -1 }}", "zero to a negative power");
+    jinja_expect("{{ 0 ** 0 }}|{{ 2 ** -1 }}|{{ 0 ** 0.5 }}|{{ 4 ** 0.5 }}|{{ 10 ** -400 }}",
+                 "1|0.5|0.0|2.0|0.0");
+    jinja_expect_err("{{ 2 ** 3 | string }}", "unsupported operand type(s) for **");
+    jinja_expect_err("{{ -2 ** 2 | string }}", "unsupported operand type(s) for **");
+    jinja_expect_err("{{ 3 | string ** 2 }}", "unsupported operand type(s) for **");
+    jinja_expect_err("{{ 'a' ** 2 }}", "unsupported operand type(s) for **");
+    jinja_expect_err("{{ none ** 2 }}", "unsupported operand type(s) for **");
+    jinja_expect("{{ 2 ** 3 | string | length }}|{{ -2 ** 2 | abs }}|{{ (2 ** 3) | string }}",
+                 "2|4|8");
+    jinja_expect_err("{{ 10.0 ** 400 }}", "numerical result out of range");
+    jinja_expect_err("{{ (-10.0) ** 401 }}", "numerical result out of range");
+    /* CPython gives a complex number here; the evaluator has no complex type and says so. */
+    jinja_expect_err("{{ (-1) ** 0.5 }}", "complex result");
     printf("  [PASS] Jinja fix round 4\n");
 }
 

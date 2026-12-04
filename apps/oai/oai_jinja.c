@@ -3712,7 +3712,14 @@ static jv eval_pow(j_vm *vm, jv lhs, jv rhs) {
         vm_set_err(vm, "unsupported operand type Undefined for **");
         return jv_fail(vm);
     }
-    if (!jv_is_num(lhs) || !jv_is_num(rhs)) return jv_int(0);
+    if (!jv_is_num(lhs) || !jv_is_num(rhs)) {
+        vm_set_err(vm, "unsupported operand type(s) for **");
+        return jv_fail(vm);
+    }
+    if (jv_as_double(lhs) == 0.0 && jv_as_double(rhs) < 0.0) {
+        vm_set_err(vm, "zero to a negative power");
+        return jv_fail(vm);
+    }
     if (lhs.kind != JV_FLOAT && rhs.kind != JV_FLOAT) {
         int64_t base = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
         int64_t exp = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
@@ -3744,7 +3751,18 @@ static jv eval_pow(j_vm *vm, jv lhs, jv rhs) {
             return jv_int(acc);
         }
     }
-    return jv_float(pow(jv_as_double(lhs), jv_as_double(rhs)));
+    const double base_f = jv_as_double(lhs);
+    const double exp_f = jv_as_double(rhs);
+    if (base_f < 0.0 && isfinite(exp_f) && exp_f != floor(exp_f)) {
+        vm_set_err(vm, "complex result of ** is not supported");
+        return jv_fail(vm);
+    }
+    const double r = pow(base_f, exp_f);
+    if (isinf(r) && isfinite(base_f) && isfinite(exp_f)) {
+        vm_set_err(vm, "numerical result out of range");
+        return jv_fail(vm);
+    }
+    return jv_float(r);
 }
 
 /* `**` is left-associative and binds looser than a unary sign (jinja2 parse_pow). */
@@ -3793,9 +3811,17 @@ static jv parse_unary(j_expr *e, bool with_filter) {
         if (!ex_enter(e)) return jv_none();
         v = parse_unary(e, false);
         ex_leave(e);
-        if (!e->vm->failed && !e->skip && v.kind == JV_UNDEF) {
-            vm_set_err(e->vm, "unsupported unary '+' on Undefined");
-            return jv_fail(e->vm);
+        if (!e->vm->failed && !e->skip) {
+            if (v.kind == JV_UNDEF) {
+                vm_set_err(e->vm, "unsupported unary '+' on Undefined");
+                return jv_fail(e->vm);
+            }
+            if (v.kind == JV_BOOL) {
+                v = jv_int(v.u.b ? 1 : 0);
+            } else if (v.kind != JV_INT && v.kind != JV_FLOAT) {
+                vm_set_err(e->vm, "bad operand type for unary +");
+                return jv_fail(e->vm);
+            }
         }
     } else {
         v = parse_primary(e);
