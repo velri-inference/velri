@@ -1,9 +1,9 @@
 #include "blocks/internal.h"
 
-static velri_tensor emit_block_norm_ex(velri_model_builder *mb, velri_tensor x, const char *prefix,
-                                       const char *norm_name, const velri_norm_spec *spec,
-                                       bool inplace, bool want_quant, velri_tensor *out_q,
-                                       velri_tensor *out_scale) {
+static velri_tensor emit_block_norm_ex(velri_model_builder *mb, velri_tensor *io_x,
+                                       const char *prefix, const char *norm_name,
+                                       const velri_norm_spec *spec, bool inplace, bool want_quant,
+                                       velri_tensor *out_q, velri_tensor *out_scale) {
     if (out_q) {
         *out_q = VELRI_TENSOR_NONE;
     }
@@ -13,10 +13,12 @@ static velri_tensor emit_block_norm_ex(velri_model_builder *mb, velri_tensor x, 
     if (velri_mb_status(mb) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
-    if (!x.valid || (x.rank != 2U && x.rank != 3U) || !norm_name || norm_name[0] == '\0') {
+    if (!io_x || !io_x->valid || (io_x->rank != 2U && io_x->rank != 3U) || !norm_name ||
+        norm_name[0] == '\0') {
         velri_mb_set_error(mb, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
     }
+    velri_tensor x = *io_x;
     if (!velri_blocks_validate_norm_spec(mb, spec)) {
         return VELRI_TENSOR_NONE;
     }
@@ -37,10 +39,11 @@ static velri_tensor emit_block_norm_ex(velri_model_builder *mb, velri_tensor x, 
         x.view_id == mb->pending_res.view_id && mb->cur_compute_dev == mb->pending_dev &&
         mb->pending_res.device_id == mb->cur_compute_dev;
     if (!consume_add) {
-        velri_blocks_flush_pending_add(mb);
+        velri_blocks_flush_pending_add_for(mb, io_x);
         if (velri_mb_status(mb) != VELRI_OK) {
             return VELRI_TENSOR_NONE;
         }
+        x = *io_x;
     }
 
     char w_name[VELRI_MANIFEST_NAME_MAX];
@@ -69,8 +72,14 @@ static velri_tensor emit_block_norm_ex(velri_model_builder *mb, velri_tensor x, 
             .unit_offset = spec->rms_unit_offset,
             .quantize_out = do_quant,
         };
-        return velri_region_add_rmsnorm(velri_mb_compute_raw(mb), res, delta, norm_w, &p,
-                                        do_quant ? out_q : nullptr, do_quant ? out_scale : nullptr);
+        velri_tensor updated_res = VELRI_TENSOR_NONE;
+        velri_tensor norm_out = velri_region_add_rmsnorm(
+            velri_mb_compute_raw(mb), res, delta, norm_w, &p, &updated_res,
+            do_quant ? out_q : nullptr, do_quant ? out_scale : nullptr);
+        if (updated_res.valid) {
+            *io_x = updated_res;
+        }
+        return norm_out;
     }
 
     velri_tensor norm_b = VELRI_TENSOR_NONE;
@@ -106,19 +115,20 @@ static velri_tensor emit_block_norm_ex(velri_model_builder *mb, velri_tensor x, 
                : velri_b_rmsnorm(velri_mb_compute(mb), x, norm_w, spec->eps, spec->rms_unit_offset);
 }
 
-velri_tensor velri_blocks_norm_or_add_norm_quant(velri_model_builder *mb, velri_tensor x,
+velri_tensor velri_blocks_norm_or_add_norm_quant(velri_model_builder *mb, velri_tensor *io_x,
                                                  const char *prefix, const char *norm_name,
                                                  const velri_norm_spec *spec, bool want_quant,
                                                  velri_tensor *out_q, velri_tensor *out_scale) {
-    return emit_block_norm_ex(mb, x, prefix, norm_name, spec, false, want_quant, out_q, out_scale);
+    return emit_block_norm_ex(mb, io_x, prefix, norm_name, spec, false, want_quant, out_q,
+                              out_scale);
 }
 
 velri_tensor velri_block_norm(velri_model_builder *mb, velri_tensor x, const char *prefix,
                               const char *norm_name, const velri_norm_spec *spec) {
-    return emit_block_norm_ex(mb, x, prefix, norm_name, spec, false, false, nullptr, nullptr);
+    return emit_block_norm_ex(mb, &x, prefix, norm_name, spec, false, false, nullptr, nullptr);
 }
 
 velri_tensor velri_block_norm_inplace(velri_model_builder *mb, velri_tensor x, const char *prefix,
                                       const char *norm_name, const velri_norm_spec *spec) {
-    return emit_block_norm_ex(mb, x, prefix, norm_name, spec, true, false, nullptr, nullptr);
+    return emit_block_norm_ex(mb, &x, prefix, norm_name, spec, true, false, nullptr, nullptr);
 }

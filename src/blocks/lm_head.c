@@ -87,14 +87,14 @@ velri_tensor velri_block_lm_head(velri_model_builder *mb, velri_tensor x,
     if (spec->norm_name != nullptr) {
         const bool want_quant =
             spec->dtype == VELRI_DTYPE_I8 && !mb->custom_linear_fn && h.dtype == VELRI_DTYPE_F32;
-        h = velri_blocks_norm_or_add_norm_quant(mb, h, nullptr, spec->norm_name, &spec->norm,
+        h = velri_blocks_norm_or_add_norm_quant(mb, &h, nullptr, spec->norm_name, &spec->norm,
                                                 want_quant, &q_h, &s_h);
         if (!h.valid) {
             goto cleanup;
         }
         has_prequant = want_quant;
     } else {
-        velri_blocks_flush_pending_add(mb);
+        velri_blocks_flush_pending_add_for(mb, &h);
         if (velri_mb_status(mb) != VELRI_OK) {
             goto cleanup;
         }

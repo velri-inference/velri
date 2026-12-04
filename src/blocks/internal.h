@@ -103,7 +103,9 @@ velri_builder *velri_mb_compute_raw(velri_model_builder *mb);
 /* Record a deferred in-place F32 residual add on `dev` (`res.device_id == dev`). */
 void velri_blocks_defer_add(velri_model_builder *mb, velri_tensor res, velri_tensor delta,
                             velri_device_id dev);
-/* Materialize any deferred residual add as `VELRI_OP_VEC_AXPBY` on `pending_dev`. */
+/* Materialize any deferred residual add as `VELRI_OP_VEC_AXPBY` on `pending_dev`, updating
+ * optional `*io_x` when it references the deferred residual tensor. */
+void velri_blocks_flush_pending_add_for(velri_model_builder *mb, velri_tensor *io_x);
 void velri_blocks_flush_pending_add(velri_model_builder *mb);
 
 static inline bool velri_blocks_format_name(velri_model_builder *mb,
@@ -176,7 +178,7 @@ velri_tensor velri_blocks_linear_into(velri_model_builder *mb, velri_projection_
                                       velri_tensor out);
 
 /* Internal region-aware block helpers shared across `src/blocks/`. */
-velri_tensor velri_blocks_norm_or_add_norm_quant(velri_model_builder *mb, velri_tensor x,
+velri_tensor velri_blocks_norm_or_add_norm_quant(velri_model_builder *mb, velri_tensor *io_x,
                                                  const char *prefix, const char *norm_name,
                                                  const velri_norm_spec *spec, bool want_quant,
                                                  velri_tensor *out_q, velri_tensor *out_scale);
