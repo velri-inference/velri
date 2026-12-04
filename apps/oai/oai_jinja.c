@@ -2093,6 +2093,15 @@ static jv parse_primary(j_expr *e) {
         if (eq_s(id, il, "strftime_now")) {
             jv fmt_v = (args.n_pos >= 1U) ? jv_to_str(&e->vm->arena, args.pos_args[0])
                                           : jv_str_view("%Y-%m-%d", 8U);
+            bool fmt_trusted = !fmt_v.untrusted && fmt_v.u.s.trusted;
+            if (fmt_trusted && fmt_v.u.s.spans) {
+                for (size_t si = 0U; si < fmt_v.u.s.num_spans; ++si) {
+                    if (fmt_v.u.s.spans[si].len > 0U && !fmt_v.u.s.spans[si].trusted) {
+                        fmt_trusted = false;
+                        break;
+                    }
+                }
+            }
             char *fmt_z = j_strdup_n(&e->vm->arena, fmt_v.u.s.ptr, fmt_v.u.s.len);
             if (!fmt_z) return jv_fail(e->vm);
             time_t tt = (e->vm->now_unix_sec != 0) ? (time_t)e->vm->now_unix_sec : time(nullptr);
@@ -2105,7 +2114,7 @@ static jv parse_primary(j_expr *e) {
 #endif
             char tbuf[256];
             size_t tlen = strftime(tbuf, sizeof(tbuf), fmt_z, &tmv);
-            return jv_str_copy_t(&e->vm->arena, tbuf, tlen, true);
+            return jv_str_copy_t(&e->vm->arena, tbuf, tlen, fmt_trusted);
         }
         if (eq_s(id, il, "raise_exception")) {
             if (args.n_pos >= 1U) {
