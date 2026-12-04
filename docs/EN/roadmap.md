@@ -79,7 +79,9 @@ Remove `slangc` from the build and CI; update `AGENTS.md`, skills, and EN/RU doc
 ### Stage 10 — Performance at ≥ 90% of the Hardware Ceiling
 The ceiling is measured, not quoted: decode against a memory-bandwidth roofline (bytes read per token / bandwidth from our own STREAM-style microbenchmark), prefill against a compute roofline (useful FLOPs / peak from a GEMM microbenchmark per dtype). A design page fixes which models, quantization formats, context lengths, and batch sizes count, and how `bench_session` reports the percentage. Then per-kernel profiling against the roofline and fixing the largest gaps.
 
-**Acceptance:** ≥ 90% of the measured ceiling on the agreed model set for CPU and Vulkan, decode and prefill.
+Quantized weights are never expanded into a scratch copy: dequantization happens per tile inside the GEMM/GEMV kernel (in shared memory), with 0 B of extra scratch. This replaces today's VTQ prefill path, which dequantizes the whole weight into an F16 scratch buffer (up to 32 MB) on every prefill call.
+
+**Acceptance:** ≥ 90% of the measured ceiling on the agreed model set for CPU and Vulkan, decode and prefill; no scratch allocation for quantized weights.
 
 ---
 
