@@ -3020,6 +3020,71 @@ int main(void) {
                 velri_tokenizer_destroy(rtok);
             }
 
+            /* Fix 9: server-start developer-role probe:
+             * (a) template ignoring 'developer' maps developer -> system;
+             * (b) template emitting 'developer' passes developer through untouched. */
+            {
+                const char *no_dev_footer =
+                    "{\"tokenizer\":{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+                    "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,"
+                    "\"hello\":7,\"<|endoftext|>\":15},\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
+                    "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true}],"
+                    "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}},"
+                    "\"chat_template\":\"{% for m in messages %}{% if m.role == 'system' %}{{ m.content }}"
+                    "{% elif m.role == 'user' %}{{ m.content }}{% endif %}{% endfor %}\",\"tensors\":{}}";
+                const char *with_dev_footer =
+                    "{\"tokenizer\":{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+                    "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,"
+                    "\"hello\":7,\"<|endoftext|>\":15},\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
+                    "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true}],"
+                    "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}},"
+                    "\"chat_template\":\"{% for m in messages %}{% if m.role == 'developer' %}hello{{ m.content }}"
+                    "{% elif m.role == 'user' %}{{ m.content }}{% endif %}{% endfor %}\",\"tensors\":{}}";
+                const char *dev_body =
+                    "{\"messages\":[{\"role\":\"developer\",\"content\":\"hello\"},"
+                    "{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":1,\"temperature\":0.0}";
+
+                const char *footers[2] = {no_dev_footer, with_dev_footer};
+                const char *expect_pt[2] = {"\"prompt_tokens\":2", "\"prompt_tokens\":3"};
+                const char *tags[2] = {"dev_map", "dev_pass"};
+                for (int dcase = 0; dcase < 2; ++dcase) {
+                    char tmp_dev[512];
+                    make_temp_vtq_path(tmp_dev, sizeof(tmp_dev), tags[dcase]);
+                    FILE *df = fopen(tmp_dev, "wb");
+                    CHECK(df != nullptr, "create temp dev vtq");
+                    uint8_t dhdr[64] = {0};
+                    const uint64_t dflen = (uint64_t)strlen(footers[dcase]);
+                    memcpy(dhdr, "VTQ\0", 4U);
+                    dhdr[4] = 2U;
+                    memcpy(dhdr + 8U, &off64, 8U);
+                    memcpy(dhdr + 16U, &dflen, 8U);
+                    memcpy(dhdr + 24U, &off64, 8U);
+                    CHECK(fwrite(dhdr, 1U, 64U, df) == 64U &&
+                              fwrite(footers[dcase], 1U, (size_t)dflen, df) == dflen,
+                          "write temp dev vtq");
+                    fclose(df);
+                    velri_tokenizer *dtok = nullptr;
+                    CHECK_RC(velri_tokenizer_load_from_file(tmp_dev, &dtok, err, sizeof(err)),
+                             "load dev tok");
+                    remove(tmp_dev);
+                    velri_oai_server *dsrv = nullptr;
+                    CHECK_RC(velri_oai_server_create(uprog, dtok, &cfg_on, &dsrv, err, sizeof(err)),
+                             "create dev srv");
+                    CHECK_RC(velri_oai_server_start(dsrv, err, sizeof(err)), "start dev srv");
+                    snprintf(req_buf, sizeof(req_buf),
+                             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                             "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                             strlen(dev_body), dev_body);
+                    resp = http_roundtrip(velri_oai_server_bound_port(dsrv), req_buf, &rlen);
+                    CHECK(strstr(resp, "200 OK") && strstr(resp, expect_pt[dcase]),
+                          dcase == 0 ? "developer->system fallback emitted developer content"
+                                     : "template supporting developer passed role through");
+                    free(resp);
+                    velri_oai_server_destroy(dsrv);
+                    velri_tokenizer_destroy(dtok);
+                }
+            }
+
             /* Restore cb into req_buf for the split-header test below. */
             snprintf(req_buf, sizeof(req_buf),
                      "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"

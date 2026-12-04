@@ -110,6 +110,7 @@ struct velri_oai_server {
     char chat_template[64];
     oai_jinja_prog *compiled_tpl;
     bool enable_thinking;
+    bool map_developer_to_system;
     int64_t created_ts;
 
     velri_oai_request_cb on_request;
@@ -1028,6 +1029,14 @@ static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
 
     bool add_bos = false;
     if (job->is_chat) {
+        if (srv->map_developer_to_system) {
+            for (size_t i = 0U; i < job->greq.num_messages; ++i) {
+                if (strcmp(job->greq.messages[i].role, "developer") == 0) {
+                    snprintf(job->greq.messages[i].role, sizeof(job->greq.messages[i].role),
+                             "system");
+                }
+            }
+        }
         oai_jinja_inputs jin = {
             .messages = job->greq.messages,
             .num_messages = job->greq.num_messages,
@@ -2298,6 +2307,43 @@ static void batch_scheduler_thread_main(void *raw) {
 
 /* ---- Public Lifecycle API ---- */
 
+static bool probe_needs_developer_to_system(const velri_oai_server *srv) {
+    if (strcmp(srv->chat_template, "auto") == 0) {
+        const char *raw_tpl = velri_tokenizer_chat_template(srv->tok);
+        if (raw_tpl && raw_tpl[0] && !srv->compiled_tpl) {
+            return false; /* Broken template: compile error is surfaced per request. */
+        }
+    }
+    static const char k_sentinel[] = "__VELRI_DEV_PROBE_SENTINEL__";
+    oai_chat_message pmsgs[2];
+    memset(pmsgs, 0, sizeof(pmsgs));
+    snprintf(pmsgs[0].role, sizeof(pmsgs[0].role), "developer");
+    pmsgs[0].content = (char *)k_sentinel;
+    pmsgs[0].content_len = sizeof(k_sentinel) - 1U;
+    pmsgs[0].has_content = true;
+    snprintf(pmsgs[1].role, sizeof(pmsgs[1].role), "user");
+    pmsgs[1].content = (char *)"hi";
+    pmsgs[1].content_len = 2U;
+    pmsgs[1].has_content = true;
+
+    oai_jinja_inputs pin = {
+        .messages = pmsgs,
+        .num_messages = 2U,
+        .add_generation_prompt = true,
+        .enable_thinking = srv->enable_thinking,
+    };
+    oai_tbuf pout;
+    oai_tbuf_init(&pout);
+    char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN];
+    uint32_t nstops = 0U;
+    bool add_bos = false;
+    bool ok = oai_format_chat_prompt(srv->tok, srv->chat_template, srv->compiled_tpl, &pin, &pout,
+                                     stops, &nstops, &add_bos, nullptr, 0U);
+    bool emitted = ok && pout.text.data && strstr(pout.text.data, k_sentinel) != nullptr;
+    oai_tbuf_free(&pout);
+    return !emitted;
+}
+
 velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok,
                                  const velri_oai_config *cfg, velri_oai_server **out_srv,
                                  char *err_msg, size_t err_cap) {
@@ -2355,6 +2401,11 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
         if (raw_tpl && raw_tpl[0]) {
             srv->compiled_tpl = oai_jinja_compile(raw_tpl, strlen(raw_tpl));
         }
+    }
+    srv->map_developer_to_system = probe_needs_developer_to_system(srv);
+    if (srv->map_developer_to_system) {
+        fprintf(stderr,
+                "[velri] chat template does not emit 'developer' role; mapping 'developer' -> 'system'\n");
     }
     srv->created_ts = oai_unix_time_sec();
     srv->on_request = cfg ? cfg->on_request : nullptr;
