@@ -122,11 +122,13 @@ def build_subset_tokenizer_json(raw: dict, texts: list[str], full_tok: Tokenizer
                 stack.append(b)
 
     # 4. Also keep any merge (a, b) whose a, b, and a+b are all in needed_tokens (preserving exact order).
-    sub_vocab = {k: full_vocab[k] for k in needed_tokens if k in full_vocab}
+    kept_added.sort(key=lambda at: (int(at["id"]), str(at.get("content", ""))))
+    sub_vocab_map: dict[str, int] = {k: full_vocab[k] for k in needed_tokens if k in full_vocab}
     for at in kept_added:
         c = at.get("content", "")
-        if c and c not in sub_vocab:
-            sub_vocab[c] = int(at["id"])
+        if c and c not in sub_vocab_map:
+            sub_vocab_map[c] = int(at["id"])
+    sub_vocab = dict(sorted(sub_vocab_map.items(), key=lambda kv: (kv[1], kv[0])))
     sub_merges: list[str] = []
     for a, b in norm_merges:
         if a in sub_vocab and b in sub_vocab and (a + b) in sub_vocab:
@@ -161,7 +163,7 @@ def main() -> None:
     parser.add_argument("--hf-cache", type=Path, default=DEFAULT_CACHE)
     args = parser.parse_args()
 
-    meta = json.loads((ROOT / "fixtures_meta.json").read_text(encoding="utf-8"))
+    meta = json.loads((ROOT / "fixtures_meta.json").read_bytes().decode("utf-8"))
     tok_out_dir = ROOT / "tokenizers"
     tok_out_dir.mkdir(parents=True, exist_ok=True)
     golden_dir = ROOT / "golden"
@@ -173,13 +175,13 @@ def main() -> None:
 
     for fix_name, fix_info in meta.items():
         hf_path = ensure_hf_tokenizer(args.hf_cache, fix_name, fix_info)
-        raw = json.loads(hf_path.read_text(encoding="utf-8"))
+        raw = json.loads(hf_path.read_bytes().decode("utf-8"))
         full_tok = Tokenizer.from_file(str(hf_path))
 
         fix_golden_dir = golden_dir / fix_name
         conv_texts: dict[str, str] = {}
         for txt_path in sorted(fix_golden_dir.glob("*.txt")):
-            conv_texts[txt_path.stem] = txt_path.read_text(encoding="utf-8")
+            conv_texts[txt_path.stem] = txt_path.read_bytes().decode("utf-8")
 
         fix_samples = [s for s in RAW_TOKEN_SAMPLES if s["fixture"] == fix_name]
         all_texts = list(conv_texts.values()) + [str(s["text"]) for s in fix_samples]
@@ -216,7 +218,7 @@ def main() -> None:
                 "ids": full_s,
             })
 
-        (tok_out_dir / f"{fix_name}.json").write_text(sub_json, encoding="utf-8")
+        (tok_out_dir / f"{fix_name}.json").write_bytes(sub_json.encode("utf-8"))
         token_goldens["fixtures"][fix_name] = fix_ids
         print(
             f"  [OK] {fix_name}: subset={len(sub_json)/1024:.1f} KB "
@@ -225,7 +227,9 @@ def main() -> None:
         )
 
     out_path = golden_dir / "tokens.json"
-    out_path.write_text(json.dumps(token_goldens, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    out_path.write_bytes(
+        (json.dumps(token_goldens, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    )
     print(f"Wrote {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
 
 
