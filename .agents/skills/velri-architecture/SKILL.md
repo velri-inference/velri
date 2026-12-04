@@ -11,24 +11,24 @@ description: >-
 ## 1. Layer Boundaries
 1. **Velri Apps (`apps/`):** depend ONLY on `include/velri/velri.h` (never `src/*` or `velri_lib/*`).
 2. **Velri Engine (`src/{blocks,json,config,formats,models,runtime}/`):** depends ONLY on `velri-lib/include/velri_lib/`. Never hardcodes `"cpu"` / `"vulkan"` or backend-specific config structs. Exception: format plugins under `src/formats/` may include optional brick extension headers (`<velri_lib/backend_*_ext.h>`) strictly inside a matching `#if ... __has_include(<same header>)` guard so deleting any backend brick leaves zero broken includes.
-3. **Velri Engine Blocks (`src/blocks/`):** engine-internal (`src/blocks/blocks.h`, never in `include/velri/`), 100% backend-agnostic and model-agnostic reusable blocks (`norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`), named manifest, scope/layer placement builder (`velri_model_builder`), KV-cache sizing, and format hooks — built solely from public `velri-lib` MatOps + region emitters (`velri_region_sdpa`).
-4. **Velri-lib Core (`velri-lib/src/{platform,core,ops,graph,plan,runtime}/`):** graph + backends only (zero model concepts: no `src/blocks/`, no `src/layers/`, no tensor names, no scopes/manifest/format hooks). Device-agnostic Graph IR, `velri_lib/builder.h` graph builder + region emitters (`velri_region_sdpa`), MatOp validator, Backend Registry, Planner (runs optional backend region lowering *before* liveness scratch allocation), and Executor.
-5. **Velri-lib Backends (`velri-lib/src/backend/<name>/`):** self-contained Lego bricks implementing `velri_backend_vtable` (Contract v4).
+3. **Velri Engine Blocks (`src/blocks/`):** engine-internal (`src/blocks/blocks.h`, never in `include/velri/`), 100% backend-agnostic and model-agnostic reusable blocks (`norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`), named manifest, scope/layer placement builder (`velri_model_builder`), KV-cache sizing, and format hooks — built solely from public `velri-lib` MatOps + region emitters (`velri_region_sdpa`, `velri_region_add_rmsnorm`, `velri_region_norm_quant`, `velri_region_gated_act`).
+4. **Velri-lib Core (`velri-lib/src/{platform,core,ops,graph,plan,runtime}/`):** graph + backends only (zero model concepts: no `src/blocks/`, no `src/layers/`, no tensor names, no scopes/manifest/format hooks). Device-agnostic Graph IR, `velri_lib/builder.h` graph builder + region emitters (`velri_region_sdpa`, `velri_region_add_rmsnorm`, `velri_region_norm_quant`, `velri_region_gated_act`), MatOp validator, Backend Registry, Planner (runs optional backend region lowering *before* liveness scratch allocation), and Executor.
+5. **Velri-lib Backends (`velri-lib/src/backend/<name>/`):** self-contained Lego bricks implementing `velri_backend_vtable` (Contract v5).
 6. **Velri-lib Shared Math (`velri-lib/src/math/slang/`):** hardware-agnostic Slang math building blocks.
 
 ## 2. How to Add a New Backend Brick (e.g. `metal`, `cuda`, `webgpu`)
 1. Create `velri-lib/src/backend/<name>/` with the **exact canonical layout**:
    - `CMakeLists.txt` — adds backend sources and kernel build rules to `VELRI_BACKEND_SOURCES` / `VELRI_BACKEND_INCLUDES`, and registers getter `velri_backend_<name>_vtable`.
    - `backend.h` — private device/buffer/prepared structs.
-   - `device.c` — `enumerate_devices`, `validate_option`, `open_device`, `query_caps`, `close_device`, and exported `velri_backend_<name>_vtable()`.
+   - `device.c` — `enumerate_devices`, `validate_option`, `open_device`, `query_caps` (reporting `velri_backend_tier` `T0`/`T1`/`T2` and `supported_regions_mask`, where a set bit means at least one instance of that region kind lowers natively and `query_region` decides per instance), `close_device`, and exported `velri_backend_<name>_vtable()`.
    - `memory.c` — `alloc(arena_kind)`, `free`, `copy_to_ram`, `copy_from_ram`, optional `zero_mem`, optional `describe_weight_pack`/`pack_weight`.
    - `pipeline.c` — kernel/pipeline initialization, `query_operation`, optional `prepare_op`/`destroy_prepared_op`.
-   - `lowering.c` — optional `prepare_region` (e.g. lowering `VELRI_REGION_SDPA` to FlashAttention/Split-KV) and batch fusion.
+   - `lowering.c` — optional `query_region` / `prepare_region` (lowering `VELRI_REGION_SDPA`, `VELRI_REGION_ADD_RMSNORM`, `VELRI_REGION_NORM_QUANT`, `VELRI_REGION_GATED_ACT`) and batch fusion.
    - `dispatch.c` — `submit`, optional `submit_batch`, `wait`/`destroy_completion`, optional `capture_graph`/`replay_graph`.
    - `kernels/` — required pure MatOp `.slang` (or native) kernels importing `velri-lib/src/math/slang/`, plus optional `kernels/fused/` for subgraph fusions (FlashAttention/Split-KV SDPA, fused decode projections).
 2. Enable it with `-DVELRI_BACKENDS="cpu;<name>"` (or `-DVELRI_BACKENDS="<name>"`).
 3. **Zero edits required** in `velri-lib/src/core/`, `ops/`, `graph/`, `plan/`, `runtime/`, or upper `Velri/` (including `src/blocks/`).
-4. Implement the 15 pure MatOps first (plus optional `VELRI_OP_CUSTOM` extension provider support via `ext_op.h`, which core treats as an opaque node): every atomic block (`Attention`, `MLP`, `Norm`, `PreNormLayer`) and every model will immediately run end-to-end. Add `prepare_region` / fusion optimizations in `lowering.c` afterward.
+4. Implement the 15 pure MatOps first (`VELRI_BACKEND_TIER_0`, plus optional `VELRI_OP_CUSTOM` extension provider support via `ext_op.h`, which core treats as an opaque node): every atomic block (`Attention`, `MLP`, `Norm`, `PreNormLayer`) and every model will immediately run end-to-end. Add `query_region` / `prepare_region` (`TIER_1`/`TIER_2`) and fusion optimizations in `lowering.c` afterward.
 
 ## 3. How to Add a New Atomic Block or Model
 - **Region emitter (`velri-lib/src/graph/regions.c` + `velri-lib/include/velri_lib/builder.h`):** if a backend can profitably fuse a reusable MatOp subgraph (like SDPA), expose a `velri_region_*` emitter in `velri-lib` that emits the reference MatOp sequence wrapped with `velri_graph_add_region`. Engine blocks call it; backends fuse it; library conformance tests exercise it directly — and it MUST execute identically when `prepare_region` returns `VELRI_ERR_UNSUPPORTED`.
@@ -42,6 +42,7 @@ description: >-
 
 ## 4. Mandatory Verification Commands
 - Architecture check: `python3 tools/check_architecture.py` (also runs in `ctest`).
+- Backend conformance suite: `test_conformance` (`backend_conformance` in `ctest`), verifying MatOps, all region emitters, native region collapse, and declared `tier` / `supported_regions_mask` across built backends and `minimal_matops`.
 - Lego build matrix:
   - `-DVELRI_BACKENDS=""` (core + `test_core_contract` + `minimal_matops_backend`)
   - `-DVELRI_BACKENDS="cpu"`

@@ -127,6 +127,7 @@ cleanup:
 velri_tensor velri_block_latent_attention(velri_model_builder *mb, velri_tensor x,
                                           velri_tensor h_lat, const char *prefix,
                                           const velri_attention_spec *spec) {
+    velri_blocks_flush_pending_add(mb);
     if (velri_mb_status(mb) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
@@ -250,12 +251,16 @@ cleanup:
     return (velri_mb_status(mb) == VELRI_OK) ? out : VELRI_TENSOR_NONE;
 }
 
-velri_tensor velri_block_dense_attention(velri_model_builder *mb, velri_tensor x,
-                                         const char *prefix, const velri_attention_spec *spec) {
+velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
+                                                     velri_projection_input input,
+                                                     const char *prefix,
+                                                     const velri_attention_spec *spec) {
+    velri_blocks_flush_pending_add(mb);
     if (velri_mb_status(mb) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
 
+    velri_tensor x = input.f32_values.valid ? input.f32_values : input.values;
     size_t q_dim = 0U, kv_dim = 0U, qkv_dim = 0U;
     if (!validate_attention_common(mb, x, spec, &q_dim, &kv_dim, &qkv_dim)) {
         return VELRI_TENSOR_NONE;
@@ -279,7 +284,6 @@ velri_tensor velri_block_dense_attention(velri_model_builder *mb, velri_tensor x
     velri_tensor k = VELRI_TENSOR_NONE;
     velri_tensor v = VELRI_TENSOR_NONE;
 
-    velri_projection_input input = velri_blocks_projection_input(mb, x, spec->dtype);
     if (spec->fused_qkv) {
         velri_tensor qkv = velri_blocks_project(mb, &input, prefix, spec->qkv_name, spec->dtype,
                                                 qkv_dim, spec->qkv_bias);
@@ -384,8 +388,20 @@ cleanup:
     return (velri_mb_status(mb) == VELRI_OK) ? out : VELRI_TENSOR_NONE;
 }
 
+velri_tensor velri_block_dense_attention(velri_model_builder *mb, velri_tensor x,
+                                         const char *prefix, const velri_attention_spec *spec) {
+    velri_blocks_flush_pending_add(mb);
+    if (velri_mb_status(mb) != VELRI_OK) {
+        return VELRI_TENSOR_NONE;
+    }
+    velri_projection_input input =
+        velri_blocks_projection_input(mb, x, spec ? spec->dtype : VELRI_DTYPE_F32);
+    return velri_blocks_dense_attention_with_input(mb, input, prefix, spec);
+}
+
 velri_tensor velri_block_attention(velri_model_builder *mb, velri_tensor x, const char *prefix,
                                    const velri_attention_spec *spec) {
+    velri_blocks_flush_pending_add(mb);
     if (velri_mb_status(mb) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }

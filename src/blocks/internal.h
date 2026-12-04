@@ -38,6 +38,14 @@ struct velri_model_builder {
     void *custom_linear_user;
     velri_custom_gather_fn custom_gather_fn;
     void *custom_gather_user;
+
+    /* Deferred in-place residual add (`pending_res += pending_delta` on `pending_dev`),
+     * consumed by the immediately following RMSNorm into `VELRI_REGION_ADD_RMSNORM` or
+     * automatically flushed before any other operation/graph access/teardown. */
+    bool has_pending_add;
+    velri_tensor pending_res;
+    velri_tensor pending_delta;
+    velri_device_id pending_dev;
 };
 
 static inline bool velri_blocks_mul_overflow_size(size_t a, size_t b, size_t *out) {
@@ -90,6 +98,16 @@ static inline bool velri_blocks_vec_ensure(void *old_ptr, void **out_new_ptr, ui
 /* Resolve current scope's store device, sync it onto `mb->gb`, and return it in `*out_store`. */
 bool velri_mb_prepare_store_device(velri_model_builder *mb, velri_device_id *out_store);
 
+/* Internal compute-device resolver that does NOT flush `pending_add`. */
+velri_builder *velri_mb_compute_raw(velri_model_builder *mb);
+/* Record a deferred in-place F32 residual add on `dev` (`res.device_id == dev`). */
+void velri_blocks_defer_add(velri_model_builder *mb, velri_tensor res, velri_tensor delta,
+                            velri_device_id dev);
+/* Materialize any deferred residual add as `VELRI_OP_VEC_AXPBY` on `pending_dev`, updating
+ * optional `*io_x` when it references the deferred residual tensor. */
+void velri_blocks_flush_pending_add_for(velri_model_builder *mb, velri_tensor *io_x);
+void velri_blocks_flush_pending_add(velri_model_builder *mb);
+
 static inline bool velri_blocks_format_name(velri_model_builder *mb,
                                             char out[VELRI_MANIFEST_NAME_MAX], const char *prefix,
                                             const char *sub, const char *suffix) {
@@ -140,6 +158,16 @@ typedef struct {
 
 velri_projection_input velri_blocks_projection_input(velri_model_builder *mb, velri_tensor x,
                                                      velri_dtype w_dtype);
+static inline velri_projection_input velri_blocks_projection_input_prequant(
+    velri_tensor f32_values, velri_tensor q_values, velri_tensor scale, velri_dtype w_dtype) {
+    return (velri_projection_input){
+        .values = q_values,
+        .scale = scale,
+        .f32_values = f32_values,
+        .target_w_dtype = w_dtype,
+        .quantized = true,
+    };
+}
 bool velri_blocks_materialize_projection_input(velri_model_builder *mb,
                                                velri_projection_input *input);
 velri_tensor velri_blocks_project(velri_model_builder *mb, velri_projection_input *input,
@@ -148,6 +176,18 @@ velri_tensor velri_blocks_project(velri_model_builder *mb, velri_projection_inpu
 velri_tensor velri_blocks_linear_into(velri_model_builder *mb, velri_projection_input input,
                                       velri_tensor w, velri_tensor bias, velri_tensor weight_scale,
                                       velri_tensor out);
+
+/* Internal region-aware block helpers shared across `src/blocks/`. */
+velri_tensor velri_blocks_norm_or_add_norm_quant(velri_model_builder *mb, velri_tensor *io_x,
+                                                 const char *prefix, const char *norm_name,
+                                                 const velri_norm_spec *spec, bool want_quant,
+                                                 velri_tensor *out_q, velri_tensor *out_scale);
+velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
+                                                     velri_projection_input input,
+                                                     const char *prefix,
+                                                     const velri_attention_spec *spec);
+velri_tensor velri_blocks_mlp_with_input(velri_model_builder *mb, velri_projection_input input,
+                                         const char *prefix, const velri_mlp_spec *spec);
 
 static inline velri_tensor velri_blocks_weight_scale(velri_model_builder *mb, const char *prefix,
                                                      const char *name, const char *suffix,
