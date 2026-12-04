@@ -1309,6 +1309,7 @@ bool oai_parse_tokenize_request(const char *json, size_t json_len, oai_tokenize_
     if (err_msg && err_cap > 0U) err_msg[0] = '\0';
     oai_tokenize_request tmp;
     memset(&tmp, 0, sizeof(tmp));
+    tmp.parse_special = true; /* llama.cpp default: parse_special=true */
 
     velri_json_reader r;
     velri_json_init(&r, json, json_len);

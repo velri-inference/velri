@@ -1272,6 +1272,40 @@ fail_err:
     return *out_keep_alive ? 0 : -1;
 }
 
+static bool is_valid_utf8(const char *s, size_t len) {
+    const unsigned char *u = (const unsigned char *)s;
+    size_t i = 0U;
+    while (i < len) {
+        unsigned char b0 = u[i];
+        if (b0 < 0x80U) {
+            i += 1U;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (i + 1U >= len || (u[i + 1U] & 0xC0U) != 0x80U) return false;
+            i += 2U;
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            if (i + 2U >= len || (u[i + 1U] & 0xC0U) != 0x80U || (u[i + 2U] & 0xC0U) != 0x80U) {
+                return false;
+            }
+            uint32_t cp = ((uint32_t)(b0 & 0x0FU) << 12U) | ((uint32_t)(u[i + 1U] & 0x3FU) << 6U) |
+                          (uint32_t)(u[i + 2U] & 0x3FU);
+            if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) return false;
+            i += 3U;
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            if (i + 3U >= len || (u[i + 1U] & 0xC0U) != 0x80U || (u[i + 2U] & 0xC0U) != 0x80U ||
+                (u[i + 3U] & 0xC0U) != 0x80U) {
+                return false;
+            }
+            uint32_t cp = ((uint32_t)(b0 & 0x07U) << 18U) | ((uint32_t)(u[i + 1U] & 0x3FU) << 12U) |
+                          ((uint32_t)(u[i + 2U] & 0x3FU) << 6U) | (uint32_t)(u[i + 3U] & 0x3FU);
+            if (cp < 0x10000U || cp > 0x10FFFFU) return false;
+            i += 4U;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Handle POST /tokenize and POST /v1/tokenize (llama.cpp + vLLM compatible). */
 static bool handle_tokenize_endpoint(const velri_oai_server *srv, oai_conn *c, bool ka) {
     char perr[256] = {0};
@@ -1287,7 +1321,9 @@ static bool handle_tokenize_endpoint(const velri_oai_server *srv, oai_conn *c, b
         oai_tokenize_request_free(&treq);
         return send_oai_error(c->sock, 404, "invalid_request_error", emsg, ka);
     }
-    uint32_t flags = (treq.add_special ? VELRI_TOKENIZE_ADD_BOS : VELRI_TOKENIZE_NONE) |
+    int32_t bos = velri_tokenizer_bos_id(srv->tok);
+    bool emit_bos = treq.add_special && bos >= 0 && !velri_tokenizer_is_eos(srv->tok, bos);
+    uint32_t flags = (emit_bos ? VELRI_TOKENIZE_ADD_BOS : VELRI_TOKENIZE_NONE) |
                      (treq.parse_special ? VELRI_TOKENIZE_PARSE_SPECIAL : VELRI_TOKENIZE_NONE);
     size_t n_toks = 0U;
     velri_rc rc = velri_tokenize(srv->tok, treq.content, treq.content_len, flags, nullptr, 0U,
@@ -1320,7 +1356,16 @@ static bool handle_tokenize_endpoint(const velri_oai_server *srv, oai_conn *c, b
         if (treq.with_pieces) {
             (void)decode_single_tok(srv->tok, ids[i], false, false, &piece_b);
             ok &= oai_buf_appendf(&resp, "{\"id\":%" PRId32 ",\"piece\":", ids[i]);
-            ok &= oai_buf_append_json_str(&resp, piece_b.data ? piece_b.data : "", piece_b.len);
+            if (is_valid_utf8(piece_b.data ? piece_b.data : "", piece_b.len)) {
+                ok &= oai_buf_append_json_str(&resp, piece_b.data ? piece_b.data : "", piece_b.len);
+            } else {
+                ok &= oai_buf_append_cstr(&resp, "[");
+                for (size_t b = 0U; ok && b < piece_b.len; ++b) {
+                    if (b > 0U) ok &= oai_buf_append_cstr(&resp, ",");
+                    ok &= oai_buf_appendf(&resp, "%u", (unsigned)(unsigned char)piece_b.data[b]);
+                }
+                ok &= oai_buf_append_cstr(&resp, "]");
+            }
             ok &= oai_buf_append_cstr(&resp, "}");
         } else {
             ok &= oai_buf_appendf(&resp, "%" PRId32, ids[i]);

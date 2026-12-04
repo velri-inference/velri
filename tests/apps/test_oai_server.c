@@ -2586,6 +2586,32 @@ int main(void) {
                       "POST /tokenize llama.cpp body");
                 free(resp);
 
+                /* Default parse_special=true (llama.cpp): <|endoftext|> parses as id 15 by default;
+                 * parse_special=false keeps it literal (no id 15). */
+                const char *tok_def_sp = "{\"content\":\"<|endoftext|>hello\",\"add_special\":false}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(tok_def_sp), tok_def_sp);
+                resp = http_roundtrip(tp, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") && strstr(resp, "\"tokens\":[15,7]"),
+                      "POST /tokenize defaults parse_special=true (llama.cpp)");
+                free(resp);
+
+                const char *tok_no_sp =
+                    "{\"content\":\"<|endoftext|>hello\",\"add_special\":false,\"parse_special\":false}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(tok_no_sp), tok_no_sp);
+                resp = http_roundtrip(tp, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") && strstr(resp, "\"tokens\":[15") == nullptr &&
+                          strstr(resp, ",15,") == nullptr && strstr(resp, ",15]") == nullptr,
+                      "POST /tokenize parse_special=false suppresses special token 15");
+                free(resp);
+
+                /* On th_tok where bos == eos (id 15), add_special_tokens=true follows the
+                 * generation rule (bos >= 0 && !is_eos(bos)) and does NOT prepend id 15. */
                 const char *tok_pieces =
                     "{\"prompt\":\"hello\",\"add_special_tokens\":true,\"with_pieces\":true}";
                 snprintf(req_buf, sizeof(req_buf),
@@ -2593,11 +2619,58 @@ int main(void) {
                          "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
                          strlen(tok_pieces), tok_pieces);
                 resp = http_roundtrip(tp, req_buf, &rlen);
-                CHECK(strstr(resp, "200 OK") && strstr(resp, "\"id\":15") &&
-                          strstr(resp, "\"piece\":\"<|endoftext|>\"") &&
+                CHECK(strstr(resp, "200 OK") && strstr(resp, "\"id\":15") == nullptr &&
                           strstr(resp, "\"id\":7") && strstr(resp, "\"piece\":\"hello\""),
-                      "POST /v1/tokenize vLLM body + add_special_tokens + with_pieces");
+                      "POST /v1/tokenize vLLM body + generation BOS rule (no BOS when bos==eos)");
                 free(resp);
+
+                /* Distinct bos != eos + invalid-UTF-8 ByteLevel piece -> add_special prepends BOS
+                 * AND with_pieces emits a JSON byte array [240] for the non-UTF-8 piece! */
+                {
+                    /* ByteLevel encoding of raw byte 0xF0 is U+00F0 (UTF-8: 0xC3 0xB0), and
+                     * 0x9F is U+0141 (UTF-8: 0xC5 0x81); two separate tokens for 2-byte invalid
+                     * UTF-8 prefix 0xF0 0x9F of an emoji! Here we encode U+1F600 (F0 9F 98 80)
+                     * as 4 single-byte ByteLevel tokens so each piece is invalid UTF-8! */
+                    const char *b_tok_json =
+                        "{\"model\":{\"type\":\"BPE\",\"vocab\":{"
+                        "\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"hello\":4,"
+                        "\"\\u00f0\":5,\"\\u0141\":6,\"\\u013a\":7,\"\\u0122\":8,"
+                        "\"<|begin_of_text|>\":9,\"<|end_of_text|>\":10},\"merges\":[]},"
+                        "\"added_tokens\":["
+                        "{\"id\":9,\"content\":\"<|begin_of_text|>\",\"special\":true},"
+                        "{\"id\":10,\"content\":\"<|end_of_text|>\",\"special\":true}],"
+                        "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},"
+                        "\"decoder\":{\"type\":\"ByteLevel\"}}";
+                    velri_tokenizer *btok2 = nullptr;
+                    CHECK_RC(velri_tokenizer_load_from_json(b_tok_json, strlen(b_tok_json), &btok2,
+                                                            err, sizeof(err)),
+                             "load bos+byte tok");
+                    velri_oai_server *bsrv2 = nullptr;
+                    CHECK_RC(velri_oai_server_create(uprog, btok2, &cfg_on, &bsrv2, err,
+                                                     sizeof(err)),
+                             "create bos+byte srv");
+                    CHECK_RC(velri_oai_server_start(bsrv2, err, sizeof(err)), "start bos+byte srv");
+                    uint16_t bp = velri_oai_server_bound_port(bsrv2);
+                    const char *emoji_req =
+                        "{\"content\":\"h\xF0\x9F\x98\x80\",\"add_special\":true,"
+                        "\"with_pieces\":true}";
+                    snprintf(req_buf, sizeof(req_buf),
+                             "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n"
+                             "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                             strlen(emoji_req), emoji_req);
+                    resp = http_roundtrip(bp, req_buf, &rlen);
+                    CHECK(strstr(resp, "200 OK") &&
+                              strstr(resp, "{\"id\":9,\"piece\":\"<|begin_of_text|>\"}") &&
+                              strstr(resp, "{\"id\":0,\"piece\":\"h\"}") &&
+                              strstr(resp, "{\"id\":5,\"piece\":[240]}") &&
+                              strstr(resp, "{\"id\":6,\"piece\":[159]}") &&
+                              strstr(resp, "{\"id\":7,\"piece\":[152]}") &&
+                              strstr(resp, "{\"id\":8,\"piece\":[128]}"),
+                          "/tokenize prepends distinct BOS and emits byte arrays for non-UTF-8 pieces");
+                    free(resp);
+                    velri_oai_server_destroy(bsrv2);
+                    velri_tokenizer_destroy(btok2);
+                }
 
                 const char *detok_b = "{\"tokens\":[7],\"skip_special_tokens\":true}";
                 snprintf(req_buf, sizeof(req_buf),
