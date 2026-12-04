@@ -81,9 +81,21 @@ velri_tensor velri_block_lm_head(velri_model_builder *mb, velri_tensor x,
         pushed_scope = true;
     }
 
+    bool has_prequant = false;
+    velri_tensor q_h = VELRI_TENSOR_NONE;
+    velri_tensor s_h = VELRI_TENSOR_NONE;
     if (spec->norm_name != nullptr) {
-        h = velri_block_norm(mb, h, nullptr, spec->norm_name, &spec->norm);
+        const bool want_quant =
+            spec->dtype == VELRI_DTYPE_I8 && !mb->custom_linear_fn && h.dtype == VELRI_DTYPE_F32;
+        h = velri_blocks_norm_or_add_norm_quant(mb, &h, nullptr, spec->norm_name, &spec->norm,
+                                                want_quant, &q_h, &s_h);
         if (!h.valid) {
+            goto cleanup;
+        }
+        has_prequant = want_quant;
+    } else {
+        velri_blocks_flush_pending_add_for(mb, &h);
+        if (velri_mb_status(mb) != VELRI_OK) {
             goto cleanup;
         }
     }
@@ -147,7 +159,9 @@ velri_tensor velri_block_lm_head(velri_model_builder *mb, velri_tensor x,
         }
     }
 
-    velri_projection_input input = velri_blocks_projection_input(mb, h, spec->dtype);
+    velri_projection_input input =
+        has_prequant ? velri_blocks_projection_input_prequant(h, q_h, s_h, spec->dtype)
+                     : velri_blocks_projection_input(mb, h, spec->dtype);
     if (!velri_blocks_materialize_projection_input(mb, &input)) {
         goto cleanup;
     }

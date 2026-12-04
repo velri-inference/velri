@@ -1,6 +1,7 @@
 #include "blocks/internal.h"
 
 velri_tensor velri_block_embedding(velri_model_builder *mb, const velri_embedding_spec *spec) {
+    velri_blocks_flush_pending_add(mb);
     if (velri_mb_status(mb) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }

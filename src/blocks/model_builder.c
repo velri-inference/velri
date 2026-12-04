@@ -112,19 +112,66 @@ velri_status velri_mb_create(velri_graph *graph, velri_manifest *manifest,
     return VELRI_OK;
 }
 
+void velri_blocks_defer_add(velri_model_builder *mb, velri_tensor res, velri_tensor delta,
+                            velri_device_id dev) {
+    if (!mb) {
+        return;
+    }
+    velri_blocks_flush_pending_add(mb);
+    mb->has_pending_add = true;
+    mb->pending_res = res;
+    mb->pending_delta = delta;
+    mb->pending_dev = dev;
+}
+
+void velri_blocks_flush_pending_add_for(velri_model_builder *mb, velri_tensor *io_x) {
+    if (!mb || !mb->has_pending_add) {
+        return;
+    }
+    velri_tensor res = mb->pending_res;
+    velri_tensor delta = mb->pending_delta;
+    velri_device_id dev = mb->pending_dev;
+    mb->has_pending_add = false;
+    mb->pending_res = VELRI_TENSOR_NONE;
+    mb->pending_delta = VELRI_TENSOR_NONE;
+    mb->pending_dev = 0U;
+
+    if (velri_b_status(mb->gb) != VELRI_OK) {
+        return;
+    }
+    velri_device_id prev_store = mb->cur_store_dev;
+    velri_device_id prev_compute = mb->cur_compute_dev;
+    velri_b_set_devices(mb->gb, prev_store, dev);
+    velri_tensor updated = velri_b_add_inplace(mb->gb, res, delta);
+    velri_b_set_devices(mb->gb, prev_store, prev_compute);
+    if (io_x && updated.valid && io_x->valid && io_x->storage_id == res.storage_id &&
+        io_x->view_id == res.view_id) {
+        *io_x = updated;
+    }
+}
+
+void velri_blocks_flush_pending_add(velri_model_builder *mb) {
+    velri_blocks_flush_pending_add_for(mb, nullptr);
+}
+
 void velri_mb_destroy(velri_model_builder *mb) {
     if (!mb) {
         return;
     }
+    velri_blocks_flush_pending_add(mb);
     velri_b_destroy(mb->gb);
     free(mb);
 }
 
 velri_builder *velri_mb_graph(velri_model_builder *mb) {
-    return mb ? mb->gb : nullptr;
+    if (!mb) {
+        return nullptr;
+    }
+    velri_blocks_flush_pending_add(mb);
+    return mb->gb;
 }
 
-velri_builder *velri_mb_compute(velri_model_builder *mb) {
+velri_builder *velri_mb_compute_raw(velri_model_builder *mb) {
     if (!mb) {
         return nullptr;
     }
@@ -137,6 +184,14 @@ velri_builder *velri_mb_compute(velri_model_builder *mb) {
         velri_b_set_devices(mb->gb, mb->cur_store_dev, mb->cur_compute_dev);
     }
     return mb->gb;
+}
+
+velri_builder *velri_mb_compute(velri_model_builder *mb) {
+    if (!mb) {
+        return nullptr;
+    }
+    velri_blocks_flush_pending_add(mb);
+    return velri_mb_compute_raw(mb);
 }
 
 bool velri_mb_has_manifest(const velri_model_builder *mb) {
@@ -370,6 +425,7 @@ velri_tensor velri_blocks_project(velri_model_builder *mb, velri_projection_inpu
 velri_tensor velri_block_linear(velri_model_builder *mb, velri_tensor x, const char *prefix,
                                 const char *proj_name, velri_dtype w_dtype, size_t out_dim,
                                 bool has_bias) {
+    velri_blocks_flush_pending_add(mb);
     velri_projection_input input = velri_blocks_projection_input(mb, x, w_dtype);
     return velri_blocks_project(mb, &input, prefix, proj_name, w_dtype, out_dim, has_bias);
 }

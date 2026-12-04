@@ -12,7 +12,7 @@ This document covers two coupled parts of the Velri engine layer: composing mode
 
 | Level | Examples | What Is Specified |
 | :--- | :--- | :--- |
-| **Operation, Graph Builder & Region Emitters** (`velri-lib`, `graph.h` / `builder.h`) | `velri_builder`, `velri_b_set_devices`, MatOps (`Linear`, `BatchedLinear`, `RMSNorm`, `LayerNorm`, `RoPE`, `Gather`, `FWHT`, `QuantizeRow`), `velri_region_sdpa` | Formula, numeric `logical_id` storage, input/output shapes & dtypes, explicit state reads/writes, and canonical fusible region subgraphs |
+| **Operation, Graph Builder & Region Emitters** (`velri-lib`, `graph.h` / `builder.h`) | `velri_builder`, `velri_b_set_devices`, MatOps (`Linear`, `BatchedLinear`, `RMSNorm`, `LayerNorm`, `RoPE`, `Gather`, `FWHT`, `QuantizeRow`), `velri_region_sdpa`, `velri_region_add_rmsnorm`, `velri_region_norm_quant`, `velri_region_gated_act` | Formula, numeric `logical_id` storage, input/output shapes & dtypes, explicit state reads/writes, and canonical fusible region subgraphs |
 | **Engine Reusable Blocks & Model Builder** (`Velri`, `src/blocks/blocks.h`) | `velri_model_builder`, `velri_manifest`, format hooks, KV-cache sizing, `norm`, `linear`, `embedding`, `attention` (`dense`/`latent`), `mlp`, `lm_head`, generic `pre_norm` | Engine-internal model- and backend-agnostic subgraphs composed purely from public `velri-lib` MatOps + region emitters |
 | **Engine Layer Helpers** (`Velri`, `src/models/layers.{h,c}`) | `velri_model_params`, `velri_pre_norm_layer_desc`, `velri_lm_head_desc`, placement scopes (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`) | Binding engine model metadata and JSON placement scopes onto engine blocks |
 | **Architecture** (`Velri`, `src/models/arch/`) | `GPT-2`, `Llama`, `Qwen3.5`, `Qwen3.8-Flash-Next`, `Gemma 4` | Full layer schedule, weight mapping, auxiliary branches (`PLE`, `MTP`, encoders) |
@@ -139,7 +139,7 @@ Backend-specific options sit at the top level under `backends.<name>`, do not in
 - Runnable dense example: [examples/serve-dense.json](../../examples/serve-dense.json); full aspirational dense and MoE target-schema examples: [examples/target-schema/example-dense.json](../../examples/target-schema/example-dense.json) and [examples/target-schema/example-moe.json](../../examples/target-schema/example-moe.json).
 
 ### Separating parsing from capability checks
-Valid JSON syntax does not imply that a device supports every required op, dtype, or transfer path. Capability, transfer, and memory-budget checks run during `prepare`. Unknown backends, disabled-at-build backends, and missing hardware produce distinct diagnostics; `inspect` prints requested placement, resolved placement, and rule provenance.
+Valid JSON syntax does not imply that a device supports every required op, dtype, or transfer path. Capability, transfer, and memory-budget checks run during `prepare`. Each device advertises its conformance `tier` (`T0`/`T1`/`T2`) and `supported_regions_mask` (a bit set means at least one instance of that region kind lowers natively, while `query_region` decides per instance); every backend is checked against the reference ops and region emitters by `test_conformance` (`backend_conformance`). Unknown backends, disabled-at-build backends, and missing hardware produce distinct diagnostics; `inspect` prints requested placement, resolved placement, and rule provenance.
 
 ### Vulkan KV cache and prefill precision
 
