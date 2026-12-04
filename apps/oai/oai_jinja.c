@@ -3454,8 +3454,9 @@ static jv eval_slice(j_vm *vm, jv obj, bool has_st, int64_t st, bool has_en, int
     return jv_str_from_tbuf_consume(&vm->arena, &tmp);
 }
 
-static jv parse_postfix(j_expr *e) {
-    jv v = parse_primary(e);
+/* Attribute, subscript, call and (when `with_filter`) filter suffixes applied to `v`. Jinja2
+ * applies filters to a whole signed operand, but not to the operand of the sign itself. */
+static jv parse_postfix_from(j_expr *e, jv v, bool with_filter) {
     while (!e->vm->failed) {
         ex_ws(e);
         if (ex_match_op(e, ".")) {
@@ -3567,7 +3568,7 @@ static jv parse_postfix(j_expr *e) {
                     v = jv_undef();
                 }
             }
-        } else if (ex_match_op(e, "|")) {
+        } else if (with_filter && ex_match_op(e, "|")) {
             const char *fn = nullptr;
             size_t fl = 0U;
             if (!ex_read_ident(e, &fn, &fl)) {
@@ -3603,91 +3604,97 @@ static jv parse_postfix(j_expr *e) {
     return v;
 }
 
-static jv parse_unary(j_expr *e);
+static jv parse_unary(j_expr *e, bool with_filter);
 
-static jv parse_pow(j_expr *e) {
-    jv lhs = parse_postfix(e);
-    if (!e->vm->failed && ex_match_op(e, "**")) {
-        jv rhs = parse_unary(e);
-        if (e->vm->failed) return jv_none();
-        if (e->skip) return jv_int(0);
-        if (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF) {
-            vm_set_err(e->vm, "unsupported operand type Undefined for **");
-            return jv_fail(e->vm);
-        }
-        if (jv_is_num(lhs) && jv_is_num(rhs)) {
-            if (lhs.kind != JV_FLOAT && rhs.kind != JV_FLOAT) {
-                int64_t base = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
-                int64_t exp = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
-                if (exp >= 0) {
-                    if (exp == 0) return jv_int(1);
-                    if (base == 0) return jv_int(0);
-                    if (base == 1) return jv_int(1);
-                    if (base == -1) return jv_int((exp & 1) ? -1 : 1);
-                    int64_t acc = 1;
-                    while (exp > 0) {
-                        if (exp & 1) {
-                            int64_t next_acc = 0;
-                            if (!i64_mul_checked(acc, base, &next_acc)) {
-                                vm_set_err(e->vm, "integer overflow");
-                                return jv_fail(e->vm);
-                            }
-                            acc = next_acc;
-                        }
-                        exp >>= 1;
-                        if (exp > 0) {
-                            int64_t next_base = 0;
-                            if (!i64_mul_checked(base, base, &next_base)) {
-                                vm_set_err(e->vm, "integer overflow");
-                                return jv_fail(e->vm);
-                            }
-                            base = next_base;
-                        }
+static jv eval_pow(j_vm *vm, jv lhs, jv rhs) {
+    if (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF) {
+        vm_set_err(vm, "unsupported operand type Undefined for **");
+        return jv_fail(vm);
+    }
+    if (!jv_is_num(lhs) || !jv_is_num(rhs)) return jv_int(0);
+    if (lhs.kind != JV_FLOAT && rhs.kind != JV_FLOAT) {
+        int64_t base = (lhs.kind == JV_BOOL) ? (int64_t)lhs.u.b : lhs.u.i;
+        int64_t exp = (rhs.kind == JV_BOOL) ? (int64_t)rhs.u.b : rhs.u.i;
+        if (exp >= 0) {
+            if (exp == 0) return jv_int(1);
+            if (base == 0) return jv_int(0);
+            if (base == 1) return jv_int(1);
+            if (base == -1) return jv_int((exp & 1) ? -1 : 1);
+            int64_t acc = 1;
+            while (exp > 0) {
+                if (exp & 1) {
+                    int64_t next_acc = 0;
+                    if (!i64_mul_checked(acc, base, &next_acc)) {
+                        vm_set_err(vm, "integer overflow");
+                        return jv_fail(vm);
                     }
-                    return jv_int(acc);
+                    acc = next_acc;
+                }
+                exp >>= 1;
+                if (exp > 0) {
+                    int64_t next_base = 0;
+                    if (!i64_mul_checked(base, base, &next_base)) {
+                        vm_set_err(vm, "integer overflow");
+                        return jv_fail(vm);
+                    }
+                    base = next_base;
                 }
             }
-            return jv_float(pow(jv_as_double(lhs), jv_as_double(rhs)));
+            return jv_int(acc);
         }
-        return jv_int(0);
+    }
+    return jv_float(pow(jv_as_double(lhs), jv_as_double(rhs)));
+}
+
+/* `**` is left-associative and binds looser than a unary sign (jinja2 parse_pow). */
+static jv parse_pow(j_expr *e) {
+    jv lhs = parse_unary(e, true);
+    while (!e->vm->failed && ex_match_op(e, "**")) {
+        jv rhs = parse_unary(e, true);
+        if (e->vm->failed) return jv_none();
+        lhs = e->skip ? jv_int(0) : eval_pow(e->vm, lhs, rhs);
     }
     return lhs;
 }
 
-static jv parse_unary(j_expr *e) {
+static jv parse_unary(j_expr *e, bool with_filter) {
+    jv v;
     if (ex_match_op(e, "-")) {
         ex_ws(e);
         e->neg_lit = e->pos < e->len && e->src[e->pos] >= '0' && e->src[e->pos] <= '9';
-        jv v = parse_unary(e);
+        v = parse_unary(e, false);
         if (e->min_lit) { /* `-9223372036854775808`: the literal already carries its sign */
             e->min_lit = false;
-            return v;
-        }
-        if (e->vm->failed || e->skip) return v;
-        if (v.kind == JV_UNDEF) {
-            vm_set_err(e->vm, "unsupported unary '-' on Undefined");
-            return jv_fail(e->vm);
-        }
-        if (v.kind == JV_FLOAT) return jv_float(-v.u.f);
-        if (v.kind == JV_INT) {
-            if (v.u.i == INT64_MIN) {
-                vm_set_err(e->vm, "integer overflow");
+        } else if (!e->vm->failed && !e->skip) {
+            if (v.kind == JV_UNDEF) {
+                vm_set_err(e->vm, "unsupported unary '-' on Undefined");
                 return jv_fail(e->vm);
             }
-            return jv_int(-v.u.i);
+            if (v.kind == JV_FLOAT) {
+                v = jv_float(-v.u.f);
+            } else if (v.kind == JV_INT) {
+                if (v.u.i == INT64_MIN) {
+                    vm_set_err(e->vm, "integer overflow");
+                    return jv_fail(e->vm);
+                }
+                v = jv_int(-v.u.i);
+            } else if (v.kind == JV_BOOL) {
+                v = jv_int(v.u.b ? -1 : 0);
+            } else {
+                vm_set_err(e->vm, "bad operand type for unary -");
+                return jv_fail(e->vm);
+            }
         }
-        if (v.kind == JV_BOOL) return jv_int(v.u.b ? -1 : 0);
-        return jv_int(0);
-    }
-    if (ex_match_op(e, "+")) {
-        jv v = parse_unary(e);
+    } else if (ex_match_op(e, "+")) {
+        v = parse_unary(e, false);
         if (!e->vm->failed && !e->skip && v.kind == JV_UNDEF) {
             vm_set_err(e->vm, "unsupported unary '+' on Undefined");
             return jv_fail(e->vm);
         }
-        return v;
+    } else {
+        v = parse_primary(e);
     }
-    return parse_pow(e);
+    return parse_postfix_from(e, v, with_filter);
 }
 
 static int64_t py_floordiv_i64(int64_t a, int64_t b) {
@@ -3969,10 +3976,10 @@ oom:
 }
 
 static jv parse_mul(j_expr *e) {
-    jv lhs = parse_unary(e);
+    jv lhs = parse_pow(e);
     while (!e->vm->failed) {
         if (ex_match_op(e, "//")) {
-            jv rhs = parse_unary(e);
+            jv rhs = parse_pow(e);
             if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
                 vm_set_err(e->vm, "unsupported operand type Undefined for //");
                 return jv_fail(e->vm);
@@ -3996,7 +4003,7 @@ static jv parse_mul(j_expr *e) {
                 lhs = jv_int(0);
             }
         } else if (ex_match_op(e, "/")) {
-            jv rhs = parse_unary(e);
+            jv rhs = parse_pow(e);
             if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
                 vm_set_err(e->vm, "unsupported operand type Undefined for /");
                 return jv_fail(e->vm);
@@ -4009,7 +4016,7 @@ static jv parse_mul(j_expr *e) {
                 lhs = jv_float(0.0);
             }
         } else if (ex_match_op(e, "*")) {
-            jv rhs = parse_unary(e);
+            jv rhs = parse_pow(e);
             if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
                 vm_set_err(e->vm, "unsupported operand type Undefined for *");
                 return jv_fail(e->vm);
@@ -4035,7 +4042,7 @@ static jv parse_mul(j_expr *e) {
                 lhs = jv_int(0);
             }
         } else if (ex_match_op(e, "%")) {
-            jv rhs = parse_unary(e);
+            jv rhs = parse_pow(e);
             if (!e->skip && (lhs.kind == JV_UNDEF || (rhs.kind == JV_UNDEF && lhs.kind != JV_STR))) {
                 vm_set_err(e->vm, "unsupported operand type Undefined for %");
                 return jv_fail(e->vm);

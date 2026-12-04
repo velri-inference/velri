@@ -1067,7 +1067,7 @@ static void test_jinja_completeness(void) {
             "{{ 5 / 2 }}|{{ 2 ** 3 }}|{{ -2 ** 2 }}|{{ 1.5 + 0.5 }}|{{ -7 // 2 }}|{{ 1.5 < 2 }}|{{ '2.25' | float }}";
         CHECK(test_jinja_render_tbuf(tpl, strlen(tpl), msgs, 1U, true, true, "", "", &out),
               "floats / ** //");
-        CHECK(strcmp(out.text.data, "2.5|8|-4|2.0|-4|True|2.25") == 0,
+        CHECK(strcmp(out.text.data, "2.5|8|4|2.0|-4|True|2.25") == 0,
               "float arithmetic and operators exact");
     }
 
@@ -1614,6 +1614,28 @@ static void test_jinja_fix3(void) {
     jinja_expect_err("{{ undef % 3 }}", "Undefined");
     jinja_expect_err("{{ '%s %(a)s'|format(1, a=2) }}", "positional and keyword");
     jinja_expect_err("{{ '%s'|format() }}", "not enough arguments");
+
+    /* Jinja2 precedence: a sign binds tighter than `**` (left-associative) and the filters that
+     * follow its operand apply to the signed value; a sign on a non-number raises. */
+    static const struct {
+        const char *tpl;
+        const char *expected;
+    } sign_rows[] = {
+        {"{{ -5|abs }}|{{ -2 ** 2 }}|{{ 2 ** 3 ** 2 }}|{{ -2|string }}|{{ 2 ** -1 }}|{{ -2 ** -2 }}|{{ - -2 }}|{{ +3|string }}|{{ -3 * 2 }}|{{ -2 ** 2 * 3 }}|{{ (-2) ** 2 }}|{{ 2 ** 2 ** 0 }}",
+         "5|4|64|-2|0.5|0.25|2|3|-6|12|4|1"},
+        {"{{ - 5 + 3 }}|{{ 1 - -1 }}|{{ 2*-3 }}|{{ -2.5|abs }}|{{ -2.5|round }}|{{ -(2)|abs }}|{{ -1|int }}|{{ 5 if -1|abs else 7 }}",
+         "-2|2|-6|2.5|-2.0|2|-1|5"},
+        {"{{ 3 - 2 ** 2 }}|{{ 2 ** 3 * 2 }}|{{ -9223372036854775808|string }}|{{ - 9223372036854775808 }}|{{ -9223372036854775808 + 1 }}",
+         "-1|16|-9223372036854775808|-9223372036854775808|-9223372036854775807"},
+        {"{{ -{'a': 3}.a }}|{{ -[4,5][1] }}",
+         "-3|-5"},
+    };
+    for (size_t i = 0U; i < sizeof(sign_rows) / sizeof(sign_rows[0]); ++i) {
+        jinja_expect(sign_rows[i].tpl, sign_rows[i].expected);
+    }
+    jinja_expect_err("{{ -[1,2]|length }}", "unary -");
+    jinja_expect_err("{{ -'a'|length }}", "unary -");
+    jinja_expect_err("{{ 2 ** 62 ** 2 }}", "integer overflow");
 
     printf("  [PASS] Jinja fix round 3\n");
 }
