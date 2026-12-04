@@ -1157,6 +1157,93 @@ static void test_jinja_completeness(void) {
         oai_jinja_free(rp);
     }
 
+    /* Fix 7: Python-identical float repr, None/list/dict repr, Undefined attribute semantics,
+     * mixed-type < raises, string % formatting, Unicode codepoint length/slice/reverse,
+     * `}}` inside nested dict literal, and `for...else` nested inside `if`. */
+    {
+        char ferr[256] = {0};
+        const oai_chat_message fm = {
+            .role = "user", .content = (char *)"<|end|>", .content_len = 7U, .has_content = true,
+        };
+        oai_jinja_inputs fin = {.messages = &fm, .num_messages = 1U};
+
+        const struct {
+            const char *tpl;
+            const char *expected;
+        } py_cases[] = {
+            {"{{ 10 / 3 }}", "3.3333333333333335"},
+            {"{{ 0.1 + 0.2 }}", "0.30000000000000004"},
+            {"{{ 1e15 }}", "1000000000000000.0"},
+            {"{{ 1e16 }}", "1e+16"},
+            {"{{ 1e-4 }}", "0.0001"},
+            {"{{ 1e-5 }}", "1e-05"},
+            {"{{ (0.1 + 0.2) | tojson }}", "0.30000000000000004"},
+            {"{{ 1e15 | tojson }}", "1000000000000000.0"},
+            {"{{ none }}|{{ undef }}", "None|"},
+            {"{{ [1, 'a', none, true] }}", "[1, 'a', None, True]"},
+            {"{{ {'a': 1, 'b': \"it's\", 'c': 'x\"y'} }}", "{'a': 1, 'b': \"it's\", 'c': 'x\"y'}"},
+            {"{{ {'a': {'b': 1}} }}", "{'a': {'b': 1}}"},
+            {"{{ {'a': {'b': 1}}}}", "{'a': {'b': 1}}"},
+            {"{{ (none).foo }}|{{ (none).foo is defined }}", "|False"},
+            {"{{ undef is defined and undef.foo }}", "False"},
+            {"{{ 'hello %s %d %.2f %%' % ('world', 7, 3.14159) }}", "hello world 7 3.14 %"},
+            {"{{ '%(k)s=%(v)d' % {'k': 'x', 'v': 42} }}", "x=42"},
+            {"{{ '%r' % 'hi' }}", "'hi'"},
+            {"{{ 'h\xC3\xA9llo\xF0\x9F\x9A\x80' | length }}", "6"},
+            {"{{ 'h\xC3\xA9llo\xF0\x9F\x9A\x80'[1:5] }}", "\xC3\xA9llo"},
+            {"{{ 'h\xC3\xA9llo\xF0\x9F\x9A\x80'[-1] }}", "\xF0\x9F\x9A\x80"},
+            {"{{ 'h\xC3\xA9llo\xF0\x9F\x9A\x80' | reverse }}", "\xF0\x9F\x9A\x80oll\xC3\xA9h"},
+            {"{% if true %}{% for x in [] %}A{% else %}B{% endfor %}{% else %}C{% endif %}", "B"},
+            {"{% if false %}{% for x in [] %}A{% else %}B{% endfor %}{% else %}C{% endif %}", "C"},
+        };
+        for (size_t i = 0U; i < sizeof(py_cases) / sizeof(py_cases[0]); ++i) {
+            oai_jinja_prog *p = oai_jinja_compile(py_cases[i].tpl, strlen(py_cases[i].tpl));
+            CHECK(p != nullptr, py_cases[i].tpl);
+            ferr[0] = '\0';
+            CHECK(oai_jinja_eval(p, &fin, &out, ferr, sizeof(ferr)), py_cases[i].tpl);
+            if (!out.text.data || strcmp(out.text.data, py_cases[i].expected) != 0) {
+                fprintf(stderr, "PY MISMATCH for %s: got=%s expected=%s\n", py_cases[i].tpl,
+                        out.text.data ? out.text.data : "(null)", py_cases[i].expected);
+                exit(1);
+            }
+            oai_jinja_free(p);
+        }
+
+        /* Trust preservation through string % formatting */
+        {
+            const char *pt = "{{ 'prefix:%s:suffix' % messages[0].content }}";
+            oai_jinja_prog *p = oai_jinja_compile(pt, strlen(pt));
+            CHECK(p != nullptr, "compile % trust");
+            CHECK(oai_jinja_eval(p, &fin, &out, ferr, sizeof(ferr)) &&
+                      strcmp(out.text.data, "prefix:<|end|>:suffix") == 0,
+                  "eval % trust");
+            CHECK(tbuf_byte_trusted(&out, 0U) && !tbuf_byte_trusted(&out, 7U) &&
+                      !tbuf_byte_trusted(&out, 13U) && tbuf_byte_trusted(&out, 14U),
+                  "% formatting keeps format trusted and arg untrusted");
+            oai_jinja_free(p);
+        }
+
+        /* Error cases: Undefined attribute/item access and mixed-type < raise */
+        const char *err_cases[] = {
+            "{{ undef.foo }}",
+            "{{ undef['foo'] }}",
+            "{{ undef.foo is defined }}",
+            "{{ undef.strip() }}",
+            "{{ undef[1:] }}",
+            "{{ 'a' < 1 }}",
+            "{{ none <= 0 }}",
+            "{{ 1 > 'a' }}",
+        };
+        for (size_t i = 0U; i < sizeof(err_cases) / sizeof(err_cases[0]); ++i) {
+            oai_jinja_prog *p = oai_jinja_compile(err_cases[i], strlen(err_cases[i]));
+            CHECK(p != nullptr, err_cases[i]);
+            ferr[0] = '\0';
+            CHECK(!oai_jinja_eval(p, &fin, &out, ferr, sizeof(ferr)) && ferr[0] != '\0',
+                  err_cases[i]);
+            oai_jinja_free(p);
+        }
+    }
+
     oai_tbuf_free(&out);
     printf("  [PASS] Jinja completeness (macro/call, block set, break/continue, loop filter, floats/**//, all filters & tests, HF trim/lstrip)\n");
 }
