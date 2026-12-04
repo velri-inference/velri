@@ -1558,6 +1558,63 @@ static void test_jinja_fix3(void) {
     jinja_expect_err("{{ 5|round(0, 'bogus') }}", "method");
     jinja_expect_err("{{ 5000000000000000001|round(-19) }}", "integer overflow");
 
+    /* J4/J5: int64-edge literals, int/float filters and %-formatting follow CPython/jinja2 3.1.6
+     * (Python big integers beyond int64 are the one deliberate difference: explicit error below). */
+    static const struct {
+        const char *tpl;
+        const char *expected;
+    } num_rows[] = {
+    {"{{ -9223372036854775808 }}|{{ -9223372036854775807 - 1 }}|{{ (-9223372036854775808) + 1 }}|{{ -9223372036854775808 * 1 }}|{{ -9223372036854775808 // 1 }}|{{ [-9223372036854775808] }}|{{ 9223372036854775807 }}",
+     "-9223372036854775808|-9223372036854775808|-9223372036854775807|-9223372036854775808|-9223372036854775808|[-9223372036854775808]|9223372036854775807"},
+    {"{{ '%d' % -9223372036854775808 }}|{{ (-9223372036854775808)|int }}|{{ (-9223372036854775808.0)|int }}|{{ 9.2e18|int }}|{{ '%d' % -3.9 }}|{{ '%d' % (0.0/1.0) }}",
+     "-9223372036854775808|-9223372036854775808|-9223372036854775808|9200000000000000000|-3|0"},
+    {"{{ 'a%sb' % undef }}|{{ '%s-%s' % (undef, 1) }}|{{ '%r' % undef }}|{{ '%s'|format(undef) }}|{{ '%(a)s'|format(a=2) }}|{{ '%s'|format(1) }}",
+     "ab|-1|Undefined||2|1"},
+    {"{{ none|int }}|{{ none|float }}|{{ 'abc'|int }}|{{ 'abc'|float }}|{{ 'abc'|int(7) }}|{{ [1]|int }}|{{ [1]|int(3) }}|{{ {}|float }}",
+     "0|0.0|0|0.0|7|0|3|0.0"},
+    {"{{ '%x' % -255 }}|{{ '%X' % -255 }}|{{ '%o' % -8 }}|{{ '%#x' % -255 }}|{{ '%#o' % -8 }}|{{ '%#X' % -255 }}",
+     "-ff|-FF|-10|-0xff|-0o10|-0XFF"},
+    {"{{ '%5x' % -255 }}|{{ '%-6x|' % -255 }}|{{ '%06x' % -255 }}|{{ '%.5x' % -255 }}|{{ '%+x' % -255 }}|{{ '%+x' % 255 }}|{{ '% x' % 255 }}|{{ '% x' % -255 }}",
+     "  -ff|-ff   ||-000ff|-000ff|-ff|+ff| ff|-ff"},
+    {"{{ '%08.5x' % -255 }}|{{ '%#08x' % -255 }}|{{ '%#010o' % -8 }}|{{ '%#.5X' % -255 }}|{{ '%x' % 0 }}|{{ '%#x' % 0 }}|{{ '%#o' % 0 }}",
+     "-00000ff|-0x000ff|-0o0000010|-0X000FF|0|0x0|0o0"},
+    {"{{ '%x' % true }}|{{ '%x' % (-9223372036854775807 - 1) }}|{{ '%o' % (-9223372036854775807 - 1) }}|{{ '%u' % -5 }}|{{ '%i' % -5 }}",
+     "1|-8000000000000000|-1000000000000000000000|-5|-5"},
+    {"{{ '%08.5d' % 255 }}|{{ '%+d' % 5 }}|{{ '% d' % 5 }}|{{ '%-5d|' % 5 }}|{{ '%05d' % -5 }}|{{ '%.3d' % 5 }}|{{ '%+05d' % 5 }}|{{ '%-05d|' % 5 }}|{{ '%#d' % 5 }}|{{ '%.0d' % 0 }}|{{ '%5.0d|' % 0 }}|{{ '%+.0d' % 0 }}",
+     "00000255|+5| 5|5    ||-0005|005|+0005|5    ||5|0|    0||+0"},
+    {"{{ '%x' % 255 }}|{{ '%X' % 255 }}|{{ '%o' % 8 }}|{{ '%#x' % 255 }}|{{ '%#X' % 255 }}|{{ '%#o' % 8 }}|{{ '%-#8x|' % 255 }}|{{ '%.0x' % 0 }}|{{ '%#.0x' % 0 }}|{{ '%.0o' % 0 }}|{{ '%#.0o' % 0 }}",
+     "ff|FF|10|0xff|0XFF|0o10|0xff    ||0|0x0|0|0o0"},
+    {"{{ ' 1.5 '|float }}|{{ '1_0.5'|float }}|{{ '1.5abc'|float }}|{{ '0x10'|float }}|{{ 'inf'|float }}|{{ '-Infinity'|float }}|{{ 'nan'|float }}|{{ '1e5'|float }}|{{ '.5'|float }}|{{ '5.'|float }}|{{ '1__0'|float }}|{{ '_1'|float }}|{{ ''|float }}",
+     "1.5|10.5|0.0|0.0|inf|-inf|nan|100000.0|0.5|5.0|0.0|0.0|0.0"},
+    {"{{ '12abc'|int }}|{{ ' 12 '|int }}|{{ '+12'|int }}|{{ '-12'|int }}|{{ '1_000'|int }}|{{ '1__0'|int }}|{{ '_1'|int }}|{{ ''|int }}|{{ '1.5'|int }}|{{ '-1.5'|int }}|{{ '  -1e2 '|int }}|{{ 'inf'|int }}|{{ 'nan'|int }}|{{ '0x10'|int }}|{{ '010'|int }}|{{ '1e400'|int }}",
+     "0|12|12|-12|1000|0|0|0|1|-1|-100|0|0|0|10|0"},
+    {"{{ 'ff'|int(0, 16) }}|{{ '0xff'|int(0, 16) }}|{{ '0xff'|int(0, 0) }}|{{ '0b11'|int(0, 0) }}|{{ '0o17'|int(0, 0) }}|{{ '17'|int(0, 8) }}|{{ 'z'|int(0, 36) }}|{{ '10'|int(0, 2) }}|{{ '012'|int(0, 0) }}|{{ '0'|int(5, 0) }}|{{ '00'|int(5, 0) }}",
+     "255|255|255|3|15|15|35|2|12|0|0"},
+    {"{{ 'ff'|int(base=16) }}|{{ 'ff'|int(default=3, base=16) }}|{{ 'xx'|int(default=3) }}|{{ true|int }}|{{ false|float }}|{{ 2|float }}|{{ 3.9|int }}|{{ (-3.9)|int }}|{{ 12.5|int(3) }}|{{ 'x'|float(1.5) }}|{{ 'x'|float('a') }}",
+     "255|255|3|1|0.0|2.0|3|-3|12|1.5|a"},
+    };
+    for (size_t i = 0U; i < sizeof(num_rows) / sizeof(num_rows[0]); ++i) {
+        jinja_expect(num_rows[i].tpl, num_rows[i].expected);
+    }
+    jinja_expect_err("{{ 1e30|int }}", "integer overflow");
+    jinja_expect_err("{{ 9223372036854775808.0|int }}", "integer overflow");
+    jinja_expect_err("{{ '99999999999999999999'|int }}", "integer overflow");
+    jinja_expect_err("{{ '1e30'|int }}", "integer overflow");
+    jinja_expect_err("{{ '%d' % 1e30 }}", "integer overflow");
+    jinja_expect_err("{{ 9223372036854775808 }}", "integer overflow");
+    jinja_expect_err("{{ -9223372036854775809 }}", "integer overflow");
+    jinja_expect_err("{{ -(9223372036854775808) }}", "integer overflow");
+    jinja_expect_err("{{ (1e308*10)|int }}", "infinity");
+    jinja_expect_err("{{ '%d' % (1e308*10) }}", "integer overflow");
+    jinja_expect_err("{{ '%d' % ((1e308*10)-(1e308*10)) }}", "NaN");
+    jinja_expect_err("{{ '%x' % 1.5 }}", "require an integer");
+    jinja_expect_err("{{ '%d' % 'x' }}", "integer argument required");
+    jinja_expect_err("{{ undef|int }}", "undefined");
+    jinja_expect_err("{{ undef|float(2.5) }}", "undefined");
+    jinja_expect_err("{{ undef % 3 }}", "Undefined");
+    jinja_expect_err("{{ '%s %(a)s'|format(1, a=2) }}", "positional and keyword");
+    jinja_expect_err("{{ '%s'|format() }}", "not enough arguments");
+
     printf("  [PASS] Jinja fix round 3\n");
 }
 

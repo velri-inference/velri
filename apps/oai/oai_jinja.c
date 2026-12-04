@@ -1232,6 +1232,8 @@ typedef struct {
     size_t len;
     size_t pos;
     bool skip;
+    bool neg_lit; /* a '-' directly precedes the integer literal parse_primary reads next */
+    bool min_lit; /* parse_primary returned INT64_MIN for `-9223372036854775808` (sign included) */
 } j_expr;
 
 static void ex_ws(j_expr *e) {
@@ -2381,6 +2383,161 @@ static const char *py_round_ceil_floor(jv val, int64_t p, bool want_ceil, double
     return nullptr;
 }
 
+/* ---- int()/float() on strings, as CPython (ASCII digits and whitespace) ---- */
+
+typedef enum { PY_PARSE_BAD, PY_PARSE_OK, PY_PARSE_OVERFLOW } py_parse_status;
+
+static bool py_is_space(char c) {
+    const unsigned char u = (unsigned char)c;
+    return u == ' ' || (u >= '\t' && u <= '\r') || (u >= 0x1CU && u <= 0x1FU);
+}
+
+static void py_strip(const char **s, size_t *n) {
+    while (*n > 0U && py_is_space((*s)[0])) {
+        (*s)++;
+        (*n)--;
+    }
+    while (*n > 0U && py_is_space((*s)[*n - 1U])) (*n)--;
+}
+
+static int py_digit_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+    return 99;
+}
+
+/* The `base` argument of the int filter: anything but an int is invalid (-1), as is an int outside
+ * 0, 2..36; Python's int(value, base) raises then and the filter retries through float(). */
+static int jv_int_base(jv v) {
+    if (v.kind != JV_INT || (v.u.i != 0 && (v.u.i < 2 || v.u.i > 36))) return -1;
+    return (int)v.u.i;
+}
+
+/* Python int(text, base): optional sign, base prefixes (0x/0o/0b), single underscores between
+ * digits, surrounding whitespace. Values beyond int64 report PY_PARSE_OVERFLOW. */
+static py_parse_status py_parse_int(const char *s, size_t n, int base, int64_t *out) {
+    if (base < 0) return PY_PARSE_BAD;
+    py_strip(&s, &n);
+    bool neg = false;
+    if (n > 0U && (s[0] == '+' || s[0] == '-')) {
+        neg = (s[0] == '-');
+        s++;
+        n--;
+    }
+    int b = base;
+    size_t i = 0U;
+    bool prefixed = false;
+    if (n >= 2U && s[0] == '0') {
+        const char pc = (char)(s[1] | 0x20);
+        const int pb = (pc == 'x') ? 16 : (pc == 'o') ? 8 : (pc == 'b') ? 2 : 0;
+        if (pb != 0 && (base == 0 || base == pb)) {
+            b = pb;
+            i = 2U;
+            prefixed = true;
+        }
+    }
+    bool zero_only = false;
+    if (b == 0) {
+        b = 10;
+        zero_only = (n > 1U && s[0] == '0'); /* "00" is 0, "012" is invalid with base 0 */
+    }
+    uint64_t mag = 0U;
+    bool ovf = false;
+    bool prev_digit = false;
+    for (; i < n; ++i) {
+        if (s[i] == '_') {
+            if (!prev_digit && !(prefixed && i == 2U)) return PY_PARSE_BAD;
+            prev_digit = false;
+            continue;
+        }
+        const int v = py_digit_val(s[i]);
+        if (v >= b) return PY_PARSE_BAD;
+        prev_digit = true;
+        if (mag > (UINT64_MAX - (uint64_t)v) / (uint64_t)b) ovf = true;
+        else mag = mag * (uint64_t)b + (uint64_t)v;
+    }
+    if (!prev_digit) return PY_PARSE_BAD;
+    if (zero_only && (ovf || mag != 0U)) return PY_PARSE_BAD;
+    if (ovf || (!neg && mag > (uint64_t)INT64_MAX) || (neg && mag > (uint64_t)INT64_MAX + 1U)) {
+        return PY_PARSE_OVERFLOW;
+    }
+    *out = neg ? (int64_t)(~mag + 1U) : (int64_t)mag;
+    return PY_PARSE_OK;
+}
+
+/* Copies a digit run into buf, dropping underscores that sit between two digits. */
+static size_t py_scan_digits(const char *s, size_t n, size_t *i, char *buf, size_t *o) {
+    size_t count = 0U;
+    while (*i < n) {
+        if (s[*i] >= '0' && s[*i] <= '9') {
+            buf[(*o)++] = s[(*i)++];
+            count++;
+        } else if (s[*i] == '_' && count > 0U && *i + 1U < n && s[*i + 1U] >= '0' && s[*i + 1U] <= '9') {
+            (*i)++;
+        } else {
+            break;
+        }
+    }
+    return count;
+}
+
+static bool py_ci_eq(const char *s, size_t n, const char *lit) {
+    size_t k = 0U;
+    for (; k < n && lit[k] != '\0'; ++k) {
+        if ((char)(s[k] | 0x20) != lit[k]) return false;
+    }
+    return k == n && lit[k] == '\0';
+}
+
+/* Python float(text): decimal or inf/infinity/nan, underscores between digits, surrounding
+ * whitespace; no hexadecimal. */
+static bool py_parse_float(const char *s, size_t n, double *out) {
+    py_strip(&s, &n);
+    char stack_buf[128];
+    char *buf = (n < sizeof(stack_buf)) ? stack_buf : (char *)malloc(n + 1U);
+    if (!buf) return false;
+    size_t o = 0U;
+    size_t i = 0U;
+    bool ok = false;
+    if (i < n && (s[i] == '+' || s[i] == '-')) buf[o++] = s[i++];
+    if (py_ci_eq(s + i, n - i, "inf") || py_ci_eq(s + i, n - i, "infinity") ||
+        py_ci_eq(s + i, n - i, "nan")) {
+        memcpy(buf + o, s + i, n - i);
+        o += n - i;
+        ok = true;
+    } else {
+        size_t digits = py_scan_digits(s, n, &i, buf, &o);
+        if (i < n && s[i] == '.') {
+            buf[o++] = s[i++];
+            digits += py_scan_digits(s, n, &i, buf, &o);
+        }
+        ok = digits > 0U;
+        if (ok && i < n && (s[i] == 'e' || s[i] == 'E')) {
+            buf[o++] = s[i++];
+            if (i < n && (s[i] == '+' || s[i] == '-')) buf[o++] = s[i++];
+            ok = py_scan_digits(s, n, &i, buf, &o) > 0U;
+        }
+        ok = ok && i == n;
+    }
+    if (ok) {
+        buf[o] = '\0';
+        *out = strtod(buf, nullptr);
+    }
+    if (buf != stack_buf) free(buf);
+    return ok;
+}
+
+/* int(float) as the int filter sees it: NaN yields the default, beyond int64 is an error. */
+static jv py_float_to_int(j_vm *vm, double d, jv def) {
+    if (isnan(d)) return def;
+    if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) {
+        vm_set_err(vm, "integer overflow");
+        return jv_fail(vm);
+    }
+    return jv_int((int64_t)d);
+}
+
 static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_args *args) {
     jv common;
     if (eval_str_common_op(&vm->arena, val, f, fl, args, true, &common)) return common;
@@ -2388,36 +2545,58 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
     if (eq_s(f, fl, "string")) return jv_to_str(&vm->arena, val);
     if (eq_s(f, fl, "bool")) return jv_bool(jv_truthy(val));
     if (eq_s(f, fl, "int")) {
-        int64_t def = (args->n_pos >= 1U && args->pos_args[0].kind == JV_INT) ? args->pos_args[0].u.i : 0;
-        int base = (args->n_pos >= 2U && args->pos_args[1].kind == JV_INT) ? (int)args->pos_args[1].u.i : 10;
-        jv kw_b;
-        if (call_args_get_kw(args, "base", &kw_b) && kw_b.kind == JV_INT) base = (int)kw_b.u.i;
-        if (val.kind == JV_INT) return val;
-        if (val.kind == JV_FLOAT) return jv_int((int64_t)val.u.f);
-        if (val.kind == JV_BOOL) return jv_int(val.u.b ? 1 : 0);
-        if (val.kind == JV_STR) {
-            errno = 0;
-            char *endp = nullptr;
-            long long r = strtoll(val.u.s.ptr, &endp, base);
-            if (errno == ERANGE) {
+        jv def = jv_int(0);
+        int base = 10;
+        jv kw;
+        if (args->n_pos >= 1U) def = args->pos_args[0];
+        if (args->n_pos >= 2U) base = jv_int_base(args->pos_args[1]);
+        if (call_args_get_kw(args, "default", &kw)) def = kw;
+        if (call_args_get_kw(args, "base", &kw)) base = jv_int_base(kw);
+        switch (val.kind) {
+        case JV_UNDEF:
+            vm_set_err(vm, "int filter applied to an undefined value");
+            return jv_fail(vm);
+        case JV_INT: return val;
+        case JV_BOOL: return jv_int(val.u.b ? 1 : 0);
+        case JV_FLOAT:
+            if (isinf(val.u.f)) {
+                vm_set_err(vm, "cannot convert float infinity to integer");
+                return jv_fail(vm);
+            }
+            return py_float_to_int(vm, val.u.f, def);
+        case JV_STR: {
+            int64_t r = 0;
+            const py_parse_status st = py_parse_int(val.u.s.ptr, val.u.s.len, base, &r);
+            if (st == PY_PARSE_OVERFLOW) {
                 vm_set_err(vm, "integer overflow");
                 return jv_fail(vm);
             }
-            if (endp && endp != val.u.s.ptr) return jv_int((int64_t)r);
+            if (st == PY_PARSE_OK) return jv_int(r);
+            double d = 0.0; /* "42.23"|int: int(float(value)); inf/nan fall back to the default */
+            if (!py_parse_float(val.u.s.ptr, val.u.s.len, &d) || !isfinite(d)) return def;
+            return py_float_to_int(vm, d, def);
         }
-        return jv_int(def);
+        default: return def;
+        }
     }
     if (eq_s(f, fl, "float")) {
-        double def = (args->n_pos >= 1U && jv_is_num(args->pos_args[0])) ? jv_as_double(args->pos_args[0]) : 0.0;
-        if (val.kind == JV_FLOAT) return val;
-        if (val.kind == JV_INT) return jv_float((double)val.u.i);
-        if (val.kind == JV_BOOL) return jv_float(val.u.b ? 1.0 : 0.0);
-        if (val.kind == JV_STR) {
-            char *endp = nullptr;
-            double r = strtod(val.u.s.ptr, &endp);
-            if (endp && endp != val.u.s.ptr) return jv_float(r);
+        jv def = jv_float(0.0);
+        jv kw;
+        if (args->n_pos >= 1U) def = args->pos_args[0];
+        if (call_args_get_kw(args, "default", &kw)) def = kw;
+        switch (val.kind) {
+        case JV_UNDEF:
+            vm_set_err(vm, "float filter applied to an undefined value");
+            return jv_fail(vm);
+        case JV_FLOAT: return val;
+        case JV_INT: return jv_float((double)val.u.i);
+        case JV_BOOL: return jv_float(val.u.b ? 1.0 : 0.0);
+        case JV_STR: {
+            double d = 0.0;
+            return py_parse_float(val.u.s.ptr, val.u.s.len, &d) ? jv_float(d) : def;
         }
-        return jv_float(def);
+        default: return def;
+        }
     }
     if (eq_s(f, fl, "length") || eq_s(f, fl, "count")) return jv_int((int64_t)jv_len(val));
     if (eq_s(f, fl, "default") || eq_s(f, fl, "d")) {
@@ -2775,6 +2954,10 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
         return (jv){.kind = JV_LIST, .untrusted = val.untrusted, .u.list = res};
     }
     if (eq_s(f, fl, "format")) {
+        if (args->n_pos > 0U && args->n_kw > 0U) {
+            vm_set_err(vm, "can't handle positional and keyword arguments at the same time");
+            return jv_fail(vm);
+        }
         jv sv = (val.kind == JV_STR) ? val : jv_to_str(&vm->arena, val);
         if (args->n_kw > 0U) {
             jv_dict *kd = jv_dict_new(&vm->arena, args->n_kw);
@@ -2974,6 +3157,8 @@ static jv parse_primary(j_expr *e) {
     char c = e->src[e->pos];
     if (c == '\'' || c == '"') return parse_string_lit(e);
     if (c >= '0' && c <= '9') {
+        const bool neg_ctx = e->neg_lit;
+        e->neg_lit = false;
         size_t start = e->pos;
         while (e->pos < e->len && e->src[e->pos] >= '0' && e->src[e->pos] <= '9') e->pos++;
         bool is_float = false;
@@ -3007,6 +3192,10 @@ static jv parse_primary(j_expr *e) {
             errno = 0;
             char *endp = nullptr;
             long long parsed = strtoll(nbuf, &endp, 10);
+            if (errno == ERANGE && neg_ctx && strcmp(nbuf, "9223372036854775808") == 0) {
+                e->min_lit = true;
+                return jv_int(INT64_MIN);
+            }
             if (errno == ERANGE || !endp || *endp != '\0') {
                 vm_set_err(e->vm, "integer overflow");
                 return jv_fail(e->vm);
@@ -3467,7 +3656,13 @@ static jv parse_pow(j_expr *e) {
 
 static jv parse_unary(j_expr *e) {
     if (ex_match_op(e, "-")) {
+        ex_ws(e);
+        e->neg_lit = e->pos < e->len && e->src[e->pos] >= '0' && e->src[e->pos] <= '9';
         jv v = parse_unary(e);
+        if (e->min_lit) { /* `-9223372036854775808`: the literal already carries its sign */
+            e->min_lit = false;
+            return v;
+        }
         if (e->vm->failed || e->skip) return v;
         if (v.kind == JV_UNDEF) {
             vm_set_err(e->vm, "unsupported unary '-' on Undefined");
@@ -3524,6 +3719,13 @@ static jv str_repeat(j_vm *vm, jv_str s, int64_t count) {
         }
     }
     return jv_str_from_tbuf_consume(&vm->arena, &tmp);
+}
+
+static bool j_tbuf_fill(oai_tbuf *out, char ch, size_t count, bool trusted) {
+    for (size_t k = 0U; k < count; ++k) {
+        if (!oai_tbuf_append(out, &ch, 1U, trusted)) return false;
+    }
+    return true;
 }
 
 static jv py_str_percent_fmt(j_vm *vm, jv_str fmt, jv rhs) {
@@ -3590,12 +3792,22 @@ static jv py_str_percent_fmt(j_vm *vm, jv_str fmt, jv rhs) {
 
         /* Parse optional flags, width, and precision. */
         char cspec[32];
+        bool f_alt = false;
+        bool f_zero = false;
+        bool f_space = false;
+        bool f_plus = false;
         size_t cl = 0U;
         cspec[cl++] = '%';
         bool left_align = false;
         while (p < fmt.len && (fmt.ptr[p] == '#' || fmt.ptr[p] == '0' || fmt.ptr[p] == '-' ||
                                fmt.ptr[p] == ' ' || fmt.ptr[p] == '+')) {
-            if (fmt.ptr[p] == '-') left_align = true;
+            switch (fmt.ptr[p]) {
+            case '-': left_align = true; break;
+            case '#': f_alt = true; break;
+            case '0': f_zero = true; break;
+            case ' ': f_space = true; break;
+            default: f_plus = true; break;
+            }
             if (cl + 6U < sizeof(cspec)) cspec[cl++] = fmt.ptr[p];
             p++;
         }
@@ -3653,24 +3865,59 @@ static jv py_str_percent_fmt(j_vm *vm, jv_str fmt, jv rhs) {
             }
         } else if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' ||
                    conv == 'X') {
+            const bool radix = (conv == 'o' || conv == 'x' || conv == 'X');
             if (!jv_is_num(arg)) {
                 vm_set_err(vm, "integer argument required for string % formatting");
                 oai_tbuf_free(&out);
                 return jv_fail(vm);
             }
-            int64_t iv = (arg.kind == JV_FLOAT) ? (int64_t)arg.u.f
-                       : (arg.kind == JV_BOOL)  ? (int64_t)arg.u.b
-                                                : arg.u.i;
-            cspec[cl++] = 'l';
-            cspec[cl++] = 'l';
-            cspec[cl++] = (conv == 'i') ? 'd' : conv;
-            cspec[cl] = '\0';
-            char nbuf[128];
-            int n = (conv == 'd' || conv == 'i')
-                        ? snprintf(nbuf, sizeof(nbuf), cspec, (long long)iv)
-                        : snprintf(nbuf, sizeof(nbuf), cspec, (unsigned long long)iv);
-            if (n < 0 || (size_t)n >= sizeof(nbuf)) goto oom;
-            if (!oai_tbuf_append(&out, nbuf, (size_t)n, atr)) goto oom;
+            int64_t iv = 0;
+            if (arg.kind == JV_FLOAT) {
+                if (radix) {
+                    vm_set_err(vm, "'%o', '%x' and '%X' formats require an integer, not float");
+                    oai_tbuf_free(&out);
+                    return jv_fail(vm);
+                }
+                if (isnan(arg.u.f)) {
+                    vm_set_err(vm, "cannot convert float NaN to integer");
+                    oai_tbuf_free(&out);
+                    return jv_fail(vm);
+                }
+                if (!(arg.u.f >= -9223372036854775808.0 && arg.u.f < 9223372036854775808.0)) {
+                    vm_set_err(vm, "integer overflow");
+                    oai_tbuf_free(&out);
+                    return jv_fail(vm);
+                }
+                iv = (int64_t)arg.u.f;
+            } else {
+                iv = (arg.kind == JV_BOOL) ? (int64_t)arg.u.b : arg.u.i;
+            }
+            /* Python's rules: digits of |iv| in the radix (at least one), zero-padded to the
+             * precision; '0' pads between sign/prefix and digits, also with a precision. */
+            uint64_t mag = (iv < 0) ? (uint64_t)0 - (uint64_t)iv : (uint64_t)iv;
+            const unsigned radix_base = (conv == 'o') ? 8U : radix ? 16U : 10U;
+            const char *digit_set = (conv == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
+            char dig[24];
+            size_t nd = 0U;
+            do {
+                dig[nd++] = digit_set[mag % radix_base];
+                mag /= radix_base;
+            } while (mag != 0U);
+            const char sign = (iv < 0) ? '-' : f_plus ? '+' : f_space ? ' ' : '\0';
+            const char *pfx = (!f_alt || !radix) ? "" : (conv == 'o') ? "0o" : (conv == 'x') ? "0x" : "0X";
+            const size_t pfx_len = strlen(pfx);
+            size_t zeros = (has_prec && (size_t)prec > nd) ? ((size_t)prec - nd) : 0U;
+            const size_t body = (sign != '\0' ? 1U : 0U) + pfx_len + zeros + nd;
+            const size_t pad = (width > 0 && (size_t)width > body) ? ((size_t)width - body) : 0U;
+            if (!left_align && !f_zero && !j_tbuf_fill(&out, ' ', pad, atr)) goto oom;
+            if (sign != '\0' && !oai_tbuf_append(&out, &sign, 1U, atr)) goto oom;
+            if (!oai_tbuf_append(&out, pfx, pfx_len, atr)) goto oom;
+            if (!left_align && f_zero) zeros += pad;
+            if (!j_tbuf_fill(&out, '0', zeros, atr)) goto oom;
+            for (size_t k = nd; k > 0U; --k) {
+                if (!oai_tbuf_append(&out, &dig[k - 1U], 1U, atr)) goto oom;
+            }
+            if (left_align && !j_tbuf_fill(&out, ' ', pad, atr)) goto oom;
         } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' ||
                    conv == 'G') {
             if (!jv_is_num(arg)) {
@@ -3789,7 +4036,7 @@ static jv parse_mul(j_expr *e) {
             }
         } else if (ex_match_op(e, "%")) {
             jv rhs = parse_unary(e);
-            if (!e->skip && (lhs.kind == JV_UNDEF || rhs.kind == JV_UNDEF)) {
+            if (!e->skip && (lhs.kind == JV_UNDEF || (rhs.kind == JV_UNDEF && lhs.kind != JV_STR))) {
                 vm_set_err(e->vm, "unsupported operand type Undefined for %");
                 return jv_fail(e->vm);
             }
