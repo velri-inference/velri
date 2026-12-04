@@ -1705,6 +1705,42 @@ static void test_jinja_fix3(void) {
     printf("  [PASS] Jinja fix round 3\n");
 }
 
+static void test_jinja_fix4(void) {
+    /* J7: walks over values (==, in, tests, ordering, sort/unique, str/repr, tojson) are bounded
+     * by nesting depth, so a value nested 20000 deep fails cleanly instead of overflowing. */
+    {
+        static const char nest[] = "{% set ns = namespace(x=[]) %}{% for i in range(20000) %}"
+                                   "{% set ns.x = [ns.x] %}{% endfor %}";
+        static const struct {
+            const char *expr;
+            const char *needle;
+        } vcases[] = {
+            {"{{ ns.x == ns.x }}", "too deep to compare"},
+            {"{{ ns.x != ns.x }}", "too deep to compare"},
+            {"{{ ns.x in [ns.x] }}", "too deep to compare"},
+            {"{{ ns.x is eq ns.x }}", "too deep to compare"},
+            {"{{ ns.x < ns.x }}", "too deep to compare"},
+            {"{{ [ns.x, ns.x] | sort | length }}", "too deep to compare"},
+            {"{{ [ns.x, ns.x] | unique | list | length }}", "too deep to compare"},
+            {"{{ ns.x }}", "too deep to convert to string"},
+            {"{{ ns.x | string | length }}", "too deep to convert to string"},
+            {"{{ ns.x | tojson }}", "JSON serialization depth"},
+        };
+        char tpl[256];
+        for (size_t i = 0U; i < sizeof(vcases) / sizeof(vcases[0]); ++i) {
+            snprintf(tpl, sizeof(tpl), "%s%s", nest, vcases[i].expr);
+            jinja_expect_err(tpl, vcases[i].needle);
+        }
+        snprintf(tpl, sizeof(tpl), "%s{{ ns.x | length }}", nest);
+        jinja_expect(tpl, "1");
+        /* Ordinary nesting still compares and prints as jinja2. */
+        jinja_expect("{% set ns = namespace(x=[]) %}{% for i in range(3) %}{% set ns.x = [ns.x] %}"
+                     "{% endfor %}{{ ns.x == ns.x }}{{ ns.x }}{{ [ns.x, [[[]]]] | sort | first }}",
+                     "True[[[[]]]][[[]]]");
+    }
+    printf("  [PASS] Jinja fix round 4\n");
+}
+
 static char *read_file_all(const char *path, size_t *out_len) {
     FILE *f = fopen(path, "rb");
     if (!f) return nullptr;
@@ -2822,6 +2858,7 @@ int main(void) {
     test_full_messages_and_template_vars();
     test_jinja_completeness();
     test_jinja_fix3();
+    test_jinja_fix4();
     test_hf_template_goldens_and_injection();
 
     /* Build a tiny deterministic GPT-2 + BPE tokenizer for end-to-end HTTP/SSE testing. */

@@ -31,6 +31,7 @@ typedef struct {
     j_chunk *head;
     size_t total_bytes;
     bool oom;
+    bool too_deep; /* a value was nested deeper than JV_MAX_WALK_DEPTH for str/repr */
 } j_arena;
 
 static void *j_alloc(j_arena *a, size_t n) {
@@ -356,7 +357,16 @@ static double jv_as_double(jv v) {
     return 0.0;
 }
 
-static bool jv_equal(jv a, jv b) {
+/* Value walkers that recurse (equality, ordering, repr, JSON) stop at JV_MAX_WALK_DEPTH nested
+ * containers, so their native stack use is bounded (about 64 small frames) whatever nesting a
+ * template builds; deeper values make the operation fail instead of overflowing the stack. */
+enum { JV_MAX_WALK_DEPTH = 64 };
+
+static bool jv_equal_depth(jv a, jv b, uint32_t depth, bool *too_deep) {
+    if (depth > JV_MAX_WALK_DEPTH) {
+        *too_deep = true;
+        return false;
+    }
     if (jv_is_num(a) && jv_is_num(b)) {
         if (a.kind == JV_FLOAT || b.kind == JV_FLOAT) {
             return jv_as_double(a) == jv_as_double(b);
@@ -380,7 +390,9 @@ static bool jv_equal(jv a, jv b) {
             return false;
         }
         for (size_t i = 0U; i < a.u.list->len; ++i) {
-            if (!jv_equal(a.u.list->items[i], b.u.list->items[i])) return false;
+            if (!jv_equal_depth(a.u.list->items[i], b.u.list->items[i], depth + 1U, too_deep)) {
+                return false;
+            }
         }
         return true;
     case JV_DICT: {
@@ -390,7 +402,7 @@ static bool jv_equal(jv a, jv b) {
             jv bv;
             if (!jv_dict_get(b.u.dict, a.u.dict->entries[i].key, a.u.dict->entries[i].key_len,
                              &bv) ||
-                !jv_equal(a.u.dict->entries[i].val, bv)) {
+                !jv_equal_depth(a.u.dict->entries[i].val, bv, depth + 1U, too_deep)) {
                 return false;
             }
         }
@@ -402,8 +414,10 @@ static bool jv_equal(jv a, jv b) {
     return false;
 }
 
-static int jv_cmp_vals_depth(jv a, jv b, bool case_sensitive, bool *out_ok, uint32_t depth) {
-    if (depth > 64U) {
+static int jv_cmp_vals_depth(jv a, jv b, bool case_sensitive, bool *out_ok, uint32_t depth,
+                             bool *too_deep) {
+    if (depth > JV_MAX_WALK_DEPTH) {
+        *too_deep = true;
         *out_ok = false;
         return 0;
     }
@@ -434,10 +448,16 @@ static int jv_cmp_vals_depth(jv a, jv b, bool case_sensitive, bool *out_ok, uint
         a.u.list->is_tuple == b.u.list->is_tuple) {
         size_t n = (a.u.list->len < b.u.list->len) ? a.u.list->len : b.u.list->len;
         for (size_t i = 0U; i < n; ++i) {
-            if (jv_equal(a.u.list->items[i], b.u.list->items[i])) continue;
+            if (jv_equal_depth(a.u.list->items[i], b.u.list->items[i], depth + 1U, too_deep)) {
+                continue;
+            }
+            if (*too_deep) {
+                *out_ok = false;
+                return 0;
+            }
             bool elem_ok = false;
             int c = jv_cmp_vals_depth(a.u.list->items[i], b.u.list->items[i], case_sensitive,
-                                      &elem_ok, depth + 1U);
+                                      &elem_ok, depth + 1U, too_deep);
             if (!elem_ok) {
                 *out_ok = false;
                 return 0;
@@ -450,10 +470,6 @@ static int jv_cmp_vals_depth(jv a, jv b, bool case_sensitive, bool *out_ok, uint
     }
     *out_ok = false;
     return 0;
-}
-
-static int jv_cmp_vals(jv a, jv b, bool case_sensitive, bool *out_ok) {
-    return jv_cmp_vals_depth(a, b, case_sensitive, out_ok, 0U);
 }
 
 static size_t format_py_float(double f, char *buf, size_t cap) {
@@ -594,7 +610,7 @@ static bool jv_str_append_py_repr(jv_str s, oai_tbuf *out) {
 }
 
 static bool jv_append_py_repr(jv v, oai_tbuf *out, uint32_t depth) {
-    if (depth > 64U) return false;
+    if (depth > JV_MAX_WALK_DEPTH) return false;
     bool tr = !v.untrusted;
     char tmp[64];
     switch (v.kind) {
@@ -653,6 +669,7 @@ static jv jv_to_repr(j_arena *a, jv v) {
     oai_tbuf_init(&tmp);
     if (!jv_append_py_repr(v, &tmp, 0U)) {
         oai_tbuf_free(&tmp);
+        a->too_deep = true; /* fails the evaluation at the next vm_tick / at its end */
         return jv_str_view_t("", 0U, !v.untrusted);
     }
     return jv_str_from_tbuf_consume(a, &tmp);
@@ -793,7 +810,7 @@ static bool append_json_indent(oai_tbuf *out, int indent, uint32_t depth, bool t
 
 static bool jv_to_json(jv v, oai_tbuf *out, uint32_t depth, const jv_json_opts *opts,
                        bool *out_undef) {
-    if (depth > 64U) return false;
+    if (depth > JV_MAX_WALK_DEPTH) return false;
     bool tr = !v.untrusted;
     char nbuf[64];
     switch (v.kind) {
@@ -1160,9 +1177,35 @@ static bool vm_stack_ok(j_vm *vm) {
     return false;
 }
 
+static bool vm_equal(j_vm *vm, jv a, jv b) {
+    bool too_deep = false;
+    const bool eq = jv_equal_depth(a, b, 0U, &too_deep);
+    if (too_deep) {
+        vm_set_err(vm, "chat template value nesting too deep to compare");
+        vm->failed = true;
+    }
+    return eq;
+}
+
+/* Python ordering of two values; `*out_ok` false when they are not orderable. Values nested deeper
+ * than JV_MAX_WALK_DEPTH fail the evaluation with their own message. */
+static int jv_cmp_vals(j_vm *vm, jv a, jv b, bool case_sensitive, bool *out_ok) {
+    bool too_deep = false;
+    const int c = jv_cmp_vals_depth(a, b, case_sensitive, out_ok, 0U, &too_deep);
+    if (too_deep) {
+        vm_set_err(vm, "chat template value nesting too deep to compare");
+        vm->failed = true;
+    }
+    return c;
+}
+
 static bool vm_tick(j_vm *vm) {
-    if (vm->failed || vm->arena.oom) {
-        if (vm->arena.oom) vm_set_err(vm, "chat template arena limit exceeded");
+    if (vm->failed || vm->arena.oom || vm->arena.too_deep) {
+        if (vm->arena.oom) {
+            vm_set_err(vm, "chat template arena limit exceeded");
+        } else if (vm->arena.too_deep) {
+            vm_set_err(vm, "chat template value nesting too deep to convert to string");
+        }
         vm->failed = true;
         return false;
     }
@@ -1298,7 +1341,7 @@ static bool eq_s(const char *p, size_t l, const char *lit) {
 static jv parse_expr(j_expr *e);
 static jv eval_expr_str(j_vm *vm, const char *s, size_t len);
 static bool exec_range(j_vm *vm, const j_tpl_tok *toks, size_t start, size_t end);
-static bool eval_in(jv needle, jv hay);
+static bool eval_in(j_vm *vm, jv needle, jv hay);
 static jv py_str_percent_fmt(j_vm *vm, jv_str fmt, jv rhs);
 
 static bool i64_add_checked(int64_t a, int64_t b, int64_t *out) {
@@ -1782,33 +1825,33 @@ static bool eval_test(j_vm *vm, jv lhs, const char *test, size_t tl, const j_cal
     if (eq_s(test, tl, "upper")) return j_str_is_case(jv_to_str(&vm->arena, lhs).u.s, false);
     if ((eq_s(test, tl, "equalto") || eq_s(test, tl, "eq") || eq_s(test, tl, "sameas")) &&
         args && args->n_pos >= 1U) {
-        return jv_equal(lhs, args->pos_args[0]);
+        return vm_equal(vm, lhs, args->pos_args[0]);
     }
     if (eq_s(test, tl, "ne") && args && args->n_pos >= 1U) {
-        return !jv_equal(lhs, args->pos_args[0]);
+        return !vm_equal(vm, lhs, args->pos_args[0]);
     }
     if ((eq_s(test, tl, "lt") || eq_s(test, tl, "lessthan")) && args && args->n_pos >= 1U) {
         bool ok = false;
-        int c = jv_cmp_vals(lhs, args->pos_args[0], true, &ok);
+        int c = jv_cmp_vals(vm, lhs, args->pos_args[0], true, &ok);
         return ok && c < 0;
     }
     if (eq_s(test, tl, "le") && args && args->n_pos >= 1U) {
         bool ok = false;
-        int c = jv_cmp_vals(lhs, args->pos_args[0], true, &ok);
+        int c = jv_cmp_vals(vm, lhs, args->pos_args[0], true, &ok);
         return ok && c <= 0;
     }
     if ((eq_s(test, tl, "gt") || eq_s(test, tl, "greaterthan")) && args && args->n_pos >= 1U) {
         bool ok = false;
-        int c = jv_cmp_vals(lhs, args->pos_args[0], true, &ok);
+        int c = jv_cmp_vals(vm, lhs, args->pos_args[0], true, &ok);
         return ok && c > 0;
     }
     if (eq_s(test, tl, "ge") && args && args->n_pos >= 1U) {
         bool ok = false;
-        int c = jv_cmp_vals(lhs, args->pos_args[0], true, &ok);
+        int c = jv_cmp_vals(vm, lhs, args->pos_args[0], true, &ok);
         return ok && c >= 0;
     }
     if (eq_s(test, tl, "in") && args && args->n_pos >= 1U) {
-        return eval_in(lhs, args->pos_args[0]);
+        return eval_in(vm, lhs, args->pos_args[0]);
     }
     if (eq_s(test, tl, "divisibleby") && args && args->n_pos >= 1U && lhs.kind == JV_INT &&
         args->pos_args[0].kind == JV_INT && args->pos_args[0].u.i != 0) {
@@ -2880,8 +2923,8 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
             for (size_t j = 0U; j < seen->len; ++j) {
                 if (key.kind == JV_STR && seen->items[j].kind == JV_STR && !case_sens) {
                     bool ok = false;
-                    if (jv_cmp_vals(key, seen->items[j], false, &ok) == 0 && ok) { dup = true; break; }
-                } else if (jv_equal(key, seen->items[j])) {
+                    if (jv_cmp_vals(vm, key, seen->items[j], false, &ok) == 0 && ok) { dup = true; break; }
+                } else if (vm_equal(vm, key, seen->items[j])) {
                     dup = true;
                     break;
                 }
@@ -2917,7 +2960,8 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
                                                         kw_attr.u.s.len)
                                      : res->items[j - 1U];
                 bool ok = false;
-                int c = jv_cmp_vals(prev_k, cur_k, case_sens, &ok);
+                int c = jv_cmp_vals(vm, prev_k, cur_k, case_sens, &ok);
+                if (vm->failed) return jv_none();
                 bool swap = ok && (rev ? (c < 0) : (c > 0));
                 if (!swap) break;
                 res->items[j] = res->items[j - 1U];
@@ -2957,8 +3001,9 @@ static jv eval_filter(j_vm *vm, jv val, const char *f, size_t fl, const j_call_a
                 size_t j = i;
                 while (j > 0U) {
                     bool ok = false;
-                    int c = jv_cmp_vals(res->items[j - 1U].u.list->items[slot],
+                    int c = jv_cmp_vals(vm, res->items[j - 1U].u.list->items[slot],
                                         cur.u.list->items[slot], case_sens, &ok);
+                    if (vm->failed) return jv_none();
                     bool swap = ok && (rev ? (c < 0) : (c > 0));
                     if (!swap) break;
                     res->items[j] = res->items[j - 1U];
@@ -4211,7 +4256,7 @@ static jv parse_add(j_expr *e) {
     return lhs;
 }
 
-static bool eval_in(jv needle, jv hay) {
+static bool eval_in(j_vm *vm, jv needle, jv hay) {
     if (hay.kind == JV_STR) {
         if (needle.kind != JV_STR) return false;
         if (needle.u.s.len == 0U) return true;
@@ -4223,7 +4268,7 @@ static bool eval_in(jv needle, jv hay) {
     }
     if (hay.kind == JV_LIST && hay.u.list) {
         for (size_t i = 0U; i < hay.u.list->len; ++i) {
-            if (jv_equal(needle, hay.u.list->items[i])) return true;
+            if (vm_equal(vm, needle, hay.u.list->items[i])) return true;
         }
         return false;
     }
@@ -4265,15 +4310,15 @@ static jv parse_cmp(j_expr *e) {
     for (;;) {
         if (ex_match_op(e, "==")) {
             jv rhs = parse_add(e);
-            lhs = jv_bool(jv_equal(lhs, rhs));
+            lhs = jv_bool(vm_equal(e->vm, lhs, rhs));
         } else if (ex_match_op(e, "!=")) {
             jv rhs = parse_add(e);
-            lhs = jv_bool(!jv_equal(lhs, rhs));
+            lhs = jv_bool(!vm_equal(e->vm, lhs, rhs));
         } else if (ex_match_op(e, "<=")) {
             jv rhs = parse_add(e);
             if (e->skip) { lhs = jv_bool(false); continue; }
             bool ok = false;
-            int c = jv_cmp_vals(lhs, rhs, true, &ok);
+            int c = jv_cmp_vals(e->vm, lhs, rhs, true, &ok);
             if (!ok) {
                 vm_set_err(e->vm, "'<=' not supported between incompatible types");
                 return jv_fail(e->vm);
@@ -4283,7 +4328,7 @@ static jv parse_cmp(j_expr *e) {
             jv rhs = parse_add(e);
             if (e->skip) { lhs = jv_bool(false); continue; }
             bool ok = false;
-            int c = jv_cmp_vals(lhs, rhs, true, &ok);
+            int c = jv_cmp_vals(e->vm, lhs, rhs, true, &ok);
             if (!ok) {
                 vm_set_err(e->vm, "'>=' not supported between incompatible types");
                 return jv_fail(e->vm);
@@ -4293,7 +4338,7 @@ static jv parse_cmp(j_expr *e) {
             jv rhs = parse_add(e);
             if (e->skip) { lhs = jv_bool(false); continue; }
             bool ok = false;
-            int c = jv_cmp_vals(lhs, rhs, true, &ok);
+            int c = jv_cmp_vals(e->vm, lhs, rhs, true, &ok);
             if (!ok) {
                 vm_set_err(e->vm, "'<' not supported between incompatible types");
                 return jv_fail(e->vm);
@@ -4303,7 +4348,7 @@ static jv parse_cmp(j_expr *e) {
             jv rhs = parse_add(e);
             if (e->skip) { lhs = jv_bool(false); continue; }
             bool ok = false;
-            int c = jv_cmp_vals(lhs, rhs, true, &ok);
+            int c = jv_cmp_vals(e->vm, lhs, rhs, true, &ok);
             if (!ok) {
                 vm_set_err(e->vm, "'>' not supported between incompatible types");
                 return jv_fail(e->vm);
@@ -4316,7 +4361,7 @@ static jv parse_cmp(j_expr *e) {
                 vm_set_err(e->vm, "argument of 'in' is not iterable");
                 return jv_fail(e->vm);
             }
-            lhs = jv_bool(e->skip ? false : eval_in(lhs, rhs));
+            lhs = jv_bool(e->skip ? false : eval_in(e->vm, lhs, rhs));
         } else if (ex_match_kw(e, "is")) {
             lhs = cmp_is_test(e, lhs);
             if (e->vm->failed) return jv_none();
@@ -4329,7 +4374,7 @@ static jv parse_cmp(j_expr *e) {
                     vm_set_err(e->vm, "argument of 'not in' is not iterable");
                     return jv_fail(e->vm);
                 }
-                lhs = jv_bool(e->skip ? false : !eval_in(lhs, rhs));
+                lhs = jv_bool(e->skip ? false : !eval_in(e->vm, lhs, rhs));
             } else {
                 e->pos = save;
                 break;
@@ -5051,7 +5096,7 @@ void oai_jinja_free(oai_jinja_prog *prog) {
 
 static jv jv_from_json_reader(j_arena *a, velri_json_reader *r, bool untrusted, uint32_t depth,
                                bool *out_ok) {
-    if (depth > 64U || a->oom) {
+    if (depth > JV_MAX_WALK_DEPTH || a->oom) {
         *out_ok = false;
         return jv_none();
     }
@@ -5293,14 +5338,16 @@ bool oai_jinja_eval(const oai_jinja_prog *prog, const oai_jinja_inputs *inputs, 
     }
 
     bool ok =
-        !vm.failed && exec_range(&vm, prog->toks, 0U, prog->n_toks) && !vm.failed && !vm.arena.oom;
+        !vm.failed && exec_range(&vm, prog->toks, 0U, prog->n_toks) && !vm.failed && !vm.arena.oom &&
+        !vm.arena.too_deep;
     if (!ok && err_msg && err_cap > 0U) {
         /* Arena exhaustion is the root cause of any later failure (allocators return null and
          * callers degrade), so it wins over whatever message a downstream check recorded. */
         snprintf(err_msg, err_cap, "%s",
                  vm.arena.oom && !strstr(vm.err_msg, "arena limit") ? "chat template arena limit exceeded"
                  : vm.err_msg[0]                                    ? vm.err_msg
-                                                                    : "chat template evaluation failed");
+                 : vm.arena.too_deep ? "chat template value nesting too deep to convert to string"
+                                     : "chat template evaluation failed");
     }
     j_arena_free(&vm.arena);
     if (!ok) {
