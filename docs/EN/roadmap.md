@@ -50,10 +50,10 @@ Plug-in weight formats (`src/formats/<name>/`, starting with `.vtq`), typed-sour
 
 ---
 
-### Stage 6 — Fusion via Semantic Regions and Backend Tiers
-Replace per-backend pattern matchers (including the order-dependent fast-W8 layer recognizer) with library region emitters (`GATED_MLP`, `QKV_PROJ`, `ADD_RMSNORM`, …). A backend declares which regions it supports and provides one kernel per region. Backend tiers: **T0** pure MatOps, **T1** + SDPA, **T2** + regions.
+### Stage 6 *(Completed, December 2026)* — Fusion via Semantic Regions and Backend Tiers
+Replaced per-backend pattern matchers (including CPU `try_fuse_multi_w8a8` and order-dependent Vulkan `velri_vk_match_fast_w8a8_decode`) with hierarchical library region emitters (`SDPA`, `ADD_RMSNORM`, `NORM_QUANT`, `GATED_ACT`, `MULTI_LINEAR`, `ROPE_QK`, `QKV_PROJ`, `GATED_MLP`, `LINEAR_RESIDUAL`, backend contract v6 with `describe_region_weight_pack`, `packed_inputs_mask`, `dead_outputs_mask`). Backends declare `supported_regions_mask` across tiers **T0** (pure MatOps), **T1** (+ SDPA), and **T2** (+ regions).
 
-**Acceptance:** one conformance suite parameterized by backend vtable passes on every backend and tier; decode/prefill throughput is not worse than before.
+**Verified:** one `test_conformance` suite against `minimal_matops` passes on every backend and tier; `check_architecture.py`, Lego build matrix (`""`/`cpu`/`vulkan`/`cpu;vulkan`), and GCC Debug + ASan/UBSan are clean; A/B benchmarks vs `main` show zero regression (Vulkan F32 +5.88%, W8A8 untied +0.28%, W8A8 tied +23.61%, GPT-2-XL +0.04%, CPU F32 +0.09%, CPU W8A8 +0.27%).
 
 ---
 

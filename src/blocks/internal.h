@@ -173,6 +173,11 @@ bool velri_blocks_materialize_projection_input(velri_model_builder *mb,
 velri_tensor velri_blocks_project(velri_model_builder *mb, velri_projection_input *input,
                                   const char *prefix, const char *name, velri_dtype w_dtype,
                                   size_t out_dim, bool bias);
+velri_tensor velri_blocks_project_or_residual(velri_model_builder *mb,
+                                              velri_projection_input *input, const char *prefix,
+                                              const char *name, velri_dtype w_dtype, size_t out_dim,
+                                              bool bias, velri_tensor residual_or_none,
+                                              bool *out_fused_residual);
 velri_tensor velri_blocks_linear_into(velri_model_builder *mb, velri_projection_input input,
                                       velri_tensor w, velri_tensor bias, velri_tensor weight_scale,
                                       velri_tensor out);
@@ -185,9 +190,13 @@ velri_tensor velri_blocks_norm_or_add_norm_quant(velri_model_builder *mb, velri_
 velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
                                                      velri_projection_input input,
                                                      const char *prefix,
-                                                     const velri_attention_spec *spec);
+                                                     const velri_attention_spec *spec,
+                                                     velri_tensor residual_or_none,
+                                                     bool *out_fused_residual);
 velri_tensor velri_blocks_mlp_with_input(velri_model_builder *mb, velri_projection_input input,
-                                         const char *prefix, const velri_mlp_spec *spec);
+                                         const char *prefix, const velri_mlp_spec *spec,
+                                         velri_tensor residual_or_none,
+                                         bool *out_fused_residual);
 
 static inline velri_tensor velri_blocks_weight_scale(velri_model_builder *mb, const char *prefix,
                                                      const char *name, const char *suffix,
@@ -262,6 +271,24 @@ static inline bool velri_blocks_make_proj_weights(velri_model_builder *mb, const
         }
     }
     return true;
+}
+
+static inline bool velri_blocks_make_proj_arg(velri_model_builder *mb, const char *prefix,
+                                              const char *proj_name, velri_dtype w_dtype,
+                                              velri_dtype act_dtype, size_t out_dim, size_t in_dim,
+                                              bool has_bias, velri_linear_proj_arg *out_arg) {
+    *out_arg = (velri_linear_proj_arg){
+        .w = VELRI_TENSOR_NONE,
+        .bias_or_none = VELRI_TENSOR_NONE,
+        .w_scale_or_none = VELRI_TENSOR_NONE,
+    };
+    if (!velri_blocks_make_proj_weights(mb, prefix, proj_name, w_dtype, act_dtype, out_dim, in_dim,
+                                        has_bias, &out_arg->w, &out_arg->bias_or_none)) {
+        return false;
+    }
+    out_arg->w_scale_or_none =
+        velri_blocks_weight_scale(mb, prefix, proj_name, ".weight_scale", out_arg->w);
+    return velri_mb_status(mb) == VELRI_OK;
 }
 
 #endif /* VELRI_ENGINE_BLOCKS_INTERNAL_H */

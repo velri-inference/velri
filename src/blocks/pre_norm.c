@@ -61,15 +61,26 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }
+    const bool has_post_attn_norm =
+        (spec->post_attn_norm_name && spec->post_attn_norm_name[0] != '\0');
+    const bool want_attn_res_region =
+        !spec->attn.latent_kv && !mb->custom_linear_fn && !has_post_attn_norm &&
+        (spec->last_row_only || spec->norm.kind != VELRI_NORM_RMS) && x.dtype == VELRI_DTYPE_F32;
+    bool attn_fused_res = false;
     if (attn_want_quant) {
         velri_projection_input attn_in =
             velri_blocks_projection_input_prequant(h, q_h, s_h, spec->attn.dtype);
-        h = velri_blocks_dense_attention_with_input(mb, attn_in, layer_pfx, &spec->attn);
+        h = velri_blocks_dense_attention_with_input(
+            mb, attn_in, layer_pfx, &spec->attn, want_attn_res_region ? x : VELRI_TENSOR_NONE,
+            &attn_fused_res);
+    } else if (!spec->attn.latent_kv && want_attn_res_region) {
+        velri_projection_input attn_in = velri_blocks_projection_input(mb, h, spec->attn.dtype);
+        h = velri_blocks_dense_attention_with_input(mb, attn_in, layer_pfx, &spec->attn, x,
+                                                    &attn_fused_res);
     } else {
         h = velri_block_attention(mb, h, layer_pfx, &spec->attn);
     }
-    if (velri_mb_status(mb) == VELRI_OK && spec->post_attn_norm_name &&
-        spec->post_attn_norm_name[0] != '\0') {
+    if (velri_mb_status(mb) == VELRI_OK && has_post_attn_norm) {
         h = velri_block_norm(mb, h, layer_pfx, spec->post_attn_norm_name, &spec->norm);
     }
     if (velri_mb_status(mb) != VELRI_OK) {
@@ -79,16 +90,22 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }
-    const bool can_defer_attn_add =
-        !spec->last_row_only && spec->norm.kind == VELRI_NORM_RMS && x.dtype == VELRI_DTYPE_F32 &&
-        h.dtype == VELRI_DTYPE_F32 && x.device_id == mb->cur_compute_dev &&
-        x.storage_id != h.storage_id && x.dims[0] == h.dims[0] && x.dims[1] == h.dims[1];
-    if (can_defer_attn_add) {
-        velri_blocks_defer_add(mb, x, h, mb->cur_compute_dev);
+    if (attn_fused_res) {
+        x = h;
     } else {
-        x = velri_b_add_inplace(add_gb, x, h);
-        if (velri_mb_status(mb) != VELRI_OK) {
-            goto cleanup;
+        const bool can_defer_attn_add =
+            !spec->last_row_only && spec->norm.kind == VELRI_NORM_RMS &&
+            x.dtype == VELRI_DTYPE_F32 && h.dtype == VELRI_DTYPE_F32 &&
+            x.device_id == mb->cur_compute_dev && x.storage_id != h.storage_id &&
+            x.dims[0] == h.dims[0] && x.dims[1] == h.dims[1];
+        if (can_defer_attn_add) {
+            x.is_seq_dynamic = x.is_seq_dynamic || h.is_seq_dynamic;
+            velri_blocks_defer_add(mb, x, h, mb->cur_compute_dev);
+        } else {
+            x = velri_b_add_inplace(add_gb, x, h);
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
         }
     }
     if (pushed_sub) {
@@ -119,15 +136,25 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }
+    const bool has_post_mlp_norm =
+        (spec->post_mlp_norm_name && spec->post_mlp_norm_name[0] != '\0');
+    const bool want_mlp_res_region =
+        !mb->custom_linear_fn && !has_post_mlp_norm && spec->norm.kind != VELRI_NORM_RMS &&
+        x.dtype == VELRI_DTYPE_F32;
+    bool mlp_fused_res = false;
     if (mlp_want_quant) {
         velri_projection_input mlp_in =
             velri_blocks_projection_input_prequant(h, q_h, s_h, spec->mlp.dtype);
-        h = velri_blocks_mlp_with_input(mb, mlp_in, layer_pfx, &spec->mlp);
+        h = velri_blocks_mlp_with_input(mb, mlp_in, layer_pfx, &spec->mlp,
+                                        want_mlp_res_region ? x : VELRI_TENSOR_NONE,
+                                        &mlp_fused_res);
+    } else if (want_mlp_res_region) {
+        velri_projection_input mlp_in = velri_blocks_projection_input(mb, h, spec->mlp.dtype);
+        h = velri_blocks_mlp_with_input(mb, mlp_in, layer_pfx, &spec->mlp, x, &mlp_fused_res);
     } else {
         h = velri_block_mlp(mb, h, layer_pfx, &spec->mlp);
     }
-    if (velri_mb_status(mb) == VELRI_OK && spec->post_mlp_norm_name &&
-        spec->post_mlp_norm_name[0] != '\0') {
+    if (velri_mb_status(mb) == VELRI_OK && has_post_mlp_norm) {
         h = velri_block_norm(mb, h, layer_pfx, spec->post_mlp_norm_name, &spec->norm);
     }
     if (velri_mb_status(mb) != VELRI_OK) {
@@ -137,16 +164,21 @@ velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }
-    const bool can_defer_mlp_add =
-        spec->norm.kind == VELRI_NORM_RMS && x.dtype == VELRI_DTYPE_F32 &&
-        h.dtype == VELRI_DTYPE_F32 && x.device_id == mb->cur_compute_dev &&
-        x.storage_id != h.storage_id && x.dims[0] == h.dims[0] && x.dims[1] == h.dims[1];
-    if (can_defer_mlp_add) {
-        velri_blocks_defer_add(mb, x, h, mb->cur_compute_dev);
+    if (mlp_fused_res) {
+        x = h;
     } else {
-        x = velri_b_add_inplace(add_gb, x, h);
-        if (velri_mb_status(mb) != VELRI_OK) {
-            goto cleanup;
+        const bool can_defer_mlp_add =
+            spec->norm.kind == VELRI_NORM_RMS && x.dtype == VELRI_DTYPE_F32 &&
+            h.dtype == VELRI_DTYPE_F32 && x.device_id == mb->cur_compute_dev &&
+            x.storage_id != h.storage_id && x.dims[0] == h.dims[0] && x.dims[1] == h.dims[1];
+        if (can_defer_mlp_add) {
+            x.is_seq_dynamic = x.is_seq_dynamic || h.is_seq_dynamic;
+            velri_blocks_defer_add(mb, x, h, mb->cur_compute_dev);
+        } else {
+            x = velri_b_add_inplace(add_gb, x, h);
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
         }
     }
     if (pushed_sub) {

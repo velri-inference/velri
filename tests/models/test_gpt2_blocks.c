@@ -1438,14 +1438,31 @@ static void run_llama_suite_ex(velri_context *ctx, velri_device_id default_dev,
         CHECK_OK(velri_plan_bind_weight_host(plan, e->storage_id, ptr, bytes), e->name);
     }
 
-    uint32_t dag_ops = 0U, dag_elided = 0U;
-    CHECK_OK(velri_plan_barrier_stats(plan, &dag_ops, &dag_elided), "llama barrier stats");
-    /* Every layer has parallel Q/K/V (2), parallel RoPE Q/K (1), and parallel Gate/Up (1) => >= 4/layer! */
-    CHECK(dag_elided >= 4U * p->num_hidden_layers,
-          "Llama DAG analyzer must elide barriers across parallel Q/K/V, RoPE Q/K, and Gate/Up");
-
     velri_device_caps caps;
     CHECK_OK(velri_context_device_caps(ctx, default_dev, &caps), "llama dev caps");
+
+    uint32_t dag_ops = 0U, dag_elided = 0U;
+    CHECK_OK(velri_plan_barrier_stats(plan, &dag_ops, &dag_elided), "llama barrier stats");
+    const uint32_t reg_steps = velri_plan_region_step_count(plan);
+    /* Every layer has parallel Q/K/V (2), parallel RoPE Q/K (1), and parallel Gate/Up (1) => 4/layer.
+     * Phase-2 region collapse eliminates parallel barriers by folding those ops into single region steps. */
+    CHECK(dag_elided + reg_steps >= 4U * p->num_hidden_layers,
+          "Llama DAG barrier elision + region collapse must cover parallel Q/K/V, RoPE Q/K, and Gate/Up");
+    if (!resolve_fn) {
+        const uint32_t rm = caps.supported_regions_mask;
+        uint32_t min_elided_per_layer = 0U;
+        if ((rm & ((1U << VELRI_REGION_MULTI_LINEAR) | (1U << VELRI_REGION_QKV_PROJ))) == 0U) {
+            min_elided_per_layer += 2U; /* uncollapsed parallel Q/K/V */
+        }
+        if ((rm & ((1U << VELRI_REGION_ROPE_QK) | (1U << VELRI_REGION_QKV_PROJ))) == 0U) {
+            min_elided_per_layer += 1U; /* uncollapsed parallel RoPE Q/K */
+        }
+        if ((rm & ((1U << VELRI_REGION_MULTI_LINEAR) | (1U << VELRI_REGION_GATED_MLP))) == 0U) {
+            min_elided_per_layer += 1U; /* uncollapsed parallel Gate/Up */
+        }
+        CHECK(dag_elided >= min_elided_per_layer * p->num_hidden_layers,
+              "Llama DAG analyzer must elide barriers for every uncollapsed parallel group");
+    }
 
     velri_slot *slot0 = nullptr;
     velri_slot *slot1 = nullptr;
@@ -1509,8 +1526,8 @@ static void run_llama_suite_ex(velri_context *ctx, velri_device_id default_dev,
 
     memcpy(out_logits, log0, p->vocab_size * sizeof(float));
     printf("  [PASS] %-18s | pre(4) err=%.2e | pre+dec(6)=%.2e | pre==dec=%.2e | "
-           "dag_elided=%u/%u | vk_replays=%llu | 0 allocs\n",
-           tag, err_pre4, err_pre_dec6, err_pvd, dag_elided, dag_ops,
+           "dag_elided=%u/%u reg=%u | vk_replays=%llu | 0 allocs\n",
+           tag, err_pre4, err_pre_dec6, err_pvd, dag_elided, dag_ops, reg_steps,
            (unsigned long long)replays);
 
     free(tok0); free(tok1); free(log0); free(log1);
