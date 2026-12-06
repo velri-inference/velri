@@ -422,6 +422,47 @@ velri_tensor velri_blocks_project(velri_model_builder *mb, velri_projection_inpu
     return velri_blocks_linear_into(mb, *input, w, bias, scale, out);
 }
 
+velri_tensor velri_blocks_project_or_residual(velri_model_builder *mb,
+                                              velri_projection_input *input, const char *prefix,
+                                              const char *proj_name, velri_dtype w_dtype,
+                                              size_t out_dim, bool has_bias,
+                                              velri_tensor residual_or_none,
+                                              bool *out_fused_residual) {
+    if (out_fused_residual) {
+        *out_fused_residual = false;
+    }
+    if (velri_mb_status(mb) != VELRI_OK) {
+        return VELRI_TENSOR_NONE;
+    }
+    if (!residual_or_none.valid || mb->custom_linear_fn ||
+        residual_or_none.dtype != VELRI_DTYPE_F32 || residual_or_none.rank != 2U) {
+        return velri_blocks_project(mb, input, prefix, proj_name, w_dtype, out_dim, has_bias);
+    }
+    velri_builder *gb = velri_mb_compute(mb);
+    if (velri_mb_status(mb) != VELRI_OK || residual_or_none.device_id != mb->cur_compute_dev) {
+        return velri_blocks_project(mb, input, prefix, proj_name, w_dtype, out_dim, has_bias);
+    }
+    if (!velri_blocks_materialize_projection_input(mb, input)) {
+        return VELRI_TENSOR_NONE;
+    }
+    velri_tensor x = input->values;
+    velri_dtype act_dtype = velri_blocks_linear_out_dtype(x.dtype, w_dtype);
+    if (act_dtype != VELRI_DTYPE_F32 || residual_or_none.dims[0] != x.dims[0] ||
+        residual_or_none.dims[1] != out_dim) {
+        return velri_blocks_project(mb, input, prefix, proj_name, w_dtype, out_dim, has_bias);
+    }
+    velri_linear_proj_arg arg;
+    if (!velri_blocks_make_proj_arg(mb, prefix, proj_name, w_dtype, act_dtype, out_dim, x.dims[1],
+                                    has_bias, &arg)) {
+        return VELRI_TENSOR_NONE;
+    }
+    velri_tensor res = velri_region_linear_residual(gb, x, input->scale, &arg, residual_or_none);
+    if (velri_mb_status(mb) == VELRI_OK && out_fused_residual) {
+        *out_fused_residual = true;
+    }
+    return res;
+}
+
 velri_tensor velri_block_linear(velri_model_builder *mb, velri_tensor x, const char *prefix,
                                 const char *proj_name, velri_dtype w_dtype, size_t out_dim,
                                 bool has_bias) {

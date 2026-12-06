@@ -22,6 +22,12 @@ typedef struct command_trace {
     struct command_trace *next;
 } command_trace;
 
+typedef struct {
+    const vk_encoded_dispatch *enc;
+    const velri_submit_item *items;
+    uint32_t group_size;
+} enc_label;
+
 static velri_backend_device *device;
 static PFN_vkCmdDispatch real_dispatch;
 static PFN_vkCmdDispatchIndirect real_dispatch_ind;
@@ -41,8 +47,10 @@ static command_trace *commands;
 static float ns_per_tick;
 static uint64_t tick_mask;
 static const velri_submit_item *active_items;
-static uint32_t group_size, remaining;
-static bool dispatched_current;
+static uint32_t group_size, batch_remaining, capture_count;
+static bool in_capture;
+static enc_label *labels;
+static uint32_t num_labels, labels_cap;
 static int pipeline;
 
 static command_trace *find_command(VkCommandBuffer cmd) {
@@ -109,13 +117,15 @@ static VkResult VKAPI_CALL begin(VkCommandBuffer cmd, const VkCommandBufferBegin
     c->count = 0;
     c->submitted = false;
     active_items = NULL;
-    dispatched_current = false;
+    group_size = 0U;
     return real_begin(cmd, info);
 }
 
 static VkResult VKAPI_CALL end_cmd(VkCommandBuffer cmd) {
     active_items = NULL;
-    dispatched_current = false;
+    group_size = 0U;
+    num_labels = 0U;
+    if (!in_capture) batch_remaining = 0U;
     return real_end(cmd);
 }
 
@@ -128,9 +138,10 @@ static void VKAPI_CALL bind(VkCommandBuffer cmd, VkPipelineBindPoint bp, VkPipel
 static command_trace *reserve(VkCommandBuffer cmd) {
     command_trace *c = get_or_create_command(cmd);
     if (!c->count) {
-        if (remaining > (UINT32_MAX / 2U - 2U) / VK_MAX_DISPATCH_STAGES)
+        uint32_t est = in_capture ? capture_count : batch_remaining;
+        if (est > (UINT32_MAX / 2U - 2U) / VK_MAX_DISPATCH_STAGES)
             trace_fail("command buffer exceeds timestamp index range");
-        uint32_t capacity = remaining * VK_MAX_DISPATCH_STAGES + 2U;
+        uint32_t capacity = est * VK_MAX_DISPATCH_STAGES + 2U;
         if (capacity < 2048U) capacity = 2048U;
         if (capacity > c->capacity) {
             if (c->pool) {
@@ -173,7 +184,7 @@ static void event_end(command_trace *c) {
 }
 
 static void VKAPI_CALL measure(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
-    if (!active_items && !trace_active) { real_dispatch(cmd, x, y, z); return; }
+    if (!active_items && !trace_active && !in_capture) { real_dispatch(cmd, x, y, z); return; }
     command_trace *c = reserve(cmd);
     if (!c->count) {
         *event_begin(c) = (dispatch){.pipe = -2, .ops = "empty:0"};
@@ -186,11 +197,10 @@ static void VKAPI_CALL measure(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint
     else snprintf(e->ops, sizeof(e->ops), "pipe:%d", pipeline);
     real_dispatch(cmd, x, y, z);
     event_end(c);
-    dispatched_current = true;
 }
 
 static void VKAPI_CALL measure_ind(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSize off) {
-    if (!active_items && !trace_active) { real_dispatch_ind(cmd, buf, off); return; }
+    if (!active_items && !trace_active && !in_capture) { real_dispatch_ind(cmd, buf, off); return; }
     command_trace *c = reserve(cmd);
     if (!c->count) {
         *event_begin(c) = (dispatch){.pipe = -2, .ops = "empty:0"};
@@ -202,7 +212,6 @@ static void VKAPI_CALL measure_ind(VkCommandBuffer cmd, VkBuffer buf, VkDeviceSi
     snprintf(e->ops, sizeof(e->ops), "ind_pipe:%d", pipeline);
     real_dispatch_ind(cmd, buf, off);
     event_end(c);
-    dispatched_current = true;
 }
 
 void __real_velri_vk_record_readback(velri_backend_device *, VkCommandBuffer, VkBuffer,
@@ -257,8 +266,15 @@ static void VKAPI_CALL destroy(VkDevice vk, const VkAllocationCallbacks *callbac
         free_command_trace(vk, commands);
         commands = next;
     }
+    free(labels);
+    labels = NULL;
+    num_labels = 0U;
+    labels_cap = 0U;
+    batch_remaining = 0U;
+    capture_count = 0U;
+    in_capture = false;
     active_items = NULL;
-    dispatched_current = false;
+    group_size = 0U;
     real_destroy(vk, callbacks);
     device = NULL;
 }
@@ -296,28 +312,57 @@ static void install(velri_backend_device *dev) {
     real_destroy = dev->vkDestroyDevice; dev->vkDestroyDevice = destroy;
 }
 
+static void ensure_installed(velri_backend_device *dev) {
+    if (!dev) return;
+    if (!device) {
+        if (!dev->device) {
+            velri_os_mutex_lock(dev->mtx);
+            velri_status st = velri_vk_activate_locked(dev);
+            velri_os_mutex_unlock(dev->mtx);
+            if (st != VELRI_OK || !dev->device) return;
+        }
+        install(dev);
+    }
+    if (device != dev) trace_fail("expected a single GPU device");
+}
+
+static void record_label(const vk_encoded_dispatch *enc, const velri_submit_item *items,
+                         uint32_t gsize) {
+    if (!enc || !items) return;
+    if (num_labels > 0U && (uintptr_t)enc <= (uintptr_t)labels[num_labels - 1U].enc) {
+        num_labels = 0U;
+        if (!in_capture) batch_remaining = 0U;
+    }
+    if (num_labels == labels_cap) {
+        uint32_t ncap = labels_cap ? labels_cap * 2U : 256U;
+        enc_label *nl = realloc(labels, (size_t)ncap * sizeof(*nl));
+        if (!nl) trace_fail("allocating dispatch label table");
+        labels = nl;
+        labels_cap = ncap;
+    }
+    labels[num_labels++] = (enc_label){.enc = enc, .items = items, .group_size = gsize};
+}
+
+static const enc_label *find_label_for_stage(const vk_dispatch_stage *stage) {
+    const uintptr_t sp = (uintptr_t)stage;
+    for (uint32_t i = 0U; i < num_labels; ++i) {
+        const uintptr_t base = (uintptr_t)&labels[i].enc->stages[0];
+        const uintptr_t end = (uintptr_t)&labels[i].enc->stages[VK_MAX_DISPATCH_STAGES];
+        if (sp >= base && sp < end) return &labels[i];
+    }
+    return NULL;
+}
+
 uint32_t __real_velri_vk_try_fuse_items(velri_backend_device *, const velri_submit_item *,
                                         uint32_t, uint64_t, vk_arg_writer *,
                                         vk_encoded_dispatch *);
 uint32_t __wrap_velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_item *items,
                                         uint32_t count, uint64_t step_params_bda,
                                         vk_arg_writer *args_w, vk_encoded_dispatch *out) {
-    if (!device) install(dev);
-    if (device != dev) trace_fail("expected a single GPU device");
+    ensure_installed(dev);
     uint32_t n = __real_velri_vk_try_fuse_items(dev, items, count, step_params_bda, args_w, out);
-    /* Wave-scheduler lookahead probes a strict suffix of the same batch before dispatching
-     * `active_items`; ignore those probes so labels and query-pool capacity stay intact. */
-    if (active_items && !dispatched_current &&
-        (uintptr_t)items > (uintptr_t)active_items &&
-        (uintptr_t)(items + count) == (uintptr_t)(active_items + remaining)) {
-        return n;
-    }
-    bool trace_all = getenv("VELRI_TRACE_ALL") != NULL;
-    bool decode = items->params && items->params->has_seq_len && items->params->seq_len_override == 1;
-    active_items = (decode || trace_all) ? items : NULL;
-    group_size = n ? n : 1;
-    remaining = count;
-    dispatched_current = false;
+    record_label(out, items, n ? n : 1U);
+    if (count > batch_remaining) batch_remaining = count;
     return n;
 }
 
@@ -329,26 +374,42 @@ velri_status __wrap_velri_vk_capture_graph(velri_backend_device *dev,
                                            const velri_capture_readback *readback,
                                            const void **out_readback,
                                            velri_captured_graph **out_graph) {
-    if (!device && dev->device) install(dev);
-    active_items = items;
-    group_size = 0U;
-    remaining = count;
-    dispatched_current = false;
-    velri_status st = __real_velri_vk_capture_graph(dev, items, count, readback, out_readback, out_graph);
+    ensure_installed(dev);
+    in_capture = true;
+    capture_count = count;
+    batch_remaining = count;
+    num_labels = 0U;
     active_items = NULL;
+    group_size = 0U;
+    velri_status st = __real_velri_vk_capture_graph(dev, items, count, readback, out_readback, out_graph);
+    in_capture = false;
+    capture_count = 0U;
+    batch_remaining = 0U;
+    num_labels = 0U;
+    active_items = NULL;
+    group_size = 0U;
     return st;
 }
 
 void __real_velri_vk_record_stage(velri_backend_device *, VkCommandBuffer, const vk_dispatch_stage *);
 void __wrap_velri_vk_record_stage(velri_backend_device *dev, VkCommandBuffer cmd,
                                   const vk_dispatch_stage *stage) {
-    if (!device && dev->device) install(dev);
-    bool temp_act = false;
-    if (!active_items && (getenv("VELRI_TRACE_ALL") != NULL || !trace_active)) {
-        active_items = (const velri_submit_item *)(uintptr_t)1U;
+    ensure_installed(dev);
+    const bool want = in_capture || trace_active || (getenv("VELRI_TRACE_ALL") != NULL);
+    if (want) {
+        const enc_label *lbl = find_label_for_stage(stage);
+        if (lbl) {
+            active_items = lbl->items;
+            group_size = lbl->group_size;
+        } else {
+            active_items = (const velri_submit_item *)(uintptr_t)1U;
+            group_size = 0U;
+        }
+    } else {
+        active_items = NULL;
         group_size = 0U;
-        temp_act = true;
     }
     __real_velri_vk_record_stage(dev, cmd, stage);
-    if (temp_act) active_items = NULL;
+    active_items = NULL;
+    group_size = 0U;
 }

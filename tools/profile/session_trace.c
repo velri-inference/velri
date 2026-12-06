@@ -21,14 +21,40 @@ void trace_fail(const char *message) {
 static int shape_item(char *dst, size_t size, const velri_submit_item *item) {
     if (item->region) {
         const velri_resolved_region *reg = item->region;
-        if (reg->kind == VELRI_REGION_SDPA) {
+        const size_t x_last = (reg->num_inputs > 0U && reg->inputs[0].rank > 0U)
+                                  ? reg->inputs[0].dims[reg->inputs[0].rank - 1U]
+                                  : 0U;
+        switch (reg->kind) {
+        case VELRI_REGION_SDPA: {
             const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
             const uint32_t dv = reg->raw.attr.sdpa.head_dim_v;
             return snprintf(dst, size, "sdpa:%ux%ux%ux%ux%zu",
                             reg->raw.attr.sdpa.n_heads, reg->raw.attr.sdpa.n_kv_heads,
                             dk, dv ? dv : dk, velri_dtype_bytes(reg->outputs[1].dtype));
         }
-        return snprintf(dst, size, "region-%d", (int)reg->kind);
+        case VELRI_REGION_ADD_RMSNORM:
+            return snprintf(dst, size, "add_rmsnorm:%zu", x_last);
+        case VELRI_REGION_NORM_QUANT:
+            return snprintf(dst, size, "norm_quant:%zu", x_last);
+        case VELRI_REGION_GATED_ACT:
+            return snprintf(dst, size, "gated_act:%zu", x_last);
+        case VELRI_REGION_MULTI_LINEAR:
+            return snprintf(dst, size, "multi_linear:%ux%zux%zu",
+                            reg->raw.attr.multi_linear.num_projs, reg->inputs[2].dims[0], x_last);
+        case VELRI_REGION_ROPE_QK:
+            return snprintf(dst, size, "rope_qk:%zux%zux%zu",
+                            reg->inputs[0].dims[1], x_last, reg->raw.attr.rope_qk.rotary_dim);
+        case VELRI_REGION_QKV_PROJ:
+            return snprintf(dst, size, "qkv_proj:%ux%ux%ux%zu",
+                            reg->raw.attr.qkv_proj.n_heads, reg->raw.attr.qkv_proj.n_kv_heads,
+                            reg->raw.attr.qkv_proj.head_dim, x_last);
+        case VELRI_REGION_GATED_MLP:
+            return snprintf(dst, size, "gated_mlp:%zux%zu", reg->inputs[2].dims[0], x_last);
+        case VELRI_REGION_LINEAR_RESIDUAL:
+            return snprintf(dst, size, "linear_residual:%zux%zu", reg->inputs[1].dims[0], x_last);
+        default:
+            return snprintf(dst, size, "region-%d", (int)reg->kind);
+        }
     }
     const velri_resolved_op *op = item->op;
     const velri_tensor_view *x = &op->inputs[0];

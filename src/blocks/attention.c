@@ -254,7 +254,12 @@ cleanup:
 velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
                                                      velri_projection_input input,
                                                      const char *prefix,
-                                                     const velri_attention_spec *spec) {
+                                                     const velri_attention_spec *spec,
+                                                     velri_tensor residual_or_none,
+                                                     bool *out_fused_residual) {
+    if (out_fused_residual) {
+        *out_fused_residual = false;
+    }
     velri_blocks_flush_pending_add(mb);
     if (velri_mb_status(mb) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
@@ -283,6 +288,9 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
     velri_tensor q = VELRI_TENSOR_NONE;
     velri_tensor k = VELRI_TENSOR_NONE;
     velri_tensor v = VELRI_TENSOR_NONE;
+    const bool has_q_norm = (spec->q_norm_name && spec->q_norm_name[0] != '\0');
+    const bool has_k_norm = (spec->k_norm_name && spec->k_norm_name[0] != '\0');
+    bool rope_emitted_in_qkv = false;
 
     if (spec->fused_qkv) {
         velri_tensor qkv = velri_blocks_project(mb, &input, prefix, spec->qkv_name, spec->dtype,
@@ -291,6 +299,52 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
         q = velri_b_subview_2d_cols(gb, qkv, 0U, q_dim);
         k = velri_b_subview_2d_cols(gb, qkv, q_dim, kv_dim);
         v = velri_b_subview_2d_cols(gb, qkv, q_dim + kv_dim, kv_dim);
+    } else if (!mb->custom_linear_fn && act_dtype == VELRI_DTYPE_F32) {
+        if (!velri_blocks_materialize_projection_input(mb, &input)) {
+            goto cleanup;
+        }
+        velri_linear_proj_arg projs[3];
+        if (!velri_blocks_make_proj_arg(mb, prefix, spec->q_name, spec->dtype, act_dtype, q_dim,
+                                        d_model, spec->qkv_bias, &projs[0]) ||
+            !velri_blocks_make_proj_arg(mb, prefix, spec->k_name, spec->dtype, act_dtype, kv_dim,
+                                        d_model, spec->qkv_bias, &projs[1]) ||
+            !velri_blocks_make_proj_arg(mb, prefix, spec->v_name, spec->dtype, act_dtype, kv_dim,
+                                        d_model, spec->qkv_bias, &projs[2])) {
+            goto cleanup;
+        }
+        if (spec->rope.enabled && !has_q_norm && !has_k_norm) {
+            uint32_t rdim = spec->rope.rotary_dim ? spec->rope.rotary_dim : spec->head_dim;
+            if (rdim == 0U || (rdim & 1U) != 0U || rdim > spec->head_dim || !spec->rope.cos_name ||
+                spec->rope.cos_name[0] == '\0' || !spec->rope.sin_name ||
+                spec->rope.sin_name[0] == '\0') {
+                velri_mb_set_error(mb, VELRI_ERR_INVALID);
+                goto cleanup;
+            }
+            const size_t tbl_dims[2] = {spec->max_ctx, (size_t)(rdim / 2U)};
+            velri_tensor cos_tbl =
+                velri_mb_weight_shared(mb, spec->rope.cos_name, VELRI_DTYPE_F32, 2U, tbl_dims);
+            velri_tensor sin_tbl =
+                velri_mb_weight_shared(mb, spec->rope.sin_name, VELRI_DTYPE_F32, 2U, tbl_dims);
+            const velri_qkv_proj_params qp = {
+                .n_heads = spec->n_heads,
+                .n_kv_heads = spec->n_kv_heads,
+                .head_dim = spec->head_dim,
+                .has_rope = true,
+                .rotary_dim = rdim,
+                .pos_offset = 0U,
+                .rope_mode = spec->rope.mode,
+            };
+            velri_region_qkv_proj(velri_mb_compute(mb), input.values, input.scale, projs, cos_tbl,
+                                  sin_tbl, &qp, &q, &k, &v);
+            rope_emitted_in_qkv = true;
+        } else {
+            velri_tensor ys[3];
+            velri_region_multi_linear(velri_mb_compute(mb), input.values, input.scale, projs, 3U,
+                                      ys);
+            q = ys[0];
+            k = ys[1];
+            v = ys[2];
+        }
     } else {
         q = velri_blocks_project(mb, &input, prefix, spec->q_name, spec->dtype, q_dim,
                                  spec->qkv_bias);
@@ -303,9 +357,7 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
         goto cleanup;
     }
 
-    const bool has_q_norm = (spec->q_norm_name && spec->q_norm_name[0] != '\0');
-    const bool has_k_norm = (spec->k_norm_name && spec->k_norm_name[0] != '\0');
-    if (has_q_norm || has_k_norm || spec->rope.enabled) {
+    if (has_q_norm || has_k_norm || (spec->rope.enabled && !rope_emitted_in_qkv)) {
         velri_builder *gb = velri_mb_graph(mb);
         velri_tensor q3 = velri_b_reshape_2d_to_3d(gb, q, spec->n_heads, spec->head_dim);
         velri_tensor k3 = velri_b_reshape_2d_to_3d(gb, k, spec->n_kv_heads, spec->head_dim);
@@ -323,7 +375,7 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
         if (velri_mb_status(mb) != VELRI_OK) {
             goto cleanup;
         }
-        if (spec->rope.enabled) {
+        if (spec->rope.enabled && !rope_emitted_in_qkv) {
             uint32_t rdim = spec->rope.rotary_dim ? spec->rope.rotary_dim : spec->head_dim;
             if (rdim == 0U || (rdim & 1U) != 0U || rdim > spec->head_dim || !spec->rope.cos_name ||
                 spec->rope.cos_name[0] == '\0' || !spec->rope.sin_name ||
@@ -336,10 +388,18 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
                 velri_mb_weight_shared(mb, spec->rope.cos_name, VELRI_DTYPE_F32, 2U, tbl_dims);
             velri_tensor sin_tbl =
                 velri_mb_weight_shared(mb, spec->rope.sin_name, VELRI_DTYPE_F32, 2U, tbl_dims);
-            q3_cur = velri_b_rope_inplace(velri_mb_compute(mb), q3_cur, cos_tbl, sin_tbl, rdim, 0U,
-                                          spec->rope.mode);
-            k3_cur = velri_b_rope_inplace(velri_mb_compute(mb), k3_cur, cos_tbl, sin_tbl, rdim, 0U,
-                                          spec->rope.mode);
+            const velri_rope_qk_params rp = {
+                .rotary_dim = rdim,
+                .pos_offset = 0U,
+                .mode = spec->rope.mode,
+                .inplace = true,
+            };
+            velri_tensor q3_out = VELRI_TENSOR_NONE;
+            velri_tensor k3_out = VELRI_TENSOR_NONE;
+            velri_region_rope_qk(velri_mb_compute(mb), q3_cur, k3_cur, cos_tbl, sin_tbl, &rp,
+                                 &q3_out, &k3_out);
+            q3_cur = q3_out;
+            k3_cur = k3_out;
             if (velri_mb_status(mb) != VELRI_OK) {
                 goto cleanup;
             }
@@ -379,7 +439,9 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
         .ring_kv = ring_kv,
     };
     velri_tensor attn = velri_region_sdpa(velri_mb_compute(mb), q, k, v, k_cache, v_cache, &sdpa);
-    out = velri_block_linear(mb, attn, prefix, spec->o_name, spec->dtype, d_model, spec->o_bias);
+    velri_projection_input o_in = velri_blocks_projection_input(mb, attn, spec->dtype);
+    out = velri_blocks_project_or_residual(mb, &o_in, prefix, spec->o_name, spec->dtype, d_model,
+                                           spec->o_bias, residual_or_none, out_fused_residual);
 
 cleanup:
     if (pushed_scope) {
@@ -396,7 +458,8 @@ velri_tensor velri_block_dense_attention(velri_model_builder *mb, velri_tensor x
     }
     velri_projection_input input =
         velri_blocks_projection_input(mb, x, spec ? spec->dtype : VELRI_DTYPE_F32);
-    return velri_blocks_dense_attention_with_input(mb, input, prefix, spec);
+    return velri_blocks_dense_attention_with_input(mb, input, prefix, spec, VELRI_TENSOR_NONE,
+                                                   nullptr);
 }
 
 velri_tensor velri_block_attention(velri_model_builder *mb, velri_tensor x, const char *prefix,
