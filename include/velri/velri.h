@@ -526,6 +526,12 @@ const char *velri_tokenizer_chat_template(const velri_tokenizer *tok);
 velri_rc velri_tokenizer_encode(const velri_tokenizer *tok, const char *text, size_t text_len,
                                 bool add_bos, int32_t *out_ids, size_t out_cap, size_t *out_len);
 
+/* Spec-exact encode: when `add_special_tokens` is true, executes the tokenizer's
+ * PostProcessor (e.g. TemplateProcessing); when false, emits raw model token IDs. */
+velri_rc velri_tokenizer_encode_ex(const velri_tokenizer *tok, const char *text, size_t text_len,
+                                   bool add_special_tokens, int32_t *out_ids, size_t out_cap,
+                                   size_t *out_len);
+
 /* Two-call sizing: writes decoded UTF-8 bytes (excluding NUL) and NUL-terminates `out_text`
  * whenever `out_cap > *out_len`. Returns `VELRI_RC_ERR_OVERFLOW` if `out_cap <= *out_len`. */
 velri_rc velri_tokenizer_decode(const velri_tokenizer *tok, const int32_t *ids, size_t num_ids,

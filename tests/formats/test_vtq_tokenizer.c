@@ -730,6 +730,11 @@ static void test_tokenizer_edge_cases(void) {
         "\"lstrip\":false,\"rstrip\":false}],"
         "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\","
         "\"pattern\":{\"Regex\":\"\\\\p{N}{1,3}\"}},{\"type\":\"ByteLevel\"}]},"
+        "\"post_processor\":{\"type\":\"TemplateProcessing\","
+        "\"single\":[{\"SpecialToken\":{\"id\":\"<|begin_of_text|>\",\"type_id\":0}},"
+        "{\"Sequence\":{\"id\":\"A\",\"type_id\":0}}],"
+        "\"special_tokens\":{\"<|begin_of_text|>\":{\"id\":\"<|begin_of_text|>\","
+        "\"ids\":[18],\"tokens\":[\"<|begin_of_text|>\"]}}},"
         "\"decoder\":{\"type\":\"ByteLevel\"}"
         "}";
 
@@ -780,11 +785,19 @@ static void test_tokenizer_edge_cases(void) {
             "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},"
             "\"decoder\":{\"type\":\"ByteLevel\"}"
             "}";
+        const char *qgen = "{\"bos_token_id\":null,\"eos_token_id\":[2,3]}";
+        velri_format_metadata qmeta = {
+            .tokenizer_json = qj,
+            .tokenizer_len = strlen(qj),
+            .generation_config_json = qgen,
+            .generation_config_len = strlen(qgen),
+        };
         velri_tokenizer *qtok = nullptr;
-        CHECK_RC(velri_tokenizer_load_from_json(qj, strlen(qj), &qtok, err, sizeof(err)), "load qwen tok");
-        /* Simulate generation_config with `"bos_token_id": null` via a mini `.vtq` or direct load:
-         * also verify Metaspace `add_prefix_space` default=true vs explicit false! */
-        CHECK(velri_tokenizer_is_eos(qtok, 2) && velri_tokenizer_is_eos(qtok, 3), "multi eos detected");
+        CHECK_RC(velri_tokenizer_load_from_metadata(&qmeta, &qtok, err, sizeof(err)),
+                 "load qwen tok");
+        CHECK(velri_tokenizer_bos_id(qtok) == -1 && velri_tokenizer_is_eos(qtok, 2) &&
+                  velri_tokenizer_is_eos(qtok, 3),
+              "multi eos + null bos from generation_config");
         velri_tokenizer_destroy(qtok);
 
         const char *mj =
@@ -900,6 +913,7 @@ static void test_tokenizer_edge_cases(void) {
             "\"decoder\":{\"type\":\"Sequence\",\"decoders\":["
             "{\"type\":\"Replace\",\"pattern\":{\"String\":\"\\u2581\"},\"content\":\" \"},"
             "{\"type\":\"ByteFallback\"},"
+            "{\"type\":\"Fuse\"},"
             "{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0}"
             "]}"
             "}";

@@ -611,7 +611,7 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
             for inc in INCLUDE_RE.findall(code):
                 if (
                     inc.startswith(
-                        ("velri_lib/", "platform/", "util/", "blocks/", "runtime/", "config/", "models/", "formats/", "json/")
+                        ("velri_lib/", "platform/", "util/", "blocks/", "runtime/", "config/", "models/", "formats/", "json/", "tokenizer/")
                     )
                     or BACKEND_EXT_HEADER_RE.search(inc) is not None
                 ):
