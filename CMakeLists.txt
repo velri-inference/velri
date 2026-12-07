@@ -244,8 +244,10 @@ add_library(velri_engine_rt OBJECT
     src/tokenizer/tok_model_wp_wl.c
     src/tokenizer/tok_postproc.c
     src/tokenizer/tok_decoder.c
-    src/tokenizer/tok_load_hf.c
-    src/tokenizer/tok_convert.c
+    src/tokenizer/formats/formats_common.c
+    src/tokenizer/formats/hf.c
+    src/tokenizer/formats/sentencepiece.c
+    src/tokenizer/formats/tiktoken.c
     src/tokenizer/tokenizer.c
     src/runtime/sampler.c
     src/runtime/context.c

@@ -751,6 +751,55 @@ class TestCheckArchitecture(unittest.TestCase):
             arch.check_velri_lib_boundaries(errors, root)
             self.assertTrue(any("[missing-layer]" in e and "math_constants.h" in e for e in errors), errors)
 
+    def test_tokenizer_forbids_formats_includes(self) -> None:
+        # Tokenizer subsystem (src/tokenizer/) must never include src/formats/ headers
+        # (dependency direction is formats -> tokenizer, never the reverse).
+        bad_cases = (
+            ("src/tokenizer/tok.c", '#include "formats/format.h"\n'),
+            ("src/tokenizer/tok.c", "#include <formats/format.h>\n"),
+            ("src/tokenizer/tok.c", '#include "../formats/format.h"\n'),
+            ("src/tokenizer/formats/hf.c", '#include "../../formats/vtq/vtq_internal.h"\n'),
+            ("src/tokenizer/tokenizer_internal.h", '#include "formats/format.h"\n'),
+        )
+        for rel_file, body in bad_cases:
+            with self.subTest(file=rel_file, body=body.strip()), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                cmake_srcs = "src/runtime/eng.c"
+                if rel_file.endswith(".c"):
+                    cmake_srcs += f" {rel_file}"
+                _write(root / "CMakeLists.txt", f"add_library(velri_engine {cmake_srcs})\n")
+                _write(root / rel_file, body)
+                errors: list[str] = []
+                arch.check_velri_engine_boundaries(errors, root)
+                self.assertTrue(
+                    any("[tokenizer-boundary]" in e and rel_file in e for e in errors),
+                    errors,
+                )
+
+        # Clean tree: tokenizer may include its own tokenizer/formats/* headers,
+        # and src/formats/ may include tokenizer/tokenizer_source.h.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(
+                root / "CMakeLists.txt",
+                "add_library(velri_engine src/runtime/eng.c src/tokenizer/tok.c)\n",
+            )
+            _write(
+                root / "src" / "tokenizer" / "tok.c",
+                '#include "tokenizer/tokenizer_source.h"\n'
+                '#include "tokenizer/formats/formats_common.h"\n'
+                "int tok_ok(void) { return 0; }\n",
+            )
+            _write(
+                root / "src" / "formats" / "format.h",
+                '#include "tokenizer/tokenizer_source.h"\n',
+            )
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
     def test_real_repo_passes(self) -> None:
         errors: list[str] = []
         arch.check_velri_lib_boundaries(errors, REPO_ROOT)

@@ -1,4 +1,3 @@
-#include "formats/format.h"
 #include "tokenizer/tok_pipe.h"
 #include "tokenizer/tokenizer_internal.h"
 #include "util/errf.h"
@@ -615,33 +614,23 @@ velri_rc velri_tokenizer_load_from_json(const char *json, size_t json_len,
                                   0U, out_tok, err_msg, err_cap);
 }
 
-velri_rc velri_tokenizer_load_from_metadata(const velri_format_metadata *meta,
-                                            velri_tokenizer **out_tok, char *err_msg,
-                                            size_t err_cap) {
+velri_rc velri_tokenizer_load_from_hf_buffers(const velri_tok_hf_buffers *bufs,
+                                              velri_tokenizer **out_tok, char *err_msg,
+                                              size_t err_cap) {
     if (err_msg && err_cap > 0U) err_msg[0] = '\0';
-    if (!meta || !out_tok) return VELRI_RC_ERR_INVALID;
+    if (!bufs || !out_tok) return VELRI_RC_ERR_INVALID;
     *out_tok = nullptr;
 
-    if (meta->tokenizer_source != nullptr) {
-        velri_tokenizer_source src = *meta->tokenizer_source;
-        if ((!src.chat_template || src.chat_template_len == 0U) && meta->chat_template &&
-            meta->chat_template_len > 0U) {
-            src.chat_template = meta->chat_template;
-            src.chat_template_len = meta->chat_template_len;
-        }
-        return velri_tokenizer_build_from_source(&src, out_tok, err_msg, err_cap);
-    }
-    if (!meta->tokenizer_json || meta->tokenizer_len == 0U) {
-        velri_set_errf(err_msg, err_cap,
-                       "container provides neither typed tokenizer source nor 'tokenizer' JSON");
-        return VELRI_RC_ERR_NOT_FOUND;
+    if (!bufs->tokenizer_json || bufs->tokenizer_len == 0U) {
+        velri_set_errf(err_msg, err_cap, "tokenizer: missing HuggingFace tokenizer JSON buffer");
+        return VELRI_RC_ERR_INVALID;
     }
 
-    return velri_tok_load_hf_json(meta->tokenizer_json, meta->tokenizer_len, meta->config_json,
-                                  meta->config_len, meta->tokenizer_config_json,
-                                  meta->tokenizer_config_len, meta->generation_config_json,
-                                  meta->generation_config_len, meta->chat_template,
-                                  meta->chat_template_len, out_tok, err_msg, err_cap);
+    return velri_tok_load_hf_json(
+        bufs->tokenizer_json, bufs->tokenizer_len, bufs->config_json, bufs->config_len,
+        bufs->tokenizer_config_json, bufs->tokenizer_config_len, bufs->generation_config_json,
+        bufs->generation_config_len, bufs->chat_template, bufs->chat_template_len, out_tok,
+        err_msg, err_cap);
 }
 
 static bool read_file_alloc(const char *path, char **out_buf, size_t *out_len) {
@@ -707,8 +696,8 @@ static bool looks_like_json_file(const char *path) {
     return ch == '{';
 }
 
-velri_rc velri_tokenizer_load_from_file(const char *path, velri_tokenizer **out_tok, char *err_msg,
-                                        size_t err_cap) {
+velri_rc velri_tokenizer_load_from_hf_path(const char *path, velri_tokenizer **out_tok,
+                                           char *err_msg, size_t err_cap) {
     if (err_msg && err_cap > 0U) err_msg[0] = '\0';
     if (!path || path[0] == '\0' || !out_tok) return VELRI_RC_ERR_INVALID;
     *out_tok = nullptr;
@@ -739,26 +728,7 @@ velri_rc velri_tokenizer_load_from_file(const char *path, velri_tokenizer **out_
         free(tj);
     }
 
-    /* 2. Probe registered model weight container formats (.vtq, .toy, etc.). */
-    const velri_format_vtable *vt = nullptr;
-    char probe_err[256] = {0};
-    velri_rc prc = velri_format_probe_file(path, &vt, probe_err, sizeof(probe_err));
-    if (prc == VELRI_RC_OK && vt) {
-        if (!vt->read_metadata) return VELRI_RC_ERR_UNSUPPORTED;
-        velri_format_reader *rd = nullptr;
-        velri_rc rc = vt->open(path, &rd, err_msg, err_cap);
-        if (rc != VELRI_RC_OK) return rc;
-        velri_format_metadata meta;
-        memset(&meta, 0, sizeof(meta));
-        rc = vt->read_metadata(rd, &meta);
-        if (rc == VELRI_RC_OK) {
-            rc = velri_tokenizer_load_from_metadata(&meta, out_tok, err_msg, err_cap);
-        }
-        vt->close(rd);
-        return rc;
-    }
-
-    /* 3. Direct HuggingFace `tokenizer.json` file (+ optional sibling config JSONs). */
+    /* 2. Direct HuggingFace `tokenizer.json` file (+ optional sibling config JSONs). */
     if (looks_like_json_file(path)) {
         char *tj = nullptr, *cj = nullptr, *tcj = nullptr, *gcj = nullptr;
         size_t tjl = 0U, cjl = 0U, tcjl = 0U, gcjl = 0U;
@@ -783,10 +753,9 @@ velri_rc velri_tokenizer_load_from_file(const char *path, velri_tokenizer **out_
         return rc;
     }
 
-    if (err_msg && err_cap > 0U && probe_err[0] != '\0') {
-        velri_set_errf(err_msg, err_cap, "%s", probe_err);
-    }
-    return prc;
+    velri_set_errf(err_msg, err_cap,
+                   "tokenizer: '%s' is not a HuggingFace tokenizer directory or JSON file", path);
+    return VELRI_RC_ERR_NOT_FOUND;
 }
 
 void velri_tokenizer_destroy(velri_tokenizer *tok) {

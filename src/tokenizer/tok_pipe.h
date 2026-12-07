@@ -635,7 +635,7 @@ velri_rc velri_tok_decoder_decode(const velri_tok_decoder *dec, const velri_tok_
                                   bool is_first, velri_tok_buf *out);
 
 /* ============================================================================
- * Strict HuggingFace JSON Loader API (tok_load_hf.c)
+ * Strict HuggingFace JSON Loader API (tokenizer/formats/hf.c)
  * ============================================================================ */
 
 velri_rc velri_tok_load_hf_json(const char *tokenizer_json, size_t tokenizer_len,

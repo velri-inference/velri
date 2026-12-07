@@ -548,6 +548,7 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
             in_platform = rpath.startswith("src/platform/")
             in_formats = rpath.startswith("src/formats/")
             in_blocks = rpath.startswith("src/blocks/")
+            in_tokenizer = rpath.startswith("src/tokenizer/")
             raw_text = f.read_text(encoding="utf-8")
             code = strip_c_comments(raw_text)
             for pat, desc in BACKEND_LEAK_PATTERNS:
@@ -568,6 +569,19 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                         errors.append(f"[engine-private-inc] {rpath}: includes brick extension header '{inc}'")
                 if not in_platform and inc in OS_LEAK_HEADERS:
                     errors.append(f"[os-leak] {rpath}: OS header '<{inc}>' must live in src/platform/")
+                if in_tokenizer:
+                    norm_inc = inc.replace("\\", "/")
+                    norm_parts = norm_inc.split("/")
+                    if (
+                        norm_inc.startswith("formats/")
+                        or norm_inc == "formats.h"
+                        or norm_inc.startswith("runtime/")
+                        or (".." in norm_parts and ("formats" in norm_parts or "runtime" in norm_parts))
+                    ):
+                        errors.append(
+                            f"[tokenizer-boundary] {rpath}: tokenizer must not include format "
+                            f"header '{inc}' (dependency direction is formats -> tokenizer)"
+                        )
                 if in_blocks:
                     norm_parts = inc.replace("\\", "/").split("/")
                     has_parent_ref = ".." in norm_parts
