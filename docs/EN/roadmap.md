@@ -4,7 +4,7 @@
 
 The goal is a verifiable, maintainable, fast native C23 engine (with zero Python or PyTorch at runtime) built on `velri-lib`, a library of composable MatOp kernels with **CPU + Vulkan** as the first backends. Every new or migrated piece is accepted only after checking correctness, memory cost, and full execution time.
 
-**Kernel languages.** Kernels are currently compiled AOT from **Khronos Slang** (`slangc`). Decided in December 2026: kernels move to **C (CPU)** and **GLSL (Vulkan)**, because the Slang compiler is young and its bugs keep costing time. A future CUDA backend, if needed, would use CUDA C++.
+**Kernel languages.** Kernels are written in **C23 (CPU)** and **GLSL 460 → SPIR-V 1.6 (Vulkan)** (migrated from Khronos Slang in December 2026 across Stages 7–9). A future CUDA backend, if needed, would use CUDA C++.
 
 **Lego bricks are a hard requirement:** a new backend is one directory `velri-lib/src/backend/<name>/`, a new weight format is one directory `src/formats/<name>/`, with zero edits elsewhere.
 
@@ -83,8 +83,10 @@ Migrated all 59 CPU kernels (10 `.slang` files, 3,108 lines) into 8 single-sourc
 
 ---
 
-### Stage 9 — Toolchain and Rules Cleanup
-Remove `slangc` from the build and CI; update `AGENTS.md`, skills, and EN/RU docs for the new languages, backend tiers, and region contract.
+### Stage 9 *(Completed, December 2026)* — Toolchain and Rules Cleanup
+Removed all remaining Slang artifacts (`velri-lib/cmake/slang_common.cmake`, `velri-lib/src/math/slang/`, `.agents/skills/slang-aot/`) and `slangc` steps from CMake, toolchains, and GitHub Actions CI (`cpu.yml`, `kernels.yml`, adding `glslang-tools` for Vulkan/Android jobs). Renamed `bench_slang_cpu` → `bench_cpu`, switched Vulkan generated paths to `generated/vulkan`, updated `tools/check_architecture.py` and its unit tests (enforcing C23 + GLSL 460 shared-math purity, `.comp`/`.glsl` orphan/include tracking, and zero `.slang` files), and updated `AGENTS.md`, skills, and all EN/RU documentation.
+
+**Verified:** independent review `PASS`, `check_architecture.py` (0 violations), `test_check_architecture.py` (22/22 PASS), zero `.slang` files in tree, full build with `PATH="/usr/bin:/bin"` (zero `slangc`): Clang 21 Release `-Werror` (`21/21` `ctest` + `bench_session`, `profile_session`, `bench_cpu`, `bench_vulkan`), Lego matrix (`""`/`"cpu"`/`"vulkan"`/`"cpu;vulkan"`), GCC 15 Debug ASan/UBSan `-Werror` (`21/21` `ctest`).
 
 ---
 

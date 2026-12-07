@@ -410,7 +410,8 @@ void main() {
                 uint u_layout = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
                 uint st_bytes = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
                                 (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
-                uint hdr_off = uint(cp_p.v[8u]) | (uint(cp_p.v[9u]) << 8u);
+                uint hdr_off = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET]) |
+                               (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET + 1u]) << 8u);
                 uint u_cnt = 1u << (k_bits - 1u);
                 float unit_mul =
                     uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)) *
@@ -586,7 +587,8 @@ void main() {
             uint u_layout = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
             uint st_bytes = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
                             (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
-            uint hdr_off = uint(cp_p.v[8u]) | (uint(cp_p.v[9u]) << 8u);
+            uint hdr_off = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET]) |
+                               (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET + 1u]) << 8u);
             uint u_cnt = 1u << (k_bits - 1u);
             float unit_mul =
                 uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)) *
@@ -688,7 +690,8 @@ void main() {
             uint u_layout = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
             uint st_bytes = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
                             (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
-            uint hdr_off = uint(cp_p.v[8u]) | (uint(cp_p.v[9u]) << 8u);
+            uint hdr_off = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET]) |
+                               (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET + 1u]) << 8u);
             uint u_cnt = 1u << (k_bits - 1u);
             float unit_mul =
                 uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)) *

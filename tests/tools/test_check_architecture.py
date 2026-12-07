@@ -38,14 +38,14 @@ def _make_clean_repo(root: Path) -> None:
     )
     _write(vl / "CMakeLists.txt", "set(SRCS core.c)\n")
     _write(vl / "src" / "core" / "core.c", "int velri_core_ok(void) { return 0; }\n")
-    _write(vl / "src" / "math" / "slang" / "numeric.slang", "float add1(float x) { return x + 1.0; }\n")
+    _write(vl / "src" / "math" / "math_constants.h", "#define VELRI_MATH_ONE 1.0f\n")
 
     for be in ("alpha", "beta"):
         bdir = vl / "src" / "backend" / be
-        _write(bdir / "CMakeLists.txt", "set(SRCS device.c memory.c pipeline.c lowering.c dispatch.c k.slang)\n")
+        _write(bdir / "CMakeLists.txt", "set(SRCS device.c memory.c pipeline.c lowering.c dispatch.c k.comp)\n")
         for req in ("backend.h", "device.c", "memory.c", "pipeline.c", "lowering.c", "dispatch.c"):
             _write(bdir / req, f"/* {be}/{req} */\n")
-        _write(bdir / "kernels" / "k.slang", "import numeric;\n")
+        _write(bdir / "kernels" / "k.comp", '#include "math_constants.h"\nvoid main() {}\n')
 
     _write(root / "CMakeLists.txt", "add_library(velri_engine src/runtime/eng.c)\n")
     _write(root / "include" / "velri" / "velri.h", "int velri_api(void);\n")
@@ -382,7 +382,7 @@ class TestCheckArchitecture(unittest.TestCase):
             arch.check_velri_engine_boundaries(errors, root)
             self.assertEqual(errors, [])
 
-        # Format brick with format.cmake checks every .c/.slang against format.cmake.
+        # Format brick with format.cmake checks every .c/.comp/.glsl against format.cmake.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_clean_repo(root)
@@ -539,7 +539,7 @@ class TestCheckArchitecture(unittest.TestCase):
             ("velri-lib/src/graph/g.c", "void f(void) { velri_b_push_scope(); }\n", "g.c"),
             ("velri-lib/src/plan/pl.c", "typedef int (*velri_placement_resolve_fn)(void *u);\n", "pl.c"),
             ("velri-lib/src/runtime/r.c", "typedef int (*velri_custom_linear_fn)(void *u);\n", "r.c"),
-            ("velri-lib/src/math/slang/numeric.slang", "float velri_block_helper(float x) { return x; }\n", None),
+            ("velri-lib/src/math/math_constants.h", "#define velri_block_helper 1\n", None),
             ("velri-lib/tests/t.c", "void f(velri_model_builder *mb) { (void)mb; }\n", None),
             ("velri-lib/tools/bench.c", "void f(void) { velri_b_weight_shared(); }\n", None),
         )
@@ -638,6 +638,118 @@ class TestCheckArchitecture(unittest.TestCase):
             errors = []
             arch.check_velri_lib_boundaries(errors, root)
             self.assertEqual(errors, [])
+
+    def test_shader_orphan_and_glsl_include_checks(self) -> None:
+        # (a) Orphan .comp and .glsl in velri-lib/src/backend/ are rejected.
+        for dead_name in ("orphan.comp", "orphan.glsl"):
+            with self.subTest(lib_orphan=dead_name), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / "velri-lib" / "src" / "backend" / "alpha" / "kernels" / dead_name, "void f() {}\n")
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(any("[orphan-shader]" in e and dead_name in e for e in errors), errors)
+
+        # (b) Helper .glsl included via `#include "helper.glsl"` from another shader is accepted.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            kdir = root / "velri-lib" / "src" / "backend" / "alpha" / "kernels"
+            _write(kdir / "helper.glsl", "float helper_fn(float x) { return x; }\n")
+            _write(kdir / "k.comp", '#include "helper.glsl"\nvoid main() {}\n')
+            errors = []
+            arch.check_velri_lib_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+        # (c) Format brick .comp/.glsl orphan detection and #include acceptance.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            fdir = root / "src" / "formats" / "demo"
+            _write(
+                fdir / "format.cmake",
+                "target_sources(${VELRI_FORMAT_TARGET} PRIVATE ${VELRI_FORMAT_DIR}/demo.c)\n"
+                "set(_sh ${VELRI_FORMAT_DIR}/kernels/demo.comp)\n",
+            )
+            _write(fdir / "demo.c", "int demo_ok(void) { return 0; }\n")
+            _write(fdir / "kernels" / "demo.comp", '#include "demo_helper.glsl"\nvoid main() {}\n')
+            _write(fdir / "kernels" / "demo_helper.glsl", "float h(float x) { return x; }\n")
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
+            for dead_name in ("unused.comp", "unused.glsl"):
+                with self.subTest(fmt_orphan=dead_name):
+                    _write(fdir / "kernels" / dead_name, "void dead() {}\n")
+                    errors = []
+                    arch.check_velri_engine_boundaries(errors, root)
+                    self.assertTrue(
+                        any("[orphan-engine-source]" in e and dead_name in e for e in errors),
+                        errors,
+                    )
+                    (fdir / "kernels" / dead_name).unlink()
+
+    def test_shared_math_purity_catches_gpu_and_cpu_simd(self) -> None:
+        impure_snippets = (
+            ("coopmat", "coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> m;\n"),
+            ("coopmat_ext", "#extension GL_KHR_cooperative_matrix : require\n"),
+            ("shared", "shared float smem[64];\n"),
+            ("subgroup_fn", "float s = subgroupAdd(x);\n"),
+            ("subgroup_builtin", "uint lane = gl_SubgroupInvocationID;\n"),
+            ("vk_ident", "uint vk_foo = 0u;\n"),
+            ("m256_type", "__m256 v;\n"),
+            ("mm256_intrinsic", "v = _mm256_add_ps(a, b);\n"),
+            ("avx_macro", "#ifdef __AVX2__\n#endif\n"),
+            ("immintrin", "#include <immintrin.h>\n"),
+            ("arm_neon", "#include <arm_neon.h>\n"),
+            ("riscv_vector", "#include <riscv_vector.h>\n"),
+            ("cpu_ident", "float helper_cpu(float x) { return x; }\n"),
+        )
+        for label, snippet in impure_snippets:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / "velri-lib" / "src" / "math" / "bad.h", snippet)
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                self.assertTrue(any("[impure-math]" in e for e in errors), (label, errors))
+
+    def test_legacy_slang_artifacts_rejected(self) -> None:
+        # Leftover velri-lib/src/math/slang/ directory is rejected.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            (root / "velri-lib" / "src" / "math" / "slang").mkdir(parents=True, exist_ok=True)
+            errors: list[str] = []
+            arch.check_velri_lib_boundaries(errors, root)
+            self.assertTrue(any("[legacy-layout]" in e and "math/slang" in e for e in errors), errors)
+
+        # Leftover .slang file anywhere under velri-lib/src/ is rejected.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "velri-lib" / "src" / "backend" / "alpha" / "kernels" / "old.slang", "void main() {}\n")
+            errors = []
+            arch.check_velri_lib_boundaries(errors, root)
+            self.assertTrue(any("[legacy-shader]" in e and "old.slang" in e for e in errors), errors)
+
+        # Leftover .slang file anywhere under src/ is rejected.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "src" / "formats" / "demo" / "kernels" / "old.slang", "void main() {}\n")
+            errors = []
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertTrue(any("[legacy-shader]" in e and "old.slang" in e for e in errors), errors)
+
+        # Missing velri-lib/src/math/math_constants.h is rejected.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            (root / "velri-lib" / "src" / "math" / "math_constants.h").unlink()
+            errors = []
+            arch.check_velri_lib_boundaries(errors, root)
+            self.assertTrue(any("[missing-layer]" in e and "math_constants.h" in e for e in errors), errors)
 
     def test_real_repo_passes(self) -> None:
         errors: list[str] = []

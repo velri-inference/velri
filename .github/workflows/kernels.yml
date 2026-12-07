@@ -1,11 +1,9 @@
-name: Slang CPU & cross-platform contract
+name: CPU, Vulkan & cross-platform contract
 on:
   push:
   pull_request:
 permissions:
   contents: read
-env:
-  SLANG_VERSION: "2026.22.1"
 jobs:
   linux-x64:
     runs-on: ubuntu-24.04
@@ -73,16 +71,9 @@ jobs:
         run: |
           PKGS="${{ matrix.compiler }}"
           if [[ "${{ matrix.backends }}" == *vulkan* ]]; then
-            PKGS="$PKGS libvulkan-dev spirv-tools"
+            PKGS="$PKGS libvulkan-dev glslang-tools spirv-tools"
           fi
           sudo apt-get update && sudo apt-get install -y $PKGS
-      - name: Install Khronos Slang (slangc AOT)
-        if: matrix.backends != ''
-        run: |
-          mkdir -p "$RUNNER_TEMP/slang"
-          curl -fL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-linux-x86_64.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/slang"
-          echo "$RUNNER_TEMP/slang/bin" >> "$GITHUB_PATH"
       - name: Configure root project
         run: >-
           cmake -S . -B build -G Ninja
@@ -112,12 +103,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: sudo apt-get update && sudo apt-get install -y gcc-14 qemu-user
-      - name: Install Khronos Slang (slangc AOT)
-        run: |
-          mkdir -p "$RUNNER_TEMP/slang"
-          curl -fL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-linux-x86_64.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/slang"
-          echo "$RUNNER_TEMP/slang/bin" >> "$GITHUB_PATH"
       - run: >-
           cmake -S velri-lib -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_C_COMPILER=gcc-14 -DVELRI_CPU_MULTIVERSION=ON
@@ -135,12 +120,6 @@ jobs:
       - run: >-
           sudo apt-get update && sudo apt-get install -y
           gcc-14-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
-      - name: Install Khronos Slang (slangc AOT)
-        run: |
-          mkdir -p "$RUNNER_TEMP/slang"
-          curl -fL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-linux-x86_64.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/slang"
-          echo "$RUNNER_TEMP/slang/bin" >> "$GITHUB_PATH"
       - run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_TOOLCHAIN_FILE=velri-lib/cmake/toolchains/aarch64-linux-gnu.cmake
@@ -154,12 +133,8 @@ jobs:
         abi: [arm64-v8a, x86_64]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Khronos Slang (slangc AOT)
-        run: |
-          mkdir -p "$RUNNER_TEMP/slang"
-          curl -fL "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-linux-x86_64.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP/slang"
-          echo "$RUNNER_TEMP/slang/bin" >> "$GITHUB_PATH"
+      - name: Install GLSL & SPIR-V tools
+        run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools
       - name: Configure & build Android (${{ matrix.abi }}, CPU + Vulkan)
         run: |
           NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
@@ -174,14 +149,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Khronos Slang (slangc AOT)
-        shell: pwsh
-        run: |
-          $url = "https://github.com/shader-slang/slang/releases/download/v$env:SLANG_VERSION/slang-$env:SLANG_VERSION-windows-x86_64.zip"
-          $zip = "$env:RUNNER_TEMP\slang.zip"
-          Invoke-WebRequest -Uri $url -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\slang" -Force
-          "$env:RUNNER_TEMP\slang\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - name: Configure, build & test Windows x64 (Clang)
         shell: cmd
         run: |

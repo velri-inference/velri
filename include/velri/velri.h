@@ -12,7 +12,7 @@ extern "C" {
  * Velri Engine Public C23 API (`docs/EN/api.md`).
  *
  * Design guarantees:
- *   - Pure C23 header with zero backend, GPU, SIMD, Slang, or third-party types.
+ *   - Pure C23 header with zero backend, GPU, SIMD, or third-party types.
  *   - Strict opaque handle hierarchy: `velri_ctx` -> `velri_model` -> `velri_program` ->
  *     `velri_session`. Destroying a parent with live dependents returns `VELRI_RC_ERR_BUSY`.
  *   - Never calls `abort`/`exit` and never uses `longjmp`. Every fallible function returns a

@@ -91,6 +91,7 @@ static_assert(offsetof(vtq_trellis_codec_entry, nl) == VTQ_TRELLIS_CODEC_OFF_NL,
 static_assert(offsetof(vtq_trellis_codec_entry, h_bits) == VTQ_TRELLIS_CODEC_OFF_H_BITS, "h_bits");
 static_assert(offsetof(vtq_trellis_codec_entry, u_layout) == VTQ_TRELLIS_CODEC_OFF_U_LAYOUT, "u_layout");
 static_assert(offsetof(vtq_trellis_codec_entry, st_bytes) == VTQ_TRELLIS_CODEC_OFF_ST_BYTES, "st_bytes");
+static_assert(offsetof(vtq_trellis_codec_entry, hdr_offset) == VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET, "hdr_offset");
 static_assert(offsetof(vtq_trellis_codec_entry, tab_unit) == VTQ_TRELLIS_CODEC_OFF_TAB_UNIT, "tab_unit");
 static_assert(offsetof(vtq_trellis_codec_entry, usb_unit) == VTQ_TRELLIS_CODEC_OFF_USB_UNIT, "usb_unit");
 static_assert(offsetof(vtq_trellis_codec_entry, gain_u8) == VTQ_TRELLIS_CODEC_OFF_GAIN_U8, "gain_u8");

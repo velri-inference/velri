@@ -11,9 +11,9 @@ Enforces the invariants documented in AGENTS.md:
      `velri_region_*` public declarations, and no model/manifest/scope/block/layer/format-hook
      identifiers in `velri-lib` headers, generic src dirs, tests, or tools.
   4. Pure MatOps + sanctioned `VELRI_OP_CUSTOM` only in `velri_op_kind` (16-op allowlist).
-  5. Shared math (`velri-lib/src/math/slang/`) stays hardware-agnostic.
+  5. Shared math (`velri-lib/src/math/`) stays hardware-agnostic (C23 + GLSL 460 purity).
   6. Canonical symmetric file layout for every backend brick in `velri-lib/src/backend/<name>/`.
-  7. Zero orphaned `.c` / `.slang` files under `velri-lib/src/` and `src/`.
+  7. Zero legacy `.slang` files and zero orphaned `.c` / `.comp` / `.glsl` files under `velri-lib/src/` and `src/`.
 """
 
 from __future__ import annotations
@@ -76,11 +76,13 @@ BACKEND_LEAK_PATTERNS = [
 ]
 
 SHARED_MATH_FORBIDDEN = [
-    (re.compile(r"\bCoopMat\b|\bspvCooperativeMatrix"), "GPU CoopMat intrinsic in shared math"),
-    (re.compile(r"\bgroupshared\b"), "GPU groupshared in shared math"),
-    (re.compile(r"\bWaveActive|\bWaveGetLane|\bWaveReadLane"), "GPU subgroup intrinsic in shared math"),
+    (re.compile(r"\bcoopmat\b|\bcoopMat[A-Z]\w*|\bGL_KHR_cooperative_matrix\b"), "GPU CoopMat intrinsic/extension in shared math"),
+    (re.compile(r"\bgl_Subgroup\w*|\bsubgroup[A-Z]\w*"), "GPU subgroup intrinsic in shared math"),
+    (re.compile(r"\bshared\b"), "GPU shared memory qualifier in shared math"),
     (re.compile(r"\bvk_[a-z0-9_]+\b"), "Vulkan identifier in shared math"),
-    (re.compile(r"\b_cpu\b"), "CPU identifier in shared math"),
+    (re.compile(r"\b__m(?:128|256|512)[di]?\b|\b_mm(?:256|512)?_\w*|\b__AVX\w*"), "CPU x86 SIMD intrinsic/type in shared math"),
+    (re.compile(r"<\s*(?:immintrin|arm_neon|riscv_vector)\.h\s*>"), "CPU ISA intrinsic header in shared math"),
+    (re.compile(r"\w*_cpu\b"), "CPU identifier in shared math"),
 ]
 
 ALLOWED_VELRI_LIB_SRC_DIRS = frozenset({
@@ -119,7 +121,6 @@ BUILDER_REGION_DECL_RE = re.compile(
 CHAR_PARAM_RE = re.compile(r"\bchar\b")
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
-SLANG_IMPORT_RE = re.compile(r'^\s*import\s+([A-Za-z0-9_./]+)\s*;', re.MULTILINE)
 BACKEND_EXT_HEADER_RE = re.compile(r"(?:^|/)backend_(\w+)_ext\.h$")
 PP_DIRECTIVE_RE = re.compile(r"^\s*#\s*([A-Za-z_]\w*)(.*)$")
 INCLUDE_REST_RE = re.compile(r'^\s*([<"])([^>"]+)([>"])')
@@ -409,7 +410,7 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
         vl / "tools",
     ]
     for d in model_leak_dirs:
-        for f in iter_files(d, (".c", ".h", ".slang")):
+        for f in iter_files(d, (".c", ".h", ".comp", ".glsl")):
             ident_code = strip_c_comments_and_strings(f.read_text(encoding="utf-8"))
             for pat, desc in VELRI_LIB_MODEL_LEAK_PATTERNS:
                 if pat.search(ident_code):
@@ -432,16 +433,24 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
             if not found_ops:
                 errors.append(f"[impure-ops] {rel(backend_h, root)}: velri_op_kind enum is empty")
 
-    # 3. Shared math location & purity.
+    # 3. Shared math location, purity, and zero legacy Slang files.
     old_slang_dir = vl / "src" / "kernels" / "slang"
-    if old_slang_dir.exists() and any(old_slang_dir.rglob("*.slang")):
-        errors.append(f"[legacy-layout] {rel(old_slang_dir, root)}: legacy mixed slang directory still exists (move shared math to src/math/slang/ and backend kernels to src/backend/<name>/kernels/)")
+    if old_slang_dir.exists():
+        errors.append(f"[legacy-layout] {rel(old_slang_dir, root)}: legacy slang directory still exists")
+    old_math_slang_dir = vl / "src" / "math" / "slang"
+    if old_math_slang_dir.exists():
+        errors.append(
+            f"[legacy-layout] {rel(old_math_slang_dir, root)}: legacy velri-lib/src/math/slang/ directory still exists (use velri-lib/src/math/)"
+        )
+    for sf in iter_files(vl / "src", (".slang",)):
+        errors.append(f"[legacy-shader] {rel(sf, root)}: leftover .slang file is forbidden")
 
-    math_dir = vl / "src" / "math" / "slang"
-    if not math_dir.exists():
-        errors.append(f"[missing-layer] {rel(math_dir, root)}: shared portable Slang math directory missing")
+    math_dir = vl / "src" / "math"
+    math_constants = math_dir / "math_constants.h"
+    if not math_constants.is_file():
+        errors.append(f"[missing-layer] {rel(math_constants, root)}: shared cross-language math header missing")
     else:
-        for f in iter_files(math_dir, (".slang",)):
+        for f in iter_files(math_dir, (".h", ".c", ".comp", ".glsl")):
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for pat, desc in SHARED_MATH_FORBIDDEN:
                 if pat.search(code):
@@ -459,7 +468,7 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
         if not (bdir / "kernels").is_dir():
             errors.append(f"[backend-layout] {rel(bdir, root)}: missing canonical directory 'kernels/'")
         other_names = [n for n in backend_names if n != bdir.name]
-        for f in iter_files(bdir, (".c", ".h", ".slang")):
+        for f in iter_files(bdir, (".c", ".h", ".comp", ".glsl")):
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for inc in INCLUDE_RE.findall(code):
                 inc_base = include_basename(inc)
@@ -479,22 +488,31 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
                     ):
                         errors.append(f"[cross-backend] {rel(f, root)}: includes '{inc}' from backend '{other}'")
 
-    # 5. Zero orphan .c / .slang files inside velri-lib/src/.
+    # 5. Zero orphan .c / .comp / .glsl files inside velri-lib/src/.
+    cmake_files = sorted(vl.rglob("CMakeLists.txt"))
+    if (vl / "cmake").exists():
+        cmake_files += sorted((vl / "cmake").rglob("*.cmake"))
+    if (vl / "src").exists():
+        cmake_files += sorted((vl / "src").rglob("*.cmake"))
     cmake_texts = ""
-    for cm in sorted(vl.rglob("CMakeLists.txt")) + sorted((vl / "cmake").rglob("*.cmake") if (vl / "cmake").exists() else []):
+    for cm in cmake_files:
         cmake_texts += "\n" + cm.read_text(encoding="utf-8")
-    all_slang_code = ""
-    for sf in iter_files(vl / "src", (".slang",)):
-        all_slang_code += "\n" + strip_c_comments(sf.read_text(encoding="utf-8"))
-    imported_modules = set(SLANG_IMPORT_RE.findall(all_slang_code))
+
+    shader_files = iter_files(vl / "src", (".comp", ".glsl"))
+    included_shaders: set[str] = set()
+    for sf in shader_files:
+        code = strip_c_comments(sf.read_text(encoding="utf-8"))
+        for inc in INCLUDE_RE.findall(code):
+            inc_base = include_basename(inc)
+            if inc_base != sf.name:
+                included_shaders.add(inc_base)
 
     for cf in iter_files(vl / "src", (".c",)):
         if not has_filename_ref(cmake_texts, cf.name):
             errors.append(f"[orphan-source] {rel(cf, root)}: not referenced in any velri-lib CMakeLists.txt / .cmake")
-    for sf in iter_files(vl / "src", (".slang",)):
-        stem = sf.stem
-        if not has_filename_ref(cmake_texts, sf.name) and stem not in imported_modules:
-            errors.append(f"[orphan-shader] {rel(sf, root)}: not referenced by CMake or any Slang import")
+    for sf in shader_files:
+        if not has_filename_ref(cmake_texts, sf.name) and sf.name not in included_shaders:
+            errors.append(f"[orphan-shader] {rel(sf, root)}: not referenced by CMake or included by another shader")
 
 
 OS_LEAK_HEADERS = (
@@ -599,14 +617,27 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                 ):
                     errors.append(f"[app-boundary] {rel(f, root)}: app includes internal/lib header '{inc}'")
 
-    # 4. Zero orphan .c / .slang files in src/ (excluding arch/*.c and auto-globbed
-    #    top-level non-test src/formats/<name>/*.c when no format.cmake is present).
-    #    Accept references from per-format tests.cmake for format tests, and flag any
-    #    test source (`test_*.c` or under `tests/`) compiled into the engine.
+    # 4. Zero legacy .slang files and zero orphan .c / .comp / .glsl files in src/
+    #    (excluding arch/*.c and auto-globbed top-level non-test src/formats/<name>/*.c
+    #    when no format.cmake is present). Accept references from per-format tests.cmake
+    #    for format tests, and flag any test source (`test_*.c` or under `tests/`)
+    #    compiled into the engine.
+    for sf in iter_files(root / "src", (".slang",)):
+        errors.append(f"[legacy-shader] {rel(sf, root)}: leftover .slang file is forbidden")
+
     root_cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
-    format_cmake_cache: dict[Path, tuple[str | None, str | None]] = {}
+    format_cmake_cache: dict[Path, tuple[str | None, str | None, set[str]]] = {}
     formats_root = root / "src" / "formats"
-    for cf in iter_files(root / "src", (".c", ".slang")):
+    engine_included_shaders: set[str] = set()
+    for sf in iter_files(root / "src", (".comp", ".glsl")):
+        if not rel(sf, root).startswith("src/formats/"):
+            code = strip_c_comments(sf.read_text(encoding="utf-8"))
+            for inc in INCLUDE_RE.findall(code):
+                inc_base = include_basename(inc)
+                if inc_base != sf.name:
+                    engine_included_shaders.add(inc_base)
+
+    for cf in iter_files(root / "src", (".c", ".comp", ".glsl")):
         rpath = rel(cf, root)
         if cf.suffix == ".c" and ("models/arch/" in rpath or "model/arch/" in rpath):
             continue
@@ -617,16 +648,25 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                 if fmt_dir not in format_cmake_cache:
                     fcmake = fmt_dir / "format.cmake"
                     tcmake = fmt_dir / "tests.cmake"
+                    fmt_inc_shaders: set[str] = set()
+                    for sf in iter_files(fmt_dir, (".comp", ".glsl")):
+                        code = strip_c_comments(sf.read_text(encoding="utf-8"))
+                        for inc in INCLUDE_RE.findall(code):
+                            inc_base = include_basename(inc)
+                            if inc_base != sf.name:
+                                fmt_inc_shaders.add(inc_base)
                     format_cmake_cache[fmt_dir] = (
                         fcmake.read_text(encoding="utf-8") if fcmake.is_file() else None,
                         tcmake.read_text(encoding="utf-8") if tcmake.is_file() else None,
+                        fmt_inc_shaders,
                     )
-                fcmake_text, tcmake_text = format_cmake_cache[fmt_dir]
+                fcmake_text, tcmake_text, fmt_inc_shaders = format_cmake_cache[fmt_dir]
                 is_test_src = cf.suffix == ".c" and (
                     cf.name.startswith("test_") or "tests" in fmt_rel.parts[1:-1]
                 )
                 in_fcmake = fcmake_text is not None and has_filename_ref(fcmake_text, cf.name)
                 in_tcmake = tcmake_text is not None and has_filename_ref(tcmake_text, cf.name)
+                in_shader_inc = cf.suffix in (".comp", ".glsl") and cf.name in fmt_inc_shaders
                 if is_test_src:
                     if in_fcmake:
                         errors.append(
@@ -640,7 +680,7 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                         )
                     continue
                 if fcmake_text is not None:
-                    if not in_fcmake and not in_tcmake:
+                    if not in_fcmake and not in_tcmake and not in_shader_inc:
                         errors.append(
                             f"[orphan-engine-source] {rpath}: not referenced in "
                             f"{rel(fmt_dir / 'format.cmake', root)} or tests.cmake"
@@ -662,6 +702,9 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                 )
             elif not has_filename_ref(root_cmake, cf.name):
                 errors.append(f"[orphan-engine-source] {rpath}: not referenced in root CMakeLists.txt")
+        elif cf.suffix in (".comp", ".glsl"):
+            if not has_filename_ref(root_cmake, cf.name) and cf.name not in engine_included_shaders:
+                errors.append(f"[orphan-engine-source] {rpath}: shader not referenced in root CMakeLists.txt or included by another shader")
 
     # 5. Test-only format bricks under tests/formats/<name>/ must not add test_*.c to format.cmake.
     test_formats_root = root / "tests" / "formats"

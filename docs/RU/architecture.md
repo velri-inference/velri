@@ -4,7 +4,7 @@
 
 **Velri** отвечает за уровень моделей и инференса: загрузку файлов модели и весов, сборку архитектур из переиспользуемых блоков, применение правил размещения, управление сеансами и генерацией. Все вычисления, граф запуска кернелов и бэкенды устройств инкапсулированы в библиотеке **`velri-lib/`** ([velri-lib/docs/RU/architecture.md](../../velri-lib/docs/RU/architecture.md)).
 
-**Статус:** реализованы и протестированы `VelriLib::velri` (CPU Slang AOT + опциональный Vulkan 1.3 с DAG-анализом барьеров, захватом командных буферов decode, FlashDecoding Split-KV и общими WEIGHT/STATE-аренами), потоковый C23 JSON и каскадное размещение (`src/json/json.c`, `src/config/placement.{h,c}`), внутренние переиспользуемые блоки и именованный построитель размещения (`src/blocks/`), плагинная система форматов весов (`src/formats/<name>/`, начиная с `.vtq` v2), BPE-токенизатор на типизированном источнике (`src/tokenizer/`), слой моделей (`src/models/`: GPT-2, Llama/Qwen2), публичный C23 рантайм движка (`include/velri/velri.h`, `src/runtime/`), а также UNIX-CLI и OpenAI HTTP-сервер (`apps/`). Дальнейшие семейства моделей и инструменты описаны в [roadmap.md](roadmap.md).
+**Статус:** реализованы и протестированы `VelriLib::velri` (много-ISA C23 CPU + опциональный GLSL 460 / Vulkan 1.3 с DAG-анализом барьеров, захватом командных буферов decode, FlashDecoding Split-KV и общими WEIGHT/STATE-аренами), потоковый C23 JSON и каскадное размещение (`src/json/json.c`, `src/config/placement.{h,c}`), внутренние переиспользуемые блоки и именованный построитель размещения (`src/blocks/`), плагинная система форматов весов (`src/formats/<name>/`, начиная с `.vtq` v2), BPE-токенизатор на типизированном источнике (`src/tokenizer/`), слой моделей (`src/models/`: GPT-2, Llama/Qwen2), публичный C23 рантайм движка (`include/velri/velri.h`, `src/runtime/`), а также UNIX-CLI и OpenAI HTTP-сервер (`apps/`). Дальнейшие семейства моделей и инструменты описаны в [roadmap.md](roadmap.md).
 
 ---
 
@@ -38,7 +38,7 @@ flowchart TD
 | Velri: `src/runtime/` | Есть (база) | Единый и двухплановый рантайм без дублирования памяти, сеансы, чанковый prefill, семплирование без аллокаций |
 | Velri: `apps/` | План | Токенизация, чат-шаблоны, CLI (`inspect`, `run`, `chat`, `bench`) и опциональный HTTP/SSE-сервер |
 | Velri: `tests/integration/` | Есть | Проверка подключения публичного C API и CMake-пакета `VelriLib` |
-| `velri-lib/` | Частично есть | Тензоры, граф, `builder.h` + генераторы регионов (`velri_region_sdpa`), планировщик памяти, Slang AOT-кернелы, бэкенды CPU/Vulkan, `velri_pool` ([подробнее](../../velri-lib/docs/RU/architecture.md)) |
+| `velri-lib/` | Есть | Тензоры, граф, `builder.h` + генераторы регионов (`velri_region_sdpa`), планировщик памяти, много-ISA C23 CPU-кернелы и GLSL 460 → SPIR-V 1.6 Vulkan-шейдеры, `velri_pool` ([подробнее](../../velri-lib/docs/RU/architecture.md)) |
 
 Общие блоки не ветвятся по имени семейства модели и не содержат кода конкретных устройств (AVX-инструкций, вызовов Vulkan или пула потоков). Движок и библиотека не заводят конкурирующих пулов CPU: единый пул принадлежит контексту `velri-lib`.
 
@@ -83,18 +83,18 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 ## 3. Языки, инструменты и зависимости
 
 ### Языки и стандарты
-- **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — публичные заголовки (`include/velri/`, `include/velri_lib/`), внутренний контракт бэкендов, рантайм движка, приложения и бэкенды (`LANGUAGES C`).
-- **Khronos Slang** — единый язык оптимизированных вычислительных кернелов для GPU и CPU ([velri-lib/docs/RU/kernels.md](../../velri-lib/docs/RU/kernels.md)).
-- **Сборка:** CMake 3.21+, Ninja, **Clang 18+** или **GCC 14+** и **Khronos Slang (`slangc`)** (обязателен на этапе сборки). С совместимым Clang используется универсальный конвейер **`slangc -target llvm-ir` → `Clang`** без хардкода ОС и CPU-архитектуры (работает для **Linux** x86-64 / AArch64 / RISC-V 64 / RVV, **Windows** x86-64 / ARM64, **Android** `arm64-v8a` / `x86_64` и **macOS**); для GCC и старых версий Clang автоматически включается fallback на `slangc -target host-object-code` (x86-64, AArch64). Подробнее — в [velri-lib/docs/RU/kernels.md](../../velri-lib/docs/RU/kernels.md).
+- **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — публичные заголовки (`include/velri/`, `include/velri_lib/`), внутренний контракт бэкендов, рантайм движка, приложения, бэкенды (`LANGUAGES C`) и переносимые много-ISA CPU-кернелы (`base`/`avx2`/`avx512`, ARM64, RISC-V 64).
+- **GLSL 460 → SPIR-V 1.6** — compute-шейдеры Vulkan 1.3, компилируемые AOT при сборке ([velri-lib/docs/RU/kernels.md](../../velri-lib/docs/RU/kernels.md)).
+- **Сборка:** CMake 3.21+, Ninja, **Clang 18+** или **GCC 14+** (этого достаточно для CPU-сборки на **Linux** x86-64 / AArch64 / RISC-V 64 / RVV, **Windows** x86-64 / ARM64, **Android** `arm64-v8a` / `x86_64` и **macOS**); при включённом `"vulkan"` в `-DVELRI_BACKENDS` также требуются Vulkan Headers и `glslc` (shaderc) или `glslangValidator` (`glslang-tools`) + `spirv-val` (`spirv-tools`). Подробнее — в [velri-lib/docs/RU/kernels.md](../../velri-lib/docs/RU/kernels.md).
 
 ### Инструменты сборки vs зависимости рантайма
 
-**Готовому движку при запуске не нужны Slang (`slangc`/`libslang`), LLVM, `shaderc`, Python, PyTorch и Rust.** Вся компиляция `.slang` в `.spv` и CPU `.o` выполняется на машине сборки (AOT).
+**Готовому движку при запуске не нужны компиляторы шейдеров (`glslc`/`glslang`/`shaderc`), LLVM, Python, PyTorch и Rust.** Вся компиляция GLSL 460 → `.spv` выполняется на машине сборки (AOT) и встраивается в бинарник как C-массивы.
 
 | Задача | Инструмент / библиотека | Статус | Где используется |
 | :--- | :--- | :--- | :--- |
-| Компиляция кернелов (GPU и CPU) | [Khronos Slang](https://github.com/shader-slang/slang) (`slangc`, Apache-2.0 WITH LLVM-exception) | Обязательно (AOT) | **Только сборка (AOT):** `.slang` → CPU `.o` (и SPIR-V при `vulkan` в `-DVELRI_BACKENDS`) |
-| Валидация SPIR-V | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) (`spirv-val`, Apache-2.0) | Активно | **Только сборка / CI:** проверка `.spv` под целевой профиль Vulkan |
+| Компиляция шейдеров Vulkan | `glslc` ([shaderc](https://github.com/google/shaderc), Apache-2.0) или `glslangValidator` ([glslang](https://github.com/KhronosGroup/glslang)) | Активно (AOT, только Vulkan) | **Только сборка (AOT):** `.comp`/`.glsl` → SPIR-V 1.6 `.spv` при `vulkan` в `-DVELRI_BACKENDS` |
+| Валидация SPIR-V | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) (`spirv-val`, `spirv-opt`, Apache-2.0) | Активно | **Только сборка / CI:** проверка `.spv` под `--target-env vulkan1.3` |
 | Объявления Vulkan | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) (Apache-2.0/MIT) | Активно | Только при включённом Vulkan-бэкенде внутри `velri-lib` |
 | Загрузка функций Vulkan | [volk](https://github.com/zeux/volk) (MIT, C) | План | Внутренний слой Vulkan в `velri-lib`; отдельные таблицы на устройство |
 | Аллокатор памяти GPU | [VMA](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) (MIT, C++/C API) | План | Внутри Vulkan-бэкенда (время жизни ресурсов задаёт планировщик `velri-lib`) |
