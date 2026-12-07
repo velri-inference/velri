@@ -4,7 +4,7 @@
 
 Цель — проверяемый, понятный и быстрый нативный движок на C23 (без Python и PyTorch в рантайме) поверх `velri-lib` — библиотеки модульных кернелов MatOps с первыми бэкендами **CPU и Vulkan**. Каждая переносимая или новая часть принимается только после проверки корректности, расхода памяти и полной стоимости выполнения.
 
-**Языки кернелов.** Сейчас кернелы компилируются AOT из **Khronos Slang** (`slangc`). Решение декабря 2026 года: кернелы переходят на **C (CPU)** и **GLSL (Vulkan)**, потому что компилятор Slang молодой и его ошибки постоянно отнимают время. Будущий CUDA-бэкенд, если понадобится, — на CUDA C++.
+**Языки кернелов.** Кернелы написаны на **C23 (CPU)** и **GLSL 460 → SPIR-V 1.6 (Vulkan)** (перенос с Khronos Slang завершён в декабре 2026 года на этапах 7–9). Будущий CUDA-бэкенд, если понадобится, — на CUDA C++.
 
 **Лего-архитектура — жёсткое требование:** новый бэкенд — один каталог `velri-lib/src/backend/<name>/`, новый формат весов — один каталог `src/formats/<name>/`, без правок в остальном коде.
 
@@ -83,8 +83,10 @@
 
 ---
 
-### Этап 9 — Чистка тулчейна и правил
-Убрать `slangc` из сборки и CI; обновить `AGENTS.md`, скиллы и документацию EN/RU под новые языки, уровни бэкендов и контракт регионов.
+### Этап 9 *(выполнен, декабрь 2026)* — Чистка тулчейна и правил
+Удалены все оставшиеся артефакты Slang (`velri-lib/cmake/slang_common.cmake`, `velri-lib/src/math/slang/`, `.agents/skills/slang-aot/`) и шаги `slangc` из CMake, тулчейнов и GitHub Actions CI (`cpu.yml`, `kernels.yml`, добавлен `glslang-tools` для сборок Vulkan/Android). Переименован `bench_slang_cpu` → `bench_cpu`, генерация Vulkan перенесена в `generated/vulkan`, обновлены `tools/check_architecture.py` и его юнит-тесты (чистота общей математики C23 + GLSL 460, учёт `.comp`/`.glsl` и `#include`, запрет любых `.slang`), обновлены `AGENTS.md`, скиллы и вся документация EN/RU.
+
+**Проверено:** независимое ревью `PASS`, `check_architecture.py` (0 нарушений), `test_check_architecture.py` (22/22 PASS), 0 файлов `.slang` в дереве, полная сборка с `PATH="/usr/bin:/bin"` (без `slangc`): Clang 21 Release `-Werror` (`21/21` `ctest` + `bench_session`, `profile_session`, `bench_cpu`, `bench_vulkan`), матрица Lego (`""`/`"cpu"`/`"vulkan"`/`"cpu;vulkan"`), GCC 15 Debug ASan/UBSan `-Werror` (`21/21` `ctest`).
 
 ---
 

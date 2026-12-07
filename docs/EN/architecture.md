@@ -4,7 +4,7 @@
 
 **Velri** owns the model and inference layer: loading model files and weights, composing architectures from reusable blocks, resolving placement rules, and managing sessions and generation. All computation, kernel launch graphs, and device backends live inside **`velri-lib/`** ([velri-lib/docs/EN/architecture.md](../../velri-lib/docs/EN/architecture.md)).
 
-**Status:** `VelriLib::velri` (CPU Slang AOT + opt-in Vulkan 1.3 with DAG barrier elision, persistent captured decode graphs, FlashDecoding Split-KV, and shared cross-plan WEIGHT/STATE arenas), streaming C23 JSON + cascading placement (`src/json/json.c`, `src/config/placement.{h,c}`), engine-internal reusable blocks & named placement builder (`src/blocks/`), plug-in weight formats (`src/formats/<name>/`, starting with `.vtq` v2), typed-source BPE tokenizer (`src/tokenizer/`), engine layer/architecture composition (`src/models/`: GPT-2, Llama/Qwen2), public C23 engine runtime (`include/velri/velri.h`, `src/runtime/`), and UNIX CLI / OpenAI HTTP server (`apps/`) are implemented and tested. Further model families and tooling follow in [roadmap.md](roadmap.md).
+**Status:** `VelriLib::velri` (multi-ISA C23 CPU + opt-in GLSL 460 / Vulkan 1.3 with DAG barrier elision, persistent captured decode graphs, FlashDecoding Split-KV, and shared cross-plan WEIGHT/STATE arenas), streaming C23 JSON + cascading placement (`src/json/json.c`, `src/config/placement.{h,c}`), engine-internal reusable blocks & named placement builder (`src/blocks/`), plug-in weight formats (`src/formats/<name>/`, starting with `.vtq` v2), typed-source BPE tokenizer (`src/tokenizer/`), engine layer/architecture composition (`src/models/`: GPT-2, Llama/Qwen2), public C23 engine runtime (`include/velri/velri.h`, `src/runtime/`), and UNIX CLI / OpenAI HTTP server (`apps/`) are implemented and tested. Further model families and tooling follow in [roadmap.md](roadmap.md).
 
 ---
 
@@ -38,7 +38,7 @@ flowchart TD
 | Velri: `src/runtime/` | Implemented (core) | Dual-plan zero-duplication runtime, sessions, chunked prefill, zero-alloc deterministic sampling |
 | Velri: `apps/` | Planned | Tokenization, chat templates, CLI (`inspect`, `run`, `chat`, `bench`), and optional HTTP/SSE server |
 | Velri: `tests/integration/` | Implemented | Public C API consumer check and installed `VelriLib` package test |
-| `velri-lib/` | Partially implemented | Tensors, graph IR, `builder.h` + region emitters (`velri_region_sdpa`), liveness planner, Slang AOT kernels, CPU/Vulkan backends, `velri_pool` ([details](../../velri-lib/docs/EN/architecture.md)) |
+| `velri-lib/` | Implemented | Tensors, graph IR, `builder.h` + region emitters (`velri_region_sdpa`), liveness planner, multi-ISA C23 CPU kernels & GLSL 460 → SPIR-V 1.6 Vulkan shaders, `velri_pool` ([details](../../velri-lib/docs/EN/architecture.md)) |
 
 Shared blocks never branch on model-family names and contain zero device-specific code (no AVX intrinsics, Vulkan calls, or thread pools). The engine and library never create competing CPU thread pools: one shared pool belongs to the `velri-lib` context.
 
@@ -83,18 +83,18 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 ## 3. Languages, Tooling, and Dependencies
 
 ### Languages and standards
-- **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — public headers (`include/velri/`, `include/velri_lib/`), internal backend contract, engine runtime, apps, and backends (`LANGUAGES C`).
-- **Khronos Slang** — unified language for optimized GPU and CPU compute kernels ([velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md)).
-- **Build tools:** CMake 3.21+, Ninja, **Clang 18+** or **GCC 14+**, and **Khronos Slang (`slangc`)** (required at build time). With a compatible Clang, the primary **`slangc -target llvm-ir` → `Clang`** pipeline lowers target-neutral IR without OS/CPU triple hardcoding (covering **Linux** x86-64 / AArch64 / RISC-V 64 / RVV, **Windows** x86-64 / ARM64, **Android** `arm64-v8a` / `x86_64`, and **macOS**); for GCC and older Clang, `AUTO` automatically falls back to `slangc -target host-object-code` (x86-64, AArch64). See [velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md).
+- **C23** (`C_STANDARD=23`, `C_STANDARD_REQUIRED=ON`, `C_EXTENSIONS=OFF`) — public headers (`include/velri/`, `include/velri_lib/`), internal backend contract, engine runtime, apps, backends (`LANGUAGES C`), and portable multi-ISA CPU kernels (`base`/`avx2`/`avx512`, ARM64, RISC-V 64).
+- **GLSL 460 → SPIR-V 1.6** — Vulkan 1.3 compute shaders compiled ahead of time at build time ([velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md)).
+- **Build tools:** CMake 3.21+, Ninja, **Clang 18+** or **GCC 14+** (sufficient by themselves for CPU-only builds across **Linux** x86-64 / AArch64 / RISC-V 64 / RVV, **Windows** x86-64 / ARM64, **Android** `arm64-v8a` / `x86_64`, and **macOS**); plus Vulkan Headers and `glslc` (shaderc) or `glslangValidator` (`glslang-tools`) + `spirv-val` (`spirv-tools`) when `"vulkan"` is enabled in `-DVELRI_BACKENDS`. See [velri-lib/docs/EN/kernels.md](../../velri-lib/docs/EN/kernels.md).
 
 ### Build-time tools vs. runtime dependencies
 
-**The shipped engine requires no Slang (`slangc`/`libslang`), LLVM, `shaderc`, Python, PyTorch, or Rust at runtime.** All `.slang` compilation to `.spv` and CPU `.o` runs AOT on the build host.
+**The shipped engine requires no shader compiler (`glslc`/`glslang`/`shaderc`), LLVM, Python, PyTorch, or Rust at runtime.** All GLSL 460 → `.spv` compilation runs AOT on the build host and is embedded as C arrays.
 
 | Task | Tool / Library | Status | Where Used |
 | :--- | :--- | :--- | :--- |
-| Kernel compilation (GPU & CPU) | [Khronos Slang](https://github.com/shader-slang/slang) (`slangc`, Apache-2.0 WITH LLVM-exception) | Required (AOT) | **Build time only (AOT):** `.slang` → CPU `.o` (and SPIR-V when `vulkan` is in `-DVELRI_BACKENDS`) |
-| SPIR-V validation | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) (`spirv-val`, Apache-2.0) | Active | **Build / CI only:** validate `.spv` against target Vulkan environment |
+| Vulkan shader compilation | `glslc` ([shaderc](https://github.com/google/shaderc), Apache-2.0) or `glslangValidator` ([glslang](https://github.com/KhronosGroup/glslang)) | Active (AOT, Vulkan only) | **Build time only (AOT):** `.comp`/`.glsl` → SPIR-V 1.6 `.spv` when `vulkan` is in `-DVELRI_BACKENDS` |
+| SPIR-V validation | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) (`spirv-val`, `spirv-opt`, Apache-2.0) | Active | **Build / CI only:** validate `.spv` against `--target-env vulkan1.3` |
 | Vulkan declarations | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) (Apache-2.0/MIT) | Active | Only when Vulkan backend is enabled in `velri-lib` |
 | Vulkan loader | [volk](https://github.com/zeux/volk) (MIT, C) | Planned | Internal Vulkan layer in `velri-lib`; per-device dispatch tables |
 | GPU memory allocator | [VMA](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) (MIT, C++/C API) | Planned | Internal to Vulkan backend (`velri-lib` planner owns lifetimes) |

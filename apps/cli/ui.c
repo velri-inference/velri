@@ -107,7 +107,7 @@ void cli_ui_print_banner(const char *subcmd, const char *config_label, bool use_
     const char *b = use_color ? C_BOLD C_CYAN : "";
     const char *d = use_color ? C_DIM : "";
     const char *r = use_color ? C_RESET : "";
-    fprintf(stderr, "\n%sVelri v%s%s %s(%s) — Native C23 & Khronos Slang LLM Engine%s\n", b,
+    fprintf(stderr, "\n%sVelri v%s%s %s(%s) — Native C23 LLM Engine (CPU + Vulkan)%s\n", b,
             velri_version_string(), r, d, subcmd ? subcmd : "cli", r);
     if (config_label && config_label[0]) {
         fprintf(stderr, "Config: %s\n", config_label);

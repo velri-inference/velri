@@ -2,13 +2,13 @@
 
 [Русский](../RU/glossary.md)
 
-Concise reference of terms specific to Velri, `velri-lib`, Slang, and target model architectures.
+Concise reference of terms specific to Velri, `velri-lib`, kernels, and target model architectures.
 
 ---
 
 ## Architecture and API
 
-- **`Velri-lib`** — C23 computation library in `velri-lib/`. Owns tensors, storage, operation/launch graphs, Slang kernels, and device backends.
+- **`Velri-lib`** — C23 computation library in `velri-lib/`. Owns tensors, storage, operation/launch graphs, CPU/Vulkan kernels, and device backends.
 - **`Context` / `Model` / `Program` / `Session`** — target opaque C API handles in the engine:
   - `Context` — devices, thread pool, and platform resources;
   - `Model` — configuration, weights, and immutable prepared representations;
@@ -22,12 +22,11 @@ Concise reference of terms specific to Velri, `velri-lib`, Slang, and target mod
 
 ---
 
-## Kernels, Slang, and Vulkan
+## Kernels, C23 SIMD, and Vulkan
 
-- **Khronos Slang** — modular shader and compute kernel language featuring generics, interfaces, and automatic differentiation (`bwd_diff`). Used in `Velri-lib` as the unified language for optimized GPU and CPU kernels.
-- **AOT (Ahead-Of-Time)** — compiling `.slang` to `.spv` and CPU `.o` on the build host via `slangc`; no compiler ships in the runtime binary.
-- **`slang-llvm`** — Slang's LLVM backend for emitting CPU LLVM IR and native object code (`.o`) for target triples (`x86_64`, `aarch64`, `riscv64`).
-- **`CoopMat` (`SPV_KHR_cooperative_matrix`)** — Vulkan/SPIR-V cooperative matrices (`linalg::CoopMat` in Slang) executing subgroup-wide matrix multiply-accumulate on GPU tensor hardware.
+- **Multi-ISA C23** — single-source C23 CPU kernels (`src/backend/cpu/kernels/*.c`) compiled per target profile (`base`, `avx2`, `avx512`, `aarch64`, `riscv64`) via compiler vector types (`__attribute__((vector_size(N)))`) and selected at runtime by CPUID.
+- **GLSL 460 / SPIR-V 1.6 AOT (Ahead-Of-Time)** — compiling `.comp`/`.glsl` compute shaders to `.spv` on the build host via `glslc` or `glslangValidator` (+ `spirv-val`); no shader compiler ships in the runtime binary.
+- **`CoopMat` (`SPV_KHR_cooperative_matrix` / `GL_KHR_cooperative_matrix`)** — Vulkan/SPIR-V cooperative matrices executing subgroup-wide matrix multiply-accumulate on GPU tensor hardware.
 - **Subgroup (warp / wavefront)** — lockstep GPU thread group with fast register exchange; its size (32, 64, etc.) is queried from the device rather than hardcoded.
 - **Prepared weights (`prepared` / `packed`)** — immutable reordered weight layout (typically output-column tiles with zero padding) enabling efficient vector loads across repeated calls.
 - **`velri_pool`** — persistent CPU worker pool in `velri-lib` with pre-allocated 64-byte-aligned per-worker `scratch` (`0 B` hot-path allocations).

@@ -75,7 +75,7 @@ if __name__ == "__main__":
     parser.add_argument("logits")
     parser.add_argument("--precision", choices=("w8a8", "f32"), default="w8a8")
     parser.add_argument("--activation-ties", choices=("away", "even"), default="away",
-                        help="CPU Slang rounds half away from zero; SPIR-V Round permits either tie rule")
+                        help="CPU backend rounds half away from zero; SPIR-V Round permits either tie rule")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
     torch.set_float32_matmul_precision("highest")
