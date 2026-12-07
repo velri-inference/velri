@@ -4,7 +4,7 @@
 /*
  * Single source of truth for `.vtq` Trellis 16x256 codec constants and POD byte offsets.
  * Included by both host C (`vtq_internal.h`, verified via `static_assert`) and
- * SPIR-V Slang (`kernels/vtq_trellis.slang`).
+ * SPIR-V GLSL (`kernels/vtq_trellis.comp`).
  */
 
 #define VTQ_TRELLIS_SUPER_ROWS_VAL        16U

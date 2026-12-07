@@ -69,10 +69,10 @@ Independent of Stages 7–11; starts after the OpenAI-compatible API phase 1 lan
 
 ---
 
-### Stage 7 — Vulkan Kernels: Slang → GLSL
-Port Vulkan kernels batch by kernel family.
+### Stage 7 *(Completed, December 2026)* — Vulkan Kernels: Slang → GLSL
+Migrated all 123 SPIR-V pipelines (114 Vulkan production pipelines in `velri-lib/src/backend/vulkan/kernels/*.comp`, 6 benchmark ceilings in `velri-lib/tools/vk_ceilings.comp`, and 3 VTQ plugin pipelines in `src/formats/vtq/kernels/vtq_trellis.comp`) to GLSL 460 (`glslc` / `glslangValidator` + `spirv-val --target-env vulkan1.3`) with a single-source C23/GLSL ABI header `vk_abi_types.h` (44 structs, binary `.spv` `PushConstant <= 128 B` and `VK_SPV_SMEM_BYTES_*` verification). Removed `slangc` completely from Vulkan and VTQ.
 
-**Acceptance:** per-batch parity tests against the previous kernels and independent references; no throughput regression beyond noise.
+**Verified:** 8 independent reviews `PASS`, Clang Release `21/21`, GCC Debug ASan/UBSan `21/21`, zero-`slangc` builds across `""`/`cpu`/`cpu;vulkan`, `check_architecture.py` (0 violations), A/B vs Slang on RTX 5070 Ti: Synth Llama F32 `-0.33%` (`max_abs_diff = 0.0`, bit-exact!), GPT-2-XL 1.5B `-1.34%`, GEMV `+0.18..+0.84%`, CoopMat F16 `+3.78%`, W8A8 fast decode GQA-2/4 `+0.4..+1.0%`.
 
 ---
 

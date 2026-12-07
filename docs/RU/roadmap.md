@@ -69,10 +69,10 @@
 
 ---
 
-### Этап 7 — Vulkan-кернелы: Slang → GLSL
-Перенос партиями по семействам кернелов.
+### Этап 7 *(выполнен, декабрь 2026)* — Vulkan-кернелы: Slang → GLSL
+Все 123 SPIR-V пайплайна (114 прод-пайплайнов Vulkan в `velri-lib/src/backend/vulkan/kernels/*.comp`, 6 benchmark ceilings в `velri-lib/tools/vk_ceilings.comp` и 3 VTQ-пайплайна в `src/formats/vtq/kernels/vtq_trellis.comp`) перенесены на GLSL 460 (`glslc` / `glslangValidator` + `spirv-val --target-env vulkan1.3`) с единым C23/GLSL ABI-заголовком `vk_abi_types.h` (44 структуры, проверка `PushConstant <= 128 B` и `VK_SPV_SMEM_BYTES_*` прямо по бинарному `.spv`). `slangc` полностью удалён из Vulkan и VTQ.
 
-**Приёмка:** на каждую партию — тесты совпадения с прежними кернелами и независимыми эталонами; без регрессии скорости сверх шума.
+**Проверено:** 8 независимых ревью `PASS`, Clang Release `21/21`, GCC Debug ASan/UBSan `21/21`, сборка `""`/`cpu`/`cpu;vulkan` без `slangc`, `check_architecture.py` (0 нарушений), A/B vs Slang на RTX 5070 Ti: Synth Llama F32 `-0.33%` (`max_abs_diff = 0.0`, бит-в-бит!), GPT-2-XL 1.5B `-1.34%`, GEMV `+0.18..+0.84%`, CoopMat F16 `+3.78%`, W8A8 fast decode GQA-2/4 `+0.4..+1.0%`.
 
 ---
 

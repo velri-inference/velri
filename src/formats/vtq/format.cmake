@@ -2,34 +2,27 @@
 # Included automatically by the root CMakeLists.txt format auto-discovery.
 
 # Optional `.vtq` SPIR-V compute plugin shaders (compiled via velri-lib's shared
-# slangc + embed_spv only when the Vulkan backend brick is enabled).
+# GLSL 460 + embed_spv helpers only when the Vulkan backend brick is enabled).
 set(VELRI_VTQ_HAS_SPIRV 0)
 set(VELRI_VTQ_SPV_HEADER "")
 if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
-    velri_require_slangc()
     velri_find_spirv_val()
+    velri_find_glsl_compiler()
     set(_vtq_spv_dir "${VELRI_FORMAT_GEN_DIR}/vtq_spv")
     file(MAKE_DIRECTORY "${_vtq_spv_dir}")
-    set(_vtq_slang "${VELRI_FORMAT_DIR}/kernels/vtq_trellis.slang")
+    set(_vtq_comp "${VELRI_FORMAT_DIR}/kernels/vtq_trellis.comp")
     set(_vtq_const "${VELRI_FORMAT_DIR}/vtq_trellis_constants.h")
     set(_vtq_entries vtq_trellis_linear_f32 vtq_trellis_dequant_f16 vtq_trellis_gather_f32)
     set(_vtq_spvs "")
     foreach(_e IN LISTS _vtq_entries)
         set(_spv "${_vtq_spv_dir}/${_e}.spv")
-        set(_val_cmd)
-        if(VELRI_SPIRV_VAL)
-            set(_val_cmd COMMAND "${VELRI_SPIRV_VAL}" --target-env vulkan1.3 "${_spv}")
-        endif()
-        add_custom_command(
+        velri_add_glsl_spv_command(
+            SOURCE "${_vtq_comp}"
             OUTPUT "${_spv}"
-            COMMAND "${VELRI_SLANGC}" "${_vtq_slang}"
-                -I "${VELRI_FORMAT_DIR}"
-                ${VELRI_SPIRV_SLANGC_FLAGS}
-                -entry "${_e}" -stage compute -o "${_spv}"
-            ${_val_cmd}
-            DEPENDS "${_vtq_slang}" "${_vtq_const}"
-            COMMENT "VTQ plugin Slang SPIR-V: ${_e}.spv"
-            VERBATIM
+            INCLUDE_DIRS "${VELRI_FORMAT_DIR}"
+            DEFINES "VTQ_ENTRY_${_e}=1"
+            DEPENDS "${_vtq_const}"
+            COMMENT "VTQ plugin GLSL 460 SPIR-V: ${_e}.spv"
         )
         list(APPEND _vtq_spvs "${_spv}")
     endforeach()
