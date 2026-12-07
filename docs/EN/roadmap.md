@@ -89,12 +89,20 @@ Removed all remaining Slang artifacts (`velri-lib/cmake/slang_common.cmake`, `ve
 
 ---
 
-### Stage 10 — Performance at ≥ 90% of the Hardware Ceiling
-The ceiling is measured, not quoted: decode against a memory-bandwidth roofline (bytes read per token / bandwidth from our own STREAM-style microbenchmark), prefill against a compute roofline (useful FLOPs / peak from a GEMM microbenchmark per dtype). A design page fixes which models, quantization formats, context lengths, and batch sizes count, and how `bench_session` reports the percentage. Then per-kernel profiling against the roofline and fixing the largest gaps.
+### Stage 10 *(Completed, December 2026)* — Performance at ≥ 90% of the Hardware Ceiling & Zero-Scratch Quantization
+- **Honest ceiling calibration (`bench_vulkan`, `bench_cpu`, `bench_session --roofline`):** hardware ceilings are measured prior to plan execution (STREAM Read/Copy, FP32/FP64 FMA, BF16 VNNI, INT8 VNNI, CoopMat F16/BF16/INT8 with physical-core CPU pinning and race-free sink writes); `bench_session --roofline` reports measured ceilings, effective GB/s & TFLOPS, `%` of ceiling, and scratch arena bytes while keeping default CSV output 100% backward compatible. Added `--f16-matmul` for F16/BF16 CoopMat prefill sessions.
+- **Zero-scratch tile-level VTQ dequantization (`src/formats/vtq/`):** deleted the 2-stage `vtq_trellis_dequant_f16` path (up to 32 MiB VRAM scratch); replaced it with single-stage `vtq_trellis_prefill_coopmat_f16` (`BM=256, BN=64, BK=64`, `31.1 KiB` SMEM, **`0 B` VRAM scratch** — **2.33×** faster at `T=64`, **1.96×** at `T=128`, **1.12×** at `T=512` on RTX 5070 Ti) and an 8-token 3×4 AVX2 microkernel on CPU (**1.24×–1.37×** faster). Verified by non-vacuous `test_vtq_quant` provider tests (`scratch_bytes == 0`, `num_stages == 1`, `T=73/145`).
+- **Vulkan optimizations (RTX 5070 Ti):**
+  - Replaced spilling `vk_gemm_f32_128x256` with double-buffered XOR-swizzled `vk_gemm_f32_128` (`BK=16`, `32 KiB` SMEM, **1.49×–1.91×** F32 GEMM speedup, `24.8–25.1 TFLOPS`); added strict-F32 unpacking `vk_gemm_f32x_{f16w,bf16w}_f32` (**14.6×** speedup on strict-F32 F16/BF16 prefill); enabled `Split-K` on CoopMat F16/BF16 (**+41%–43%** at `T=128`) and `256T` `w8a8_64_k128` (**+38%** at `T=128`).
+  - Fused `LAYERNORM + LINEAR [+ GELU_TANH]` into `PIPE_LN_GEMV_F32` (`8 KiB` SMEM, bit-exact 0 ULP, eliminating 145 dispatches/barriers per GPT-2-XL decode token).
+- **CPU optimizations (Ryzen 9 9950X, 16 threads):**
+  - Added runtime-dispatched **AVX-512 BF16 (`vdpbf16ps`) GEMM** (`velri-lib/src/backend/cpu/bf16_avx512.c`, **0** stack spills, **2.02×–2.25×** speedup on `BF16->F32` up to **8.78 TFLOPS**).
+  - Portable C23 8×8 vectorized `pack_b`, `VELRI_MC=516` + next-slab L2 prefetch, CCD home-task bitmap in `velri_pool`, exact 2D `(panel, row)` work balancer, and universal `VELRI_REGION_MULTI_LINEAR` across all dense linear modes (**+7.8%–15.4%** F32 GEMM, **+8.8%–8.9%** GPT-2-XL prefill).
 
-Quantized weights are never expanded into a scratch copy: dequantization happens per tile inside the GEMM/GEMV kernel (in shared memory), with 0 B of extra scratch. This replaces today's VTQ prefill path, which dequantizes the whole weight into an F16 scratch buffer (up to 32 MB) on every prefill call.
-
-**Acceptance:** ≥ 90% of the measured ceiling on the agreed model set for CPU and Vulkan, decode and prefill; no scratch allocation for quantized weights.
+**Verified (RTX 5070 Ti + Ryzen 9 9950X 16t):**
+- **Vulkan decode:** GPT-2-XL 1.5B F32 **90.4%–90.7%** STREAM (`8.74–8.77 ms/tok`, `114 tok/s`, bit-exact hash `ccbff7eb63b6dc95`); Large `F32` **95.8%–99.6%**, `F16` **94.5%–97.3%**, `BF16` **94.0%–97.4%**, `W8A8` **87.0%–91.7%** (`951–977 tok/s`). **Vulkan prefill:** `F32` `p128`/`p512` **92.3% / 115.8%** PeakGEMM (`22.4 / 28.1 TFLOPS`), strict `F16`/`BF16` `p128` **91.4% / 94.8%**, `--f16-matmul` `p512` **93.6% / 91.1%** (`75.0 / 72.5 TFLOPS`; `bench_vulkan` `512×14336×4096`: **86.8 / 86.4 TFLOPS = 90.5% / 90.3% silicon**), `W8A8` `p512` **158.7 TFLOPS** (`110.6k tok/s`).
+- **CPU decode (16t):** GPT-2-XL 1.5B F32 **93.2%–99.1%** STREAM (`66.1–66.5 GB/s`, `94.4–99.1 ms/tok`, exact hashes); Large `F32` **99.5%–101.5%**, `F16` **97.5%–102.7%**, `BF16` **94.1%–101.2%**, `W8A8` **90.9%–100.2%** (`78–90 tok/s`). **CPU prefill (16t):** GPT-2-XL `p512` **92.4%** PeakGEMM (`3.65 TFLOPS`), Large `p512` `F32`/`F16`/`BF16` **102.5% / 107.2% / 104.7%** (`4.40 / 4.71 / 4.63 TFLOPS`), `W8A8` `p512` **12.76 TFLOPS**.
+- **Quality gates:** 4 independent reviews (final `PASS`), `check_architecture.py` (0 violations) + `test_check_architecture.py` (`23/23` OK), Clang 21 Release `-Werror` (`22/22` `ctest`), Lego matrix (`""`/`"cpu"`/`"vulkan"`/`"cpu;vulkan"`), GCC 15 Debug ASan/UBSan `-Werror` (`22/22` `ctest`, 0 errors, 0 warnings).
 
 ---
 

@@ -6,7 +6,7 @@
 /*
  * Portable C23 `.vtq` Trellis 16x256 Super-Tile Decoder & Linear GEMV/GEMM.
  *
- * Uses GF(2)-linear Galois-1024 LUTs (`lh9 ^ l0 ^ l1`) and 4-token activation batching.
+ * Uses GF(2)-linear Galois-1024 LUTs (`lh9 ^ l0 ^ l1`) and 8-token activation batching.
  * Zero heap allocations on the hot path.
  */
 
@@ -257,6 +257,48 @@ void vtq_trellis_linear_portable_f32(const float *x, uint32_t x_stride, uint32_t
                                       n_rows, w_tile);
 
                 uint32_t t = 0U;
+                for (; t + 7U < rows; t += 8U) {
+                    const float *x0 = x + (size_t)(t + 0U) * x_stride + col_base;
+                    const float *x1 = x + (size_t)(t + 1U) * x_stride + col_base;
+                    const float *x2 = x + (size_t)(t + 2U) * x_stride + col_base;
+                    const float *x3 = x + (size_t)(t + 3U) * x_stride + col_base;
+                    const float *x4 = x + (size_t)(t + 4U) * x_stride + col_base;
+                    const float *x5 = x + (size_t)(t + 5U) * x_stride + col_base;
+                    const float *x6 = x + (size_t)(t + 6U) * x_stride + col_base;
+                    const float *x7 = x + (size_t)(t + 7U) * x_stride + col_base;
+                    float *y0 = y + (size_t)(t + 0U) * y_stride + row_base;
+                    float *y1 = y + (size_t)(t + 1U) * y_stride + row_base;
+                    float *y2 = y + (size_t)(t + 2U) * y_stride + row_base;
+                    float *y3 = y + (size_t)(t + 3U) * y_stride + row_base;
+                    float *y4 = y + (size_t)(t + 4U) * y_stride + row_base;
+                    float *y5 = y + (size_t)(t + 5U) * y_stride + row_base;
+                    float *y6 = y + (size_t)(t + 6U) * y_stride + row_base;
+                    float *y7 = y + (size_t)(t + 7U) * y_stride + row_base;
+                    for (uint32_t r = 0U; r < n_rows; ++r) {
+                        const float *wr = w_tile[r];
+                        float a0 = y0[r], a1 = y1[r], a2 = y2[r], a3 = y3[r];
+                        float a4 = y4[r], a5 = y5[r], a6 = y6[r], a7 = y7[r];
+                        for (uint32_t c = 0U; c < active_k; ++c) {
+                            float wv = wr[c];
+                            a0 += wv * x0[c];
+                            a1 += wv * x1[c];
+                            a2 += wv * x2[c];
+                            a3 += wv * x3[c];
+                            a4 += wv * x4[c];
+                            a5 += wv * x5[c];
+                            a6 += wv * x6[c];
+                            a7 += wv * x7[c];
+                        }
+                        y0[r] = a0;
+                        y1[r] = a1;
+                        y2[r] = a2;
+                        y3[r] = a3;
+                        y4[r] = a4;
+                        y5[r] = a5;
+                        y6[r] = a6;
+                        y7[r] = a7;
+                    }
+                }
                 for (; t + 3U < rows; t += 4U) {
                     const float *x0 = x + (size_t)(t + 0U) * x_stride + col_base;
                     const float *x1 = x + (size_t)(t + 1U) * x_stride + col_base;

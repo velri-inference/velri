@@ -8,7 +8,7 @@
  *
  * Uses GF(2)-linear Galois-1024 LUTs (`lh9 ^ l0 ^ l1`), vectorized `u`-plane unpacking,
  * `vpshufb` codebook lookups, fused `T=1` decode GEMV (zero `w_tile` traffic), and
- * 4-token AVX2 FMA tiled GEMM for `T > 1`.
+ * 8-token AVX2 FMA tiled GEMM (0 B scratch, stack/L1 tile reuse) for `T > 1`.
  */
 
 static inline float hsum256_ps(__m256 v) {
@@ -201,6 +201,87 @@ static void decode_supertile_rows_avx2(
     }
 }
 
+static inline void gemm_tile4_avx2(const float w_tile[VTQ_TRELLIS_SUPER_ROWS][VTQ_TRELLIS_TILE_COLS],
+                                   uint32_t n_rows, uint32_t vec_k, uint32_t active_k,
+                                   const float *x0, const float *x1, const float *x2,
+                                   const float *x3, float *y0, float *y1, float *y2, float *y3) {
+    uint32_t r = 0U;
+    for (; r + 2U < n_rows; r += 3U) {
+        const float *w0 = w_tile[r + 0U];
+        const float *w1 = w_tile[r + 1U];
+        const float *w2 = w_tile[r + 2U];
+        __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+        __m256 a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+        __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+        __m256 a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+        __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+        __m256 a22 = _mm256_setzero_ps(), a23 = _mm256_setzero_ps();
+        for (uint32_t c = 0U; c < vec_k; c += 8U) {
+            __m256 wv0 = _mm256_load_ps(w0 + c);
+            __m256 wv1 = _mm256_load_ps(w1 + c);
+            __m256 wv2 = _mm256_load_ps(w2 + c);
+            __m256 xv = _mm256_loadu_ps(x0 + c);
+            a00 = _mm256_fmadd_ps(wv0, xv, a00);
+            a10 = _mm256_fmadd_ps(wv1, xv, a10);
+            a20 = _mm256_fmadd_ps(wv2, xv, a20);
+            xv = _mm256_loadu_ps(x1 + c);
+            a01 = _mm256_fmadd_ps(wv0, xv, a01);
+            a11 = _mm256_fmadd_ps(wv1, xv, a11);
+            a21 = _mm256_fmadd_ps(wv2, xv, a21);
+            xv = _mm256_loadu_ps(x2 + c);
+            a02 = _mm256_fmadd_ps(wv0, xv, a02);
+            a12 = _mm256_fmadd_ps(wv1, xv, a12);
+            a22 = _mm256_fmadd_ps(wv2, xv, a22);
+            xv = _mm256_loadu_ps(x3 + c);
+            a03 = _mm256_fmadd_ps(wv0, xv, a03);
+            a13 = _mm256_fmadd_ps(wv1, xv, a13);
+            a23 = _mm256_fmadd_ps(wv2, xv, a23);
+        }
+        float s00 = y0[r + 0U] + hsum256_ps(a00);
+        float s01 = y1[r + 0U] + hsum256_ps(a01);
+        float s02 = y2[r + 0U] + hsum256_ps(a02);
+        float s03 = y3[r + 0U] + hsum256_ps(a03);
+        float s10 = y0[r + 1U] + hsum256_ps(a10);
+        float s11 = y1[r + 1U] + hsum256_ps(a11);
+        float s12 = y2[r + 1U] + hsum256_ps(a12);
+        float s13 = y3[r + 1U] + hsum256_ps(a13);
+        float s20 = y0[r + 2U] + hsum256_ps(a20);
+        float s21 = y1[r + 2U] + hsum256_ps(a21);
+        float s22 = y2[r + 2U] + hsum256_ps(a22);
+        float s23 = y3[r + 2U] + hsum256_ps(a23);
+        for (uint32_t c = vec_k; c < active_k; ++c) {
+            float fv0 = w0[c], fv1 = w1[c], fv2 = w2[c];
+            float cx0 = x0[c], cx1 = x1[c], cx2 = x2[c], cx3 = x3[c];
+            s00 += fv0 * cx0; s01 += fv0 * cx1; s02 += fv0 * cx2; s03 += fv0 * cx3;
+            s10 += fv1 * cx0; s11 += fv1 * cx1; s12 += fv1 * cx2; s13 += fv1 * cx3;
+            s20 += fv2 * cx0; s21 += fv2 * cx1; s22 += fv2 * cx2; s23 += fv2 * cx3;
+        }
+        y0[r + 0U] = s00; y1[r + 0U] = s01; y2[r + 0U] = s02; y3[r + 0U] = s03;
+        y0[r + 1U] = s10; y1[r + 1U] = s11; y2[r + 1U] = s12; y3[r + 1U] = s13;
+        y0[r + 2U] = s20; y1[r + 2U] = s21; y2[r + 2U] = s22; y3[r + 2U] = s23;
+    }
+    for (; r < n_rows; ++r) {
+        const float *wr = w_tile[r];
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (uint32_t c = 0U; c < vec_k; c += 8U) {
+            __m256 wv = _mm256_load_ps(wr + c);
+            a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + c), a0);
+            a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + c), a1);
+            a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + c), a2);
+            a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + c), a3);
+        }
+        float s0 = y0[r] + hsum256_ps(a0), s1 = y1[r] + hsum256_ps(a1);
+        float s2 = y2[r] + hsum256_ps(a2), s3 = y3[r] + hsum256_ps(a3);
+        for (uint32_t c = vec_k; c < active_k; ++c) {
+            float wv = wr[c];
+            s0 += wv * x0[c]; s1 += wv * x1[c];
+            s2 += wv * x2[c]; s3 += wv * x3[c];
+        }
+        y0[r] = s0; y1[r] = s1; y2[r] = s2; y3[r] = s3;
+    }
+}
+
 void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
                                  const uint8_t *w_data, const float *bias, const void *d_row,
                                  bool d_row_f16, const int32_t *slices, uint32_t num_slices,
@@ -324,44 +405,36 @@ void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_c
                                            luts, n_rows, w_tile);
 
                 uint32_t t = 0U;
+                for (; t + 7U < rows; t += 8U) {
+                    gemm_tile4_avx2(w_tile, n_rows, vec_k, active_k,
+                                    x + (size_t)(t + 0U) * x_stride + col_base,
+                                    x + (size_t)(t + 1U) * x_stride + col_base,
+                                    x + (size_t)(t + 2U) * x_stride + col_base,
+                                    x + (size_t)(t + 3U) * x_stride + col_base,
+                                    y + (size_t)(t + 0U) * y_stride + row_base,
+                                    y + (size_t)(t + 1U) * y_stride + row_base,
+                                    y + (size_t)(t + 2U) * y_stride + row_base,
+                                    y + (size_t)(t + 3U) * y_stride + row_base);
+                    gemm_tile4_avx2(w_tile, n_rows, vec_k, active_k,
+                                    x + (size_t)(t + 4U) * x_stride + col_base,
+                                    x + (size_t)(t + 5U) * x_stride + col_base,
+                                    x + (size_t)(t + 6U) * x_stride + col_base,
+                                    x + (size_t)(t + 7U) * x_stride + col_base,
+                                    y + (size_t)(t + 4U) * y_stride + row_base,
+                                    y + (size_t)(t + 5U) * y_stride + row_base,
+                                    y + (size_t)(t + 6U) * y_stride + row_base,
+                                    y + (size_t)(t + 7U) * y_stride + row_base);
+                }
                 for (; t + 3U < rows; t += 4U) {
-                    const float *x0 = x + (size_t)(t + 0U) * x_stride + col_base;
-                    const float *x1 = x + (size_t)(t + 1U) * x_stride + col_base;
-                    const float *x2 = x + (size_t)(t + 2U) * x_stride + col_base;
-                    const float *x3 = x + (size_t)(t + 3U) * x_stride + col_base;
-                    float *y0 = y + (size_t)(t + 0U) * y_stride + row_base;
-                    float *y1 = y + (size_t)(t + 1U) * y_stride + row_base;
-                    float *y2 = y + (size_t)(t + 2U) * y_stride + row_base;
-                    float *y3 = y + (size_t)(t + 3U) * y_stride + row_base;
-                    for (uint32_t r = 0U; r < n_rows; ++r) {
-                        const float *wr = w_tile[r];
-                        __m256 a0 = _mm256_setzero_ps();
-                        __m256 a1 = _mm256_setzero_ps();
-                        __m256 a2 = _mm256_setzero_ps();
-                        __m256 a3 = _mm256_setzero_ps();
-                        for (uint32_t c = 0U; c < vec_k; c += 8U) {
-                            __m256 wv = _mm256_load_ps(wr + c);
-                            a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + c), a0);
-                            a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + c), a1);
-                            a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + c), a2);
-                            a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + c), a3);
-                        }
-                        float s0 = y0[r] + hsum256_ps(a0);
-                        float s1 = y1[r] + hsum256_ps(a1);
-                        float s2 = y2[r] + hsum256_ps(a2);
-                        float s3 = y3[r] + hsum256_ps(a3);
-                        for (uint32_t c = vec_k; c < active_k; ++c) {
-                            float wv = wr[c];
-                            s0 += wv * x0[c];
-                            s1 += wv * x1[c];
-                            s2 += wv * x2[c];
-                            s3 += wv * x3[c];
-                        }
-                        y0[r] = s0;
-                        y1[r] = s1;
-                        y2[r] = s2;
-                        y3[r] = s3;
-                    }
+                    gemm_tile4_avx2(w_tile, n_rows, vec_k, active_k,
+                                    x + (size_t)(t + 0U) * x_stride + col_base,
+                                    x + (size_t)(t + 1U) * x_stride + col_base,
+                                    x + (size_t)(t + 2U) * x_stride + col_base,
+                                    x + (size_t)(t + 3U) * x_stride + col_base,
+                                    y + (size_t)(t + 0U) * y_stride + row_base,
+                                    y + (size_t)(t + 1U) * y_stride + row_base,
+                                    y + (size_t)(t + 2U) * y_stride + row_base,
+                                    y + (size_t)(t + 3U) * y_stride + row_base);
                 }
                 for (; t < rows; ++t) {
                     const float *xt = x + (size_t)t * x_stride + col_base;

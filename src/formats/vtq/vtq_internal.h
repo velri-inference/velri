@@ -407,4 +407,9 @@ velri_rc velri_vtq_materialize_weight(const velri_format_reader *reader, const c
                                       velri_dtype dst_dtype, uint32_t rank, const size_t *dims,
                                       void *dst, size_t dst_bytes);
 
+#if __has_include(<velri_lib/backend_vulkan_ext.h>)
+#include <velri_lib/backend_vulkan_ext.h>
+const velri_ext_spirv_provider_v1 *velri_vtq_trellis_spirv_provider(void);
+#endif
+
 #endif /* VELRI_FORMATS_VTQ_INTERNAL_H */
