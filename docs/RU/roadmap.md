@@ -76,10 +76,10 @@
 
 ---
 
-### Этап 8 — CPU-кернелы: Slang → C
-Один исходник на C, компилируемый под каждую ISA через векторные расширения и автовекторизацию, без зоопарка интринсиков под каждую ISA (кроме VNNI-скалярного произведения). Общие константы — в одном заголовке для C и GLSL; формулы защищены эталонными тестами.
+### Этап 8 *(выполнен, декабрь 2026)* — CPU-кернелы: Slang → C
+Все 59 CPU-кернелов (10 `.slang`-файлов, 3 108 строк) перенесены в 8 единых C23-исходников (`velri-lib/src/backend/cpu/kernels/{norm,rope,elementwise,batch_fusion,gather_copy,linear,batched_linear,flash_sdpa}.c` + `common.h`/`linear_shared.h`/`kernel_table.h`), компилируемых под x86-64 `base`/`avx2`/`avx512` (и AArch64) через векторные расширения `__attribute__((vector_size(...)))` и `_Float16` без `<immintrin.h>` (кроме существующего VNNI в `w8a8.c`). Общие C/GLSL константы вынесены в `velri-lib/src/math/math_constants.h`; `slangc` полностью удалён из CPU-кирпичика.
 
-**Приёмка:** как на этапе 7, для x86-64 `base`/`avx2`/`avx512`.
+**Проверено:** `velri_kernels` на `base`/`avx2`/`avx512`, `backend_conformance`, сборка `-DVELRI_BACKENDS="cpu"` без `slangc`, Clang Release `21/21`, GCC Debug ASan/UBSan `16/16`, `check_architecture.py` (0 нарушений), 4 независимых ревью `PASS`, A/B `bench_session cpu` vs `main` в пределах шума (`base` +0.05%, `avx2` +0.53%, `avx512` -0.37%, trajectory hash `f667503c13754aaf`).
 
 ---
 

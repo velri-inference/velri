@@ -76,10 +76,10 @@ Port Vulkan kernels batch by kernel family.
 
 ---
 
-### Stage 8 — CPU Kernels: Slang → C
-One C source compiled per ISA using vector extensions and autovectorization, with no per-ISA intrinsic zoo (VNNI dot product excepted). Shared constants live in one C/GLSL header; formulas are guarded by reference tests.
+### Stage 8 *(Completed, December 2026)* — CPU Kernels: Slang → C
+Migrated all 59 CPU kernels (10 `.slang` files, 3,108 lines) into 8 single-source C23 files (`velri-lib/src/backend/cpu/kernels/{norm,rope,elementwise,batch_fusion,gather_copy,linear,batched_linear,flash_sdpa}.c` + `common.h`/`linear_shared.h`/`kernel_table.h`) compiled per ISA (`base`/`avx2`/`avx512` + AArch64) via `__attribute__((vector_size(...)))` and `_Float16` with zero `<immintrin.h>` (existing VNNI `w8a8.c` excepted). Promoted shared C/GLSL constants to `velri-lib/src/math/math_constants.h` and removed `slangc` completely from the CPU brick.
 
-**Acceptance:** same as Stage 7, on x86-64 `base`/`avx2`/`avx512`.
+**Verified:** `velri_kernels` across `base`/`avx2`/`avx512`, `backend_conformance`, `-DVELRI_BACKENDS="cpu"` build with no `slangc`, Clang Release `21/21`, GCC Debug ASan/UBSan `16/16`, `check_architecture.py` (0 violations), 4 independent reviews `PASS`, A/B `bench_session cpu` vs `main` within noise (`base` +0.05%, `avx2` +0.53%, `avx512` -0.37%, trajectory hash `f667503c13754aaf`).
 
 ---
 
