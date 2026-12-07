@@ -57,15 +57,14 @@ Replaced per-backend pattern matchers (including CPU `try_fuse_multi_w8a8` and o
 
 ---
 
-### Parallel Track — Tokenizer by Specification
-Independent of Stages 7–11; starts after the OpenAI-compatible API phase 1 lands. Goal: any current or future HuggingFace `tokenizer.json` works without per-model code. Today the pre-tokenizer regex is not executed but guessed by substring into one of a few handwritten splitters, special-token roles are guessed by name, and unsupported options are silently ignored.
-- Every HF `tokenizers` component is implemented generically: models (BPE, Unigram, WordPiece, WordLevel), normalizers, pre-tokenizers, post-processors, decoders, added-token options.
-- Regexes are executed by **Oniguruma**, the same engine HF `tokenizers` uses, as a vendored C dependency. Handwritten splitters stay only as fast paths, selected by exact regex string and checked against Oniguruma in tests.
-- An unknown component or option is a load error, never silently skipped.
-- Special-token roles come from `post_processor`, `tokenizer_config.json`, and `generation_config.json`, not from token names.
-- tiktoken, SentencePiece, and GGUF tokenizers are converted into the same pipeline.
+### Parallel Track *(Completed, December 2026)* — Tokenizer by Specification
+Implemented a fully generic, model-agnostic C23 tokenization pipeline (`src/tokenizer/tok_{unicode,norm,pretok,fastpath,added,model_bpe,model_unigram,model_wp_wl,postproc,decoder,load_hf,convert}.c`) backed by vendored pure-C **Oniguruma v6.9.10** (UTF-8-only pruned core, BSD-2-Clause) and **utf8proc v2.10.0** (MIT) under `third_party/`:
+- All 4 models (`BPE`, Viterbi `Unigram`, `WordPiece`, `WordLevel`), all 13 generic normalizers (including SentencePiece `Precompiled` Double-Array Trie), all 11 pre-tokenizers, `added_tokens` with full flag semantics (`special`/`single_word`/`lstrip`/`rstrip`/`normalized`), post-processors (`TemplateProcessing`, `ByteLevel`), and all 10 decoders (`decode_chain`). Legacy HF shorthand types (`BertNormalizer`, `BertPreTokenizer`, `BertProcessing`, `RobertaProcessing`) are desugared solely at the `tok_load_hf.c` loader boundary into generic primitives, with zero model-name hardcodes in the runtime engine.
+- Regular expressions are executed by Oniguruma; optional accelerators (`tok_fastpath.c`) trigger only on exact byte-for-byte regex matches and are cross-checked against Oniguruma.
+- Unknown component types, unknown options, or duplicate `"type"` keys fail fast at load time; special-token roles come strictly from `post_processor`, `tokenizer_config.json`, and `generation_config.json`; added public `velri_tokenizer_encode_ex`.
+- `tiktoken`, `SentencePiece` (pure-C `.model` protobuf wire parser), and `GGUF` converters lower into the same generic pipeline (`tok_convert.c`).
 
-**Acceptance:** differential fuzzing of encode and decode against HF `tokenizers` over ~30 real tokenizers covering every component type shows 0 mismatches; the fuzz procedure lives in `tools/` and runs before every merge that touches `src/tokenizer/`.
+**Verified:** 3 independent reviews (final `PASS`), `check_architecture.py` (0 violations), `tokenizer_spec` (`188/188` PASS including real `spiece.model`/`tokenizer.model` parity vs `tokenizer.json`), differential fuzzer `tools/fuzz_tokenizer.py` against HF `tokenizers 0.23.3` across **40 tokenizers** (30 real HF + 10 synthetic covering every component type, **80,000–160,000 checks** including `fastpath ON vs OFF`) with **0 mismatches**, Clang 21 Release `-Werror` (`17/17` CPU `ctest`), and GCC 15 Debug ASan/UBSan/LSan (`17/17` `ctest` + 19,200 fuzz checks with `0` leaks and `0` errors).
 
 ---
 

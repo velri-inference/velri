@@ -28,6 +28,8 @@ else()
     find_package(VelriLib 0.7.0 EXACT CONFIG REQUIRED)
 endif()
 
+add_subdirectory(third_party)
+
 # Each architecture implements build_graph in a C file named after the model.
 file(GLOB velri_arch_sources LIST_DIRECTORIES false CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/models/arch/*.c")
@@ -232,7 +234,18 @@ else()
 endif()
 
 add_library(velri_engine_rt OBJECT
-    src/tokenizer/pretok.c
+    src/tokenizer/tok_unicode.c
+    src/tokenizer/tok_norm.c
+    src/tokenizer/tok_fastpath.c
+    src/tokenizer/tok_pretok.c
+    src/tokenizer/tok_added.c
+    src/tokenizer/tok_model_bpe.c
+    src/tokenizer/tok_model_unigram.c
+    src/tokenizer/tok_model_wp_wl.c
+    src/tokenizer/tok_postproc.c
+    src/tokenizer/tok_decoder.c
+    src/tokenizer/tok_load_hf.c
+    src/tokenizer/tok_convert.c
     src/tokenizer/tokenizer.c
     src/runtime/sampler.c
     src/runtime/context.c
@@ -248,7 +261,7 @@ target_include_directories(velri_engine_rt
             "${CMAKE_CURRENT_SOURCE_DIR}/src"
             "${velri_generated_include_dir}"
 )
-target_link_libraries(velri_engine_rt PRIVATE VelriLib::velri)
+target_link_libraries(velri_engine_rt PRIVATE VelriLib::velri velri_oniguruma velri_utf8proc)
 velri_strict_target(velri_engine_rt)
 
 # Production Velri engine: links ONLY production formats (`src/formats/*/`).
@@ -260,7 +273,10 @@ target_include_directories(velri_engine
     PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${velri_generated_include_dir}"
 )
-target_link_libraries(velri_engine PUBLIC velri_formats_prod velri_engine_support PRIVATE VelriLib::velri)
+target_link_libraries(velri_engine
+    PUBLIC  velri_formats_prod velri_engine_support
+    PRIVATE VelriLib::velri velri_oniguruma velri_utf8proc
+)
 if(NOT WIN32)
     target_link_libraries(velri_engine PRIVATE Threads::Threads)
 endif()
@@ -299,6 +315,20 @@ if(BUILD_TESTING)
     target_link_libraries(test_platform_os PRIVATE velri_engine VelriLib::velri)
     velri_strict_target(test_platform_os)
     add_test(NAME platform_os COMMAND test_platform_os)
+
+    add_executable(velri_tok_fuzz_cli tests/tokenizer/tok_fuzz_cli.c)
+    target_include_directories(velri_tok_fuzz_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(velri_tok_fuzz_cli PRIVATE velri_engine velri_oniguruma)
+    velri_strict_target(velri_tok_fuzz_cli)
+
+    add_executable(test_tokenizer_spec tests/tokenizer/test_tokenizer_spec.c)
+    target_include_directories(test_tokenizer_spec PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_tokenizer_spec PRIVATE velri_engine VelriLib::velri velri_oniguruma)
+    target_compile_definitions(test_tokenizer_spec PRIVATE
+        VELRI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    velri_strict_target(test_tokenizer_spec)
+    add_test(NAME tokenizer_spec COMMAND test_tokenizer_spec)
 
     if("cpu" IN_LIST VELRI_LIB_BACKENDS)
         add_executable(test_velri_lib tests/integration/velri_lib.c)
@@ -383,7 +413,7 @@ if(BUILD_TESTING)
     )
     target_link_libraries(velri_test_formats
         PUBLIC  velri_formats_prod velri_engine_support
-        PRIVATE VelriLib::velri
+        PRIVATE VelriLib::velri velri_oniguruma velri_utf8proc
     )
     if(NOT WIN32)
         target_link_libraries(velri_test_formats PRIVATE Threads::Threads)
