@@ -407,6 +407,14 @@ static void run_trellis_linear_on_dev(velri_context *ctx, velri_ext_op_id trelli
 
     velri_plan *plan = nullptr;
     CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare trellis plan");
+    velri_memory_report rep;
+    memset(&rep, 0, sizeof(rep));
+    CHECK_OK(velri_plan_memory_report(plan, &rep), "trellis plan memory report");
+    for (uint32_t i = 0U; i < rep.num_devices; ++i) {
+        CHECK(rep.devices[i].scratch_unpacked_bytes == 0U &&
+                  rep.devices[i].scratch_packed_bytes == 0U,
+              "VTQ Trellis linear must allocate 0 B scratch");
+    }
     CHECK_OK(velri_plan_bind_weight_host(plan, s_w, hw, w_bytes), "bind w");
     if (hbias) {
         CHECK_OK(velri_plan_bind_weight_host(plan, s_b, hbias, (size_t)orig_m * sizeof(float)), "bind b");
@@ -423,6 +431,7 @@ static void run_trellis_linear_on_dev(velri_context *ctx, velri_ext_op_id trelli
     CHECK_OK(velri_slot_bind_host(slot, s_x, hx, (size_t)rows * x_cols * sizeof(float)), "bind x");
     CHECK_OK(velri_slot_bind_host(slot, s_y, out_y, (size_t)rows * orig_m * sizeof(float)), "bind y");
     CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "run trellis");
+    CHECK(velri_slot_last_run_allocs(slot) == 0U, "VTQ Trellis linear 0 hot-path allocs");
 
     velri_slot_destroy(slot);
     velri_plan_destroy(plan);
@@ -497,9 +506,10 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
     }
     for (uint32_t r = 0U; r < orig_m; ++r) bias[r] = rng_f32(&seed, -0.5f, 0.5f);
 
-    /* Cover T=1 (fused GEMV), T=4 (4-tok batch), T=17 (tail), T=64 & T=128 (CoopMat F16 prefill). */
-    const uint32_t test_rows[5] = {1U, 4U, 17U, 64U, 128U};
-    for (int ri = 0; ri < 5; ++ri) {
+    /* Cover T=1 (fused GEMV), T=4 (4-tok), T=16,17,64,73,128,145,512 (0-scratch CoopMat F16 prefill,
+     * including partial m1 T=73 and partial sub_chunk 1 T=145). */
+    const uint32_t test_rows[9] = {1U, 4U, 16U, 17U, 64U, 73U, 128U, 145U, 512U};
+    for (int ri = 0; ri < 9; ++ri) {
         uint32_t rows = test_rows[ri];
         float *hx = (float *)malloc((size_t)rows * x_cols * sizeof(float));
         float *y_base = (float *)malloc((size_t)rows * orig_m * sizeof(float));
@@ -531,7 +541,7 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
                 exit(1);
             }
 
-            float tol = (rows >= 64U) ? 2e-2f : 1e-4f;
+            float tol = (rows >= 16U) ? 2e-2f : 1e-4f;
             for (uint32_t d = 1U; d < ndev; ++d) {
                 run_trellis_linear_on_dev(ctx, trellis_id, d, rows, orig_m, padded_m, x_cols,
                                           padded_k, hx, w_data, total_bytes, bi, dr, f16_mode != 0,
@@ -554,10 +564,177 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
         free(y_cur);
     }
     free(w_data);
+
+    /* Uniform-slice parity: single slice >= 128 rows covering all fast u_layout decode paths
+     * (EO1, EO_U2, EO_U2_EO, EO_U4, LSB_ONLY Gosset84, GENERAL_EO_LSB D4) across T=16,64,128,512
+     * with non-multiple orig_m=138 (< padded_m=144) and x_cols=500 (< padded_k=512), 0 B scratch. */
+    {
+        const uint32_t u_padded_m = 144U;
+        const uint32_t u_orig_m = 138U;
+        const uint32_t u_padded_k = 512U;
+        const uint32_t u_x_cols = 500U;
+        const uint32_t u_nbg = u_padded_m / 16U;
+        const uint32_t u_nsb = u_padded_k / 256U;
+        const uint32_t u_codecs_idx[6] = {0U, 2U, 6U, 7U, 8U, 9U};
+        const uint32_t u_rows[6] = {16U, 64U, 73U, 128U, 145U, 512U};
+        uint16_t u_dr_f16[144];
+        float u_dr_f32[144];
+        float u_bias[138];
+        for (uint32_t r = 0U; r < u_padded_m; ++r) {
+            float v = rng_f32(&seed, 0.01f, 0.05f);
+            u_dr_f16[r] = f32_to_f16(v);
+            u_dr_f32[r] = f16_to_f32(u_dr_f16[r]);
+        }
+        for (uint32_t r = 0U; r < u_orig_m; ++r) u_bias[r] = rng_f32(&seed, -0.5f, 0.5f);
+
+        for (int ci = 0; ci < 6; ++ci) {
+            const vtq_trellis_codec_entry *c = &codecs[u_codecs_idx[ci]];
+            size_t u_wbytes = (size_t)u_nbg * u_nsb * c->st_bytes;
+            uint8_t *uw = (uint8_t *)malloc(u_wbytes);
+            CHECK(uw != nullptr, "malloc uniform w");
+            for (size_t i = 0U; i < u_wbytes; ++i) uw[i] = (uint8_t)(rng_u32(&seed) & 0xFFU);
+            int32_t u_sl[7] = {0, (int32_t)u_padded_m, 0, 0, -1, (int32_t)u_orig_m, (int32_t)u_x_cols};
+
+            for (int ri = 0; ri < 6; ++ri) {
+                uint32_t rows = u_rows[ri];
+                /* Test all 6 T values (incl. non-multiple-of-16 T=73,145) on first 2 codecs,
+                 * and T=16, 73, 512 across the remaining 4 codecs. */
+                if (ci >= 2 && ri != 0 && ri != 2 && ri != 5) continue;
+                float *hx = (float *)malloc((size_t)rows * u_x_cols * sizeof(float));
+                float *y_base = (float *)malloc((size_t)rows * u_orig_m * sizeof(float));
+                float *y_ref = (float *)malloc((size_t)rows * u_orig_m * sizeof(float));
+                float *y_cur = (float *)malloc((size_t)rows * u_orig_m * sizeof(float));
+                CHECK(hx && y_base && y_ref && y_cur, "malloc uniform test");
+                for (size_t i = 0U; i < (size_t)rows * u_x_cols; ++i) {
+                    hx[i] = rng_f32(&seed, -1.0f, 1.0f);
+                }
+                bool f16_mode = ((ci + ri) & 1) != 0;
+                const void *dr = f16_mode ? (const void *)u_dr_f16 : (const void *)u_dr_f32;
+                const float *bi = f16_mode ? u_bias : nullptr;
+
+                run_trellis_linear_on_dev(base_ctx, base_tid, 0U, rows, u_orig_m, u_padded_m,
+                                          u_x_cols, u_padded_k, hx, uw, u_wbytes, bi, dr, f16_mode,
+                                          u_sl, 1U, 7U, c, 1U, y_base);
+                run_trellis_linear_on_dev(ctx, trellis_id, 0U, rows, u_orig_m, u_padded_m, u_x_cols,
+                                          u_padded_k, hx, uw, u_wbytes, bi, dr, f16_mode, u_sl, 1U,
+                                          7U, c, 1U, y_ref);
+                float base_err = 0.0f;
+                for (size_t i = 0U; i < (size_t)rows * u_orig_m; ++i) {
+                    float e = fabsf(y_base[i] - y_ref[i]);
+                    if (e > base_err) base_err = e;
+                }
+                CHECK(base_err <= 1e-4f, "uniform Trellis portable vs AVX2 parity");
+
+                for (uint32_t d = 1U; d < ndev; ++d) {
+                    run_trellis_linear_on_dev(ctx, trellis_id, d, rows, u_orig_m, u_padded_m,
+                                              u_x_cols, u_padded_k, hx, uw, u_wbytes, bi, dr,
+                                              f16_mode, u_sl, 1U, 7U, c, 1U, y_cur);
+                    float max_err = 0.0f;
+                    for (size_t i = 0U; i < (size_t)rows * u_orig_m; ++i) {
+                        CHECK(isfinite(y_cur[i]), "uniform CoopMat output finite");
+                        float e = fabsf(y_ref[i] - y_cur[i]);
+                        if (e > max_err) max_err = e;
+                    }
+                    if (max_err > 2e-2f) {
+                        fprintf(stderr,
+                                "Uniform Trellis dev0 vs dev%u mismatch (codec=%d rows=%u f16=%d): "
+                                "max_err=%g\n",
+                                d, ci, rows, (int)f16_mode, max_err);
+                        exit(1);
+                    }
+                }
+                free(hx);
+                free(y_base);
+                free(y_ref);
+                free(y_cur);
+            }
+            free(uw);
+        }
+    }
+
     velri_context_destroy(base_ctx);
-    printf("  [OK] VTQ Trellis plugin parity across %u device(s) (portable vs AVX2 vs SPIR-V decode & CoopMat prefill T=1,4,17,64,128)\n",
+    printf("  [OK] VTQ Trellis plugin parity across %u device(s) (portable vs AVX2 vs 0-scratch SPIR-V decode & CoopMat prefill T=1,4,16,17,64,73,128,145,512; uniform & mixed slices; 0 B scratch)\n",
            ndev);
 }
+
+#if __has_include(<velri_lib/backend_vulkan_ext.h>)
+static void test_vtq_spirv_provider_zero_scratch(void) {
+    const velri_ext_spirv_provider_v1 *prov = velri_vtq_trellis_spirv_provider();
+    if (!prov) {
+        return;
+    }
+    CHECK(prov->num_shaders == 2U && prov->query != nullptr && prov->encode != nullptr,
+          "VTQ SPIR-V provider exports 2 shaders + query/encode");
+
+    velri_resolved_op op;
+    memset(&op, 0, sizeof(op));
+    op.raw.kind = VELRI_OP_CUSTOM;
+    op.num_inputs = 6U;
+    op.num_outputs = 1U;
+    op.input_present[0] = true;
+    op.input_present[1] = true;
+    op.input_present[2] = false;
+    op.input_present[3] = true;
+    op.input_present[4] = true;
+    op.input_present[5] = true;
+    op.inputs[0].dims[0] = 145U;
+    op.inputs[0].dims[1] = 512U;
+    op.inputs[0].strides[0] = 512U;
+    op.inputs[3].dtype = VELRI_DTYPE_F16;
+    op.inputs[4].dims[0] = 1U;
+    op.inputs[4].dims[1] = 7U;
+    op.outputs[0].dims[0] = 145U;
+    op.outputs[0].dims[1] = 256U;
+    op.outputs[0].strides[0] = 256U;
+    vtq_trellis_op_params tp = {.padded_m = 256U, .padded_k = 512U};
+    op.raw.attr.custom.params_size = (uint32_t)sizeof(tp);
+    memcpy(op.raw.attr.custom.params, &tp, sizeof(tp));
+
+    velri_ext_spirv_caps caps = {
+        .caps_mask = VELRI_EXT_SPIRV_CAP_FP16_INT8 | VELRI_EXT_SPIRV_CAP_COOPMAT_F16,
+        .max_wg_count = {65535U, 65535U, 65535U},
+        .max_push_const_bytes = 128U,
+        .max_scratch_bytes = 0U,
+    };
+    size_t scratch_bytes = 12345U;
+    uint32_t builtin_mask = 0xDEADBEEFU;
+    CHECK_OK(prov->query(&op, &caps, &scratch_bytes, &builtin_mask, nullptr),
+             "VTQ SPIR-V query succeeds with 0 scratch budget");
+    CHECK(scratch_bytes == 0U, "VTQ SPIR-V query reports 0 B scratch");
+    CHECK(builtin_mask == 0U, "VTQ SPIR-V query reports 0 builtin mask");
+
+    velri_ext_spirv_encode_ctx ectx;
+    memset(&ectx, 0, sizeof(ectx));
+    ectx.op = &op;
+    for (uint32_t i = 0U; i < 6U; ++i) ectx.input_bda[i] = 0x10000ULL + (uint64_t)i * 0x1000ULL;
+    ectx.output_bda[0] = 0x20000ULL;
+    ectx.active_rows = 145U;
+    ectx.scratch_bda = 0ULL;
+    ectx.scratch_bytes = 0U;
+    ectx.allow_scratch = false;
+    ectx.caps = caps;
+
+    velri_ext_spirv_stage stages[VELRI_EXT_SPIRV_MAX_STAGES];
+    memset(stages, 0, sizeof(stages));
+    uint32_t num_stages = 99U;
+    size_t scratch_used = 9999U;
+    CHECK_OK(prov->encode(&ectx, stages, &num_stages, &scratch_used),
+             "VTQ SPIR-V encode succeeds with allow_scratch=false, scratch_bytes=0");
+    CHECK(num_stages == 1U, "VTQ SPIR-V encode emits single fused stage");
+    CHECK(scratch_used == 0U, "VTQ SPIR-V encode uses 0 B scratch");
+    CHECK(stages[0].shader_index == 1U,
+          "VTQ SPIR-V encode selects zero-scratch CoopMat prefill shader (index 1) for rows >= 16");
+
+    /* Also verify rows < 16 selects fused decode shader (index 0) with 0 B scratch. */
+    ectx.active_rows = 1U;
+    CHECK_OK(prov->encode(&ectx, stages, &num_stages, &scratch_used),
+             "VTQ SPIR-V decode encode succeeds");
+    CHECK(num_stages == 1U && scratch_used == 0U && stages[0].shader_index == 0U,
+          "VTQ SPIR-V decode selects shader index 0 with 0 B scratch");
+
+    printf("  [OK] VTQ SPIR-V provider direct query/encode verified (0 B scratch, 1 stage, CoopMat shader index 1)\n");
+}
+#endif
 
 /* ---- Optional CLI Mode: Verify Real Python-Generated `.vtq` Model Against Reference Logits ---- */
 
@@ -1845,6 +2022,9 @@ int main(int argc, char **argv) {
     }
 
     test_trellis_cpu_vs_gpu_all_layouts(ctx, trellis_id);
+#if __has_include(<velri_lib/backend_vulkan_ext.h>)
+    test_vtq_spirv_provider_zero_scratch();
+#endif
     test_trellis_gather_cpu_vs_gpu(ctx, gather_id);
     test_trellis_negative_validation(ctx, trellis_id, gather_id);
     velri_context_destroy(ctx);

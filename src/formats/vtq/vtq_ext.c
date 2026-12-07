@@ -49,20 +49,6 @@ typedef struct {
 } vtq_spv_linear_args;
 
 typedef struct {
-    uint64_t w_data;
-    uint64_t d_row;
-    uint64_t slices;
-    uint64_t codecs;
-    uint64_t w_f16_out;
-    uint32_t orig_m;
-    uint32_t padded_m;
-    uint32_t padded_k;
-    uint32_t num_slices;
-    uint32_t slice_cols;
-    uint32_t d_row_is_f16;
-} vtq_spv_dequant_args;
-
-typedef struct {
     uint64_t ids;
     uint64_t w_data;
     uint64_t d_row;
@@ -82,22 +68,11 @@ typedef struct {
 static_assert(sizeof(vtq_spv_linear_args) == 96U, "vtq_spv_linear_args size");
 static_assert(offsetof(vtq_spv_linear_args, rows) == 56U, "linear.rows offset");
 static_assert(offsetof(vtq_spv_linear_args, flags) == 92U, "linear.flags offset");
-static_assert(sizeof(vtq_spv_dequant_args) == 64U, "vtq_spv_dequant_args size");
-static_assert(offsetof(vtq_spv_dequant_args, orig_m) == 40U, "dequant.orig_m offset");
-static_assert(offsetof(vtq_spv_dequant_args, d_row_is_f16) == 60U, "dequant.d_row_is_f16 offset");
 static_assert(sizeof(vtq_spv_gather_args) == 80U, "vtq_spv_gather_args size");
 static_assert(offsetof(vtq_spv_gather_args, rows) == 48U, "gather.rows offset");
 static_assert(offsetof(vtq_spv_gather_args, d_row_is_f16) == 72U, "gather.d_row_is_f16 offset");
 static_assert(sizeof(vtq_spv_linear_args) <= VELRI_EXT_SPIRV_MAX_PC_BYTES, "pc limit");
 static_assert(sizeof(vtq_spv_gather_args) <= VELRI_EXT_SPIRV_MAX_PC_BYTES, "gather pc limit");
-
-static inline bool vtq_mul_overflow_size(size_t a, size_t b, size_t *out) {
-    if (a != 0U && b > SIZE_MAX / a) {
-        return true;
-    }
-    *out = a * b;
-    return false;
-}
 #endif /* VELRI_VTQ_HAS_SPIRV_EXT */
 
 #if VELRI_VTQ_HAS_HOST_EXT || VELRI_VTQ_HAS_SPIRV_EXT
@@ -298,26 +273,17 @@ static const velri_ext_spirv_shader k_vtq_trellis_shaders[2] = {
     },
     {
         .entry_name = "main",
-        .spirv_words = spv_vtq_trellis_dequant_f16,
-        .spirv_bytes = spv_vtq_trellis_dequant_f16_bytes,
-        .req_caps = VELRI_EXT_SPIRV_CAP_FP16_INT8,
+        .spirv_words = spv_vtq_trellis_prefill_coopmat_f16,
+        .spirv_bytes = spv_vtq_trellis_prefill_coopmat_f16_bytes,
+        .req_caps = VELRI_EXT_SPIRV_CAP_FP16_INT8 | VELRI_EXT_SPIRV_CAP_COOPMAT_F16,
     },
 };
 
-static bool vtq_trellis_prefill_eligible(uint32_t rows, uint32_t orig_m, uint32_t padded_k,
-                                         const velri_ext_spirv_caps *caps, size_t *out_deq_bytes) {
-    size_t deq_bytes = 0U;
-    if (rows < 64U || (caps->caps_mask & VELRI_EXT_SPIRV_CAP_COOPMAT_F16) == 0U ||
-        vtq_mul_overflow_size((size_t)orig_m, (size_t)padded_k, &deq_bytes) ||
-        vtq_mul_overflow_size(deq_bytes, sizeof(uint16_t), &deq_bytes) ||
-        deq_bytes > caps->max_scratch_bytes ||
-        (padded_k / VTQ_TRELLIS_TILE_COLS) > caps->max_wg_count[1] ||
-        vtq_div_ceil_u32(orig_m, 64U) > caps->max_wg_count[0] ||
-        vtq_div_ceil_u32(rows, 64U) > caps->max_wg_count[1]) {
-        return false;
-    }
-    *out_deq_bytes = deq_bytes;
-    return true;
+static bool vtq_trellis_prefill_coopmat_eligible(uint32_t rows, uint32_t orig_m,
+                                                 const velri_ext_spirv_caps *caps) {
+    return rows >= 16U && (caps->caps_mask & VELRI_EXT_SPIRV_CAP_COOPMAT_F16) != 0U &&
+           vtq_div_ceil_u32(orig_m, VTQ_TRELLIS_PREFILL_BN_VAL) <= caps->max_wg_count[0] &&
+           vtq_div_ceil_u32(rows, VTQ_TRELLIS_PREFILL_BM_VAL) <= caps->max_wg_count[1];
 }
 
 static void vtq_fill_spv_stage(velri_ext_spirv_stage *stage, uint32_t shader_idx, uint32_t gx,
@@ -346,11 +312,6 @@ static velri_status vtq_trellis_spirv_query(const velri_resolved_op *op,
         vtq_div_ceil_u32(rows, 4U) > caps->max_wg_count[1]) {
         return VELRI_ERR_OVERFLOW;
     }
-    size_t deq_bytes = 0U;
-    if (vtq_trellis_prefill_eligible(rows, orig_m, p.padded_k, caps, &deq_bytes)) {
-        *out_scratch_bytes = deq_bytes;
-        *out_builtin_mask = VELRI_EXT_SPIRV_BUILTIN_BIT_GEMM_F32X_F16W;
-    }
     return VELRI_OK;
 }
 
@@ -367,47 +328,6 @@ static velri_status vtq_trellis_spirv_encode(
     uint32_t ys = (uint32_t)op->outputs[0].strides[0];
     bool has_bias = op->input_present[2];
     bool dr_f16 = (op->inputs[3].dtype == VELRI_DTYPE_F16);
-
-    size_t deq_bytes = 0U;
-    if (ctx->allow_scratch &&
-        vtq_trellis_prefill_eligible(rows, orig_m, p.padded_k, &ctx->caps, &deq_bytes) &&
-        ctx->scratch_bda != 0ULL && ctx->scratch_bytes >= deq_bytes) {
-        vtq_spv_dequant_args dargs = {
-            .w_data = ctx->input_bda[1],
-            .d_row = ctx->input_bda[3],
-            .slices = ctx->input_bda[4],
-            .codecs = ctx->input_bda[5],
-            .w_f16_out = ctx->scratch_bda,
-            .orig_m = orig_m,
-            .padded_m = p.padded_m,
-            .padded_k = p.padded_k,
-            .num_slices = (uint32_t)op->inputs[4].dims[0],
-            .slice_cols = (uint32_t)op->inputs[4].dims[1],
-            .d_row_is_f16 = dr_f16 ? 1U : 0U,
-        };
-        velri_ext_gemm_f32x_f16w_args gargs = {
-            .x = ctx->input_bda[0],
-            .w = ctx->scratch_bda,
-            .bias = has_bias ? ctx->input_bda[2] : 0ULL,
-            .y = ctx->output_bda[0],
-            .rows = rows,
-            .m = orig_m,
-            .k = x_cols,
-            .x_stride = xs,
-            .w_stride = p.padded_k,
-            .y_stride = ys,
-            .flags = has_bias ? VELRI_EXT_GEMM_FLAG_BIAS : 0U,
-            .pad = 0U,
-        };
-        vtq_fill_spv_stage(&out_stages[0], 1U, vtq_div_ceil_u32(orig_m, VTQ_TRELLIS_SUPER_ROWS),
-                           p.padded_k / VTQ_TRELLIS_TILE_COLS, 1U, &dargs, sizeof(dargs));
-        vtq_fill_spv_stage(&out_stages[1], VELRI_EXT_SPIRV_BUILTIN_GEMM_F32X_F16W,
-                           vtq_div_ceil_u32(orig_m, 64U), vtq_div_ceil_u32(rows, 64U), 1U, &gargs,
-                           sizeof(gargs));
-        *out_num_stages = 2U;
-        *out_scratch_used_bytes = deq_bytes;
-        return VELRI_OK;
-    }
 
     vtq_spv_linear_args targs = {
         .x = ctx->input_bda[0],
@@ -428,8 +348,14 @@ static velri_status vtq_trellis_spirv_encode(
         .slice_cols = (uint32_t)op->inputs[4].dims[1],
         .flags = (has_bias ? 1U : 0U) | (dr_f16 ? 2U : 0U),
     };
-    vtq_fill_spv_stage(&out_stages[0], 0U, vtq_div_ceil_u32(orig_m, VTQ_TRELLIS_SUPER_ROWS),
-                       vtq_div_ceil_u32(rows, 4U), 1U, &targs, sizeof(targs));
+    if (vtq_trellis_prefill_coopmat_eligible(rows, orig_m, &ctx->caps)) {
+        vtq_fill_spv_stage(&out_stages[0], 1U, vtq_div_ceil_u32(orig_m, VTQ_TRELLIS_PREFILL_BN_VAL),
+                           vtq_div_ceil_u32(rows, VTQ_TRELLIS_PREFILL_BM_VAL), 1U, &targs,
+                           sizeof(targs));
+    } else {
+        vtq_fill_spv_stage(&out_stages[0], 0U, vtq_div_ceil_u32(orig_m, VTQ_TRELLIS_SUPER_ROWS),
+                           vtq_div_ceil_u32(rows, 4U), 1U, &targs, sizeof(targs));
+    }
     *out_num_stages = 1U;
     *out_scratch_used_bytes = 0U;
     return VELRI_OK;
@@ -462,6 +388,16 @@ static const velri_ext_spirv_provider_v1 k_vtq_trellis_spirv_provider = {
     .query = vtq_trellis_spirv_query,
     .encode = vtq_trellis_spirv_encode,
 };
+#endif
+
+#if __has_include(<velri_lib/backend_vulkan_ext.h>)
+const velri_ext_spirv_provider_v1 *velri_vtq_trellis_spirv_provider(void) {
+#if VELRI_VTQ_HAS_SPIRV_EXT
+    return &k_vtq_trellis_spirv_provider;
+#else
+    return nullptr;
+#endif
+}
 #endif
 
 static velri_status vtq_register_ext_op_providers(velri_context *vl_ctx,
