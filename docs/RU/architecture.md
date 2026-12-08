@@ -4,7 +4,7 @@
 
 **Velri** отвечает за уровень моделей и инференса: загрузку файлов модели и весов, сборку архитектур из переиспользуемых блоков, применение правил размещения, управление сеансами и генерацией. Все вычисления, граф запуска кернелов и бэкенды устройств инкапсулированы в библиотеке **`velri-lib/`** ([velri-lib/docs/RU/architecture.md](../../velri-lib/docs/RU/architecture.md)).
 
-**Статус:** реализованы и протестированы `VelriLib::velri` (много-ISA C23 CPU + опциональный GLSL 460 / Vulkan 1.3 с DAG-анализом барьеров, захватом командных буферов decode, FlashDecoding Split-KV и общими WEIGHT/STATE-аренами), потоковый C23 JSON и каскадное размещение (`src/json/json.c`, `src/config/placement.{h,c}`), внутренние переиспользуемые блоки и именованный построитель размещения (`src/blocks/`), плагинная система форматов весов (`src/formats/<name>/`, начиная с `.vtq` v2), BPE-токенизатор на типизированном источнике (`src/tokenizer/`), слой моделей (`src/models/`: GPT-2, Llama/Qwen2), публичный C23 рантайм движка (`include/velri/velri.h`, `src/runtime/`), а также UNIX-CLI и OpenAI HTTP-сервер (`apps/`). Дальнейшие семейства моделей и инструменты описаны в [roadmap.md](roadmap.md).
+**Статус:** реализованы и протестированы `VelriLib::velri` (много-ISA C23 CPU + опциональный GLSL 460 / Vulkan 1.3 с DAG-анализом барьеров, захватом командных буферов decode, FlashDecoding Split-KV и общими WEIGHT/STATE-аренами), потоковый C23 JSON и каскадное размещение (`src/json/json.c`, `src/config/placement.{h,c}`), внутренние переиспользуемые блоки и именованный построитель размещения (`src/blocks/`), плагинная система форматов весов (`src/formats/<name>/`, начиная с `.vtq` v2), чистый C23 токенизатор по спецификации (`src/tokenizer/`: `BPE`, `Unigram`, `WordPiece`, `WordLevel`, SentencePiece `.model`, `tiktoken`, HF `tokenizer.json` поверх вшитых Oniguruma + utf8proc), слой моделей (`src/models/`: GPT-2, Llama/Qwen2), публичный C23 рантайм движка (`include/velri/velri.h`, `src/runtime/`), а также UNIX-CLI и OpenAI HTTP/SSE-сервер (`apps/`). Дальнейшие семейства моделей и инструменты описаны в [roadmap.md](roadmap.md).
 
 ---
 
@@ -34,9 +34,9 @@ flowchart TD
 | :--- | :--- | :--- |
 | Velri: `include/velri/` | Есть | Публичный C23 API движка (`Context`, `Model`, `Program`, `Session`, `Cancel`) |
 | Velri: `src/blocks/` | Есть | Внутренние переиспользуемые блоки (`norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`), именованный `velri_manifest`, построитель размещения (`velri_model_builder`), расчёт KV-кэша и хуки форматов поверх `velri_lib/*` |
-| Velri: `src/models/`, `src/config/`, `src/formats/`, `src/tokenizer/` | Есть | Автообнаруживаемые адаптеры семейств (`gpt2`, `llama`), каскадный JSON-конфиг, автообнаруживаемые плагины форматов весов (`src/formats/<name>/`), BPE-токенизатор на типизированном источнике |
-| Velri: `src/runtime/` | Есть (база) | Единый и двухплановый рантайм без дублирования памяти, сеансы, чанковый prefill, семплирование без аллокаций |
-| Velri: `apps/` | План | Токенизация, чат-шаблоны, CLI (`inspect`, `run`, `chat`, `bench`) и опциональный HTTP/SSE-сервер |
+| Velri: `src/models/`, `src/config/`, `src/formats/`, `src/tokenizer/` | Есть | Автообнаруживаемые адаптеры семейств (`gpt2`, `llama`), каскадный JSON-конфиг, автообнаруживаемые плагины форматов весов (`src/formats/<name>/`), токенизатор по спецификации (`BPE`/`Unigram`/`WordPiece`/`WordLevel`, `formats/{hf,sentencepiece,tiktoken}.c`) |
+| Velri: `src/runtime/` | Есть | Единый и двухплановый рантайм без дублирования памяти, сеансы, батчинг (`BatchEngine`), чанковый prefill, семплирование без аллокаций |
+| Velri: `apps/` | Есть | UNIX-CLI (`apps/cli/`: `velri inspect`, `velri serve`) и встроенный OpenAI-совместимый HTTP/1.1 + SSE-сервер без зависимостей (`apps/oai/`: `velri_oai`, чат-шаблоны, paged-KV батчинг) |
 | Velri: `tests/integration/` | Есть | Проверка подключения публичного C API и CMake-пакета `VelriLib` |
 | `velri-lib/` | Есть | Тензоры, граф, `builder.h` + генераторы регионов (`velri_region_sdpa`), планировщик памяти, много-ISA C23 CPU-кернелы и GLSL 460 → SPIR-V 1.6 Vulkan-шейдеры, `velri_pool` ([подробнее](../../velri-lib/docs/RU/architecture.md)) |
 
@@ -99,13 +99,13 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 | Загрузка функций Vulkan | [volk](https://github.com/zeux/volk) (MIT, C) | План | Внутренний слой Vulkan в `velri-lib`; отдельные таблицы на устройство |
 | Аллокатор памяти GPU | [VMA](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) (MIT, C++/C API) | План | Внутри Vulkan-бэкенда (время жизни ресурсов задаёт планировщик `velri-lib`) |
 | Разбор JSON (конфиг и метаданные) | Встроенный zero-dependency C23 потоковый сканер (`include/velri/json.h`, `src/json/json.c`) | Активно | Загрузка конфига, футер `.vtq` и HTTP-запросы; 0 B аллокаций, на горячем пути JSON нет |
-| C-тесты и фикстуры | [Unity](https://github.com/ThrowTheSwitch/Unity) (MIT) + CTest + Python | План / CTest есть | Автотесты и генерация независимых численных фикстур |
+| Unicode и regex токенизатора | Вшитые чистые C [utf8proc v2.10.0](https://github.com/JuliaStrings/utf8proc) (MIT) + урезанная UTF-8 [Oniguruma v6.9.10](https://github.com/kkos/oniguruma) (BSD-2-Clause) в `third_party/` | Активно | Встроены в `src/tokenizer/` (офлайн-сборка, 0 внешних runtime-библиотек) |
+| HTTP/1.1 + SSE-сервер | Встроенный zero-dependency C23-сервер (`apps/oai/`) | Активно | Опциональный OpenAI-совместимый сервер `/v1/chat/completions` и `/v1/completions` |
+| C-тесты и фикстуры | CTest + наборы тестов C23 + Python-фаззер и сверка (`tools/fuzz_tokenizer.py`) | Активно | Автотесты, дифференциальный фаззинг токенизатора и проверка архитектурных границ |
 
 CPU-сборка не требует Vulkan SDK; выключенные бэкенды не добавляют своих заголовков и библиотек в сборку.
 
-### Необязательные кандидаты на более поздние этапы
-- **Токенизация:** [utf8proc](https://github.com/JuliaStrings/utf8proc) (нормализация/категории Unicode) и [PCRE2](https://github.com/PCRE2Project/pcre2) (pre-tokenization regex) — кандидаты; готового токенизатора и Jinja-движка чат-шаблонов они не заменяют, окончательный выбор делается на реальных моделях с проверкой точных `token IDs`.
-- **HTTP/SSE-сервер:** [CivetWeb](https://github.com/civetweb/civetweb) — кандидат для отдельного приложения `serve` (нужна проверка потоковой выдачи, backpressure и отмены).
+### Внешние контрольные ориентиры
 - **Контрольные BLAS-реализации для бенчмарков:** BLIS / OpenBLAS — только как внешний ориентир в тестах/замерах, не зависимость движка.
 
 ### Правила подключения зависимостей

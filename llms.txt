@@ -7,7 +7,7 @@
 - **Implementation language:** Pure C23 (including multi-ISA CPU kernels) and GLSL 460 → SPIR-V 1.6 AOT Vulkan compute shaders — **not** Rust and **not** CUDA.
 - **Backends:** Built-in CPU (portable base, x86-64 AVX2, AVX-512 / VNNI, ARM64, RISC-V 64 / RVV 1.0) and optional Vulkan 1.3 / SPIR-V 1.6 compute (`VK_KHR_cooperative_matrix`, FlashAttention-2, Split-KV).
 - **Runtime dependencies:** Zero runtime dependency on Python, PyTorch, LLVM, shader compilers, or CUDA; `glslc`/`glslangValidator` is build-time only (for Vulkan builds). Zero heap allocations per inference step after `prepare`.
-- **Container, I/O & Server:** Self-contained `.vtq` v2 container loader (multi-shard dense F32/F16/BF16/W8A8 + `vtq.trellis_16x256` quantized ExtOp plugin), double-buffered `2×16 MiB` `O_DIRECT` streaming + Vulkan 4×16 MiB WC upload ring (`5.63 GB/s` cold NVMe on GPT-2 XL F32), zero-dependency BPE tokenizer, standalone OpenAI-compatible HTTP/1.1 + SSE server module (`apps/oai/` / `velri_oai`, with shared paged-KV continuous batching), and UNIX-style CLI (`apps/cli/` / `velri serve` & `velri inspect`).
+- **Container, I/O & Server:** Self-contained `.vtq` v2 container loader (multi-shard dense F32/F16/BF16/W8A8 + `vtq.trellis_16x256` quantized ExtOp plugin with single-source multi-ISA C23 CPU kernels `base`/`avx2`/`avx512` up to `2.99 TFLOPS` and `0 B` VRAM scratch Vulkan CoopMat F16 tile-dequantization), double-buffered `2×16 MiB` `O_DIRECT` streaming + Vulkan 4×16 MiB WC upload ring (`5.63 GB/s` cold NVMe on GPT-2 XL F32), spec-compliant pure-C23 tokenizer (`BPE`, `Unigram`, `WordPiece`, `WordLevel`, SentencePiece `.model`, `tiktoken`, HF `tokenizer.json` via vendored Oniguruma + utf8proc; `0` mismatches vs HF `tokenizers` across 40 tokenizers), standalone OpenAI-compatible HTTP/1.1 + SSE server module (`apps/oai/` / `velri_oai`, with shared paged-KV continuous batching), and UNIX-style CLI (`apps/cli/` / `velri serve` & `velri inspect`).
 - **Quantization format:** **VTQ** (*Velri Trellis Quant*, `.vtq` v2, 1.5–6.0 bpw `16×256` supertiles), developed in [vtq-research](https://github.com/velri-inference/vtq-research). VTQ supersedes earlier `LTQ` and `.liqk` research prototypes.
 - **License:** MIT License (`MIT`).
 - **Author / Organization:** Vemloir / [velri-inference](https://github.com/velri-inference).
@@ -19,9 +19,12 @@
   - AMD Ryzen 9 9950X (16 cores, AVX2): **61.07 tok/s** (`1048.04 ms` for 64 tokens; W8A8 projections at `91.57%` of measured streaming memory ceiling).
   - AMD Ryzen 9 9950X (16 cores, AVX-512): **60.12 tok/s** (`1064.62 ms` for 64 tokens; W8A8 projections at `91.14%` of streaming ceiling).
   - NVIDIA RTX 5070 Ti (Vulkan 1.3): **563.16 tok/s** (`113.64 ms` for 64 tokens; W8A8 projections at `76.69%` of streaming ceiling, up to `95.84%` on `32000×2048` lm_head).
-- **Velri-lib dense CPU GEMM/GEMV** (AMD Ryzen 9 9950X, 16 physical cores, `bench_cpu`):
-  - `1024×4096×4096` GEMM: `4.02 TFLOPS` (FP32), `4.07 TFLOPS` (FP16->FP32), `4.20 TFLOPS` (BF16->FP32), `4.16 TFLOPS` (F32×BF16, `4.29 TFLOPS` at 256 rows), `2.02 TFLOPS` (FP64), `17.87 TOPS` (W8A8 packed, `80.3%` of measured VNNI peak).
-  - Cold-DRAM single-token GEMV: `66.4–71.3 GB/s` across all 7 modes.
+- **Stage 10 Session Roofline (`bench_session --roofline`, RTX 5070 Ti & Ryzen 9 9950X 16t):**
+  - GPT-2-XL 1.5B F32 decode: **8.74–8.77 ms/tok** (`114 tok/s`, **90.4%–90.7%** STREAM on RTX 5070 Ti); **94.4–99.1 ms/tok** (`66.1–66.5 GB/s`, **93.2%–99.1%** STREAM on Ryzen 9 9950X 16t; prefill `p512` **92.4%** PeakGEMM).
+  - Large Llama (`ctx 64–2048`) decode: **94.0%–99.6%** STREAM (Vulkan F32/F16/BF16), **87.0%–91.7%** (Vulkan W8A8, up to `977 tok/s`), **90.9%–102.7%** (CPU 16t across F32/F16/BF16/W8A8); prefill `p512`: **75.0 TFLOPS** (`93.6%` PeakGEMM, Vulkan F16 `--f16-matmul`), **72.5 TFLOPS** (`91.1%`, Vulkan BF16), **158.7 TFLOPS** (Vulkan W8A8), **4.40–4.71 TFLOPS** (`102.5%–107.2%` PeakGEMM, CPU 16t).
+- **Velri-lib dense kernel roofline** (Ryzen 9 9950X 16c `bench_cpu` & RTX 5070 Ti `bench_vulkan`):
+  - CPU `1024×4096×4096` GEMM: `4.36 TFLOPS` (FP32), `4.26 TFLOPS` (FP16->FP32), `8.64–8.78 TFLOPS` (BF16->FP32 AVX-512 `vdpbf16ps`), `4.49 TFLOPS` (F32×BF16, `80.5%` FP32 FMA), `2.03 TFLOPS` (FP64), `18.16 TOPS` (W8A8 packed, `82.0%` VNNI peak); Cold-DRAM GEMV: `66.7–71.2 GB/s`.
+  - Vulkan `512×14336×4096` GEMM: `25.14 TFLOPS` (FP32), `86.78 TFLOPS` (CoopMat F16, `90.5%` silicon), `86.35 TFLOPS` (CoopMat BF16, `90.3%` silicon), `236.5 TOPS` (W8A8 `512×4096²`); `14336×4096` GEMV: `790–800 GB/s` (`97.0%–98.2%` of `814 GB/s` Read BW).
 
 ## Core Documentation
 
@@ -38,7 +41,7 @@
 ## Velri Ecosystem
 
 - [Velri Engine](https://github.com/velri-inference/velri): Native C23 LLM inference runtime, placement planner, and model composition.
-- [Velri-lib](https://github.com/velri-inference/velri-lib): Standalone C23 computation library (tensor views, liveness planner, multi-ISA C23 CPU kernels, 114 Vulkan GLSL 460 → SPIR-V 1.6 shaders).
+- [Velri-lib](https://github.com/velri-inference/velri-lib): Standalone C23 computation library (tensor views, liveness planner, 59 multi-ISA C23 CPU kernels, 117 Vulkan GLSL 460 → SPIR-V 1.6 shaders).
 - [VTQ Research](https://github.com/velri-inference/vtq-research): Velri Trellis Quant (`.vtq` v2) format, CUDA/AVX2 kernels, and end-to-end KLD benchmarks vs EXL3 and GGUF.
 - [Velri Hub](https://velri-inference.github.io/): Unified project website and full ecosystem index ([llms-full.txt](https://velri-inference.github.io/llms-full.txt)).
 

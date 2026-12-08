@@ -4,7 +4,7 @@
 
 Этот документ задаёт единые правила замеров для `Velri` и `Velri-lib`, чтобы сравнения кернелов (между ISA-профилями **CPU**, шейдерами **Vulkan** и внешними ориентирами) оставались честными и воспроизводимыми.
 
-**Что есть сейчас:** в `velri-lib/` работают верификаторы и бенчмарки `bench_cpu` (много-ISA C23 CPU поверх `velri_pool`) и `bench_vulkan` (GLSL 460 → SPIR-V 1.6 при `vulkan` в `-DVELRI_BACKENDS`, см. [kernels.md](../../velri-lib/docs/RU/kernels.md)). Прежний ручной C23/SIMD-набор сохранён для исторических сравнений на ветке `archive/c23-cpu-legacy`. Сырые отчёты и профили хранятся локально в игнорируемом `docs/benchmarks/`.
+**Что есть сейчас:** в `velri-lib/` работают бенчмарки `bench_cpu` (много-ISA C23 CPU поверх `velri_pool` с пиннингом физических ядер и калибровкой потолков STREAM Read/Copy, FP32/FP64 FMA, BF16 VNNI и INT8 VNNI) и `bench_vulkan` (GLSL 460 → SPIR-V 1.6 при `vulkan` в `-DVELRI_BACKENDS`, калибрующий VRAM Read/Copy, FP32 и CoopMat F16/BF16/INT8; см. [kernels.md](../../velri-lib/docs/RU/kernels.md)), а в корне `Velri` — `bench_session --roofline` (и `--f16-matmul`) для сквозных замеров prefill/decode против измеренных потолков и бюджетов scratch. Прежний ручной C23/SIMD-набор сохранён для исторических сравнений на ветке `archive/c23-cpu-legacy`. Сырые отчёты и профили хранятся локально в игнорируемом `docs/benchmarks/`.
 
 ---
 

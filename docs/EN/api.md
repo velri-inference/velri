@@ -4,7 +4,7 @@
 
 This document defines the target public **C23 engine API** (`include/velri/`) and planned applications built on top of it. Internal computation, backends, and graphs belong to `velri-lib` ([velri-lib/docs/EN/architecture.md](../../velri-lib/docs/EN/architecture.md)); `Velri` owns models, sessions, and generation.
 
-**Status:** the public C23 engine API ([`include/velri/velri.h`](../../include/velri/velri.h), [`include/velri/json.h`](../../include/velri/json.h)), runtime (`src/runtime/{context,model,program,session,batch,sampler}.c`), plug-in weight format registry (`velri_model_load_file`, with `.vtq` v2 built in), typed-source BPE tokenizer (`velri_tokenizer_load_from_file`, `velri_tokenizer_load_from_model`), chat-template configuration (`velri_config_get_server`), UNIX CLI (`velri inspect` / `velri serve`), and OpenAI-compatible HTTP/SSE server (`apps/oai/`) are implemented and verified.
+**Status:** the public C23 engine API ([`include/velri/velri.h`](../../include/velri/velri.h), [`include/velri/json.h`](../../include/velri/json.h)), runtime (`src/runtime/{context,model,program,session,batch,sampler}.c`), plug-in weight format registry (`velri_model_load_file`, with `.vtq` v2 built in), spec-compliant multi-model tokenizer (`velri_tokenizer_load_from_file`, `velri_tokenizer_load_from_model`, `velri_tokenizer_encode_ex` supporting `BPE`/`Unigram`/`WordPiece`/`WordLevel`, SentencePiece `.model`, `tiktoken`, and HF `tokenizer.json`), chat-template configuration (`velri_config_get_server`), UNIX CLI (`velri inspect` / `velri serve`), and OpenAI-compatible HTTP/SSE server (`apps/oai/`) are implemented and verified.
 
 ---
 
@@ -56,22 +56,20 @@ The caller can bind weights directly from an immutable, read-only file mapping a
 ## 4. Tokenizers and Chat Templates
 
 Tokenization and chat formatting are adapters above the compute core and are verified independently:
-- container formats supply tokenizer definitions through a format-agnostic typed `velri_tokenizer_source` (vocab entries with added/special/strip flags, explicit BPE merges, special token IDs, pre-tokenizer/decoder mode, chat template; BPE requires explicit merges and does not use token scores/ranks); HuggingFace `tokenizer.json` is parsed into the same typed source so JSON and binary formats share one tokenizer builder;
+- container formats supply tokenizer definitions through a format-agnostic typed `velri_tokenizer_source` or HF JSON buffers without coupling `src/tokenizer/` to `src/formats/`; the built-in pipeline implements all 4 models (`BPE`, Viterbi `Unigram`, `WordPiece`, `WordLevel`), 13 normalizers, 11 pre-tokenizers, 10 decoders, and `SentencePiece` `.model` / `tiktoken` / HF `tokenizer.json` adapters (backed by vendored Oniguruma + utf8proc and differentially verified with 0 mismatches vs HF `tokenizers` across 40 tokenizers);
 - tokenizers are tested for exact `token IDs`, special tokens, Unicode normalization, byte fallback, and streaming detokenization;
 - chat templates are verified separately; an unsupported template is never silently approximated (only via explicit user opt-in);
 - model metadata separates text, `reasoning`, and `tool call` output events.
 
 ---
 
-## 5. Planned CLI and HTTP/SSE
+## 5. CLI and HTTP/SSE Applications
 
-| Command | Purpose |
-| :--- | :--- |
-| `inspect` | Display available backends/devices, requested vs. resolved placement, active settings, and available memory accounting |
-| `run`, `chat` | Run generation or interactive chat over the C API |
-| `probe`, `bench` | Measure hardware ceilings, individual operations, and full model steps with recorded conditions |
-| `pack` | Standalone weight repacking with explicit layout versioning |
-| `quantize` | Separate weight calibration and quantization tool |
-| `serve` | Optional HTTP/SSE server over the runtime |
+| Command / Tool | Status | Purpose |
+| :--- | :--- | :--- |
+| `velri inspect` | Implemented | Display available backends/devices, requested vs. resolved placement, active settings, and available memory accounting (text or `--json`) |
+| `velri serve` | Implemented | Zero-dependency OpenAI-compatible HTTP/1.1 + SSE server (`apps/oai/`: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, paged-KV batching) |
+| `bench_session` / `bench_cpu` / `bench_vulkan` | Implemented (`-DVELRI_BUILD_BENCHMARKS=ON`) | Calibrate hardware ceilings and measure individual operations and full model steps (`--roofline`, `--f16-matmul`) |
+| `run`, `chat`, `pack`, `quantize` | Planned | Direct interactive CLI generation, standalone weight repacking, and weight calibration/quantization tools |
 
 The HTTP layer translates requests into runtime commands, bounds request and output queues (applying backpressure or cancelling slow clients), and triggers cancellation with proper device drain on client disconnect.

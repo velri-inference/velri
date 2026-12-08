@@ -4,7 +4,7 @@
 
 This document sets uniform benchmarking rules across `Velri` and `Velri-lib` so kernel comparisons (across **CPU** ISA profiles, **Vulkan** SPIR-V shaders, and external baselines) remain honest and reproducible.
 
-**What works today:** `velri-lib/` ships `bench_cpu` (multi-ISA C23 CPU over `velri_pool`) and `bench_vulkan` (GLSL 460 → SPIR-V 1.6 when `vulkan` is in `-DVELRI_BACKENDS`, see [kernels.md](../../velri-lib/docs/EN/kernels.md)). The earlier handwritten C23/SIMD suite is preserved for historical comparisons on branch `archive/c23-cpu-legacy`. Raw reports and profiles stay locally in gitignored `docs/benchmarks/`.
+**What works today:** `velri-lib/` ships `bench_cpu` (multi-ISA C23 CPU over `velri_pool`, calibrating physical-core pinned STREAM Read/Copy, FP32/FP64 FMA, BF16 VNNI, and INT8 VNNI ceilings) and `bench_vulkan` (GLSL 460 → SPIR-V 1.6 when `vulkan` is in `-DVELRI_BACKENDS`, calibrating VRAM Read/Copy, FP32, and CoopMat F16/BF16/INT8 ceilings; see [kernels.md](../../velri-lib/docs/EN/kernels.md)), while root `Velri` ships `bench_session --roofline` (plus `--f16-matmul`) for full end-to-end prefill/decode reporting against measured ceilings and scratch budgets. The earlier handwritten C23/SIMD suite is preserved for historical comparisons on branch `archive/c23-cpu-legacy`. Raw reports and profiles stay locally in gitignored `docs/benchmarks/`.
 
 ---
 

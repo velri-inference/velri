@@ -4,7 +4,7 @@
 
 **Velri** owns the model and inference layer: loading model files and weights, composing architectures from reusable blocks, resolving placement rules, and managing sessions and generation. All computation, kernel launch graphs, and device backends live inside **`velri-lib/`** ([velri-lib/docs/EN/architecture.md](../../velri-lib/docs/EN/architecture.md)).
 
-**Status:** `VelriLib::velri` (multi-ISA C23 CPU + opt-in GLSL 460 / Vulkan 1.3 with DAG barrier elision, persistent captured decode graphs, FlashDecoding Split-KV, and shared cross-plan WEIGHT/STATE arenas), streaming C23 JSON + cascading placement (`src/json/json.c`, `src/config/placement.{h,c}`), engine-internal reusable blocks & named placement builder (`src/blocks/`), plug-in weight formats (`src/formats/<name>/`, starting with `.vtq` v2), typed-source BPE tokenizer (`src/tokenizer/`), engine layer/architecture composition (`src/models/`: GPT-2, Llama/Qwen2), public C23 engine runtime (`include/velri/velri.h`, `src/runtime/`), and UNIX CLI / OpenAI HTTP server (`apps/`) are implemented and tested. Further model families and tooling follow in [roadmap.md](roadmap.md).
+**Status:** `VelriLib::velri` (multi-ISA C23 CPU + opt-in GLSL 460 / Vulkan 1.3 with DAG barrier elision, persistent captured decode graphs, FlashDecoding Split-KV, and shared cross-plan WEIGHT/STATE arenas), streaming C23 JSON + cascading placement (`src/json/json.c`, `src/config/placement.{h,c}`), engine-internal reusable blocks & named placement builder (`src/blocks/`), plug-in weight formats (`src/formats/<name>/`, starting with `.vtq` v2), spec-compliant pure-C23 tokenizer (`src/tokenizer/`: `BPE`, `Unigram`, `WordPiece`, `WordLevel`, SentencePiece `.model`, `tiktoken`, HF `tokenizer.json` via vendored Oniguruma + utf8proc), engine layer/architecture composition (`src/models/`: GPT-2, Llama/Qwen2), public C23 engine runtime (`include/velri/velri.h`, `src/runtime/`), and UNIX CLI / OpenAI HTTP/SSE server (`apps/`) are implemented and tested. Further model families and tooling follow in [roadmap.md](roadmap.md).
 
 ---
 
@@ -34,9 +34,9 @@ flowchart TD
 | :--- | :--- | :--- |
 | Velri: `include/velri/` | Implemented | Public C23 engine API (`Context`, `Model`, `Program`, `Session`, `Cancel`) |
 | Velri: `src/blocks/` | Implemented | Engine-internal reusable blocks (`norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`), named `velri_manifest`, placement builder (`velri_model_builder`), KV-cache sizing, and format hooks over `velri_lib/*` |
-| Velri: `src/models/`, `src/config/`, `src/formats/`, `src/tokenizer/` | Implemented | Auto-discovered family adapters (`gpt2`, `llama`), cascading JSON placement, auto-discovered plug-in weight formats (`src/formats/<name>/`), typed-source BPE tokenizer |
-| Velri: `src/runtime/` | Implemented (core) | Dual-plan zero-duplication runtime, sessions, chunked prefill, zero-alloc deterministic sampling |
-| Velri: `apps/` | Planned | Tokenization, chat templates, CLI (`inspect`, `run`, `chat`, `bench`), and optional HTTP/SSE server |
+| Velri: `src/models/`, `src/config/`, `src/formats/`, `src/tokenizer/` | Implemented | Auto-discovered family adapters (`gpt2`, `llama`), cascading JSON placement, auto-discovered plug-in weight formats (`src/formats/<name>/`), spec-compliant multi-model tokenizer (`BPE`/`Unigram`/`WordPiece`/`WordLevel`, `formats/{hf,sentencepiece,tiktoken}.c`) |
+| Velri: `src/runtime/` | Implemented | Dual-plan zero-duplication runtime, sessions, continuous batching (`BatchEngine`), chunked prefill, zero-alloc deterministic sampling |
+| Velri: `apps/` | Implemented | UNIX CLI (`apps/cli/`: `velri inspect`, `velri serve`) and zero-dependency OpenAI-compatible HTTP/1.1 + SSE server (`apps/oai/`: `velri_oai`, chat templates, paged-KV batching) |
 | Velri: `tests/integration/` | Implemented | Public C API consumer check and installed `VelriLib` package test |
 | `velri-lib/` | Implemented | Tensors, graph IR, `builder.h` + region emitters (`velri_region_sdpa`), liveness planner, multi-ISA C23 CPU kernels & GLSL 460 → SPIR-V 1.6 Vulkan shaders, `velri_pool` ([details](../../velri-lib/docs/EN/architecture.md)) |
 
@@ -99,13 +99,13 @@ cmake --build build-pkg && ctest --test-dir build-pkg --output-on-failure
 | Vulkan loader | [volk](https://github.com/zeux/volk) (MIT, C) | Planned | Internal Vulkan layer in `velri-lib`; per-device dispatch tables |
 | GPU memory allocator | [VMA](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) (MIT, C++/C API) | Planned | Internal to Vulkan backend (`velri-lib` planner owns lifetimes) |
 | JSON parsing (config & metadata) | Built-in zero-dependency C23 streaming scanner (`include/velri/json.h`, `src/json/json.c`) | Active | Load time & server requests; 0 B heap allocs, zero JSON on hot paths |
-| C unit tests & fixtures | [Unity](https://github.com/ThrowTheSwitch/Unity) (MIT) + CTest + Python | Planned / CTest active | Automated tests and independent numerical fixture generation |
+| Tokenizer Unicode & regex | Vendored pure-C [utf8proc v2.10.0](https://github.com/JuliaStrings/utf8proc) (MIT) + pruned UTF-8 [Oniguruma v6.9.10](https://github.com/kkos/oniguruma) (BSD-2-Clause) in `third_party/` | Active | Built into `src/tokenizer/` (offline, zero external runtime libs) |
+| HTTP/1.1 + SSE server | Built-in zero-dependency C23 server (`apps/oai/`) | Active | Optional OpenAI-compatible `/v1/chat/completions` & `/v1/completions` server |
+| C unit tests & fixtures | CTest + C23 test suites + Python fuzz/parity fixtures (`tools/fuzz_tokenizer.py`) | Active | Automated tests, differential tokenizer fuzzing, and architecture boundary checks |
 
 CPU-only builds never require the Vulkan SDK; disabled backends add zero headers or libraries.
 
-### Optional candidates for later stages
-- **Tokenization:** [utf8proc](https://github.com/JuliaStrings/utf8proc) (Unicode normalization/categories) and [PCRE2](https://github.com/PCRE2Project/pcre2) (pre-tokenization regex) are candidates; neither replaces a full tokenizer or Jinja chat-template engine, which will be validated against exact `token IDs` on real models.
-- **HTTP/SSE server:** [CivetWeb](https://github.com/civetweb/civetweb) is a candidate for the optional `serve` app (pending streaming, backpressure, and cancellation checks).
+### Optional external baselines
 - **Reference BLAS for benchmarks:** BLIS / OpenBLAS as external comparison baselines only, never engine dependencies.
 
 ### Dependency rules
