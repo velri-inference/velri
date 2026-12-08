@@ -88,6 +88,30 @@ bool velri_vtq_has_suffix(const char *s, const char *suffix) {
     return sl >= fl && memcmp(s + sl - fl, suffix, fl) == 0;
 }
 
+velri_rc velri_vtq_canonicalize_name(const char *native_name, char *out_canonical, size_t out_cap) {
+    if (!native_name || !out_canonical || out_cap == 0U) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    static const char k_lm_prefix[] = "model.language_model.";
+    static const size_t k_lm_prefix_len = sizeof(k_lm_prefix) - 1U; /* 21 */
+    if (strncmp(native_name, k_lm_prefix, k_lm_prefix_len) == 0) {
+        const char *rest = native_name + k_lm_prefix_len;
+        size_t rest_len = strlen(rest);
+        if (6U + rest_len >= out_cap) {
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        memcpy(out_canonical, "model.", 6U);
+        memcpy(out_canonical + 6U, rest, rest_len + 1U);
+        return VELRI_RC_OK;
+    }
+    size_t len = strlen(native_name);
+    if (len >= out_cap) {
+        return VELRI_RC_ERR_OVERFLOW;
+    }
+    memcpy(out_canonical, native_name, len + 1U);
+    return VELRI_RC_OK;
+}
+
 #define has_suffix velri_vtq_has_suffix
 
 static velri_rc add_tensor_entry(struct velri_format_reader *rd, const velri_format_tensor_desc *td,
@@ -157,7 +181,11 @@ static velri_rc parse_single_tensor(velri_json_reader *r, struct velri_format_re
 
     velri_format_tensor_desc td;
     memset(&td, 0, sizeof(td));
-    snprintf(td.name, sizeof(td.name), "%s", name);
+    velri_rc crc = velri_vtq_canonicalize_name(name, td.name, sizeof(td.name));
+    if (crc != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "vtq: canonical name overflow for '%s'", name);
+        return crc;
+    }
     size_t item_bytes = 0U;
     uint64_t rel_off = 0U;
     uint32_t seen = 0U;
@@ -243,8 +271,8 @@ static velri_rc parse_single_tensor(velri_json_reader *r, struct velri_format_re
         velri_set_errf(err_msg, err_cap, "vtq: tensor '%s' payload exceeds data area", name);
         return VELRI_RC_ERR_INVALID;
     }
-    if (strcmp(name, VELRI_VTQ_CODECS_TENSOR_NAME) == 0) {
-        velri_set_errf(err_msg, err_cap, "vtq: reserved tensor name '%s'", name);
+    if (strcmp(td.name, VELRI_VTQ_CODECS_TENSOR_NAME) == 0) {
+        velri_set_errf(err_msg, err_cap, "vtq: reserved tensor name '%s'", td.name);
         return VELRI_RC_ERR_INVALID;
     }
     td.shard_index = shard_idx;
@@ -453,6 +481,12 @@ static void vtq_close(velri_format_reader *reader) {
     free(reader->hash_buckets);
     free(reader->chat_template_buf);
     free(reader->codecs);
+    if (reader->int_buffers) {
+        for (uint32_t i = 0U; i < reader->num_int_buffers; ++i) {
+            free(reader->int_buffers[i].values);
+        }
+        free(reader->int_buffers);
+    }
     free(reader);
 }
 
@@ -720,6 +754,7 @@ static velri_rc vtq_parse_rope_scaling(velri_json_reader *r, velri_hf_config *cf
         {"beta_fast", offsetof(velri_hf_config, rope_yarn_beta_fast)},
         {"beta_slow", offsetof(velri_hf_config, rope_yarn_beta_slow)},
         {"mscale", offsetof(velri_hf_config, rope_yarn_mscale)},
+        {"rope_theta", offsetof(velri_hf_config, rope_theta)},
     };
     char rs_type_str[64] = {0};
     bool has_rope_type_key = false;
@@ -729,30 +764,56 @@ static velri_rc vtq_parse_rope_scaling(velri_json_reader *r, velri_hf_config *cf
     while ((rst = velri_json_next_member(r, &rs_it, &rk, &rs_more)) == VELRI_RC_OK && rs_more) {
         if (velri_json_str_eq(rk, "rope_type") ||
             (!has_rope_type_key && velri_json_str_eq(rk, "type"))) {
-            size_t rlen = 0U;
-            if (velri_json_read_string_buf(r, rs_type_str, sizeof(rs_type_str), &rlen) != VELRI_RC_OK) {
-                velri_set_errf(err_msg, err_cap, "vtq: invalid rope_scaling type");
-                return VELRI_RC_ERR_INVALID;
+            if (velri_json_peek(r) == VELRI_JSON_NULL) {
+                (void)velri_json_read_null(r);
+            } else {
+                size_t rlen = 0U;
+                if (velri_json_read_string_buf(r, rs_type_str, sizeof(rs_type_str), &rlen) !=
+                    VELRI_RC_OK) {
+                    velri_set_errf(err_msg, err_cap, "vtq: invalid rope_scaling type");
+                    return VELRI_RC_ERR_INVALID;
+                }
+                if (velri_json_str_eq(rk, "rope_type")) has_rope_type_key = true;
             }
-            if (velri_json_str_eq(rk, "rope_type")) has_rope_type_key = true;
+        } else if (velri_json_str_eq(rk, "partial_rotary_factor")) {
+            if (velri_json_peek(r) == VELRI_JSON_NULL) {
+                (void)velri_json_read_null(r);
+            } else {
+                double dv = 0.0;
+                if (velri_json_read_f64(r, &dv) != VELRI_RC_OK || !isfinite(dv) || dv <= 0.0 ||
+                    dv > 1.0) {
+                    velri_set_errf(err_msg, err_cap, "vtq: invalid rope_parameters.partial_rotary_factor");
+                    return VELRI_RC_ERR_INVALID;
+                }
+                cfg->partial_rotary_factor = dv;
+                cfg->has_partial_rotary = true;
+            }
         } else if (velri_json_str_eq(rk, "original_max_position_embeddings")) {
-            uint64_t uv = 0U;
-            if (velri_json_read_u64(r, &uv) != VELRI_RC_OK || uv == 0U || uv > UINT32_MAX) {
-                velri_set_errf(err_msg, err_cap,
-                         "vtq: invalid rope_scaling.original_max_position_embeddings");
-                return VELRI_RC_ERR_INVALID;
+            if (velri_json_peek(r) == VELRI_JSON_NULL) {
+                (void)velri_json_read_null(r);
+            } else {
+                uint64_t uv = 0U;
+                if (velri_json_read_u64(r, &uv) != VELRI_RC_OK || uv == 0U || uv > UINT32_MAX) {
+                    velri_set_errf(err_msg, err_cap,
+                             "vtq: invalid rope_scaling.original_max_position_embeddings");
+                    return VELRI_RC_ERR_INVALID;
+                }
+                cfg->rope_original_max_pos = (uint32_t)uv;
             }
-            cfg->rope_original_max_pos = (uint32_t)uv;
         } else {
             bool matched = false;
             for (size_t i = 0U; i < sizeof(k_rs_f32) / sizeof(k_rs_f32[0]); ++i) {
                 if (!velri_json_str_eq(rk, k_rs_f32[i].key)) continue;
-                double dv = 0.0;
-                if (velri_json_read_f64(r, &dv) != VELRI_RC_OK || !isfinite(dv) || dv <= 0.0) {
-                    velri_set_errf(err_msg, err_cap, "vtq: invalid rope_scaling.%s", k_rs_f32[i].key);
-                    return VELRI_RC_ERR_INVALID;
+                if (velri_json_peek(r) == VELRI_JSON_NULL) {
+                    (void)velri_json_read_null(r);
+                } else {
+                    double dv = 0.0;
+                    if (velri_json_read_f64(r, &dv) != VELRI_RC_OK || !isfinite(dv) || dv <= 0.0) {
+                        velri_set_errf(err_msg, err_cap, "vtq: invalid rope_scaling.%s", k_rs_f32[i].key);
+                        return VELRI_RC_ERR_INVALID;
+                    }
+                    *(float *)((uint8_t *)cfg + k_rs_f32[i].off) = (float)dv;
                 }
-                *(float *)((uint8_t *)cfg + k_rs_f32[i].off) = (float)dv;
                 matched = true;
                 break;
             }
@@ -766,8 +827,10 @@ static velri_rc vtq_parse_rope_scaling(velri_json_reader *r, velri_hf_config *cf
         velri_set_errf(err_msg, err_cap, "vtq: rope_scaling: %s", r->err_msg);
         return VELRI_RC_ERR_INVALID;
     }
-    if (rs_type_str[0] == '\0' || strcmp(rs_type_str, "default") == 0 ||
-        strcmp(rs_type_str, "none") == 0) {
+    if (rs_type_str[0] == '\0') {
+        return VELRI_RC_OK;
+    }
+    if (strcmp(rs_type_str, "default") == 0 || strcmp(rs_type_str, "none") == 0) {
         cfg->rope_scaling_type = VELRI_ROPE_SCALING_NONE;
         return VELRI_RC_OK;
     }
@@ -835,6 +898,31 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
         {"n_inner", offsetof(velri_hf_config, intermediate_size), true, false},
         {"sliding_window", offsetof(velri_hf_config, sliding_window), true, false},
         {"sliding_window_pattern", offsetof(velri_hf_config, sliding_window_pattern), true, false},
+        {"full_attention_interval", offsetof(velri_hf_config, full_attention_interval), true, false},
+        {"hc_count", offsetof(velri_hf_config, hc_count), true, false},
+        {"hc_lowrank", offsetof(velri_hf_config, hc_lowrank), true, false},
+        {"linear_conv_kernel_dim", offsetof(velri_hf_config, linear_conv_kernel_dim), true, false},
+        {"linear_key_head_dim", offsetof(velri_hf_config, linear_key_head_dim), true, false},
+        {"linear_value_head_dim", offsetof(velri_hf_config, linear_value_head_dim), true, false},
+        {"linear_num_key_heads", offsetof(velri_hf_config, linear_num_key_heads), true, false},
+        {"linear_num_value_heads", offsetof(velri_hf_config, linear_num_value_heads), true, false},
+        {"num_experts", offsetof(velri_hf_config, num_experts), true, false},
+        {"num_experts_per_tok", offsetof(velri_hf_config, num_experts_per_tok), true, false},
+        {"moe_intermediate_size", offsetof(velri_hf_config, moe_intermediate_size), true, false},
+        {"shared_expert_intermediate_size",
+         offsetof(velri_hf_config, shared_expert_intermediate_size), true, false},
+        {"indexer_n_heads", offsetof(velri_hf_config, indexer_n_heads), true, false},
+        {"indexer_kv_heads", offsetof(velri_hf_config, indexer_kv_heads), true, false},
+        {"indexer_head_dim", offsetof(velri_hf_config, indexer_head_dim), true, false},
+        {"indexer_budget", offsetof(velri_hf_config, indexer_budget), true, false},
+        {"indexer_compress_ratio", offsetof(velri_hf_config, indexer_compress_ratio), true, false},
+        {"ple_embed_dim", offsetof(velri_hf_config, ple_embed_dim), true, false},
+        {"ple_conv_kernel_size", offsetof(velri_hf_config, ple_conv_kernel_size), true, false},
+        {"ngram_size", offsetof(velri_hf_config, ngram_size), true, false},
+        {"heads_per_ngram", offsetof(velri_hf_config, heads_per_ngram), true, false},
+        {"ngram_vocab_size_base", offsetof(velri_hf_config, ngram_vocab_size_base), true, false},
+        {"make_ngram_vocab_size_divisible_by",
+         offsetof(velri_hf_config, make_ngram_vocab_size_divisible_by), true, false},
     };
     static const struct {
         const char *key;
@@ -844,7 +932,7 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
     } k_f32_fields[] = {
         {"rms_norm_eps", offsetof(velri_hf_config, norm_eps), false, false},
         {"layer_norm_epsilon", offsetof(velri_hf_config, norm_eps), false, false},
-        {"rope_theta", offsetof(velri_hf_config, rope_theta), false, false},
+        {"rope_theta", offsetof(velri_hf_config, rope_theta), true, false},
         {"rope_local_base_freq", offsetof(velri_hf_config, rope_local_theta), true, false},
         {"query_pre_attn_scalar", offsetof(velri_hf_config, query_pre_attn_scalar), true, false},
         {"attn_logit_softcapping", offsetof(velri_hf_config, attn_logit_softcap), true, true},
@@ -861,6 +949,8 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
          offsetof(velri_hf_config, has_attention_bias)},
         {"mlp_bias", offsetof(velri_hf_config, mlp_bias), offsetof(velri_hf_config, has_mlp_bias)},
         {"qk_norm", offsetof(velri_hf_config, qk_norm), offsetof(velri_hf_config, has_qk_norm)},
+        {"norm_topk_prob", offsetof(velri_hf_config, norm_topk_prob),
+         offsetof(velri_hf_config, has_norm_topk_prob)},
     };
 
     bool more = false;
@@ -880,11 +970,18 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
             continue;
         }
         if (velri_json_str_eq(k, "model_type")) {
-            size_t len = 0U;
-            if (velri_json_read_string_buf(r, cfg->model_type, sizeof(cfg->model_type), &len) !=
-                VELRI_RC_OK) {
-                velri_set_errf(err_msg, err_cap, "vtq: invalid model_type");
-                return VELRI_RC_ERR_INVALID;
+            if (velri_json_peek(r) == VELRI_JSON_NULL) {
+                (void)velri_json_read_null(r);
+            } else {
+                char mt_buf[64] = {0};
+                size_t len = 0U;
+                if (velri_json_read_string_buf(r, mt_buf, sizeof(mt_buf), &len) != VELRI_RC_OK) {
+                    velri_set_errf(err_msg, err_cap, "vtq: invalid model_type");
+                    return VELRI_RC_ERR_INVALID;
+                }
+                if (depth > 0U || cfg->model_type[0] == '\0') {
+                    memcpy(cfg->model_type, mt_buf, sizeof(cfg->model_type));
+                }
             }
             continue;
         }
@@ -920,9 +1017,128 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
             }
             continue;
         }
-        if (velri_json_str_eq(k, "rope_scaling")) {
+        if (velri_json_str_eq(k, "rope_scaling") || velri_json_str_eq(k, "rope_parameters")) {
             velri_rc rc = vtq_parse_rope_scaling(r, cfg, err_msg, err_cap);
             if (rc != VELRI_RC_OK) return rc;
+            continue;
+        }
+        if (velri_json_str_eq(k, "output_gate_type")) {
+            if (velri_json_peek(r) == VELRI_JSON_NULL) {
+                (void)velri_json_read_null(r);
+            } else {
+                size_t len = 0U;
+                if (velri_json_read_string_buf(r, cfg->output_gate_type,
+                                               sizeof(cfg->output_gate_type), &len) != VELRI_RC_OK) {
+                    velri_set_errf(err_msg, err_cap, "vtq: invalid output_gate_type");
+                    return VELRI_RC_ERR_INVALID;
+                }
+            }
+            continue;
+        }
+        if (velri_json_str_eq(k, "seed") || velri_json_str_eq(k, "ple_seed")) {
+            if (velri_json_peek(r) == VELRI_JSON_NULL) {
+                (void)velri_json_read_null(r);
+            } else {
+                uint64_t v = 0U;
+                if (velri_json_read_u64(r, &v) != VELRI_RC_OK || v > UINT32_MAX) {
+                    velri_set_errf(err_msg, err_cap, "vtq: invalid seed");
+                    return VELRI_RC_ERR_INVALID;
+                }
+                cfg->ple_seed = (uint32_t)v;
+                cfg->has_ple_seed = true;
+            }
+            continue;
+        }
+        if (velri_json_str_eq(k, "eos_token_id")) {
+            velri_json_type jt = velri_json_peek(r);
+            if (jt == VELRI_JSON_NULL) {
+                (void)velri_json_read_null(r);
+            } else if (jt == VELRI_JSON_ARRAY) {
+                velri_json_iter ait;
+                if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
+                    return VELRI_RC_ERR_INVALID;
+                }
+                bool amore = false;
+                bool got_first = false;
+                while (velri_json_next_elem(r, &ait, &amore) == VELRI_RC_OK && amore) {
+                    int64_t iv = 0;
+                    if (velri_json_read_i64(r, &iv) != VELRI_RC_OK || iv < 0 || iv > INT32_MAX) {
+                        return VELRI_RC_ERR_INVALID;
+                    }
+                    if (!got_first) {
+                        cfg->eos_token_id = (int32_t)iv;
+                        cfg->has_eos_token_id = true;
+                        got_first = true;
+                    }
+                }
+            } else {
+                int64_t iv = 0;
+                if (velri_json_read_i64(r, &iv) != VELRI_RC_OK || iv < 0 || iv > INT32_MAX) {
+                    return VELRI_RC_ERR_INVALID;
+                }
+                cfg->eos_token_id = (int32_t)iv;
+                cfg->has_eos_token_id = true;
+            }
+            continue;
+        }
+        if (velri_json_str_eq(k, "layer_types")) {
+            if (velri_json_peek(r) == VELRI_JSON_NULL) {
+                (void)velri_json_read_null(r);
+            } else {
+                velri_json_iter ait;
+                if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
+                    return VELRI_RC_ERR_INVALID;
+                }
+                cfg->num_layer_types = 0U;
+                bool amore = false;
+                while (velri_json_next_elem(r, &ait, &amore) == VELRI_RC_OK && amore) {
+                    char lbuf[64] = {0};
+                    size_t llen = 0U;
+                    if (velri_json_read_string_buf(r, lbuf, sizeof(lbuf), &llen) != VELRI_RC_OK) {
+                        return VELRI_RC_ERR_INVALID;
+                    }
+                    if (cfg->num_layer_types >= VELRI_MAX_LAYERS) {
+                        velri_set_errf(err_msg, err_cap, "vtq: layer_types exceeds %u",
+                                       (unsigned)VELRI_MAX_LAYERS);
+                        return VELRI_RC_ERR_OVERFLOW;
+                    }
+                    if (strcmp(lbuf, "linear_attention") == 0) {
+                        cfg->layer_types[cfg->num_layer_types++] = (uint8_t)VELRI_LAYER_LINEAR_ATTN;
+                    } else if (strcmp(lbuf, "indexed_attention") == 0 ||
+                               strcmp(lbuf, "full_attention") == 0) {
+                        cfg->layer_types[cfg->num_layer_types++] = (uint8_t)VELRI_LAYER_FULL_ATTN;
+                    } else {
+                        velri_set_errf(err_msg, err_cap, "vtq: unsupported layer_type '%s'", lbuf);
+                        return VELRI_RC_ERR_UNSUPPORTED;
+                    }
+                }
+            }
+            continue;
+        }
+        if (velri_json_str_eq(k, "ple_layer_ids")) {
+            if (velri_json_peek(r) == VELRI_JSON_NULL) {
+                (void)velri_json_read_null(r);
+            } else {
+                velri_json_iter ait;
+                if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
+                    return VELRI_RC_ERR_INVALID;
+                }
+                cfg->ple_num_layers = 0U;
+                bool amore = false;
+                while (velri_json_next_elem(r, &ait, &amore) == VELRI_RC_OK && amore) {
+                    uint64_t lid = 0U;
+                    if (velri_json_read_u64(r, &lid) != VELRI_RC_OK || lid == 0U ||
+                        lid > VELRI_MAX_LAYERS) {
+                        return VELRI_RC_ERR_INVALID;
+                    }
+                    if (cfg->ple_num_layers >= VELRI_MAX_PLE_LAYERS) {
+                        velri_set_errf(err_msg, err_cap, "vtq: ple_layer_ids exceeds %u",
+                                       (unsigned)VELRI_MAX_PLE_LAYERS);
+                        return VELRI_RC_ERR_OVERFLOW;
+                    }
+                    cfg->ple_layer_ids[cfg->ple_num_layers++] = (uint32_t)lid;
+                }
+            }
             continue;
         }
         bool matched = false;
@@ -976,12 +1192,16 @@ static velri_rc vtq_parse_hf_config_obj(velri_json_reader *r, velri_hf_config *c
     return VELRI_RC_OK;
 }
 
+static bool vtq_is_aux_subtree(const char *name) {
+    return strncmp(name, "mtp.", 4U) == 0 || strncmp(name, "model.visual.", 13U) == 0 ||
+           strncmp(name, "visual.", 7U) == 0;
+}
+
 /* Canonical decoder projection weight (`_proj.weight` / `.c_attn.weight`) of the main model.
  * Auxiliary subtrees (MTP draft head `mtp.*`, vision tower `model.visual.*` / `visual.*`) may
  * be stored in another precision and never decide the model-wide weight_type. */
 static bool vtq_is_decoder_proj_weight(const char *name) {
-    if (strncmp(name, "mtp.", 4U) == 0 || strncmp(name, "model.visual.", 13U) == 0 ||
-        strncmp(name, "visual.", 7U) == 0) {
+    if (vtq_is_aux_subtree(name)) {
         return false;
     }
     return has_suffix(name, "_proj.weight") || has_suffix(name, ".c_attn.weight");
@@ -1066,7 +1286,8 @@ static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_des
                 best_proj_name = td->name;
                 best_proj_type = td->type;
             }
-            if (!best_any_name || strcmp(td->name, best_any_name) < 0) {
+            if (td->rank == 2U && !vtq_is_aux_subtree(td->name) &&
+                (!best_any_name || strcmp(td->name, best_any_name) < 0)) {
                 best_any_name = td->name;
                 best_any_type = td->type;
             }
@@ -1084,7 +1305,7 @@ static velri_rc vtq_read_desc(const velri_format_reader *reader, velri_model_des
     return VELRI_RC_OK;
 }
 
-static const vtq_tensor_entry *vtq_find_tensor_entry(const velri_format_reader *reader,
+static const vtq_tensor_entry *vtq_find_tensor_exact(const velri_format_reader *reader,
                                                      const char *name) {
     uint32_t mask = reader->hash_cap - 1U;
     uint32_t slot = velri_fnv1a_32(name) & mask;
@@ -1096,6 +1317,25 @@ static const vtq_tensor_entry *vtq_find_tensor_entry(const velri_format_reader *
         slot = (slot + 1U) & mask;
     }
     return nullptr;
+}
+
+static const vtq_tensor_entry *vtq_find_tensor_entry(const velri_format_reader *reader,
+                                                     const char *name) {
+    const vtq_tensor_entry *ent = vtq_find_tensor_exact(reader, name);
+    if (ent) return ent;
+    if (strncmp(name, "model.language_model.", 21U) == 0) {
+        char canon[VELRI_FORMAT_TENSOR_NAME_MAX];
+        if (velri_vtq_canonicalize_name(name, canon, sizeof(canon)) == VELRI_RC_OK) {
+            return vtq_find_tensor_exact(reader, canon);
+        }
+    }
+    return nullptr;
+}
+
+static velri_rc vtq_canonical_name(const velri_format_reader *reader, const char *native_name,
+                                   char *out_canonical, size_t out_cap) {
+    (void)reader;
+    return velri_vtq_canonicalize_name(native_name, out_canonical, out_cap);
 }
 
 velri_rc velri_vtq_find_tensor(const velri_format_reader *reader, const char *name,
@@ -1133,6 +1373,8 @@ static velri_rc vtq_read_metadata(const velri_format_reader *reader,
         return VELRI_RC_ERR_INVALID;
     }
     *out_meta = reader->meta;
+    out_meta->container_path =
+        (reader->shards && reader->num_shards > 0U) ? reader->shards[0].path : nullptr;
     return VELRI_RC_OK;
 }
 
@@ -1725,16 +1967,23 @@ const velri_format_vtable *velri_format_vtq_vtable(void) {
         .read_desc = vtq_read_desc,
         .find_tensor = velri_vtq_find_tensor,
         .close = vtq_close,
+        .canonical_name = vtq_canonical_name,
         .tensor_count = vtq_tensor_count,
         .tensor_at = vtq_tensor_at,
         .read_metadata = vtq_read_metadata,
         .attach_builder = velri_vtq_attach_builder,
         .materialize_weight = velri_vtq_materialize_weight,
         .read_quant_codecs = velri_vtq_read_quant_codecs,
+        .read_u64_buffer = velri_vtq_read_u64_buffer,
         .release_host_pages = velri_vtq_release_host_pages,
         .stream_begin = vtq_stream_begin,
         .stream_tensor = vtq_stream_tensor,
         .stream_end = vtq_stream_end,
+        .disk_open = velri_vtq_disk_open,
+        .disk_query_table = velri_vtq_disk_query_table,
+        .disk_prepare_table = velri_vtq_disk_prepare_table,
+        .disk_read_rows = velri_vtq_disk_read_rows,
+        .disk_close = velri_vtq_disk_close,
     };
     return &k_vtq;
 }

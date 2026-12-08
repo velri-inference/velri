@@ -1404,9 +1404,25 @@ static void test_dual_plan_prefill_compute_and_vulkan(void) {
             .placement_json = moe_only_json,
             .placement_json_len = strlen(moe_only_json),
         };
-        CHECK(velri_program_prepare(ctx, model, &moe_opts, &u2) == VELRI_RC_ERR_UNSUPPORTED &&
+        CHECK_RC(velri_program_prepare(ctx, model, &moe_opts, &u2),
+                 "dense Llama accepts unused moe.routed-experts scope");
+        CHECK(!velri_program_has_distinct_prefill(u2),
+              "unused moe.routed-experts scope avoids spurious distinct prefill plan");
+        CHECK_RC(velri_program_destroy(u2), "destroy u2");
+        u2 = nullptr;
+
+        const char *conv_only_json =
+            "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\","
+            "\"hidden-layers\":{\"conv\":{\"store\":\"ram:0\"}}}}";
+        velri_program_options conv_opts = {
+            .max_ctx = 32U,
+            .prefill_chunk_size = 4U,
+            .placement_json = conv_only_json,
+            .placement_json_len = strlen(conv_only_json),
+        };
+        CHECK(velri_program_prepare(ctx, model, &conv_opts, &u2) == VELRI_RC_ERR_UNSUPPORTED &&
                   u2 == nullptr,
-              "dense Llama explicitly rejects unimplemented moe.routed-experts scope");
+              "dense Llama explicitly rejects unimplemented conv scope");
 
         /* Store-only scopes reject compute/prefill-compute explicitly at parse time. */
         {
@@ -1996,14 +2012,14 @@ static void test_wave1_prefill_dryrun_and_config_strictness(void) {
         CHECK(memcmp(r_bulk.logits, r_step.logits, (size_t)V * sizeof(float)) == 0,
               "post-skip_outputs decode token is BIT-IDENTICAL");
 
-        /* 5) Unsupported features & unimplemented scopes hard-fail with VELRI_RC_ERR_UNSUPPORTED. */
+        /* 5) Unsupported features, disallowed disk scopes & unimplemented scopes hard-fail. */
         const char *unsupported_cfgs[] = {
             "{\"model\":{\"store\":\"disk\",\"compute\":\"cpu:0\"}}",
-            "{\"model\":{\"ple\":{\"table\":{\"store\":\"ram:0\"}}}}",
-            "{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"store\":\"ram:0\"}}}}}}",
-            "{\"model\":{\"hidden-layers\":{\"gdn\":{\"store\":\"ram:0\"}}}}",
+            "{\"model\":{\"hidden-layers\":{\"attention\":{\"kv-cache\":{\"store\":\"disk\"}}}}}",
+            "{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"store\":\"disk\"}}}}}}",
+            "{\"model\":{\"hidden-layers\":{\"gdn\":{\"store\":\"disk\"}}}}",
             "{\"model\":{\"hidden-layers\":{\"conv\":{\"store\":\"ram:0\"}}}}",
-            "{\"model\":{\"hidden-layers\":{\"moe\":{\"router\":{\"store\":\"ram:0\"}}}}}",
+            "{\"model\":{\"hidden-layers\":{\"moe\":{\"routed-experts\":{\"store\":\"disk\"}}}}}",
             "{\"model\":{},\"kv-quantization\":{\"k-bits\":8,\"v-bits\":5}}",
         };
         for (size_t i = 0U; i < sizeof(unsupported_cfgs) / sizeof(unsupported_cfgs[0]); ++i) {
@@ -3294,6 +3310,66 @@ static void test_runnable_example_config_dryrun(void) {
     printf("  [PASS] Runnable example config examples/serve-dense.json dry-run prepare & inspect.\n");
 }
 
+static void test_synthetic_model_disk_store_rejection(void) {
+    velri_ctx *ctx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "create ctx for synthetic disk test");
+
+    velri_model_desc md = {
+        .arch = VELRI_ARCH_LLAMA,
+        .vocab_size = 32U,
+        .max_position_embeddings = 64U,
+        .hidden_size = 32U,
+        .num_hidden_layers = 1U,
+        .num_attention_heads = 4U,
+        .num_key_value_heads = 2U,
+        .head_dim = 8U,
+        .intermediate_size = 64U,
+        .norm_eps = 1e-5f,
+        .hidden_act = VELRI_ACTIVATION_SILU,
+        .weight_type = VELRI_TYPE_F32,
+        .rope_theta = 10000.0f,
+        .rotary_dim = 8U,
+        .rope_mode = VELRI_ROTARY_HALF,
+    };
+    velri_model *m = nullptr;
+    CHECK_RC(velri_model_create_synthetic(ctx, &md, &m), "create synthetic llama for disk test");
+
+    const char *disk_json = "{\"model\":{\"input-layer\":{\"store\":\"disk\"}}}";
+    velri_program_options dry_opts = {
+        .max_ctx = 16U,
+        .prefill_chunk_size = 4U,
+        .dry_run = true,
+        .placement_json = disk_json,
+        .placement_json_len = strlen(disk_json),
+    };
+    velri_program *dry_prog = nullptr;
+    CHECK_RC(velri_program_prepare(ctx, m, &dry_opts, &dry_prog),
+             "synthetic model with store='disk' supports dry_run");
+    velri_program_mem_report rep;
+    CHECK_RC(velri_program_memory_report(dry_prog, &rep), "synthetic dry_run mem report");
+    CHECK(rep.disk_bytes == (size_t)md.vocab_size * (size_t)md.hidden_size * sizeof(float),
+          "synthetic dry_run reports expected disk_bytes");
+    CHECK_RC(velri_program_destroy(dry_prog), "destroy synthetic dry_run prog");
+
+    velri_program_options live_opts = {
+        .max_ctx = 16U,
+        .prefill_chunk_size = 4U,
+        .dry_run = false,
+        .placement_json = disk_json,
+        .placement_json_len = strlen(disk_json),
+    };
+    velri_program *live_prog = nullptr;
+    velri_rc rc = velri_program_prepare(ctx, m, &live_opts, &live_prog);
+    CHECK(rc == VELRI_RC_ERR_UNSUPPORTED && live_prog == nullptr,
+          "synthetic in-memory model rejects non-dry-run store='disk' with VELRI_RC_ERR_UNSUPPORTED");
+    CHECK(strstr(velri_ctx_last_error(ctx), "file-backed") != nullptr,
+          "synthetic store='disk' diagnostic explains file-backed requirement");
+
+    CHECK_RC(velri_model_destroy(m), "destroy synthetic disk model");
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy synthetic disk ctx");
+    printf("  [PASS] Synthetic in-memory model store='disk' dry-run & live UNSUPPORTED rejection.\n");
+}
+
 int main(void) {
     printf("=== Velri Engine Public C23 Runtime Suite ===\n");
     test_sampler_unit();
@@ -3311,6 +3387,7 @@ int main(void) {
     test_wave1_universal_architectures();
     test_wave3_w8a8_fast_decode_parity();
     test_runnable_example_config_dryrun();
+    test_synthetic_model_disk_store_rejection();
     printf("=== All Engine Runtime Tests PASSED ===\n");
     return 0;
 }

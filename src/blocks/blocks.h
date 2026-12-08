@@ -21,7 +21,8 @@
 enum {
     VELRI_BUILDER_MAX_SCOPE_DEPTH = 8,
     VELRI_BUILDER_MAX_SCOPE_PATH = 256,
-    VELRI_MANIFEST_NAME_MAX = 128
+    VELRI_MANIFEST_NAME_MAX = 128,
+    VELRI_MAX_PLE_HEADS = 64
 };
 
 /* ---- Named Weight & State Manifest (populated automatically by engine blocks) ---- */
@@ -46,6 +47,31 @@ static inline const char *velri_manifest_weight_source(const velri_manifest_entr
                                                          : (entry->name ? entry->name : "");
 }
 
+typedef enum {
+    VELRI_DISK_INPUT_TOKEN_EMBED = 0, /* Indexed by step token_ids [T] */
+    VELRI_DISK_INPUT_ROW_IDS     = 1  /* Indexed by explicit host row IDs [T * rows_per_token] (e.g. PLE) */
+} velri_disk_input_kind;
+
+typedef struct {
+    const char *name;            /* Canonical weight name (e.g. "model.embed_tokens.weight") */
+    velri_disk_input_kind kind;
+    velri_storage_id storage_id; /* VELRI_STORAGE_INPUT [max_seq_len, dim] F32 on compute_dev */
+    velri_device_id device_id;   /* Target compute device receiving staged F32 rows */
+    uint32_t vocab_size;         /* Number of logical rows in table */
+    uint32_t dim;                /* Output F32 columns per token (= rows_per_token * row_dim) */
+    uint32_t rows_per_token;     /* 1 for token embed; e.g. 16 for PLE */
+    uint32_t row_dim;            /* Columns per table row (dim / rows_per_token) */
+    uint32_t max_seq_len;        /* Max active rows per step in this plan */
+    uint32_t ple_layer_index;    /* 0-based PLE ordinal for VELRI_DISK_INPUT_ROW_IDS */
+} velri_manifest_disk_input;
+
+typedef struct {
+    uint32_t ple_layer_index; /* 0-based PLE ordinal */
+    uint32_t n_heads;         /* Number of hashed n-gram heads (<= VELRI_MAX_PLE_HEADS) */
+    uint32_t max_seq_len;     /* Max active tokens per step */
+    velri_storage_id row_ids_in[VELRI_MAX_PLE_HEADS]; /* One [max_seq_len] I32 INPUT per head */
+} velri_manifest_ple_input;
+
 typedef struct {
     velri_storage_id token_ids_in;
     velri_storage_id logits_out;
@@ -58,6 +84,14 @@ typedef struct {
     uint32_t num_states;
     uint32_t cap_states;
 
+    velri_manifest_disk_input *disk_inputs;
+    uint32_t num_disk_inputs;
+    uint32_t cap_disk_inputs;
+
+    velri_manifest_ple_input *ple_inputs;
+    uint32_t num_ple_inputs;
+    uint32_t cap_ple_inputs;
+
     struct velri_manifest_index *index; /* O(1) hash tables, alias table & string arena. */
 } velri_manifest;
 
@@ -66,12 +100,17 @@ void velri_manifest_destroy(velri_manifest *m);
 /* weights[] lists one binding per source and device. Remote tied names also resolve here. */
 const velri_manifest_entry *velri_manifest_find_weight(const velri_manifest *m, const char *name);
 const velri_manifest_entry *velri_manifest_find_state(const velri_manifest *m, const char *name);
+const velri_manifest_disk_input *velri_manifest_find_disk_input(const velri_manifest *m,
+                                                                const char *name);
 
 /* Checked placement resolver: only the requested placement outputs are non-null.
  * A failing resolver aborts the tensor or operation being built and sets the builder error. */
 typedef velri_status (*velri_placement_resolve_fn)(
     const char *scope_path, int32_t layer_idx, void *user, velri_device_id *out_store,
     velri_device_id *out_compute);
+
+/* Optional disk-storage query resolver for row-gathered tables (`store: "disk"`). */
+typedef bool (*velri_placement_is_disk_fn)(const char *scope_path, int32_t layer_idx, void *user);
 
 typedef struct velri_model_builder velri_model_builder;
 
@@ -93,6 +132,18 @@ typedef bool (*velri_custom_gather_fn)(velri_model_builder *mb, const char *logi
                                        velri_tensor ids, size_t max_seq_len, size_t vocab_size,
                                        size_t dim, void *user, velri_tensor *out_result);
 
+/* Optional format-plugin routed MoE linear hook:
+ * Projects `x_f32` (`[T, K]` or `[T, R, K]`) through `num_experts` experts named
+ * `<expert_prefix>.<e>.<proj_name>.weight` selected by `topk_ids` (`[T, R]` I32),
+ * optionally reducing by `topk_weights_or_none` (`[T, R]` F32) when `reduce_sum` is true.
+ * Writes `[T, R, out_dim]` (if `!reduce_sum`) or `[T, out_dim]` (if `reduce_sum`) into `*out_result`
+ * and returns `true`. Returning `false` falls back to built-in dense `VELRI_OP_INDEXED_LINEAR`. */
+typedef bool (*velri_custom_moe_linear_fn)(
+    velri_model_builder *mb, const char *expert_prefix, const char *proj_name,
+    uint32_t num_experts, velri_tensor x_f32, velri_tensor topk_ids,
+    velri_tensor topk_weights_or_none, size_t out_dim, bool reduce_sum,
+    void *user, velri_tensor *out_result);
+
 /* ---- Model Builder Lifecycle, Scopes, Hooks & Named Storage ---- */
 
 velri_status velri_mb_create(velri_graph *graph, velri_manifest *manifest,
@@ -107,8 +158,29 @@ velri_builder *velri_mb_graph(velri_model_builder *mb);
 velri_builder *velri_mb_compute(velri_model_builder *mb);
 
 bool velri_mb_has_manifest(const velri_model_builder *mb);
+void velri_mb_set_disk_resolver(velri_model_builder *mb, velri_placement_is_disk_fn fn, void *user);
+bool velri_mb_store_is_disk(const velri_model_builder *mb);
+velri_status velri_mb_register_disk_input(velri_model_builder *mb, const char *name,
+                                          velri_disk_input_kind kind, velri_tensor input_tensor,
+                                          uint32_t vocab_size, uint32_t dim,
+                                          uint32_t rows_per_token, uint32_t row_dim,
+                                          uint32_t max_seq_len);
+velri_status velri_mb_register_disk_input_ex(velri_model_builder *mb, const char *name,
+                                             velri_disk_input_kind kind, velri_tensor input_tensor,
+                                             uint32_t vocab_size, uint32_t dim,
+                                             uint32_t rows_per_token, uint32_t row_dim,
+                                             uint32_t max_seq_len, uint32_t ple_layer_index);
+velri_status velri_mb_register_ple_input(velri_model_builder *mb, uint32_t ple_layer_index,
+                                         uint32_t n_heads, uint32_t max_seq_len,
+                                         const velri_storage_id *row_ids_in);
 void velri_mb_set_custom_linear(velri_model_builder *mb, velri_custom_linear_fn fn, void *user);
 void velri_mb_set_custom_gather(velri_model_builder *mb, velri_custom_gather_fn fn, void *user);
+void velri_mb_set_custom_moe_linear(velri_model_builder *mb, velri_custom_moe_linear_fn fn,
+                                    void *user);
+bool velri_mb_try_custom_moe_linear(velri_model_builder *mb, const char *expert_prefix,
+                                    const char *proj_name, uint32_t num_experts, velri_tensor x_f32,
+                                    velri_tensor topk_ids, velri_tensor topk_weights_or_none,
+                                    size_t out_dim, bool reduce_sum, velri_tensor *out_result);
 velri_status velri_mb_status(const velri_model_builder *mb);
 void velri_mb_set_error(velri_model_builder *mb, velri_status err);
 
@@ -196,6 +268,20 @@ typedef struct {
     const char *q_norm_name;    /* Optional per-head Q-Norm prefix (e.g. "self_attn.q_norm") */
     const char *k_norm_name;    /* Optional per-head K-Norm prefix (e.g. "self_attn.k_norm") */
     velri_norm_spec qk_norm;    /* Used when q_norm_name or k_norm_name is non-null */
+    bool gated_q;               /* True => q_proj outputs [T, n_heads, 2, head_dim] -> q & sigmoid(gate) */
+
+    /* Optional QSA Sparse Attention Indexer (indexer_budget == 0 => dense attention). */
+    const char *indexer_scope;       /* Optional sub-scope pushed inside attention (e.g. "indexer") */
+    const char *indexer_keys_scope;  /* Optional state sub-scope inside indexer (e.g. "keys") */
+    const char *indexer_name;        /* Module prefix inside layer (e.g. "self_attn.indexer") */
+    const char *indexer_mean_w_name; /* Shared [idx_dim, compress_ratio] mean kernel weight name */
+    const char *indexer_cos_name;    /* Shared shifted RoPE cos table [max_ctx, rotary_dim/2] */
+    const char *indexer_sin_name;    /* Shared shifted RoPE sin table [max_ctx, rotary_dim/2] */
+    uint32_t indexer_n_heads;
+    uint32_t indexer_kv_heads;       /* Must be 1 when enabled */
+    uint32_t indexer_head_dim;
+    uint32_t indexer_budget;
+    uint32_t indexer_compress_ratio;
 } velri_attention_spec;
 
 typedef struct {
@@ -210,6 +296,64 @@ typedef struct {
     bool has_bias;
     velri_dtype dtype;
 } velri_mlp_spec;
+
+typedef struct {
+    const char *scope;            /* Optional container scope (e.g. "moe") */
+    const char *routed_scope;     /* Optional scope for routed experts (e.g. "routed-experts") */
+    const char *shared_scope;     /* Optional scope for shared expert (e.g. "shared-expert") */
+    const char *router_name;      /* Router linear prefix (e.g. "mlp.gate") */
+    const char *experts_prefix;   /* Experts prefix (e.g. "mlp.experts") */
+    const char *shared_prefix;    /* Shared expert prefix (e.g. "mlp.shared_expert") */
+    const char *shared_gate_name; /* Optional shared expert gate prefix (e.g. "mlp.shared_expert_gate") */
+    uint32_t num_experts;
+    uint32_t num_experts_per_tok;
+    uint32_t moe_intermediate_size;
+    uint32_t shared_intermediate_size; /* 0 => no shared expert */
+    velri_act_kind act;
+    bool norm_topk_prob;
+    velri_dtype dtype;
+} velri_moe_spec;
+
+typedef struct {
+    const char *scope; /* Optional scope name */
+    uint32_t hc_count;
+    uint32_t hc_lowrank;
+    float eps;
+    velri_dtype dtype;
+    bool has_inject;   /* True => compute 2*sigmoid(block_inject_weight @ xn / hc); False => final mixer */
+} velri_hc_spec;
+
+typedef struct {
+    const char *scope;           /* Optional sub-scope (e.g. "gdn") */
+    const char *module_name;     /* Module prefix inside layer (e.g. "linear_attn") */
+    const char *state_prefix;    /* Optional state prefix inside layer (nullptr => module_name) */
+    uint32_t n_k_heads;
+    uint32_t n_v_heads;
+    uint32_t head_dim_k;
+    uint32_t head_dim_v;
+    uint32_t conv_kernel_size;
+    float norm_eps;
+    velri_act_kind output_gate_act; /* VELRI_ACT_SIGMOID (Qwen4) or VELRI_ACT_SILU (Qwen3.5) */
+    velri_dtype dtype;
+} velri_gdn_spec;
+
+typedef struct {
+    const char *scope;       /* Optional outer scope (e.g. "ple") */
+    const char *table_scope; /* Optional table sub-scope (e.g. "table") */
+    const char *module_name; /* Module prefix inside layer (e.g. "ple") */
+    const char *state_prefix;/* Optional state prefix inside layer (nullptr => module_name) */
+    uint32_t ple_layer_index;
+    uint32_t hc_count;
+    uint32_t hidden_size;
+    uint32_t ple_embed_dim;
+    uint32_t n_heads;          /* (ngram_size - 1) * heads_per_ngram */
+    uint32_t table_vocab_size; /* Padded n-gram table rows */
+    uint32_t conv_kernel_size;
+    uint32_t conv_dilation;    /* ngram_size */
+    uint32_t max_seq_len;
+    float norm_eps;
+    velri_dtype dtype;
+} velri_ple_spec;
 
 typedef struct {
     const char *scope;       /* Optional container scope around the layer */
@@ -269,6 +413,26 @@ velri_tensor velri_block_attention(velri_model_builder *mb, velri_tensor x, cons
 /* MLP block: standard 2-linear (in-place act) or gated 3-linear (in-place gated act). */
 velri_tensor velri_block_mlp(velri_model_builder *mb, velri_tensor x, const char *prefix,
                              const velri_mlp_spec *spec);
+
+/* Mixture-of-Experts MLP block: Top-K router + routed experts (VTQ or dense) + optional gated shared expert. */
+velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char *prefix,
+                             const velri_moe_spec *spec);
+
+/* Hyper-Connections blocks: expand [T, D] -> [T, hc*D], gated residual mix (+ inject), and combine. */
+velri_tensor velri_block_hc_expand(velri_model_builder *mb, velri_tensor x, uint32_t hc_count);
+velri_tensor velri_block_hc_mix(velri_model_builder *mb, velri_tensor res_hc, const char *prefix,
+                                const char *hc_name, const velri_hc_spec *spec,
+                                velri_tensor *out_inject_or_null);
+velri_tensor velri_block_hc_combine(velri_model_builder *mb, velri_tensor res_hc,
+                                    velri_tensor block_out, velri_tensor inject, uint32_t hc_count);
+
+/* GatedDeltaNet linear-attention block (Conv1D + DeltaRule + per-head gated RMSNorm + out_proj). */
+velri_tensor velri_block_gdn(velri_model_builder *mb, velri_tensor x, const char *prefix,
+                             const velri_gdn_spec *spec);
+
+/* Optional N-gram Per-Layer Embedding (PLE) injection block (supports `store: "disk"` and RAM/VRAM tables). */
+velri_tensor velri_block_ple(velri_model_builder *mb, velri_tensor hidden_hc, const char *prefix,
+                             const velri_ple_spec *spec);
 
 /* Generic pre-norm transformer layer: norm1 -> attention -> residual += -> norm2 -> mlp -> residual +=. */
 velri_tensor velri_layer_pre_norm(velri_model_builder *mb, velri_tensor x,

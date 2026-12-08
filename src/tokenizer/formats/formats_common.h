@@ -46,4 +46,11 @@ velri_rc velri_tok_fmt_build_spm_bpe_merges(velri_tok_model *m, const velri_tok_
                                             const double *scores, const uint8_t *types,
                                             uint32_t num_pieces);
 
+/* Resolve special-token roles (BOS/EOS/PAD/UNK) and chat template from HF JSON configs. */
+velri_rc velri_tok_apply_hf_roles(struct velri_tokenizer *tok, const char *config_json,
+                                  size_t config_len, const char *tokenizer_config_json,
+                                  size_t tokenizer_config_len, const char *generation_config_json,
+                                  size_t generation_config_len, const char *chat_template,
+                                  size_t chat_template_len);
+
 #endif /* VELRI_TOK_FORMATS_COMMON_H */

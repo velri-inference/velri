@@ -79,6 +79,10 @@ struct velri_batch_engine {
     size_t token_ids_bytes;
     float *logits_buf;
     size_t logits_bytes;
+    float *disk_staging_buf;
+    size_t disk_staging_bytes;
+    size_t *disk_offsets;
+    void **disk_handles;
     velri_batch_seq_desc *step_seqs;
     uint32_t *step_block_table;
     uint32_t step_block_table_cap;
@@ -270,6 +274,9 @@ static void batch_engine_cleanup(velri_batch_engine *eng) {
     velri_sampler_destroy(&eng->sampler);
     velri_os_aligned_free(eng->token_ids_buf);
     velri_os_aligned_free(eng->logits_buf);
+    velri_os_aligned_free(eng->disk_staging_buf);
+    free(eng->disk_offsets);
+    free(eng->disk_handles);
     free(eng->blocks);
     free(eng->ht_slots);
     free(eng->seqs);
@@ -369,6 +376,12 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
                                "batch_engine_create: cannot create batch engine from dry-run program");
         return VELRI_RC_ERR_INVALID;
     }
+    if (prog->has_recurrent_state) {
+        velri_rt_ctx_set_error(
+            prog->ctx,
+            "batch_engine_create: paged multi-sequence batching is unsupported for recurrent-state models");
+        return VELRI_RC_ERR_UNSUPPORTED;
+    }
 
     batch_geometry geom;
     velri_rc grc = resolve_batch_geometry(prog, opts, "batch_engine_create", &geom);
@@ -465,10 +478,64 @@ velri_rc velri_batch_engine_create(velri_program *prog, const velri_batch_option
         goto fail;
     }
 
+    if (eng->manifest.num_disk_inputs > 0U) {
+        eng->disk_offsets =
+            (size_t *)calloc((size_t)eng->manifest.num_disk_inputs, sizeof(*eng->disk_offsets));
+        eng->disk_handles =
+            (void **)calloc((size_t)eng->manifest.num_disk_inputs, sizeof(*eng->disk_handles));
+        if (!eng->disk_offsets || !eng->disk_handles) {
+            fail_rc = VELRI_RC_ERR_NOMEM;
+            goto fail;
+        }
+        size_t cur_off = 0U;
+        for (uint32_t i = 0U; i < eng->manifest.num_disk_inputs; ++i) {
+            const velri_manifest_disk_input *di = &eng->manifest.disk_inputs[i];
+            void *h = velri_rt_program_find_disk_table(prog, di->name);
+            if (!h) {
+                fail_rc = VELRI_RC_ERR_NOT_FOUND;
+                goto fail;
+            }
+            if ((size_t)di->max_seq_len > SIZE_MAX / (size_t)di->dim) {
+                fail_rc = VELRI_RC_ERR_OVERFLOW;
+                goto fail;
+            }
+            size_t elems = (size_t)di->max_seq_len * (size_t)di->dim;
+            if (elems > SIZE_MAX - 15U) {
+                fail_rc = VELRI_RC_ERR_OVERFLOW;
+                goto fail;
+            }
+            size_t aligned = (elems + 15U) & ~(size_t)15U;
+            if (cur_off > SIZE_MAX - aligned) {
+                fail_rc = VELRI_RC_ERR_OVERFLOW;
+                goto fail;
+            }
+            eng->disk_offsets[i] = cur_off;
+            eng->disk_handles[i] = h;
+            cur_off += aligned;
+        }
+        if (cur_off > SIZE_MAX / sizeof(float)) {
+            fail_rc = VELRI_RC_ERR_OVERFLOW;
+            goto fail;
+        }
+        eng->disk_staging_bytes = cur_off * sizeof(float);
+        eng->disk_staging_buf = (float *)velri_os_aligned_alloc(64U, eng->disk_staging_bytes);
+        if (!eng->disk_staging_buf) {
+            fail_rc = VELRI_RC_ERR_NOMEM;
+            goto fail;
+        }
+        memset(eng->disk_staging_buf, 0, eng->disk_staging_bytes);
+    }
+
     velri_status st = velri_slot_create_ex(eng->plan, nullptr, VELRI_SLOT_NO_CAPTURE, &eng->slot);
-    if (st == VELRI_OK) {
+    if (st == VELRI_OK && eng->manifest.token_ids_in != VELRI_INVALID_ID) {
         st = velri_slot_bind_host(eng->slot, eng->manifest.token_ids_in, eng->token_ids_buf,
                                   eng->token_ids_bytes);
+    }
+    for (uint32_t i = 0U; st == VELRI_OK && i < eng->manifest.num_disk_inputs; ++i) {
+        const velri_manifest_disk_input *di = &eng->manifest.disk_inputs[i];
+        size_t bytes = (size_t)di->max_seq_len * (size_t)di->dim * sizeof(float);
+        st = velri_slot_bind_host(eng->slot, di->storage_id,
+                                  eng->disk_staging_buf + eng->disk_offsets[i], bytes);
     }
     if (st == VELRI_OK) {
         st = velri_slot_bind_host(eng->slot, eng->manifest.logits_out, eng->logits_buf,
@@ -728,6 +795,29 @@ velri_rc velri_batch_step(velri_batch_engine *eng, const velri_batch_seq_step_in
         };
         tok_off += inputs[k].num_tokens;
         bt_off += s->num_blocks;
+    }
+
+    /* 2b. Stream any `store: "disk"` token embeddings for packed tokens (0 B heap allocs). */
+    for (uint32_t i = 0U; i < eng->manifest.num_disk_inputs; ++i) {
+        const velri_manifest_disk_input *di = &eng->manifest.disk_inputs[i];
+        if (di->kind != VELRI_DISK_INPUT_TOKEN_EMBED) {
+            continue;
+        }
+        velri_rc drc = eng->prog->model->format_vt->disk_read_rows(
+            eng->prog->disk_ctx, eng->disk_handles[i], eng->token_ids_buf, (size_t)total_tokens,
+            eng->disk_staging_buf + eng->disk_offsets[i], (size_t)di->row_dim);
+        if (drc != VELRI_RC_OK) {
+            for (uint32_t k = 0U; k < num_seqs; ++k) {
+                batch_seq_slot *s = &eng->seqs[inputs[k].seq_id];
+                while (s->num_blocks > eng->prev_num_blocks[k]) {
+                    s->num_blocks--;
+                    pool_unpin_block(eng, s->blocks[s->num_blocks]);
+                }
+            }
+            velri_rt_ctx_set_error(eng->prog->ctx, "batch_step: disk row read failed for '%s' (%s)",
+                                   di->name, velri_rc_str(drc));
+            return drc;
+        }
     }
 
     /* 3. Execute ONE ragged forward pass over all `num_seqs` sequences sharing model weights! */

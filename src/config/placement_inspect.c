@@ -13,7 +13,13 @@ typedef struct {
 static const layer_scope_meta k_layer_scopes[] = {
     {VELRI_SCOPE_HL_ATTENTION, "attention", true},
     {VELRI_SCOPE_HL_KV_CACHE, "kv-cache", true},
+    {VELRI_SCOPE_HL_INDEXER, "attention.indexer", false},
+    {VELRI_SCOPE_HL_INDEXER_KEYS, "attention.indexer.keys", false},
     {VELRI_SCOPE_HL_DENSE_MLP, "dense-mlp", true},
+    {VELRI_SCOPE_HL_MOE, "moe", false},
+    {VELRI_SCOPE_HL_MOE_ROUTED, "moe.routed-experts", false},
+    {VELRI_SCOPE_HL_MOE_SHARED, "moe.shared-expert", false},
+    {VELRI_SCOPE_HL_GDN, "gdn", false},
 };
 
 enum { MAX_LAYER_SCOPES = VELRI_CFG_ARRAY_COUNT(k_layer_scopes) };
@@ -25,7 +31,8 @@ static bool spec_eq(const velri_device_spec *a, const velri_device_spec *b) {
 
 static bool resolved_eq(const velri_resolved_placement *a, const velri_resolved_placement *b) {
     return a->store_dev == b->store_dev && a->compute_dev == b->compute_dev &&
-           a->prefill_dev == b->prefill_dev && spec_eq(&a->store_spec, &b->store_spec) &&
+           a->prefill_dev == b->prefill_dev && a->store_is_disk == b->store_is_disk &&
+           spec_eq(&a->store_spec, &b->store_spec) &&
            spec_eq(&a->compute_spec, &b->compute_spec) &&
            spec_eq(&a->prefill_spec, &b->prefill_spec) &&
            strcmp(a->store_source, b->store_source) == 0 &&
@@ -49,10 +56,19 @@ static void format_resolved_line(velri_text_writer *sb, const char *label, const
     char p_buf[48];
     velri_device_spec_format(&r->store_spec, s_buf, sizeof(s_buf));
     if (velri_cfg_scope_is_store_only(scope_path)) {
-        if (strcmp(scope_path, VELRI_SCOPE_INPUT_LAYER) == 0) {
+        if (strcmp(scope_path, VELRI_SCOPE_INPUT_LAYER) == 0 ||
+            strcmp(scope_path, VELRI_SCOPE_PLE_TABLE) == 0) {
             velri_device_spec_format(&r->compute_spec, c_buf, sizeof(c_buf));
-            velri_text_appendf(sb, "  %-32s store=%-10s (%s) | compute=%-10s (%s)\n", label, s_buf,
-                               r->store_source, c_buf, r->compute_source);
+            if (r->store_is_disk || r->prefill_dev != r->compute_dev) {
+                velri_device_spec_format(&r->prefill_spec, p_buf, sizeof(p_buf));
+                velri_text_appendf(
+                    sb, "  %-32s store=%-10s (%s) | compute=%-10s (%s) | prefill=%-10s (%s)\n",
+                    label, s_buf, r->store_source, c_buf, r->compute_source, p_buf,
+                    r->prefill_source);
+            } else {
+                velri_text_appendf(sb, "  %-32s store=%-10s (%s) | compute=%-10s (%s)\n", label,
+                                   s_buf, r->store_source, c_buf, r->compute_source);
+            }
         } else {
             velri_text_appendf(sb, "  %-32s store=%-10s (%s) | (store-only)\n", label, s_buf,
                                r->store_source);
@@ -136,6 +152,8 @@ static void format_resolved_scopes(velri_text_writer *sb, const velri_placement_
                                    uint32_t num_hidden_layers) {
     static const root_display_entry k_root_disp[] = {
         {VELRI_SCOPE_INPUT_LAYER, "input-layer", false},
+        {VELRI_SCOPE_PLE, "ple", true},
+        {VELRI_SCOPE_PLE_TABLE, "ple.table", true},
         {VELRI_SCOPE_LM_HEAD, "lm-head", false},
     };
 
@@ -189,8 +207,8 @@ static void format_resolved_scopes(velri_text_writer *sb, const velri_placement_
 
 static void format_memory_plan(velri_text_writer *sb, const velri_context *ctx,
                                const velri_memory_report *mem_report) {
-    velri_inspect_memory_summary(sb, mem_report->total_physical_bytes, mem_report->ram_staging_bytes,
-                                 mem_report->num_ram_transfers);
+    velri_inspect_memory_summary(sb, mem_report->total_physical_bytes, 0U,
+                                 mem_report->ram_staging_bytes, mem_report->num_ram_transfers);
     uint32_t nd = (mem_report->num_devices <= VELRI_MAX_REPORT_DEVICES)
                       ? mem_report->num_devices
                       : (uint32_t)VELRI_MAX_REPORT_DEVICES;

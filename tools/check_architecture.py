@@ -10,7 +10,7 @@ Enforces the invariants documented in AGENTS.md:
      under `velri-lib/src/`, no `velri_lib/blocks.h`, no `char`-typed parameters in `velri_b_*` /
      `velri_region_*` public declarations, and no model/manifest/scope/block/layer/format-hook
      identifiers in `velri-lib` headers, generic src dirs, tests, or tools.
-  4. Pure MatOps + sanctioned `VELRI_OP_CUSTOM` only in `velri_op_kind` (16-op allowlist).
+  4. Pure MatOps + sanctioned `VELRI_OP_CUSTOM` only in `velri_op_kind` (21-op allowlist).
   5. Shared math (`velri-lib/src/math/`) stays hardware-agnostic (C23 + GLSL 460 purity).
   6. Canonical symmetric file layout for every backend brick in `velri-lib/src/backend/<name>/`.
   7. Zero legacy `.slang` files and zero orphaned `.c` / `.comp` / `.glsl` files under `velri-lib/src/` and `src/`.
@@ -51,6 +51,11 @@ ALLOWED_OP_KINDS = frozenset({
     "VELRI_OP_GATHER",
     "VELRI_OP_SLICE_READ",
     "VELRI_OP_SLICE_WRITE",
+    "VELRI_OP_CONV1D",
+    "VELRI_OP_DELTA_RULE",
+    "VELRI_OP_TOPK",
+    "VELRI_OP_INDEXED_LINEAR",
+    "VELRI_OP_AXIS_OP",
     "VELRI_OP_CUSTOM",
 })
 
@@ -428,7 +433,7 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
             for bad_op in sorted(found_ops - ALLOWED_OP_KINDS):
                 errors.append(
                     f"[impure-ops] {rel(backend_h, root)}: disallowed op '{bad_op}' in velri_op_kind "
-                    f"(not in the 15 pure MatOps + VELRI_OP_CUSTOM allowlist)"
+                    f"(not in the 20 pure MatOps + VELRI_OP_CUSTOM allowlist)"
                 )
             if not found_ops:
                 errors.append(f"[impure-ops] {rel(backend_h, root)}: velri_op_kind enum is empty")

@@ -37,7 +37,7 @@
 enum {
     VELRI_FORMAT_NAME_MAX = 32,
     VELRI_FORMAT_TENSOR_NAME_MAX = 128,
-    VELRI_FORMAT_MAX_RANK = 4
+    VELRI_FORMAT_MAX_RANK = 8
 };
 
 typedef struct velri_format_reader velri_format_reader;
@@ -77,6 +77,7 @@ typedef struct {
     size_t generation_config_len;
     const char *chat_template;
     size_t chat_template_len;
+    const char *container_path; /* Borrowed path to primary container file/shard (optional) */
     bool has_quantized_weights;
     bool has_unsupported_ring_weights;
 } velri_format_metadata;
@@ -123,6 +124,14 @@ typedef struct {
 /* Chunk callback invoked sequentially by `velri_format_vtable.stream_tensor`. */
 typedef velri_rc (*velri_format_chunk_fn)(void *ctx, size_t dst_offset, const void *data,
                                           size_t bytes);
+
+/* Metadata reported by `disk_query_table` / `disk_prepare_table` for eager prepare validation. */
+typedef struct {
+    uint64_t disk_bytes; /* Physical on-disk bytes for this table (including aux scales/headers) */
+    uint32_t num_rows;   /* Logical rows available in the table */
+    uint32_t cols;       /* Columns per row (exact when `!cols_padded`, padded upper bound when true) */
+    bool cols_padded;    /* True when container stores padded columns without explicit orig_k */
+} velri_format_disk_table_info;
 
 typedef struct velri_format_vtable {
     const char *name;
@@ -181,6 +190,11 @@ typedef struct velri_format_vtable {
                                    void *dst, size_t dst_bytes);
     velri_rc (*read_quant_codecs)(const velri_format_reader *reader, const char **out_name,
                                   const void **out_data, size_t *out_bytes);
+    /* Optional read-only access to 64-bit unsigned integer metadata buffers stored in the
+     * container footer (e.g. Qwen4 PLE hash multipliers / n-gram offsets in `.vtq` v2).
+     * Borrowed pointer remains valid until `close`. Returns `VELRI_RC_ERR_NOT_FOUND` if absent. */
+    velri_rc (*read_u64_buffer)(const velri_format_reader *reader, const char *canonical_name,
+                                const uint64_t **out_data, size_t *out_len);
     /* Optional: advise OS to evict clean file-backed pages for `[data, data + bytes)` after
      * copying a tensor off-host (e.g. into discrete GPU VRAM). Passing `data == nullptr, bytes == 0`
      * evicts the entire tensor payload area of all shards while preserving container metadata. */
@@ -193,6 +207,17 @@ typedef struct velri_format_vtable {
     velri_rc (*stream_tensor)(void *stream, const char *name, velri_format_chunk_fn cb,
                               void *cb_ctx);
     void (*stream_end)(void *stream);
+    /* Optional random-access row reader for `store: "disk"` tables (`0 B` full-table RAM/VRAM). */
+    void *(*disk_open)(const velri_format_reader *reader, uint32_t io_threads, char *err_msg,
+                       size_t err_cap);
+    velri_rc (*disk_query_table)(const velri_format_reader *reader, const char *canonical_name,
+                                 velri_format_disk_table_info *out_info);
+    velri_rc (*disk_prepare_table)(void *disk_ctx, const char *canonical_name,
+                                   void **out_table_handle,
+                                   velri_format_disk_table_info *out_info);
+    velri_rc (*disk_read_rows)(void *disk_ctx, void *table_handle, const int32_t *row_ids,
+                               size_t num_rows, float *out_f32, size_t row_dim);
+    void (*disk_close)(void *disk_ctx);
 } velri_format_vtable;
 
 const velri_format_vtable *velri_format_find(const char *name);

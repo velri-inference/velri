@@ -2,12 +2,16 @@
 #define VELRI_MODEL_LAYERS_H
 
 #include "blocks/blocks.h"
+#include "velri/velri.h"
 
-/* Canonical synthetic/precomputed RoPE table weight names shared between layers & runtime. */
+/* Canonical synthetic/precomputed RoPE & QSA constant weight names shared between layers & runtime. */
 #define VELRI_WEIGHT_ROPE_COS "model.rope.cos"
 #define VELRI_WEIGHT_ROPE_SIN "model.rope.sin"
 #define VELRI_WEIGHT_ROPE_LOCAL_COS "model.rope.local.cos"
 #define VELRI_WEIGHT_ROPE_LOCAL_SIN "model.rope.local.sin"
+#define VELRI_WEIGHT_ROPE_SHIFTED_COS "model.rope.shifted.cos"
+#define VELRI_WEIGHT_ROPE_SHIFTED_SIN "model.rope.shifted.sin"
+#define VELRI_WEIGHT_QSA_MEAN_W "model.qsa.mean_w"
 
 /*
  * Velri Engine Model Metadata Parameters, Placement Scope Conventions, and
@@ -58,6 +62,9 @@ typedef struct {
     bool full_seq_logits;         /* True => emit [max_seq_len, vocab] logits for ragged batches */
     bool latent_kv; /* Cache single latent input H_cache + exact W_K/W_V absorption (no RoPE, d_lat <= 2048). */
     bool f16_kv;
+
+    /* Pointer to full validated model descriptor (avoids duplicating extended arch fields). */
+    const velri_model_desc *desc;
 } velri_model_params;
 
 typedef struct {
@@ -101,12 +108,45 @@ typedef struct {
     bool has_bias;
 } velri_lm_head_desc;
 
+typedef struct {
+    const char *prefix;            /* e.g. "model.layers" */
+    const char *attn_hc_name;      /* e.g. "attn_hyper_connection" (when hc_count > 1) */
+    const char *mlp_hc_name;       /* e.g. "mlp_hyper_connection" (when hc_count > 1) */
+    const char *norm1;             /* Fallback when hc_count <= 1, e.g. "input_layernorm" */
+    const char *norm2;             /* Fallback when hc_count <= 1, e.g. "post_attention_layernorm" */
+    const char *ple_module;        /* e.g. "ple" */
+    const char *gdn_module;        /* e.g. "linear_attn" */
+    const char *attn_state_prefix; /* e.g. "self_attn" */
+    const char *q_proj;            /* e.g. "self_attn.q_proj" */
+    const char *k_proj;            /* e.g. "self_attn.k_proj" */
+    const char *v_proj;            /* e.g. "self_attn.v_proj" */
+    const char *o_proj;            /* e.g. "self_attn.o_proj" */
+    const char *q_norm;            /* e.g. "self_attn.q_norm" */
+    const char *k_norm;            /* e.g. "self_attn.k_norm" */
+    const char *indexer_name;      /* e.g. "self_attn.indexer" */
+    const char *moe_router;        /* e.g. "mlp.gate" */
+    const char *moe_experts;       /* e.g. "mlp.experts" */
+    const char *moe_shared;        /* e.g. "mlp.shared_expert" */
+    const char *moe_shared_gate;   /* e.g. "mlp.shared_expert_gate" */
+    const char *mlp_gate;          /* e.g. "mlp.gate_proj" */
+    const char *mlp_up;            /* e.g. "mlp.up_proj" */
+    const char *mlp_down;          /* e.g. "mlp.down_proj" */
+    bool last_row_only;            /* Slice [T, ...] -> [1, ...] after token mixer */
+} velri_hybrid_layer_desc;
+
 velri_tensor velri_layer_embedding(velri_model_builder *b, const velri_model_params *p,
                                    const char *token_weight, const char *pos_weight);
 
 velri_tensor velri_layers_pre_norm_repeat(velri_model_builder *b, velri_tensor x,
                                           const velri_model_params *p,
                                           const velri_pre_norm_layer_desc *desc, bool last_row_only);
+
+/* Reusable hybrid decoder layer templates ([optional PLE] -> HC/Norm -> GDN|QSA -> HC/Add ->
+ * [optional last_row_only] -> HC/Norm -> MoE|MLP -> HC/Add). */
+velri_tensor velri_layer_gdn(velri_model_builder *b, velri_tensor x, uint32_t layer_idx,
+                             const velri_model_params *p, const velri_hybrid_layer_desc *cfg);
+velri_tensor velri_layer_qsa(velri_model_builder *b, velri_tensor x, uint32_t layer_idx,
+                             const velri_model_params *p, const velri_hybrid_layer_desc *cfg);
 
 velri_tensor velri_layer_lm_head(velri_model_builder *b, velri_tensor x, const velri_model_params *p,
                                  const velri_lm_head_desc *desc);
@@ -128,5 +168,26 @@ velri_status velri_fill_rope_tables(float *cos_out, float *sin_out, uint32_t max
 velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t max_ctx,
                                        uint32_t rotary_dim, float theta,
                                        const velri_rope_scaling_cfg *scaling);
+
+/* Precomputed N-gram PLE hash parameters (built once at prepare/create; 0 B hot-path allocs). */
+enum { VELRI_MAX_NGRAM_SIZE = 16U };
+
+typedef struct {
+    uint32_t ple_layer_index;
+    uint32_t ngram_size;
+    uint32_t heads_per_ngram;
+    uint32_t n_heads;
+    uint32_t padded_vocab_size;
+    int32_t eos_token_id;
+    uint64_t multipliers[VELRI_MAX_NGRAM_SIZE];
+    uint64_t vocab_sizes[VELRI_MAX_PLE_HEADS];
+    uint64_t offsets[VELRI_MAX_PLE_HEADS];
+} velri_ple_hash_plan;
+
+velri_status velri_ple_build_hash_plan(const velri_model_desc *desc, uint32_t ple_layer_index,
+                                       velri_ple_hash_plan *out);
+void velri_ple_hash_chunk(const velri_ple_hash_plan *plan, const int32_t *committed_tokens,
+                          uint32_t kv_pos, const int32_t *chunk_tokens, uint32_t num_tokens,
+                          int32_t *out_row_ids, bool head_major, uint32_t head_stride);
 
 #endif /* VELRI_MODEL_LAYERS_H */

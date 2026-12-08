@@ -1,3 +1,4 @@
+#include "tokenizer/formats/formats_common.h"
 #include "tokenizer/tok_pipe.h"
 #include "util/errf.h"
 
@@ -2988,6 +2989,63 @@ static void scan_role_json(const velri_tok_vocab *vocab, role_info *ri, role_src
     scan_role_obj(vocab, ri, src, &r, 0U);
 }
 
+velri_rc velri_tok_apply_hf_roles(struct velri_tokenizer *tok, const char *config_json,
+                                  size_t config_len, const char *tokenizer_config_json,
+                                  size_t tokenizer_config_len, const char *generation_config_json,
+                                  size_t generation_config_len, const char *chat_template,
+                                  size_t chat_template_len) {
+    if (!tok) return VELRI_RC_ERR_INVALID;
+    role_info ri;
+    memset(&ri, 0, sizeof(ri));
+    ri.cfg_bos_id = -1;
+    ri.gen_bos_id = -1;
+    ri.tc_bos_id = -1;
+    ri.tc_unk_id = -1;
+    ri.tc_pad_id = -1;
+    ri.gen_pad_id = -1;
+
+    scan_role_json(&tok->vocab, &ri, ROLE_SRC_CONFIG, config_json, config_len);
+    scan_role_json(&tok->vocab, &ri, ROLE_SRC_GEN_CONFIG, generation_config_json,
+                   generation_config_len);
+    scan_role_json(&tok->vocab, &ri, ROLE_SRC_TOK_CONFIG, tokenizer_config_json,
+                   tokenizer_config_len);
+
+    if (ri.has_add_bos_token && !ri.add_bos_token) {
+        tok->bos_id = -1;
+    } else if (ri.gen_bos_null || ri.tc_bos_null) {
+        tok->bos_id = -1;
+    } else if (ri.tc_bos_id >= 0) {
+        tok->bos_id = ri.tc_bos_id;
+    } else if (ri.gen_bos_id >= 0) {
+        tok->bos_id = ri.gen_bos_id;
+    } else if (ri.cfg_bos_null) {
+        tok->bos_id = -1;
+    } else if (ri.cfg_bos_id >= 0) {
+        tok->bos_id = ri.cfg_bos_id;
+    } else {
+        tok->bos_id = velri_tok_postproc_first_special_id(tok->post_processor);
+    }
+
+    for (uint32_t i = 0U; i < ri.num_eos_ids; ++i) {
+        velri_tok_eos_add(tok->eos_ids, &tok->num_eos_ids, ri.eos_ids[i]);
+    }
+    if (tok->unk_id < 0 && ri.tc_unk_id >= 0) tok->unk_id = ri.tc_unk_id;
+    tok->pad_id = (ri.tc_pad_id >= 0) ? ri.tc_pad_id : ri.gen_pad_id;
+
+    if (chat_template && chat_template_len > 0U) {
+        free(ri.chat_template);
+        free(tok->chat_template);
+        tok->chat_template = dup_bytes(chat_template, chat_template_len);
+        if (!tok->chat_template) {
+            return VELRI_RC_ERR_NOMEM;
+        }
+    } else if (ri.chat_template) {
+        free(tok->chat_template);
+        tok->chat_template = ri.chat_template;
+    }
+    return VELRI_RC_OK;
+}
+
 /* ============================================================================
  * Public Entry Point for Strict HF Loader
  * ============================================================================ */
@@ -3184,53 +3242,10 @@ velri_rc velri_tok_load_hf_json(const char *tokenizer_json, size_t tokenizer_len
     if (rc != VELRI_RC_OK) goto fail;
 
     /* Resolve special-token roles strictly from config JSONs + post_processor (NO name guessing). */
-    role_info ri;
-    memset(&ri, 0, sizeof(ri));
-    ri.cfg_bos_id = -1;
-    ri.gen_bos_id = -1;
-    ri.tc_bos_id = -1;
-    ri.tc_unk_id = -1;
-    ri.tc_pad_id = -1;
-    ri.gen_pad_id = -1;
-
-    scan_role_json(&tok->vocab, &ri, ROLE_SRC_CONFIG, config_json, config_len);
-    scan_role_json(&tok->vocab, &ri, ROLE_SRC_GEN_CONFIG, generation_config_json,
-                   generation_config_len);
-    scan_role_json(&tok->vocab, &ri, ROLE_SRC_TOK_CONFIG, tokenizer_config_json,
-                   tokenizer_config_len);
-
-    if (ri.has_add_bos_token && !ri.add_bos_token) {
-        tok->bos_id = -1;
-    } else if (ri.gen_bos_null || ri.tc_bos_null) {
-        tok->bos_id = -1;
-    } else if (ri.tc_bos_id >= 0) {
-        tok->bos_id = ri.tc_bos_id;
-    } else if (ri.gen_bos_id >= 0) {
-        tok->bos_id = ri.gen_bos_id;
-    } else if (ri.cfg_bos_null) {
-        tok->bos_id = -1;
-    } else if (ri.cfg_bos_id >= 0) {
-        tok->bos_id = ri.cfg_bos_id;
-    } else {
-        tok->bos_id = velri_tok_postproc_first_special_id(tok->post_processor);
-    }
-
-    for (uint32_t i = 0U; i < ri.num_eos_ids; ++i) {
-        velri_tok_eos_add(tok->eos_ids, &tok->num_eos_ids, ri.eos_ids[i]);
-    }
-    if (tok->unk_id < 0 && ri.tc_unk_id >= 0) tok->unk_id = ri.tc_unk_id;
-    tok->pad_id = (ri.tc_pad_id >= 0) ? ri.tc_pad_id : ri.gen_pad_id;
-
-    if (chat_template && chat_template_len > 0U) {
-        free(ri.chat_template);
-        tok->chat_template = dup_bytes(chat_template, chat_template_len);
-        if (!tok->chat_template) {
-            rc = VELRI_RC_ERR_NOMEM;
-            goto fail;
-        }
-    } else {
-        tok->chat_template = ri.chat_template;
-    }
+    rc = velri_tok_apply_hf_roles(tok, config_json, config_len, tokenizer_config_json,
+                                  tokenizer_config_len, generation_config_json,
+                                  generation_config_len, chat_template, chat_template_len);
+    if (rc != VELRI_RC_OK) goto fail;
 
     model_parse_tmp_free(&mtmp);
     *out_tok = tok;

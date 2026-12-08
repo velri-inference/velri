@@ -1,0 +1,655 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+/*
+ * Standalone SPIR-V 1.6 `.vtq` Packed Routed MoE Trellis 16x256 Compute Kernel
+ * (`vtq.moe_trellis_16x256`, entry `vtq_trellis_moe_f32`).
+ *
+ * Capability & memory discipline:
+ *   - 256T workgroup (16 groups x 16 super-rows), 104 B push constants, ~23.7 KiB shared memory.
+ *   - 0 B VRAM scratch: computes per-expert forward rotation `R_K(x * suh[e])` (NONE / BLOCK_FWHT /
+ *     INNER_DCT) in shared memory `s_x[0..padded_k-1]`, then runs exact Trellis 16x256 decode.
+ *   - Deterministic FP32 accumulation in registers for `reduce_sum` (zero atomicAdd).
+ *   - Zero includes from `velri-lib` internals; zero CoopMat / Float16 / Subgroup requirements.
+ */
+
+#include "vtq_trellis_constants.h"
+
+#if !defined(VTQ_ENTRY_vtq_trellis_moe_f32)
+#error "Expected VTQ_ENTRY_vtq_trellis_moe_f32"
+#endif
+
+const uint kVtqSuperRows = VTQ_TRELLIS_SUPER_ROWS_VAL;
+const uint kVtqTileCols = VTQ_TRELLIS_TILE_COLS_VAL;
+const uint kVtqCodecStride = VTQ_TRELLIS_CODEC_STRIDE_VAL;
+
+const uint kVtqFracPlain = VTQ_TRELLIS_FRAC_PLAIN_VAL;
+const uint kVtqFracGosset84 = VTQ_TRELLIS_FRAC_GOSSET84_VAL;
+const uint kVtqFracD4 = VTQ_TRELLIS_FRAC_D4_VAL;
+const uint kVtqFracD4Eq = VTQ_TRELLIS_FRAC_D4_EQ_VAL;
+
+const uint kVtqULsbOnly = VTQ_TRELLIS_U_LSB_ONLY_VAL;
+const uint kVtqUEo1 = VTQ_TRELLIS_U_EO1_VAL;
+const uint kVtqUEoU2 = VTQ_TRELLIS_U_EO_U2_VAL;
+const uint kVtqUEoU2Eo = VTQ_TRELLIS_U_EO_U2_EO_VAL;
+const uint kVtqUEoU4 = VTQ_TRELLIS_U_EO_U4_VAL;
+const uint kVtqUGeneralEoLsb = VTQ_TRELLIS_U_GENERAL_EO_LSB_VAL;
+
+const float kPi = 3.14159265358979323846f;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer PtrU8RO { uint8_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PtrU32RO { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PtrI32RO { int v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PtrF32RO { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer PtrF32 { float v[]; };
+
+layout(push_constant, scalar) uniform VtqTrellisMoeArgs {
+    uint64_t x;
+    uint64_t topk_ids;
+    uint64_t topk_weights;
+    uint64_t packed_data;
+    uint64_t packed_meta;
+    uint64_t codecs;
+    uint64_t y;
+    uint active_t;
+    uint r_count;
+    uint orig_m;
+    uint x_cols;
+    uint x_t_stride;
+    uint x_r_stride;
+    uint idx_stride;
+    uint wt_stride;
+    uint y_t_stride;
+    uint y_r_stride;
+    uint flags;
+    uint pad;
+} a;
+
+shared float s_x[VTQ_MOE_MAX_SMEM_K_VAL];
+shared float s_vtq_red[16][17];
+shared uint s_vtq_galois[1024];
+shared float s_vtq_lut[512];
+shared uint s_vtq_meta[10];
+shared float s_vtq_gain[8];
+shared float s_vtq_unit;
+
+void vtq_wg_barrier() {
+    memoryBarrierShared();
+    barrier();
+}
+
+uint vtq_ham_cw8(uint nib) {
+    uint cw = ((nib & 1u) != 0u) ? 0xFFu : 0u;
+    if ((nib & 2u) != 0u) cw ^= 0xF0u;
+    if ((nib & 4u) != 0u) cw ^= 0xCCu;
+    if ((nib & 8u) != 0u) cw ^= 0xAAu;
+    return cw;
+}
+
+uint vtq_read_u32_le(uint64_t p, uint off) {
+    PtrU8RO b = PtrU8RO(p + uint64_t(off));
+    return uint(b.v[0]) | (uint(b.v[1]) << 8u) |
+           (uint(b.v[2]) << 16u) | (uint(b.v[3]) << 24u);
+}
+
+uint64_t vtq_read_u64_le(uint64_t p, uint off) {
+    uint lo = vtq_read_u32_le(p, off);
+    uint hi = vtq_read_u32_le(p, off + 4u);
+    return uint64_t(lo) | (uint64_t(hi) << 32ul);
+}
+
+float vtq_read_f16_or_f32(uint64_t base, uint idx, bool is_f16) {
+    if (is_f16) {
+        PtrU8RO b = PtrU8RO(base + uint64_t(idx) * 2ul);
+        uint bits = uint(b.v[0]) | (uint(b.v[1]) << 8u);
+        return unpackHalf2x16(bits).x;
+    }
+    PtrU8RO b = PtrU8RO(base + uint64_t(idx) * 4ul);
+    uint bits = uint(b.v[0]) | (uint(b.v[1]) << 8u) |
+                (uint(b.v[2]) << 16u) | (uint(b.v[3]) << 24u);
+    return uintBitsToFloat(bits);
+}
+
+uint vtq_parity10(uint x) {
+    x ^= x >> 8u;
+    x ^= x >> 4u;
+    x ^= x >> 2u;
+    x ^= x >> 1u;
+    return x & 1u;
+}
+
+uint vtq_galois_label(uint st, uint nl) {
+    uint lb = (st & 1u) | (vtq_parity10(st & 0x2CEu) << 1u);
+    if (nl == 16u) {
+        lb |= (vtq_parity10(st & 0x050u) << 2u) | (vtq_parity10(st & 0x3B6u) << 3u);
+    } else if (nl == 8u) {
+        lb |= (vtq_parity10(st & 0x39Cu) << 2u);
+    }
+    return lb;
+}
+
+uint vtq_unpack_eo(uint64_t plane, uint g, uint r, uint j) {
+    uint odd = r & 1u;
+    uint p = r >> 1u;
+    return (uint(PtrU8RO(plane).v[(g << 5u) + (odd << 4u) + j]) >> p) & 1u;
+}
+
+uint vtq_unpack_u2(uint64_t plane, uint g, uint r, uint j) {
+    uint hp = r >> 3u;
+    uint odd = r & 1u;
+    uint k2 = (r >> 1u) & 3u;
+    return (uint(PtrU8RO(plane).v[(g << 6u) + (hp << 5u) + (odd << 4u) + j]) >> (k2 << 1u)) & 3u;
+}
+
+uint vtq_unpack_u4(uint64_t plane, uint g, uint r, uint j) {
+    uint qp = r >> 2u;
+    uint odd = r & 1u;
+    uint k4 = (r >> 1u) & 1u;
+    return (uint(PtrU8RO(plane).v[(g << 7u) + (qp << 5u) + (odd << 4u) + j]) >> (k4 << 2u)) & 15u;
+}
+
+uint vtq_unpack_lsb(uint64_t plane, uint frac_kind, uint g, uint r, uint j) {
+    if (frac_kind == kVtqFracPlain) {
+        return vtq_unpack_eo(plane, g, r, j);
+    }
+    PtrU8RO p = PtrU8RO(plane);
+    if (frac_kind == kVtqFracGosset84) {
+        uint hb = uint(p.v[(g << 4u) + r]);
+        uint nib = (j < 8u) ? (hb & 0x0Fu) : (hb >> 4u);
+        uint cw = vtq_ham_cw8(nib);
+        return (cw >> (7u - (j & 7u))) & 1u;
+    }
+    uint byte_idx = (g << 3u) + (r >> 1u);
+    uint bit_idx = ((r & 1u) << 2u) | (j >> 2u);
+    if (frac_kind == kVtqFracD4) {
+        uint t = j & 3u;
+        if (t < 3u) {
+            return (uint(p.v[128u * t + byte_idx]) >> bit_idx) & 1u;
+        }
+        uint xored = uint(p.v[byte_idx]) ^ uint(p.v[128u + byte_idx]) ^ uint(p.v[256u + byte_idx]);
+        return (xored >> bit_idx) & 1u;
+    }
+    return (uint(p.v[byte_idx]) >> bit_idx) & 1u;
+}
+
+uint vtq_unpack_u(uint64_t st, uint k_bits, uint frac_kind, uint u_layout,
+                  uint g, uint r, uint j) {
+    if (u_layout == kVtqULsbOnly) {
+        return vtq_unpack_lsb(st + 512ul, frac_kind, g, r, j);
+    }
+    if (u_layout == kVtqUEo1) {
+        return vtq_unpack_eo(st + 512ul, g, r, j);
+    }
+    if (u_layout == kVtqUEoU2) {
+        return (vtq_unpack_eo(st + 512ul, g, r, j) << 2u) | vtq_unpack_u2(st + 1024ul, g, r, j);
+    }
+    if (u_layout == kVtqUEoU2Eo) {
+        return (vtq_unpack_eo(st + 512ul, g, r, j) << 3u) |
+               (vtq_unpack_eo(st + 2048ul, g, r, j) << 2u) | vtq_unpack_u2(st + 1024ul, g, r, j);
+    }
+    if (u_layout == kVtqUEoU4) {
+        return (vtq_unpack_eo(st + 512ul, g, r, j) << 4u) | vtq_unpack_u4(st + 1024ul, g, r, j);
+    }
+    uint u = vtq_unpack_eo(st + 512ul, g, r, j) << (k_bits - 2u);
+    uint off = 1024u;
+    for (int bit = int(k_bits) - 3; bit >= 1; --bit) {
+        u |= vtq_unpack_eo(st + uint64_t(off), g, r, j) << uint(bit);
+        off += 512u;
+    }
+    u |= vtq_unpack_lsb(st + uint64_t(off), frac_kind, g, r, j);
+    return u;
+}
+
+void vtq_load_band_smem(uint tid, uint band_r0, uint orig_m, uint64_t slices,
+                        uint num_slices, uint slice_cols, uint64_t codecs) {
+    if (tid == 0u) {
+        uint band_r1 = min(orig_m, band_r0 + kVtqSuperRows);
+        uint unif = 0u;
+        uint sl_r0 = 0u, sl_fi = 0u, sl_off = 0u;
+        PtrU32RO sl_p = PtrU32RO(slices);
+        for (uint s = 0u; s < num_slices; ++s) {
+            uint base = s * slice_cols;
+            uint r0 = sl_p.v[base + 0u];
+            uint r1 = sl_p.v[base + 1u];
+            if (band_r0 >= r0 && band_r1 <= r1 && ((band_r0 - r0) & 15u) == 0u) {
+                unif = 1u;
+                sl_r0 = r0;
+                sl_fi = sl_p.v[base + 2u];
+                sl_off = sl_p.v[base + 3u];
+                break;
+            }
+        }
+        s_vtq_meta[0] = unif;
+        s_vtq_meta[1] = sl_r0;
+        s_vtq_meta[2] = sl_fi;
+        s_vtq_meta[3] = sl_off;
+        if (unif != 0u) {
+            uint64_t cp = codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
+            PtrU8RO cp_p = PtrU8RO(cp);
+            s_vtq_meta[4] = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_K_BITS]);
+            s_vtq_meta[5] = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_FRAC_KIND]);
+            s_vtq_meta[6] = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_NL]);
+            s_vtq_meta[7] = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_H_BITS]);
+            s_vtq_meta[8] = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
+            s_vtq_meta[9] = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
+                            (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
+            float tab_u = uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT));
+            float usb_u = uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_USB_UNIT));
+            s_vtq_unit = tab_u * usb_u;
+        }
+    }
+    vtq_wg_barrier();
+
+    if (s_vtq_meta[0] != 0u) {
+        uint sl_fi = s_vtq_meta[2];
+        uint k_bits = s_vtq_meta[4];
+        uint nl = s_vtq_meta[6];
+        uint u_cnt = 1u << (k_bits - 1u);
+        uint lut_len = nl * u_cnt;
+        uint64_t cp = codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
+        PtrU8RO cp_p = PtrU8RO(cp);
+
+        if (tid < 8u) {
+            s_vtq_gain[tid] =
+                uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_GAIN_F32 + (tid << 2u)));
+        }
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+            uint idx = tid + k * 256u;
+            if (idx < lut_len) {
+                uint sb_u = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT + idx]);
+                s_vtq_lut[idx] = float(int(sb_u << 24u) >> 24);
+            }
+        }
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            uint st_idx = tid + k * 256u;
+            s_vtq_galois[st_idx] = vtq_galois_label(st_idx, nl) * u_cnt;
+        }
+    }
+    vtq_wg_barrier();
+}
+
+void vtq_moe_prepare_x_smem(uint tid, uint64_t x_row_addr, uint64_t suh_addr, uint padded_k,
+                            uint x_cols, uint rot_kind, uint rot_block_size, bool has_suh,
+                            bool suh_f16) {
+    PtrF32RO xp = PtrF32RO(x_row_addr);
+    for (uint col = tid; col < padded_k; col += 256u) {
+        float v = (col < x_cols) ? xp.v[col] : 0.0f;
+        if (has_suh && col < x_cols) {
+            v *= vtq_read_f16_or_f32(suh_addr, col, suh_f16);
+        }
+        s_x[col] = v;
+    }
+    vtq_wg_barrier();
+
+    if (rot_kind == 1u) {
+        /* Block-wise FWHT (power-of-2 block_size in 16..256). */
+        uint half_total = padded_k >> 1u;
+        for (uint h = 1u; h < rot_block_size; h <<= 1u) {
+            for (uint idx = tid; idx < half_total; idx += 256u) {
+                uint blk = idx / h;
+                uint rem = idx - blk * h;
+                uint i0 = (blk * (h << 1u)) + rem;
+                uint i1 = i0 + h;
+                float va = s_x[i0];
+                float vb = s_x[i1];
+                s_x[i0] = va + vb;
+                s_x[i1] = va - vb;
+            }
+            vtq_wg_barrier();
+        }
+        float inv_sqrt = inversesqrt(float(rot_block_size));
+        for (uint col = tid; col < padded_k; col += 256u) {
+            s_x[col] *= inv_sqrt;
+        }
+        vtq_wg_barrier();
+    } else if (rot_kind == 2u) {
+        /* Full Kronecker Inner-DCT: R_K = H_{p2} (x) DCT-II_q.
+         * Since padded_k <= 4096 and padded_k % 256 == 0, p2 >= 256 and odd q <= 15. */
+        uint p2 = padded_k & (~padded_k + 1u);
+        uint q = padded_k / p2;
+        if (q > 1u) {
+            float c0 = inversesqrt(float(q));
+            float c1 = sqrt(2.0f / float(q));
+            float pi_over_2q = kPi / (2.0f * float(q));
+            uint period = 4u * q;
+            for (uint p = tid; p < p2; p += 256u) {
+                uint seg = p * q;
+                float seg_in[15];
+                for (uint n = 0u; n < q; ++n) {
+                    seg_in[n] = s_x[seg + n];
+                }
+                for (uint m = 0u; m < q; ++m) {
+                    float sc = (m == 0u) ? c0 : c1;
+                    float acc = 0.0f;
+                    for (uint n = 0u; n < q; ++n) {
+                        uint num = (m * (2u * n + 1u)) % period;
+                        acc = fma(sc * cos(pi_over_2q * float(num)), seg_in[n], acc);
+                    }
+                    s_x[seg + m] = acc;
+                }
+            }
+            vtq_wg_barrier();
+        }
+        uint half_total = padded_k >> 1u;
+        for (uint h = 1u; h < p2; h <<= 1u) {
+            for (uint idx = tid; idx < half_total; idx += 256u) {
+                uint m = (q == 1u) ? 0u : (idx % q);
+                uint p_idx = (q == 1u) ? idx : (idx / q);
+                uint blk = p_idx / h;
+                uint rem = p_idx - blk * h;
+                uint i0 = ((blk * (h << 1u)) + rem) * q + m;
+                uint i1 = i0 + h * q;
+                float va = s_x[i0];
+                float vb = s_x[i1];
+                s_x[i0] = va + vb;
+                s_x[i1] = va - vb;
+            }
+            vtq_wg_barrier();
+        }
+        float inv_sqrt = inversesqrt(float(p2));
+        for (uint col = tid; col < padded_k; col += 256u) {
+            s_x[col] *= inv_sqrt;
+        }
+        vtq_wg_barrier();
+    }
+}
+
+float vtq_moe_eval_band_thread(uint g, uint r, uint band_r0, uint row_idx, uint eff_x_cols,
+                               uint padded_k, uint64_t w_data, uint64_t slices, uint num_slices,
+                               uint slice_cols) {
+    if (row_idx >= a.orig_m) return 0.0f;
+    uint nsb = padded_k >> 8u;
+    float acc = 0.0f;
+
+    if (s_vtq_meta[0] != 0u) {
+        uint local_bg = (band_r0 - s_vtq_meta[1]) >> 4u;
+        uint sl_off = s_vtq_meta[3];
+        uint k_bits = s_vtq_meta[4];
+        uint frac_kind = s_vtq_meta[5];
+        uint h_bits = s_vtq_meta[7];
+        uint u_layout = s_vtq_meta[8];
+        uint st_bytes = s_vtq_meta[9];
+        uint hdr_off = st_bytes - 16u - (h_bits << 5u);
+        float unit_mul = s_vtq_unit;
+        uint prev_r = (r + 15u) & 15u;
+        uint64_t bg_byte_off =
+            uint64_t(sl_off) + uint64_t(local_bg) * uint64_t(nsb) * uint64_t(st_bytes);
+
+        for (uint sb = 0u; sb < nsb; ++sb) {
+            uint col_base = (sb << 8u) + (g << 4u);
+            if (col_base >= eff_x_cols) break;
+            bool full_sub = (col_base + 16u <= eff_x_cols);
+
+            uint64_t st = w_data + bg_byte_off + uint64_t(sb) * uint64_t(st_bytes);
+            PtrU8RO st_p = PtrU8RO(st);
+            PtrU8RO cg = PtrU8RO(st + uint64_t(g << 5u));
+            uint w_prev = uint(cg.v[prev_r * 2u]) | (uint(cg.v[prev_r * 2u + 1u]) << 8u);
+            uint w_cur = uint(cg.v[r * 2u]) | (uint(cg.v[r * 2u + 1u]) << 8u);
+            uint state = w_prev & 0x1FFu;
+
+            uint g_idx = 0u;
+            for (uint hb = 0u; hb < h_bits; ++hb) {
+                uint pos = hdr_off + (g * h_bits + hb) * 2u;
+                uint hw = uint(st_p.v[pos]) | (uint(st_p.v[pos + 1u]) << 8u);
+                g_idx |= ((hw >> r) & 1u) << hb;
+            }
+            float scale = s_vtq_gain[g_idx] * (float(uint(st_p.v[st_bytes - 16u + r])) * unit_mul);
+
+            float d0 = 0.0f;
+            if (full_sub) {
+                [[unroll]] for (uint q4 = 0u; q4 < 4u; ++q4) {
+                    uint c0 = col_base + (q4 << 2u);
+                    vec4 wv = vec4(0.0f);
+                    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                        uint j = (q4 << 2u) + k;
+                        uint bit = (w_cur >> (15u - j)) & 1u;
+                        state = ((state << 1u) | bit) & 0x3FFu;
+                        uint u = vtq_unpack_u(st, k_bits, frac_kind, u_layout, g, r, j);
+                        wv[k] = s_vtq_lut[s_vtq_galois[state] + u];
+                    }
+                    vec4 xv = vec4(s_x[c0], s_x[c0 + 1u], s_x[c0 + 2u], s_x[c0 + 3u]);
+                    d0 += dot(wv, xv);
+                }
+            } else {
+                for (uint j = 0u; j < 16u; ++j) {
+                    uint bit = (w_cur >> (15u - j)) & 1u;
+                    state = ((state << 1u) | bit) & 0x3FFu;
+                    uint col = col_base + j;
+                    if (col < eff_x_cols) {
+                        uint u = vtq_unpack_u(st, k_bits, frac_kind, u_layout, g, r, j);
+                        float wv = s_vtq_lut[s_vtq_galois[state] + u];
+                        d0 = fma(wv, s_x[col], d0);
+                    }
+                }
+            }
+            acc = fma(d0, scale, acc);
+        }
+        return acc;
+    }
+
+    PtrU32RO sl_p = PtrU32RO(slices);
+    for (uint s = 0u; s < num_slices; ++s) {
+        uint base = s * slice_cols;
+        uint r0 = sl_p.v[base + 0u];
+        uint r1 = sl_p.v[base + 1u];
+        if (row_idx < r0 || row_idx >= r1) continue;
+        uint sl_fi = sl_p.v[base + 2u];
+        uint sl_off = sl_p.v[base + 3u];
+        uint local_r = row_idx - r0;
+        uint local_bg = local_r >> 4u;
+        uint r_st = local_r & 15u;
+        uint prev_r = (r_st + 15u) & 15u;
+        uint64_t cp = a.codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
+        PtrU8RO cp_p = PtrU8RO(cp);
+        uint k_bits = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_K_BITS]);
+        uint frac_kind = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_FRAC_KIND]);
+        uint nl = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_NL]);
+        uint h_bits = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_H_BITS]);
+        uint u_layout = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
+        uint st_bytes = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
+                        (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
+        uint hdr_off = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET]) |
+                       (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET + 1u]) << 8u);
+        uint u_cnt = 1u << (k_bits - 1u);
+        float unit_mul =
+            uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)) *
+            uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_USB_UNIT));
+        uint64_t bg_byte_off =
+            uint64_t(sl_off) + uint64_t(local_bg) * uint64_t(nsb) * uint64_t(st_bytes);
+        for (uint sb = 0u; sb < nsb; ++sb) {
+            uint col_base = (sb << 8u) + (g << 4u);
+            if (col_base >= eff_x_cols) break;
+            uint64_t st = w_data + bg_byte_off + uint64_t(sb) * uint64_t(st_bytes);
+            PtrU8RO st_p = PtrU8RO(st);
+            PtrU8RO cg = PtrU8RO(st + uint64_t(g << 5u));
+            uint w_prev = uint(cg.v[prev_r * 2u]) | (uint(cg.v[prev_r * 2u + 1u]) << 8u);
+            uint w_cur = uint(cg.v[r_st * 2u]) | (uint(cg.v[r_st * 2u + 1u]) << 8u);
+            uint state = w_prev & 0x1FFu;
+            uint g_idx = 0u;
+            for (uint hb = 0u; hb < h_bits; ++hb) {
+                uint pos = hdr_off + (g * h_bits + hb) * 2u;
+                uint hw = uint(st_p.v[pos]) | (uint(st_p.v[pos + 1u]) << 8u);
+                g_idx |= ((hw >> r_st) & 1u) << hb;
+            }
+            float scale =
+                uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_GAIN_F32 + (g_idx << 2u))) *
+                (float(uint(st_p.v[st_bytes - 16u + r_st])) * unit_mul);
+            float d0 = 0.0f;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint bit = (w_cur >> (15u - j)) & 1u;
+                state = ((state << 1u) | bit) & 0x3FFu;
+                uint col = col_base + j;
+                if (col < eff_x_cols) {
+                    uint lb = vtq_galois_label(state, nl);
+                    uint u = vtq_unpack_u(st, k_bits, frac_kind, u_layout, g, r_st, j);
+                    uint sb_u = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT + lb * u_cnt + u]);
+                    float sv = float(int(sb_u << 24u) >> 24);
+                    d0 = fma(sv, s_x[col], d0);
+                }
+            }
+            acc = fma(d0, scale, acc);
+        }
+        break;
+    }
+    return acc;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint g = tid >> 4u;
+    uint r = tid & 15u;
+    uint band_r0 = gl_WorkGroupID.x * kVtqSuperRows;
+    uint t = gl_WorkGroupID.y;
+    if (t >= a.active_t) return;
+
+    uint num_experts = vtq_read_u32_le(a.packed_meta, VTQ_MOE_HDR_OFF_NUM_EXPERTS);
+    uint padded_k = vtq_read_u32_le(a.packed_meta, VTQ_MOE_HDR_OFF_PADDED_K);
+    uint slice_cols = vtq_read_u32_le(a.packed_meta, VTQ_MOE_HDR_OFF_SLICE_COLS);
+    uint rot_kind = vtq_read_u32_le(a.packed_meta, VTQ_MOE_HDR_OFF_ROT_KIND);
+    uint rot_block_size = vtq_read_u32_le(a.packed_meta, VTQ_MOE_HDR_OFF_ROT_BLOCK_SIZE);
+    uint descs_off = vtq_read_u32_le(a.packed_meta, VTQ_MOE_HDR_OFF_DESCS_OFF);
+    uint slices_off = vtq_read_u32_le(a.packed_meta, VTQ_MOE_HDR_OFF_SLICES_OFF);
+    uint d_row_off = vtq_read_u32_le(a.packed_meta, VTQ_MOE_HDR_OFF_D_ROW_OFF);
+    uint suh_off = vtq_read_u32_le(a.packed_meta, VTQ_MOE_HDR_OFF_SUH_OFF);
+
+    bool d_row_f16 = (a.flags & VTQ_MOE_FLAG_D_ROW_F16) != 0u;
+    bool has_suh = (a.flags & VTQ_MOE_FLAG_HAS_SUH) != 0u;
+    bool suh_f16 = (a.flags & VTQ_MOE_FLAG_SUH_F16) != 0u;
+    bool reduce_sum = (a.flags & VTQ_MOE_FLAG_REDUCE_SUM) != 0u;
+    bool x_is_3d = (a.flags & VTQ_MOE_FLAG_X_IS_3D) != 0u;
+    bool has_weights = (a.flags & VTQ_MOE_FLAG_HAS_WEIGHTS) != 0u;
+    uint eff_x_cols = (rot_kind != 0u || has_suh) ? padded_k : a.x_cols;
+
+    uint64_t idx_row = a.topk_ids + uint64_t(t) * uint64_t(a.idx_stride) * 4ul;
+    uint64_t wt_row = a.topk_weights + uint64_t(t) * uint64_t(a.wt_stride) * 4ul;
+    uint64_t dr_elem_bytes = d_row_f16 ? 2ul : 4ul;
+    uint64_t suh_elem_bytes = suh_f16 ? 2ul : 4ul;
+    uint row_idx = band_r0 + r;
+
+    if (!reduce_sum) {
+        uint slot_r = gl_WorkGroupID.z;
+        if (slot_r >= a.r_count) return;
+        int e = PtrI32RO(idx_row).v[slot_r];
+        uint64_t y_base = a.y + (uint64_t(t) * uint64_t(a.y_t_stride) +
+                                 uint64_t(slot_r) * uint64_t(a.y_r_stride)) * 4ul;
+        if (e < 0 || uint(e) >= num_experts) {
+            if (tid < kVtqSuperRows) {
+                uint out_row = band_r0 + tid;
+                if (out_row < a.orig_m) {
+                    PtrF32(y_base + uint64_t(out_row) * 4ul).v[0] = 0.0f;
+                }
+            }
+            return;
+        }
+        uint64_t desc_p = a.packed_meta + uint64_t(descs_off) +
+                          uint64_t(uint(e)) * uint64_t(VTQ_MOE_EXPERT_DESC_BYTES_VAL);
+        uint64_t data_off = vtq_read_u64_le(desc_p, VTQ_MOE_DESC_OFF_DATA_BYTE_OFF);
+        uint e_slice_off = vtq_read_u32_le(desc_p, VTQ_MOE_DESC_OFF_SLICE_OFF);
+        uint e_num_slices = vtq_read_u32_le(desc_p, VTQ_MOE_DESC_OFF_NUM_SLICES);
+        uint e_drow_off = vtq_read_u32_le(desc_p, VTQ_MOE_DESC_OFF_D_ROW_OFF);
+        uint e_suh_off = vtq_read_u32_le(desc_p, VTQ_MOE_DESC_OFF_SUH_OFF);
+
+        uint64_t x_row = a.x + (uint64_t(t) * uint64_t(a.x_t_stride) +
+                                (x_is_3d ? (uint64_t(slot_r) * uint64_t(a.x_r_stride)) : 0ul)) * 4ul;
+        uint64_t suh_addr = has_suh ? (a.packed_meta + uint64_t(suh_off) +
+                                       uint64_t(e_suh_off) * suh_elem_bytes)
+                                    : 0ul;
+        vtq_moe_prepare_x_smem(tid, x_row, suh_addr, padded_k, a.x_cols, rot_kind, rot_block_size,
+                               has_suh, suh_f16);
+
+        uint64_t e_slices = a.packed_meta + uint64_t(slices_off) +
+                            uint64_t(e_slice_off) * uint64_t(slice_cols) * 4ul;
+        vtq_load_band_smem(tid, band_r0, a.orig_m, e_slices, e_num_slices, slice_cols, a.codecs);
+
+        float acc = vtq_moe_eval_band_thread(g, r, band_r0, row_idx, eff_x_cols, padded_k,
+                                             a.packed_data + data_off, e_slices, e_num_slices,
+                                             slice_cols);
+        s_vtq_red[r][g] = acc;
+        vtq_wg_barrier();
+
+        if (tid < kVtqSuperRows) {
+            uint out_row = band_r0 + tid;
+            if (out_row < a.orig_m) {
+                float sum = 0.0f;
+                [[unroll]] for (uint s = 0u; s < 16u; ++s) {
+                    sum += s_vtq_red[tid][s];
+                }
+                uint64_t e_drow = a.packed_meta + uint64_t(d_row_off) +
+                                  uint64_t(e_drow_off) * dr_elem_bytes;
+                float val = sum * vtq_read_f16_or_f32(e_drow, out_row, d_row_f16);
+                if (has_weights) {
+                    val *= PtrF32RO(wt_row).v[slot_r];
+                }
+                PtrF32(y_base + uint64_t(out_row) * 4ul).v[0] = val;
+            }
+        }
+        return;
+    }
+
+    /* reduce_sum == true: loop over active slots r=0..r_count-1, accumulating in FP32 registers. */
+    float y_acc = 0.0f;
+    for (uint slot_r = 0u; slot_r < a.r_count; ++slot_r) {
+        int e = PtrI32RO(idx_row).v[slot_r];
+        if (e < 0 || uint(e) >= num_experts) continue;
+        float wt = PtrF32RO(wt_row).v[slot_r];
+        if (wt == 0.0f) continue;
+
+        uint64_t desc_p = a.packed_meta + uint64_t(descs_off) +
+                          uint64_t(uint(e)) * uint64_t(VTQ_MOE_EXPERT_DESC_BYTES_VAL);
+        uint64_t data_off = vtq_read_u64_le(desc_p, VTQ_MOE_DESC_OFF_DATA_BYTE_OFF);
+        uint e_slice_off = vtq_read_u32_le(desc_p, VTQ_MOE_DESC_OFF_SLICE_OFF);
+        uint e_num_slices = vtq_read_u32_le(desc_p, VTQ_MOE_DESC_OFF_NUM_SLICES);
+        uint e_drow_off = vtq_read_u32_le(desc_p, VTQ_MOE_DESC_OFF_D_ROW_OFF);
+        uint e_suh_off = vtq_read_u32_le(desc_p, VTQ_MOE_DESC_OFF_SUH_OFF);
+
+        uint64_t x_row = a.x + (uint64_t(t) * uint64_t(a.x_t_stride) +
+                                (x_is_3d ? (uint64_t(slot_r) * uint64_t(a.x_r_stride)) : 0ul)) * 4ul;
+        uint64_t suh_addr = has_suh ? (a.packed_meta + uint64_t(suh_off) +
+                                       uint64_t(e_suh_off) * suh_elem_bytes)
+                                    : 0ul;
+        vtq_moe_prepare_x_smem(tid, x_row, suh_addr, padded_k, a.x_cols, rot_kind, rot_block_size,
+                               has_suh, suh_f16);
+
+        uint64_t e_slices = a.packed_meta + uint64_t(slices_off) +
+                            uint64_t(e_slice_off) * uint64_t(slice_cols) * 4ul;
+        vtq_load_band_smem(tid, band_r0, a.orig_m, e_slices, e_num_slices, slice_cols, a.codecs);
+
+        float acc = vtq_moe_eval_band_thread(g, r, band_r0, row_idx, eff_x_cols, padded_k,
+                                             a.packed_data + data_off, e_slices, e_num_slices,
+                                             slice_cols);
+        s_vtq_red[r][g] = acc;
+        vtq_wg_barrier();
+
+        if (tid < kVtqSuperRows) {
+            uint out_row = band_r0 + tid;
+            if (out_row < a.orig_m) {
+                float sum = 0.0f;
+                [[unroll]] for (uint s = 0u; s < 16u; ++s) {
+                    sum += s_vtq_red[tid][s];
+                }
+                uint64_t e_drow = a.packed_meta + uint64_t(d_row_off) +
+                                  uint64_t(e_drow_off) * dr_elem_bytes;
+                float val = sum * vtq_read_f16_or_f32(e_drow, out_row, d_row_f16);
+                y_acc = fma(wt, val, y_acc);
+            }
+        }
+        vtq_wg_barrier();
+    }
+
+    if (tid < kVtqSuperRows) {
+        uint out_row = band_r0 + tid;
+        if (out_row < a.orig_m) {
+            uint64_t y_addr = a.y + (uint64_t(t) * uint64_t(a.y_t_stride) + uint64_t(out_row)) * 4ul;
+            PtrF32(y_addr).v[0] = y_acc;
+        }
+    }
+}

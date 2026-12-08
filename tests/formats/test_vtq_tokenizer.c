@@ -1457,17 +1457,23 @@ static velri_rc mock_foreign_find_tensor(const velri_format_reader *reader, cons
 }
 
 static void test_canonical_tensor_name_contract(void) {
-    /* 1. Identity mapping when canonical_name hook is nullptr (VTQ). */
+    /* 1. VTQ maps `model.language_model.*` -> `model.*` and preserves canonical HF names. */
     const velri_format_vtable *vtq = velri_format_find("vtq");
-    CHECK(vtq != nullptr && vtq->canonical_name == nullptr, "vtq uses identity canonical names");
+    CHECK(vtq != nullptr && vtq->canonical_name != nullptr, "vtq exposes canonical_name mapper");
     char buf[VELRI_FORMAT_TENSOR_NAME_MAX];
     CHECK_RC(velri_format_canonical_name(vtq, nullptr, "model.layers.0.self_attn.q_proj.weight",
                                          buf, sizeof(buf)),
              "identity canonical_name");
     CHECK(strcmp(buf, "model.layers.0.self_attn.q_proj.weight") == 0, "identity matches input");
+    CHECK_RC(velri_format_canonical_name(vtq, nullptr,
+                                         "model.language_model.layers.0.self_attn.q_proj.weight",
+                                         buf, sizeof(buf)),
+             "map model.language_model.* -> model.*");
+    CHECK(strcmp(buf, "model.layers.0.self_attn.q_proj.weight") == 0,
+          "model.language_model.* stripped to model.*");
     CHECK(velri_format_canonical_name(vtq, nullptr, "model.layers.0.self_attn.q_proj.weight", buf,
                                       8U) == VELRI_RC_ERR_OVERFLOW,
-          "identity rejects short buffer");
+          "canonical_name rejects short buffer");
 
     /* 2. Foreign-name format maps to canonical HF names and drives detect_from_tensors. */
     const velri_format_vtable mock_vt = {
@@ -1864,6 +1870,200 @@ static void test_vtq_weight_type_ignores_i8_aux_tables(const char *dir) {
     printf("  [PASS] weight_type ignores I8 n-gram/MTP/vision tables\n");
 }
 
+static void test_vtq_sibling_tiktoken(const char *dir) {
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/qwen4_tt", dir);
+#if !defined(_WIN32)
+    char mcmd[640];
+    snprintf(mcmd, sizeof(mcmd), "mkdir -p %s", sub);
+    CHECK(system(mcmd) == 0, "mkdir qwen4_tt");
+#else
+    CHECK(_mkdir(sub) == 0, "mkdir qwen4_tt");
+#endif
+
+    /* 1. Synthetic `.vtq` with Qwen4-style `tokenizer_config` (no embedded `tokenizer.json`)
+     *    paired with a sibling `tiktoken.model` file. */
+    char tt_path[640];
+    snprintf(tt_path, sizeof(tt_path), "%s/tiktoken.model", sub);
+    FILE *tf = fopen(tt_path, "wb");
+    CHECK(tf != nullptr, "open synthetic tiktoken.model");
+    /* Base64 single-byte tokens 0..255 + valid pairwise BPE merges ("He"->"Hel"->"Hell"->"Hello",
+     * " w"->" wo"->" wor"->" worl"->" world"). */
+    static const char k_b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (uint32_t b = 0U; b < 256U; ++b) {
+        char enc[5] = {k_b64[b >> 2U], k_b64[(b & 3U) << 4U], '=', '=', '\0'};
+        fprintf(tf, "%s %u\n", enc, b);
+    }
+    fprintf(tf, "SGU= 256\n");       /* "He" */
+    fprintf(tf, "SGVs 257\n");       /* "Hel" */
+    fprintf(tf, "SGVsbA== 258\n");   /* "Hell" */
+    fprintf(tf, "SGVsbG8= 259\n");   /* "Hello" */
+    fprintf(tf, "IHc= 260\n");       /* " w" */
+    fprintf(tf, "IHdv 261\n");       /* " wo" */
+    fprintf(tf, "IHdvcg== 262\n");   /* " wor" */
+    fprintf(tf, "IHdvcmw= 263\n");   /* " worl" */
+    fprintf(tf, "IHdvcmxk 264\n");   /* " world" */
+    fclose(tf);
+
+    test_tensor_list list = {0};
+    enum { V = 270, H = 8 };
+    float w_emb[V * H];
+    float w_norm[H];
+    for (size_t i = 0U; i < (size_t)(V * H); ++i) w_emb[i] = 0.01f;
+    for (size_t i = 0U; i < (size_t)H; ++i) w_norm[i] = 1.0f;
+    size_t d_emb[2] = {V, H};
+    size_t d_1d[1] = {H};
+    add_tensor(&list, "model.embed_tokens.weight", "f32", 2U, d_emb, w_emb, sizeof(w_emb));
+    add_tensor(&list, "model.norm.weight", "f32", 1U, d_1d, w_norm, sizeof(w_norm));
+
+    const char *footer =
+        "\"config\":{\"model_type\":\"qwen2\",\"vocab_size\":270,\"max_position_embeddings\":32,"
+        "\"hidden_size\":8,\"num_hidden_layers\":1,\"num_attention_heads\":1,"
+        "\"num_key_value_heads\":1,\"head_dim\":8,\"intermediate_size\":16,\"rms_norm_eps\":1e-5,"
+        "\"hidden_act\":\"silu\",\"rope_theta\":10000.0,\"tie_word_embeddings\":true},"
+        "\"tokenizer_config\":{\"tokenizer_class\":\"Qwen4Tokenizer\",\"add_bos_token\":false,"
+        "\"bos_token\":null,\"eos_token\":\"<|im_end|>\",\"pad_token\":\"<|endoftext|>\","
+        "\"pretokenize_regex\":\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{L}\\\\p{M}]+|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{M}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\","
+        "\"added_tokens_decoder\":{"
+        "\"265\":{\"content\":\"<|endoftext|>\",\"special\":true,\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false},"
+        "\"266\":{\"content\":\"<|im_start|>\",\"special\":true,\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false},"
+        "\"267\":{\"content\":\"<|im_end|>\",\"special\":true,\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false},"
+        "\"268\":{\"content\":\"<|fim_prefix|>\",\"special\":false,\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false}}},"
+        "\"generation_config\":{\"bos_token_id\":265,\"eos_token_id\":[267,265],\"pad_token_id\":265},"
+        "\"chat_template\":\"{% for m in messages %}<|im_start|>{{ m.role }}\\n{{ m.content }}<|im_end|>\\n{% endfor %}\"";
+
+    char vpath[640];
+    snprintf(vpath, sizeof(vpath), "%s/synth_qwen4.vtq", sub);
+    write_vtq_v2(vpath, footer, &list);
+    free(list.items);
+
+    velri_tokenizer *tok = nullptr;
+    char err[256] = {0};
+    CHECK_RC(velri_tokenizer_load_from_file(vpath, &tok, err, sizeof(err)),
+             "load sibling tiktoken.model from .vtq");
+    CHECK(velri_tokenizer_bos_id(tok) == -1, "add_bos_token=false / bos_token=null -> bos_id=-1");
+    CHECK(velri_tokenizer_eos_id(tok) == 267, "eos_token='<|im_end|>' -> 267");
+    CHECK(velri_tokenizer_is_eos(tok, 267) && velri_tokenizer_is_eos(tok, 265),
+          "generation_config eos_token_id=[267, 265] honored");
+    CHECK(velri_tokenizer_chat_template(tok) != nullptr, "chat_template preserved");
+
+    const char *prompt = "<|im_start|>Hello world<|im_end|><|endoftext|>";
+    int32_t ids[64];
+    size_t n_ids = 0U;
+    CHECK_RC(velri_tokenizer_encode(tok, prompt, strlen(prompt), false, ids, 64U, &n_ids),
+             "encode synthetic Qwen4 prompt");
+    CHECK(n_ids == 5U && ids[0] == 266 && ids[1] == 259 && ids[2] == 264 && ids[3] == 267 &&
+              ids[4] == 265,
+          "exact token IDs for <|im_start|>, Hello, ' world', <|im_end|>, <|endoftext|>");
+
+    char dec[128];
+    size_t dec_len = 0U;
+    CHECK_RC(velri_tokenizer_decode(tok, ids, n_ids, false, dec, sizeof(dec), &dec_len),
+             "decode synthetic Qwen4 prompt (keep special)");
+    CHECK(dec_len == strlen(prompt) && memcmp(dec, prompt, dec_len) == 0,
+          "exact round-trip decode with special tokens");
+    CHECK_RC(velri_tokenizer_decode(tok, ids, n_ids, true, dec, sizeof(dec), &dec_len),
+             "decode synthetic Qwen4 prompt (skip special)");
+    CHECK(dec_len == 11U && memcmp(dec, "Hello world", 11U) == 0,
+          "skip_special_tokens strips <|im_start|>, <|im_end|>, <|endoftext|>");
+    velri_tokenizer_destroy(tok);
+
+    /* Also verify velri_tokenizer_load_from_model on the same .vtq file. */
+    velri_ctx *ctx = nullptr;
+    velri_model *m = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ctx), "ctx for sibling tiktoken model");
+    CHECK_RC(velri_model_load_file(ctx, vpath, &m), "load model for sibling tiktoken");
+    velri_tokenizer *mtok = nullptr;
+    CHECK_RC(velri_tokenizer_load_from_model(m, &mtok), "load_from_model sibling tiktoken");
+    CHECK(velri_tokenizer_eos_id(mtok) == 267 && velri_tokenizer_is_eos(mtok, 265),
+          "load_from_model preserves special IDs");
+    velri_tokenizer_destroy(mtok);
+    CHECK_RC(velri_model_destroy(m), "destroy sibling tiktoken model");
+    CHECK_RC(velri_ctx_destroy(ctx), "destroy sibling tiktoken ctx");
+
+    remove(vpath);
+    remove(tt_path);
+
+    /* 2. Real Qwen4-35B-A3B `tiktoken.model` + `tokenizer_config.json` sanity check (if present). */
+#if !defined(_WIN32)
+    const char *real_tt = "/home/daniil/lm-inference/models/Qwen4-35B-A3B/FP8/tiktoken.model";
+    const char *real_tc = "/home/daniil/lm-inference/models/Qwen4-35B-A3B/FP8/tokenizer_config.json";
+    FILE *rf_tt = fopen(real_tt, "rb");
+    FILE *rf_tc = fopen(real_tc, "rb");
+    if (rf_tt && rf_tc) {
+        fclose(rf_tt);
+        fseek(rf_tc, 0, SEEK_END);
+        long tc_sz = ftell(rf_tc);
+        fseek(rf_tc, 0, SEEK_SET);
+        CHECK(tc_sz > 0, "real tokenizer_config.json non-empty");
+        char *tc_buf = (char *)malloc((size_t)tc_sz + 1U);
+        CHECK(tc_buf != nullptr && fread(tc_buf, 1U, (size_t)tc_sz, rf_tc) == (size_t)tc_sz,
+              "read real tokenizer_config.json");
+        tc_buf[tc_sz] = '\0';
+        fclose(rf_tc);
+
+        CHECK(symlink(real_tt, tt_path) == 0, "symlink real Qwen4 tiktoken.model");
+        size_t fcap = (size_t)tc_sz + 512U;
+        char *rfooter = (char *)malloc(fcap);
+        CHECK(rfooter != nullptr, "alloc real footer");
+        snprintf(rfooter, fcap,
+                 "\"tokenizer_config\":%s,"
+                 "\"generation_config\":{\"bos_token_id\":248044,\"eos_token_id\":[248046,248044],"
+                 "\"pad_token_id\":248044}",
+                 tc_buf);
+        test_tensor_list empty_list = {0};
+        write_vtq_v2(vpath, rfooter, &empty_list);
+        free(rfooter);
+        free(tc_buf);
+
+        velri_tokenizer *rtok = nullptr;
+        CHECK_RC(velri_tokenizer_load_from_file(vpath, &rtok, err, sizeof(err)),
+                 "load real Qwen4 sibling tiktoken.model");
+        CHECK(velri_tokenizer_vocab_size(rtok) >= 248077U, "real Qwen4 vocab >= 248077");
+        CHECK(velri_tokenizer_bos_id(rtok) == -1, "real Qwen4 bos_id == -1");
+        CHECK(velri_tokenizer_eos_id(rtok) == 248046 && velri_tokenizer_is_eos(rtok, 248044),
+              "real Qwen4 eos_ids include 248046 (<|im_end|>) and 248044 (<|endoftext|>)");
+
+        const char *q4_prompt =
+            "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n";
+        int32_t q4_ids[64];
+        size_t q4_n = 0U;
+        CHECK_RC(velri_tokenizer_encode(rtok, q4_prompt, strlen(q4_prompt), false, q4_ids, 64U,
+                                        &q4_n),
+                 "encode real Qwen4 prompt");
+        CHECK(q4_n >= 6U && q4_ids[0] == 248045, "real Qwen4 prompt starts with <|im_start|>=248045");
+        char q4_dec[256];
+        size_t q4_dlen = 0U;
+        CHECK_RC(velri_tokenizer_decode(rtok, q4_ids, q4_n, false, q4_dec, sizeof(q4_dec),
+                                        &q4_dlen),
+                 "decode real Qwen4 prompt");
+        CHECK(q4_dlen == strlen(q4_prompt) && memcmp(q4_dec, q4_prompt, q4_dlen) == 0,
+              "real Qwen4 prompt round-trips byte-exact");
+        velri_tokenizer_destroy(rtok);
+        remove(vpath);
+        remove(tt_path);
+        printf("  [PASS] sibling tiktoken.model auto-load (synthetic + real Qwen4-35B-A3B, "
+               "vocab=%u, %zu tokens round-tripped)\n",
+               248077U, q4_n);
+    } else {
+        if (rf_tt) fclose(rf_tt);
+        if (rf_tc) fclose(rf_tc);
+        printf("  [PASS] sibling tiktoken.model auto-load (synthetic; real Qwen4 not on disk)\n");
+    }
+#else
+    printf("  [PASS] sibling tiktoken.model auto-load (synthetic)\n");
+#endif
+
+#if !defined(_WIN32)
+    char rcmd[640];
+    snprintf(rcmd, sizeof(rcmd), "rmdir %s", sub);
+    CHECK(system(rcmd) == 0, "rmdir qwen4_tt");
+#else
+    _rmdir(sub);
+#endif
+}
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/velri_vtq_test_%ld",
@@ -1969,6 +2169,7 @@ int main(void) {
     test_canonical_tensor_name_contract();
     test_typed_tokenizer_source();
     test_tokenizer_edge_cases();
+    test_vtq_sibling_tiktoken(dir);
 
 #if !defined(_WIN32)
     snprintf(cmd, sizeof(cmd), "rmdir %s", dir);

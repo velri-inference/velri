@@ -288,9 +288,28 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
     velri_tensor q = VELRI_TENSOR_NONE;
     velri_tensor k = VELRI_TENSOR_NONE;
     velri_tensor v = VELRI_TENSOR_NONE;
+    velri_tensor q_gate = VELRI_TENSOR_NONE;
     const bool has_q_norm = (spec->q_norm_name && spec->q_norm_name[0] != '\0');
     const bool has_k_norm = (spec->k_norm_name && spec->k_norm_name[0] != '\0');
+    const bool has_indexer = (spec->indexer_budget > 0U);
     bool rope_emitted_in_qkv = false;
+
+    if (spec->gated_q && spec->fused_qkv) {
+        velri_mb_set_error(mb, VELRI_ERR_UNSUPPORTED);
+        goto cleanup;
+    }
+    if (has_indexer) {
+        if (!spec->rope.enabled || spec->indexer_n_heads == 0U || spec->indexer_kv_heads != 1U ||
+            spec->indexer_head_dim == 0U || spec->indexer_compress_ratio == 0U ||
+            (spec->indexer_budget % spec->indexer_compress_ratio) != 0U ||
+            !spec->indexer_name || spec->indexer_name[0] == '\0' || !spec->indexer_mean_w_name ||
+            spec->indexer_mean_w_name[0] == '\0' || !spec->indexer_cos_name ||
+            spec->indexer_cos_name[0] == '\0' || !spec->indexer_sin_name ||
+            spec->indexer_sin_name[0] == '\0') {
+            velri_mb_set_error(mb, VELRI_ERR_INVALID);
+            goto cleanup;
+        }
+    }
 
     if (spec->fused_qkv) {
         velri_tensor qkv = velri_blocks_project(mb, &input, prefix, spec->qkv_name, spec->dtype,
@@ -299,6 +318,38 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
         q = velri_b_subview_2d_cols(gb, qkv, 0U, q_dim);
         k = velri_b_subview_2d_cols(gb, qkv, q_dim, kv_dim);
         v = velri_b_subview_2d_cols(gb, qkv, q_dim + kv_dim, kv_dim);
+    } else if (spec->gated_q) {
+        size_t two_q_dim = 0U;
+        if (velri_blocks_mul_overflow_size(2U, q_dim, &two_q_dim) ||
+            two_q_dim > (size_t)UINT32_MAX) {
+            velri_mb_set_error(mb, VELRI_ERR_OVERFLOW);
+            goto cleanup;
+        }
+        velri_tensor q_full = velri_blocks_project(mb, &input, prefix, spec->q_name, spec->dtype,
+                                                   two_q_dim, spec->qkv_bias);
+        k = velri_blocks_project(mb, &input, prefix, spec->k_name, spec->dtype, kv_dim,
+                                 spec->qkv_bias);
+        v = velri_blocks_project(mb, &input, prefix, spec->v_name, spec->dtype, kv_dim,
+                                 spec->qkv_bias);
+        if (velri_mb_status(mb) != VELRI_OK) {
+            goto cleanup;
+        }
+        velri_builder *gb = velri_mb_graph(mb);
+        velri_tensor q_full3 =
+            velri_b_reshape_2d_to_3d(gb, q_full, spec->n_heads, 2U * (size_t)spec->head_dim);
+        velri_tensor q3_s = velri_b_subview_3d_cols(gb, q_full3, 0U, spec->head_dim);
+        velri_tensor g3_s = velri_b_subview_3d_cols(gb, q_full3, spec->head_dim, spec->head_dim);
+        velri_tensor g3_c = velri_b_axis_op(velri_mb_compute(mb), g3_s, VELRI_TENSOR_NONE,
+                                            VELRI_AXIS_REPEAT_G, 0U, 1.0f);
+        velri_tensor g2 = velri_b_reshape_3d_to_2d(gb, g3_c);
+        q_gate = velri_b_activation_inplace(velri_mb_compute(mb), g2, VELRI_ACT_SIGMOID);
+
+        velri_tensor q3_c =
+            has_q_norm
+                ? velri_block_norm(mb, q3_s, prefix, spec->q_norm_name, &spec->qk_norm)
+                : velri_b_axis_op(velri_mb_compute(mb), q3_s, VELRI_TENSOR_NONE,
+                                  VELRI_AXIS_REPEAT_G, 0U, 1.0f);
+        q = velri_b_reshape_3d_to_2d(gb, q3_c);
     } else if (!mb->custom_linear_fn && act_dtype == VELRI_DTYPE_F32) {
         if (!velri_blocks_materialize_projection_input(mb, &input)) {
             goto cleanup;
@@ -357,7 +408,12 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
         goto cleanup;
     }
 
-    if (has_q_norm || has_k_norm || (spec->rope.enabled && !rope_emitted_in_qkv)) {
+    velri_tensor cos_tbl_shared = VELRI_TENSOR_NONE;
+    velri_tensor sin_tbl_shared = VELRI_TENSOR_NONE;
+    uint32_t eff_rdim = spec->rope.rotary_dim ? spec->rope.rotary_dim : spec->head_dim;
+
+    if ((has_q_norm && !spec->gated_q) || has_k_norm ||
+        (spec->rope.enabled && !rope_emitted_in_qkv)) {
         velri_builder *gb = velri_mb_graph(mb);
         velri_tensor q3 = velri_b_reshape_2d_to_3d(gb, q, spec->n_heads, spec->head_dim);
         velri_tensor k3 = velri_b_reshape_2d_to_3d(gb, k, spec->n_kv_heads, spec->head_dim);
@@ -366,7 +422,7 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
         }
         velri_tensor q3_cur = q3;
         velri_tensor k3_cur = k3;
-        if (has_q_norm) {
+        if (has_q_norm && !spec->gated_q) {
             q3_cur = velri_block_norm_inplace(mb, q3_cur, prefix, spec->q_norm_name, &spec->qk_norm);
         }
         if (has_k_norm) {
@@ -376,7 +432,7 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
             goto cleanup;
         }
         if (spec->rope.enabled && !rope_emitted_in_qkv) {
-            uint32_t rdim = spec->rope.rotary_dim ? spec->rope.rotary_dim : spec->head_dim;
+            uint32_t rdim = eff_rdim;
             if (rdim == 0U || (rdim & 1U) != 0U || rdim > spec->head_dim || !spec->rope.cos_name ||
                 spec->rope.cos_name[0] == '\0' || !spec->rope.sin_name ||
                 spec->rope.sin_name[0] == '\0') {
@@ -384,9 +440,9 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
                 goto cleanup;
             }
             const size_t tbl_dims[2] = {spec->max_ctx, (size_t)(rdim / 2U)};
-            velri_tensor cos_tbl =
+            cos_tbl_shared =
                 velri_mb_weight_shared(mb, spec->rope.cos_name, VELRI_DTYPE_F32, 2U, tbl_dims);
-            velri_tensor sin_tbl =
+            sin_tbl_shared =
                 velri_mb_weight_shared(mb, spec->rope.sin_name, VELRI_DTYPE_F32, 2U, tbl_dims);
             const velri_rope_qk_params rp = {
                 .rotary_dim = rdim,
@@ -396,8 +452,8 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
             };
             velri_tensor q3_out = VELRI_TENSOR_NONE;
             velri_tensor k3_out = VELRI_TENSOR_NONE;
-            velri_region_rope_qk(velri_mb_compute(mb), q3_cur, k3_cur, cos_tbl, sin_tbl, &rp,
-                                 &q3_out, &k3_out);
+            velri_region_rope_qk(velri_mb_compute(mb), q3_cur, k3_cur, cos_tbl_shared,
+                                 sin_tbl_shared, &rp, &q3_out, &k3_out);
             q3_cur = q3_out;
             k3_cur = k3_out;
             if (velri_mb_status(mb) != VELRI_OK) {
@@ -427,6 +483,136 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
         goto cleanup;
     }
 
+    velri_tensor sparse_blocks = VELRI_TENSOR_NONE;
+    if (has_indexer) {
+        if (eff_rdim > spec->indexer_head_dim) {
+            velri_mb_set_error(mb, VELRI_ERR_INVALID);
+            goto cleanup;
+        }
+        bool pushed_idx = false;
+        if (spec->indexer_scope) {
+            velri_mb_push_scope(mb, spec->indexer_scope);
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
+            pushed_idx = true;
+        }
+
+        char idx_prefix[VELRI_MANIFEST_NAME_MAX];
+        if (!velri_blocks_format_name(mb, idx_prefix, prefix, spec->indexer_name, nullptr)) {
+            if (pushed_idx) velri_mb_pop_scope(mb);
+            goto cleanup;
+        }
+
+        const uint32_t idx_nh = spec->indexer_n_heads;
+        const uint32_t idx_d = spec->indexer_head_dim;
+        const uint32_t comp = spec->indexer_compress_ratio;
+        const size_t q_idx_dim = (size_t)idx_nh * (size_t)idx_d;
+        const size_t k_idx_dim = (size_t)idx_d;
+        const velri_norm_spec idx_norm = {
+            .kind = VELRI_NORM_RMS,
+            .eps = spec->qk_norm.eps > 0.0f ? spec->qk_norm.eps : 1e-6f,
+            .has_bias = false,
+            .rms_unit_offset = spec->qk_norm.rms_unit_offset,
+        };
+
+        velri_tensor qk_idx = velri_block_linear(mb, x, idx_prefix, "index_qk_proj", spec->dtype,
+                                                 q_idx_dim + k_idx_dim, false);
+        velri_builder *gb = velri_mb_graph(mb);
+        velri_tensor q_idx_2d = velri_b_subview_2d_cols(gb, qk_idx, 0U, q_idx_dim);
+        velri_tensor k_raw = velri_b_subview_2d_cols(gb, qk_idx, q_idx_dim, k_idx_dim);
+
+        const size_t tbl_dims[2] = {spec->max_ctx, (size_t)(eff_rdim / 2U)};
+        velri_tensor idx_cos_tbl =
+            velri_mb_weight_shared(mb, spec->rope.cos_name, VELRI_DTYPE_F32, 2U, tbl_dims);
+        velri_tensor idx_sin_tbl =
+            velri_mb_weight_shared(mb, spec->rope.sin_name, VELRI_DTYPE_F32, 2U, tbl_dims);
+
+        velri_tensor q_idx_3d = velri_b_reshape_2d_to_3d(gb, q_idx_2d, idx_nh, idx_d);
+        q_idx_3d = velri_block_norm(mb, q_idx_3d, idx_prefix, "q_layernorm", &idx_norm);
+        q_idx_3d = velri_b_rope_inplace(velri_mb_compute(mb), q_idx_3d, idx_cos_tbl, idx_sin_tbl,
+                                        eff_rdim, 0U, spec->rope.mode);
+        velri_tensor q_idx_rot = velri_b_reshape_3d_to_2d(gb, q_idx_3d);
+
+        const size_t max_blocks = (spec->max_ctx >= comp) ? ((size_t)spec->max_ctx / (size_t)comp) : 1U;
+        const char *spfx =
+            (spec->state_prefix && spec->state_prefix[0] != '\0') ? spec->state_prefix : "attn";
+        velri_tensor idx_conv_state = VELRI_TENSOR_NONE;
+        velri_tensor idx_k_pool = VELRI_TENSOR_NONE;
+        {
+            bool pushed_keys = false;
+            if (spec->indexer_keys_scope) {
+                velri_mb_push_scope(mb, spec->indexer_keys_scope);
+                if (velri_mb_status(mb) == VELRI_OK) {
+                    pushed_keys = true;
+                }
+            }
+            if (velri_mb_status(mb) == VELRI_OK && comp > 1U) {
+                char cs_name[VELRI_MANIFEST_NAME_MAX];
+                if (velri_blocks_format_name(mb, cs_name, prefix, spfx, ".idx_conv_state")) {
+                    const size_t dim_cs[2] = {idx_d, (size_t)(comp - 1U)};
+                    idx_conv_state = velri_mb_state(mb, cs_name, VELRI_DTYPE_F32, 2U, dim_cs);
+                }
+            }
+            if (velri_mb_status(mb) == VELRI_OK) {
+                char kp_name[VELRI_MANIFEST_NAME_MAX];
+                if (velri_blocks_format_name(mb, kp_name, prefix, spfx, ".idx_k_pool")) {
+                    const size_t dim_kp[3] = {max_blocks, 1U, idx_d};
+                    idx_k_pool = velri_mb_state_ex(mb, kp_name, VELRI_DTYPE_F32, 3U, dim_kp,
+                                                   VELRI_STORAGE_FLAG_NO_ZERO_INIT);
+                }
+            }
+            if (pushed_keys) {
+                velri_mb_pop_scope(mb);
+            }
+        }
+        if (velri_mb_status(mb) != VELRI_OK) {
+            if (pushed_idx) velri_mb_pop_scope(mb);
+            goto cleanup;
+        }
+
+        const size_t dim_mw[2] = {idx_d, comp};
+        velri_tensor mean_w =
+            velri_mb_weight_shared(mb, spec->indexer_mean_w_name, VELRI_DTYPE_F32, 2U, dim_mw);
+        velri_tensor k_mean =
+            velri_b_conv1d(velri_mb_compute(mb), k_raw, mean_w, idx_conv_state, comp, 1U);
+        velri_tensor k_norm =
+            velri_block_norm_inplace(mb, k_mean, idx_prefix, "k_layernorm", &idx_norm);
+        velri_tensor k_norm_3d = velri_b_reshape_2d_to_3d(gb, k_norm, 1U, idx_d);
+        velri_tensor cos_sh =
+            velri_mb_weight_shared(mb, spec->indexer_cos_name, VELRI_DTYPE_F32, 2U, tbl_dims);
+        velri_tensor sin_sh =
+            velri_mb_weight_shared(mb, spec->indexer_sin_name, VELRI_DTYPE_F32, 2U, tbl_dims);
+        velri_tensor k_rot_3d = velri_b_rope_inplace(velri_mb_compute(mb), k_norm_3d, cos_sh,
+                                                     sin_sh, eff_rdim, 0U, spec->rope.mode);
+        velri_tensor k_rot_2d = velri_b_reshape_3d_to_2d(gb, k_rot_3d);
+        (void)velri_b_slice_write_strided(velri_mb_compute(mb), k_rot_2d, idx_k_pool, comp,
+                                          spec->max_ctx);
+
+        velri_tensor raw_sc = velri_b_bmm_seq_nt_kv(velri_mb_compute(mb), q_idx_rot, idx_k_pool,
+                                                    idx_nh, 1U, 1.0f / sqrtf((float)idx_d), comp,
+                                                    spec->max_ctx);
+        raw_sc = velri_b_activation_inplace(velri_mb_compute(mb), raw_sc, VELRI_ACT_RELU);
+        velri_tensor sum3 = velri_b_axis_op(velri_mb_compute(mb), raw_sc, VELRI_TENSOR_NONE,
+                                            VELRI_AXIS_MEAN_G, 0U, (float)idx_nh);
+        velri_tensor sum2 = velri_b_reshape_3d_to_2d(gb, sum3);
+
+        uint32_t k_blocks = spec->indexer_budget / comp;
+        if ((size_t)k_blocks > max_blocks) {
+            k_blocks = (uint32_t)max_blocks;
+        }
+        velri_tensor sparse_vals = VELRI_TENSOR_NONE;
+        (void)velri_b_topk(velri_mb_compute(mb), sum2, k_blocks, VELRI_TOPK_ACT_NONE, false, true,
+                           comp, true, &sparse_blocks, &sparse_vals);
+
+        if (pushed_idx) {
+            velri_mb_pop_scope(mb);
+        }
+        if (velri_mb_status(mb) != VELRI_OK) {
+            goto cleanup;
+        }
+    }
+
     const velri_sdpa_params sdpa = {
         .n_heads = spec->n_heads,
         .n_kv_heads = spec->n_kv_heads,
@@ -437,8 +623,17 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
         .scale = spec->scale,
         .causal = spec->causal,
         .ring_kv = ring_kv,
+        .sparse_block_size = has_indexer ? spec->indexer_compress_ratio : 0U,
+        .sparse_keep_tail = has_indexer,
     };
-    velri_tensor attn = velri_region_sdpa(velri_mb_compute(mb), q, k, v, k_cache, v_cache, &sdpa);
+    velri_tensor attn =
+        has_indexer
+            ? velri_region_sdpa_sparse(velri_mb_compute(mb), q, k, v, k_cache, v_cache,
+                                       sparse_blocks, &sdpa)
+            : velri_region_sdpa(velri_mb_compute(mb), q, k, v, k_cache, v_cache, &sdpa);
+    if (spec->gated_q) {
+        attn = velri_b_mul_inplace(velri_mb_compute(mb), attn, q_gate);
+    }
     velri_projection_input o_in = velri_blocks_projection_input(mb, attn, spec->dtype);
     out = velri_blocks_project_or_residual(mb, &o_in, prefix, spec->o_name, spec->dtype, d_model,
                                            spec->o_bias, residual_or_none, out_fused_residual);

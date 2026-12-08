@@ -2,6 +2,7 @@
 #include "tokenizer/tok_pipe.h"
 #include "tokenizer/tokenizer_internal.h"
 #include "util/errf.h"
+#include <velri/json.h>
 
 #include <limits.h>
 #include <stdlib.h>
@@ -91,11 +92,21 @@ static velri_rc tt_bytes_to_bl_utf8(const uint8_t *raw, size_t len, velri_tok_bu
     return VELRI_RC_OK;
 }
 
-velri_rc velri_tokenizer_load_from_tiktoken(const char *tiktoken_data, size_t tiktoken_len,
-                                            const char *pattern, size_t pattern_len,
-                                            const velri_tiktoken_special *special_tokens,
-                                            size_t num_special_tokens, velri_tokenizer **out_tok,
-                                            char *err_msg, size_t err_cap) {
+typedef struct {
+    int32_t id;
+    char *text;
+    size_t text_len;
+    bool special;
+    bool lstrip;
+    bool rstrip;
+    bool single_word;
+    bool normalized;
+} tt_added_entry;
+
+static velri_rc tt_load_core(const char *tiktoken_data, size_t tiktoken_len, const char *pattern,
+                             size_t pattern_len, const tt_added_entry *added_tokens,
+                             size_t num_added_tokens, velri_tokenizer **out_tok, char *err_msg,
+                             size_t err_cap) {
     if (err_msg && err_cap > 0U) err_msg[0] = '\0';
     if (!tiktoken_data || tiktoken_len == 0U || !out_tok) return VELRI_RC_ERR_INVALID;
     *out_tok = nullptr;
@@ -103,13 +114,13 @@ velri_rc velri_tokenizer_load_from_tiktoken(const char *tiktoken_data, size_t ti
         velri_set_errf(err_msg, err_cap, "tiktoken: null pattern with non-zero pattern_len");
         return VELRI_RC_ERR_INVALID;
     }
-    if (num_special_tokens > 0U && !special_tokens) {
+    if (num_added_tokens > 0U && !added_tokens) {
         velri_set_errf(err_msg, err_cap,
                        "tiktoken: null special_tokens with non-zero num_special_tokens");
         return VELRI_RC_ERR_INVALID;
     }
-    for (size_t i = 0U; i < num_special_tokens; ++i) {
-        const velri_tiktoken_special *st = &special_tokens[i];
+    for (size_t i = 0U; i < num_added_tokens; ++i) {
+        const tt_added_entry *st = &added_tokens[i];
         if (!st->text || st->text_len == 0U || st->id < 0) {
             velri_set_errf(err_msg, err_cap, "tiktoken: invalid special token at index %zu", i);
             return VELRI_RC_ERR_INVALID;
@@ -231,17 +242,18 @@ velri_rc velri_tokenizer_load_from_tiktoken(const char *tiktoken_data, size_t ti
         if (entries[i].raw_len >= 2U) n_multi++;
     }
 
-    /* Register optional special tokens. */
-    for (size_t i = 0U; i < num_special_tokens; ++i) {
-        const velri_tiktoken_special *st = &special_tokens[i];
+    /* Register optional added / special tokens. */
+    for (size_t i = 0U; i < num_added_tokens; ++i) {
+        const tt_added_entry *st = &added_tokens[i];
         if (!st->text || st->text_len == 0U || st->id < 0) {
             rc = VELRI_RC_ERR_INVALID;
             goto fail_tok;
         }
-        rc = velri_tok_vocab_add(&tok->vocab, st->id, st->text, st->text_len, false, true, true);
+        rc = velri_tok_vocab_add(&tok->vocab, st->id, st->text, st->text_len, false, true,
+                                 st->special);
         if (rc == VELRI_RC_OK) {
-            rc = velri_tok_added_add(&tok->added, st->id, st->text, st->text_len, true, false,
-                                     false, false, false);
+            rc = velri_tok_added_add(&tok->added, st->id, st->text, st->text_len, st->special,
+                                     st->single_word, st->lstrip, st->rstrip, st->normalized);
         }
         if (rc != VELRI_RC_OK) goto fail_tok;
     }
@@ -363,5 +375,242 @@ fail_tok_nobuf:
 fail_entries:
     for (size_t i = 0U; i < n_entries; ++i) free(entries[i].raw);
     free(entries);
+    return rc;
+}
+
+velri_rc velri_tokenizer_load_from_tiktoken(const char *tiktoken_data, size_t tiktoken_len,
+                                            const char *pattern, size_t pattern_len,
+                                            const velri_tiktoken_special *special_tokens,
+                                            size_t num_special_tokens, velri_tokenizer **out_tok,
+                                            char *err_msg, size_t err_cap) {
+    if (num_special_tokens > 0U && !special_tokens) {
+        if (err_msg && err_cap > 0U) err_msg[0] = '\0';
+        velri_set_errf(err_msg, err_cap,
+                       "tiktoken: null special_tokens with non-zero num_special_tokens");
+        return VELRI_RC_ERR_INVALID;
+    }
+    tt_added_entry *added = nullptr;
+    if (num_special_tokens > 0U) {
+        if (num_special_tokens > SIZE_MAX / sizeof(*added)) return VELRI_RC_ERR_OVERFLOW;
+        added = (tt_added_entry *)calloc(num_special_tokens, sizeof(*added));
+        if (!added) return VELRI_RC_ERR_NOMEM;
+        for (size_t i = 0U; i < num_special_tokens; ++i) {
+            added[i] = (tt_added_entry){
+                .id = special_tokens[i].id,
+                .text = (char *)(uintptr_t)special_tokens[i].text,
+                .text_len = special_tokens[i].text_len,
+                .special = true,
+            };
+        }
+    }
+    velri_rc rc = tt_load_core(tiktoken_data, tiktoken_len, pattern, pattern_len, added,
+                               num_special_tokens, out_tok, err_msg, err_cap);
+    free(added);
+    return rc;
+}
+
+static bool tt_parse_i32_decimal(const char *s, size_t n, int32_t *out) {
+    if (!s || n == 0U) return false;
+    int64_t v = 0;
+    for (size_t i = 0U; i < n; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10 + (int64_t)(s[i] - '0');
+        if (v > INT32_MAX) return false;
+    }
+    *out = (int32_t)v;
+    return true;
+}
+
+static velri_rc tt_decode_json_str_alloc(velri_json_str js, char **out_str, size_t *out_len) {
+    size_t cap = js.len + 1U;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return VELRI_RC_ERR_NOMEM;
+    size_t dec_len = 0U;
+    velri_rc rc = velri_json_str_decode(js, buf, cap, &dec_len);
+    if (rc != VELRI_RC_OK) {
+        free(buf);
+        return rc;
+    }
+    *out_str = buf;
+    *out_len = dec_len;
+    return VELRI_RC_OK;
+}
+
+static velri_rc tt_parse_added_tokens_decoder(velri_json_reader *r, tt_added_entry **io_entries,
+                                              size_t *io_count, size_t *io_cap, char *err_msg,
+                                              size_t err_cap) {
+    velri_json_iter it;
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "tiktoken: added_tokens_decoder: %s", r->err_msg);
+        return VELRI_RC_ERR_INVALID;
+    }
+    bool more = false;
+    velri_json_str id_key;
+    velri_rc st;
+    while ((st = velri_json_next_member(r, &it, &id_key, &more)) == VELRI_RC_OK && more) {
+        char id_buf[32];
+        size_t id_len = 0U;
+        int32_t tok_id = -1;
+        if (velri_json_str_decode(id_key, id_buf, sizeof(id_buf), &id_len) != VELRI_RC_OK ||
+            !tt_parse_i32_decimal(id_buf, id_len, &tok_id)) {
+            velri_set_errf(err_msg, err_cap, "tiktoken: invalid token id in added_tokens_decoder");
+            return VELRI_RC_ERR_INVALID;
+        }
+        velri_json_iter oit;
+        if (velri_json_begin_object(r, &oit) != VELRI_RC_OK) {
+            velri_set_errf(err_msg, err_cap, "tiktoken: added_tokens_decoder[%d]: %s", tok_id,
+                           r->err_msg);
+            return VELRI_RC_ERR_INVALID;
+        }
+        tt_added_entry ent = {.id = tok_id, .special = true};
+        bool omore = false;
+        velri_json_str fk;
+        while ((st = velri_json_next_member(r, &oit, &fk, &omore)) == VELRI_RC_OK && omore) {
+            if (velri_json_str_eq(fk, "content") && velri_json_peek(r) == VELRI_JSON_STRING) {
+                velri_json_str cs;
+                if (velri_json_read_string(r, &cs) != VELRI_RC_OK) {
+                    free(ent.text);
+                    return VELRI_RC_ERR_INVALID;
+                }
+                free(ent.text);
+                ent.text = nullptr;
+                ent.text_len = 0U;
+                velri_rc drc = tt_decode_json_str_alloc(cs, &ent.text, &ent.text_len);
+                if (drc != VELRI_RC_OK) return drc;
+            } else if (velri_json_str_eq(fk, "special") && velri_json_peek(r) == VELRI_JSON_BOOL) {
+                if (velri_json_read_bool(r, &ent.special) != VELRI_RC_OK) {
+                    free(ent.text);
+                    return VELRI_RC_ERR_INVALID;
+                }
+            } else if (velri_json_str_eq(fk, "lstrip") && velri_json_peek(r) == VELRI_JSON_BOOL) {
+                if (velri_json_read_bool(r, &ent.lstrip) != VELRI_RC_OK) {
+                    free(ent.text);
+                    return VELRI_RC_ERR_INVALID;
+                }
+            } else if (velri_json_str_eq(fk, "rstrip") && velri_json_peek(r) == VELRI_JSON_BOOL) {
+                if (velri_json_read_bool(r, &ent.rstrip) != VELRI_RC_OK) {
+                    free(ent.text);
+                    return VELRI_RC_ERR_INVALID;
+                }
+            } else if (velri_json_str_eq(fk, "single_word") &&
+                       velri_json_peek(r) == VELRI_JSON_BOOL) {
+                if (velri_json_read_bool(r, &ent.single_word) != VELRI_RC_OK) {
+                    free(ent.text);
+                    return VELRI_RC_ERR_INVALID;
+                }
+            } else if (velri_json_str_eq(fk, "normalized") &&
+                       velri_json_peek(r) == VELRI_JSON_BOOL) {
+                if (velri_json_read_bool(r, &ent.normalized) != VELRI_RC_OK) {
+                    free(ent.text);
+                    return VELRI_RC_ERR_INVALID;
+                }
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
+                free(ent.text);
+                return VELRI_RC_ERR_INVALID;
+            }
+        }
+        if (st != VELRI_RC_OK || !ent.text || ent.text_len == 0U) {
+            free(ent.text);
+            velri_set_errf(err_msg, err_cap, "tiktoken: invalid entry %d in added_tokens_decoder",
+                           tok_id);
+            return VELRI_RC_ERR_INVALID;
+        }
+        if (*io_count == *io_cap) {
+            size_t nc = *io_cap ? (*io_cap * 2U) : 64U;
+            if (nc > SIZE_MAX / sizeof(tt_added_entry)) {
+                free(ent.text);
+                return VELRI_RC_ERR_OVERFLOW;
+            }
+            tt_added_entry *ne = (tt_added_entry *)realloc(*io_entries, nc * sizeof(tt_added_entry));
+            if (!ne) {
+                free(ent.text);
+                return VELRI_RC_ERR_NOMEM;
+            }
+            *io_entries = ne;
+            *io_cap = nc;
+        }
+        (*io_entries)[(*io_count)++] = ent;
+    }
+    return (st == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+}
+
+velri_rc velri_tokenizer_load_from_tiktoken_hf(const char *tiktoken_data, size_t tiktoken_len,
+                                               const velri_tok_hf_buffers *bufs,
+                                               velri_tokenizer **out_tok, char *err_msg,
+                                               size_t err_cap) {
+    if (err_msg && err_cap > 0U) err_msg[0] = '\0';
+    if (!tiktoken_data || tiktoken_len == 0U || !bufs || !out_tok) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_tok = nullptr;
+
+    char *pattern = nullptr;
+    size_t pattern_len = 0U;
+    tt_added_entry *added = nullptr;
+    size_t n_added = 0U;
+    size_t cap_added = 0U;
+    velri_rc rc = VELRI_RC_OK;
+
+    if (bufs->tokenizer_config_json && bufs->tokenizer_config_len > 0U) {
+        velri_json_reader r;
+        velri_json_init(&r, bufs->tokenizer_config_json, bufs->tokenizer_config_len);
+        velri_json_iter it;
+        if (velri_json_begin_object(&r, &it) != VELRI_RC_OK) {
+            velri_set_errf(err_msg, err_cap, "tiktoken: invalid tokenizer_config: %s", r.err_msg);
+            return VELRI_RC_ERR_INVALID;
+        }
+        bool more = false;
+        velri_json_str k;
+        velri_rc st;
+        while ((st = velri_json_next_member(&r, &it, &k, &more)) == VELRI_RC_OK && more) {
+            if (velri_json_str_eq(k, "pretokenize_regex") &&
+                velri_json_peek(&r) == VELRI_JSON_STRING) {
+                velri_json_str ps;
+                if (velri_json_read_string(&r, &ps) != VELRI_RC_OK) {
+                    rc = VELRI_RC_ERR_INVALID;
+                    goto cleanup;
+                }
+                free(pattern);
+                pattern = nullptr;
+                pattern_len = 0U;
+                rc = tt_decode_json_str_alloc(ps, &pattern, &pattern_len);
+                if (rc != VELRI_RC_OK) goto cleanup;
+            } else if (velri_json_str_eq(k, "added_tokens_decoder") &&
+                       velri_json_peek(&r) == VELRI_JSON_OBJECT) {
+                rc = tt_parse_added_tokens_decoder(&r, &added, &n_added, &cap_added, err_msg,
+                                                   err_cap);
+                if (rc != VELRI_RC_OK) goto cleanup;
+            } else if (velri_json_skip(&r) != VELRI_RC_OK) {
+                velri_set_errf(err_msg, err_cap, "tiktoken: tokenizer_config: %s", r.err_msg);
+                rc = VELRI_RC_ERR_INVALID;
+                goto cleanup;
+            }
+        }
+        if (st != VELRI_RC_OK) {
+            velri_set_errf(err_msg, err_cap, "tiktoken: tokenizer_config: %s", r.err_msg);
+            rc = VELRI_RC_ERR_INVALID;
+            goto cleanup;
+        }
+    }
+
+    velri_tokenizer *tok = nullptr;
+    rc = tt_load_core(tiktoken_data, tiktoken_len, pattern, pattern_len, added, n_added, &tok,
+                      err_msg, err_cap);
+    if (rc != VELRI_RC_OK) goto cleanup;
+
+    rc = velri_tok_apply_hf_roles(
+        tok, bufs->config_json, bufs->config_len, bufs->tokenizer_config_json,
+        bufs->tokenizer_config_len, bufs->generation_config_json, bufs->generation_config_len,
+        bufs->chat_template, bufs->chat_template_len);
+    if (rc != VELRI_RC_OK) {
+        velri_tokenizer_destroy(tok);
+        goto cleanup;
+    }
+    *out_tok = tok;
+
+cleanup:
+    free(pattern);
+    for (size_t i = 0U; i < n_added; ++i) free(added[i].text);
+    free(added);
     return rc;
 }

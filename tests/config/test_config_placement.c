@@ -346,13 +346,20 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
               "inspect displays vram:0 and dense selector groups");
     }
 
-    /* Unimplemented scopes/fields/store='disk' must be rejected at parse time from one schema. */
+    /* Unimplemented scopes/fields and disallowed `store: "disk"` scopes must be rejected at parse time. */
     const char *unsup_cases[] = {
         "{\"model\":{\"store\":\"disk\",\"compute\":\"cpu:0\"}}",
-        "{\"model\":{\"ple\":{\"table\":{\"store\":\"ram:0\"}}}}",
-        "{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"store\":\"ram:0\"}}}}}}",
-        "{\"model\":{\"hidden-layers\":{\"moe\":{\"routed-experts\":{\"store\":\"ram:0\"}}}}}",
-        "{\"model\":{\"hidden-layers\":{\"gdn\":{\"store\":\"ram:0\"}}}}",
+        "{\"model\":{\"lm-head\":{\"store\":\"disk\"}}}",
+        "{\"model\":{\"hidden-layers\":{\"store\":\"disk\"}}}",
+        "{\"model\":{\"hidden-layers\":{\"attention\":{\"store\":\"disk\"}}}}",
+        "{\"model\":{\"hidden-layers\":{\"attention\":{\"kv-cache\":{\"store\":\"disk\"}}}}}",
+        "{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"store\":\"disk\"}}}}}",
+        "{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"store\":\"disk\"}}}}}}",
+        "{\"model\":{\"hidden-layers\":{\"dense-mlp\":{\"store\":\"disk\"}}}}",
+        "{\"model\":{\"hidden-layers\":{\"moe\":{\"store\":\"disk\"}}}}",
+        "{\"model\":{\"hidden-layers\":{\"moe\":{\"routed-experts\":{\"store\":\"disk\"}}}}}",
+        "{\"model\":{\"hidden-layers\":{\"moe\":{\"shared-expert\":{\"store\":\"disk\"}}}}}",
+        "{\"model\":{\"hidden-layers\":{\"gdn\":{\"store\":\"disk\"}}}}",
         "{\"model\":{\"hidden-layers\":{\"conv\":{\"store\":\"ram:0\"}}}}",
         "{\"model\":{},\"kv-quantization\":{\"k-bits\":8,\"v-bits\":5}}",
         "{\"model\":{},\"kv-quantization\":{\"k-bits\":16}}",
@@ -363,8 +370,117 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
         velri_status ust =
             velri_engine_config_parse(unsup_cases[i], strlen(unsup_cases[i]), &ucfg, err, sizeof(err));
         CHECK(ust == VELRI_ERR_UNSUPPORTED,
-              "unimplemented config feature/scope rejected with VELRI_ERR_UNSUPPORTED at parse time");
+              "unimplemented config feature/scope or disallowed disk scope rejected with VELRI_ERR_UNSUPPORTED");
         velri_engine_config_destroy(&ucfg);
+    }
+
+    /* New scopes (`ple`, `ple.table`, `moe`, `moe.routed-experts`, `moe.shared-expert`, `gdn`,
+     * `attention.indexer`, `attention.indexer.keys`) and `store: "disk"` on allowed scopes. */
+    {
+        const char *qwen4_json =
+            "{"
+            "  \"model\": {"
+            "    \"compute\": \"cpu:0\","
+            "    \"store\": \"ram:0\","
+            "    \"input-layer\": { \"store\": \"disk\" },"
+            "    \"ple\": {"
+            "      \"compute\": \"cpu:0\","
+            "      \"table\": { \"store\": \"disk\" }"
+            "    },"
+            "    \"hidden-layers\": {"
+            "      \"attention\": {"
+            "        \"indexer\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\", \"keys\": { \"store\": \"ram:0\" } }"
+            "      },"
+            "      \"moe\": {"
+            "        \"store\": \"ram:0\","
+            "        \"compute\": \"cpu:0\","
+            "        \"routed-experts\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" },"
+            "        \"shared-expert\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" }"
+            "      },"
+            "      \"gdn\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" },"
+            "      \"2-3\": {"
+            "        \"moe\": { \"routed-experts\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" } },"
+            "        \"gdn\": { \"store\": \"ram:0\", \"compute\": \"cpu:0\" }"
+            "      }"
+            "    }"
+            "  },"
+            "  \"disk\": { \"io-threads\": 4 }"
+            "}";
+        velri_engine_config qcfg;
+        velri_engine_config_init(&qcfg);
+        CHECK_OK(velri_engine_config_parse(qwen4_json, strlen(qwen4_json), &qcfg, err, sizeof(err)),
+                 "parse Qwen4-style disk + ple + moe + gdn + indexer config");
+        CHECK(qcfg.disk_io_threads == 4U, "disk io-threads parsed");
+
+        velri_placement_plan qplan;
+        CHECK_OK(velri_placement_plan_bind(&qcfg, ctx, cpu_dev, &qplan, err, sizeof(err)),
+                 "bind Qwen4-style config");
+
+        velri_resolved_placement qr;
+        CHECK_OK(velri_placement_resolve(&qplan, "input-layer", -1, &qr, err, sizeof(err)),
+                 "resolve input-layer disk");
+        CHECK(qr.store_is_disk && qr.store_spec.kind == VELRI_LOC_DISK &&
+                  qr.compute_dev == cpu_dev && qr.store_dev == cpu_dev,
+              "input-layer store=disk resolves store_is_disk=true and store_dev=compute_dev");
+        char fmt_disk[16] = {0};
+        velri_device_spec_format(&qr.store_spec, fmt_disk, sizeof(fmt_disk));
+        CHECK(strcmp(fmt_disk, "disk") == 0, "velri_device_spec_format formats VELRI_LOC_DISK as disk");
+
+        CHECK_OK(velri_placement_resolve(&qplan, "ple", -1, &qr, err, sizeof(err)), "resolve ple");
+        CHECK(!qr.store_is_disk && qr.store_dev == cpu_dev && qr.compute_dev == cpu_dev,
+              "ple projections remain on default store while ple.table is on disk");
+        CHECK_OK(velri_placement_resolve(&qplan, "ple/table", -1, &qr, err, sizeof(err)),
+                 "resolve ple/table disk");
+        CHECK(qr.store_is_disk && qr.store_spec.kind == VELRI_LOC_DISK &&
+                  qr.compute_dev == cpu_dev && qr.store_dev == cpu_dev,
+              "ple/table resolves store=disk");
+
+        CHECK_OK(velri_placement_resolve(&qplan, "hidden-layers/moe/routed-experts", 2, &qr, err,
+                                         sizeof(err)),
+                 "resolve layer 2 moe/routed-experts");
+        CHECK(strstr(qr.compute_source, "[2-3].moe.routed-experts") != nullptr,
+              "layer selector precedence for moe/routed-experts");
+        CHECK_OK(velri_placement_resolve(&qplan, "hidden-layers/moe/shared-expert", 1, &qr, err,
+                                         sizeof(err)),
+                 "resolve layer 1 moe/shared-expert");
+        CHECK(strstr(qr.compute_source, "moe.shared-expert") != nullptr,
+              "resolve moe/shared-expert");
+        CHECK_OK(velri_placement_resolve(&qplan, "hidden-layers/gdn", 3, &qr, err, sizeof(err)),
+                 "resolve layer 3 gdn");
+        CHECK(strstr(qr.compute_source, "[2-3].gdn") != nullptr, "layer selector precedence for gdn");
+        CHECK_OK(velri_placement_resolve(&qplan, "hidden-layers/attention/indexer/keys", 0, &qr,
+                                         err, sizeof(err)),
+                 "resolve indexer/keys");
+        CHECK(!qr.store_is_disk && qr.store_spec.kind == VELRI_LOC_RAM,
+              "indexer/keys resolves to ram:0");
+
+        char qinspect[8192];
+        size_t qn = velri_placement_format_inspect(&qplan, 4U, nullptr, qinspect, sizeof(qinspect));
+        CHECK(qn > 0U && strstr(qinspect, "store=disk") != nullptr &&
+                  strstr(qinspect, "ple.table") != nullptr &&
+                  strstr(qinspect, "moe.routed-experts") != nullptr &&
+                  strstr(qinspect, "attention.indexer.keys") != nullptr &&
+                  strstr(qinspect, ".gdn") != nullptr,
+              "inspect formats disk and new scopes");
+
+        velri_engine_config_destroy(&qcfg);
+
+        /* Also verify `ple: { "store": "disk" }` cascades cleanly to `ple/table`. */
+        const char *ple_cascade_json =
+            "{\"model\":{\"compute\":\"cpu:0\",\"ple\":{\"store\":\"disk\"}}}";
+        velri_engine_config pcfg;
+        velri_engine_config_init(&pcfg);
+        CHECK_OK(velri_engine_config_parse(ple_cascade_json, strlen(ple_cascade_json), &pcfg, err,
+                                           sizeof(err)),
+                 "parse ple store=disk cascade");
+        velri_placement_plan pplan;
+        CHECK_OK(velri_placement_plan_bind(&pcfg, ctx, cpu_dev, &pplan, err, sizeof(err)),
+                 "bind ple store=disk cascade");
+        CHECK_OK(velri_placement_resolve(&pplan, "ple/table", -1, &qr, err, sizeof(err)),
+                 "resolve ple/table cascaded from ple.store=disk");
+        CHECK(qr.store_is_disk && strstr(qr.store_source, "model.ple.store") != nullptr,
+              "ple.store=disk cascades to ple/table");
+        velri_engine_config_destroy(&pcfg);
     }
 
     /* Default store spec formatting when omitted: ram:0 on host fallback, vram:0 on GPU fallback. */
@@ -523,12 +639,19 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         {"{\"model\":{\"store\":\"vram:00\"}}", "leading zero"},
         {"{\"model\":{\"compute\":\"device:0\"}}", "ambiguous"},
         {"{\"model\":{\"compute\":\"ram:0\"}}", "store-only"},
+        {"{\"model\":{\"compute\":\"disk\"}}", "store-only"},
         {"{\"model\":{\"prefill-compute\":\"disk\"}}", "store-only"},
         {"{\"model\":{\"input-layer\":{\"compute\":\"cpu:0\"}}}", "store-only"},
         {"{\"model\":{\"input-layer\":{\"prefill-compute\":\"vulkan:0\"}}}", "store-only"},
+        {"{\"model\":{\"ple\":{\"table\":{\"compute\":\"cpu:0\"}}}}", "store-only"},
+        {"{\"model\":{\"ple\":{\"table\":{\"prefill-compute\":\"vulkan:0\"}}}}", "store-only"},
         {"{\"model\":{\"hidden-layers\":{\"attention\":{\"kv-cache\":{\"compute\":\"cpu:0\"}}}}}",
          "store-only"},
         {"{\"model\":{\"hidden-layers\":{\"attention\":{\"kv-cache\":{\"prefill-compute\":\"vulkan:0\"}}}}}",
+         "store-only"},
+        {"{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"compute\":\"cpu:0\"}}}}}}",
+         "store-only"},
+        {"{\"model\":{\"hidden-layers\":{\"attention\":{\"indexer\":{\"keys\":{\"prefill-compute\":\"vulkan:0\"}}}}}}",
          "store-only"},
         {"{\"model\":{\"store\":\"ram:1\"}}", "ram:0"},
         {"{\"model\":{\"store\":\"disk:0\"}}", "without a device index"},
@@ -942,7 +1065,8 @@ static char *read_file_alloc(const char *path, size_t *out_len) {
     return buf;
 }
 
-static void test_shipped_example_files(void) {
+static void test_shipped_example_files(const velri_context *ctx, velri_device_id cpu_dev,
+                                       bool has_vk, velri_device_id vk_dev) {
     char err[VELRI_CFG_ERR_MAX] = {0};
     velri_engine_config cfg;
 
@@ -955,22 +1079,60 @@ static void test_shipped_example_files(void) {
     velri_engine_config_destroy(&cfg);
     free(serve_txt);
 
-    const char *aspirational[] = {
-        VELRI_SOURCE_DIR "/examples/target-schema/example-dense.json",
-        VELRI_SOURCE_DIR "/examples/target-schema/example-moe.json",
-    };
-    for (size_t i = 0U; i < sizeof(aspirational) / sizeof(aspirational[0]); ++i) {
-        size_t alen = 0U;
-        char *txt = read_file_alloc(aspirational[i], &alen);
-        CHECK(txt != nullptr && alen > 0U, "read target-schema example");
+    /* `example-dense.json` still requests unimplemented k-bits:8/v-bits:5 KV quantization. */
+    {
+        size_t dlen = 0U;
+        char *txt = read_file_alloc(VELRI_SOURCE_DIR "/examples/target-schema/example-dense.json",
+                                    &dlen);
+        CHECK(txt != nullptr && dlen > 0U, "read target-schema example-dense.json");
         velri_engine_config_init(&cfg);
-        velri_status st = velri_engine_config_parse(txt, alen, &cfg, err, sizeof(err));
+        velri_status st = velri_engine_config_parse(txt, dlen, &cfg, err, sizeof(err));
         CHECK(st == VELRI_ERR_UNSUPPORTED,
-              "aspirational target-schema example rejected at parse time");
+              "example-dense.json rejected for unimplemented 8/5-bit KV quant");
         velri_engine_config_destroy(&cfg);
         free(txt);
     }
-    printf("  [PASS] shipped examples (serve-dense runnable; target-schema rejected at parse)\n");
+
+    /* `example-moe.json` now parses and resolves cleanly verbatim! */
+    {
+        size_t mlen = 0U;
+        char *txt = read_file_alloc(VELRI_SOURCE_DIR "/examples/target-schema/example-moe.json",
+                                    &mlen);
+        CHECK(txt != nullptr && mlen > 0U, "read target-schema example-moe.json");
+        velri_engine_config_init(&cfg);
+        CHECK_OK(velri_engine_config_parse(txt, mlen, &cfg, err, sizeof(err)),
+                 "examples/target-schema/example-moe.json parses cleanly");
+        CHECK(cfg.disk_io_threads == 4U, "example-moe.json disk.io-threads == 4");
+        if (has_vk) {
+            velri_placement_plan mplan;
+            CHECK_OK(velri_placement_plan_bind(&cfg, ctx, vk_dev, &mplan, err, sizeof(err)),
+                     "bind example-moe.json with CPU+Vulkan");
+            velri_resolved_placement r;
+            CHECK_OK(velri_placement_resolve(&mplan, "ple/table", -1, &r, err, sizeof(err)),
+                     "example-moe resolve ple/table");
+            CHECK(r.store_is_disk && r.store_spec.kind == VELRI_LOC_DISK &&
+                      r.compute_dev == vk_dev && r.store_dev == vk_dev,
+                  "example-moe ple.table resolves to store=disk, compute=vulkan:0");
+            CHECK_OK(velri_placement_resolve(&mplan, "hidden-layers/attention/indexer/keys", 0, &r,
+                                             err, sizeof(err)),
+                     "example-moe resolve attention.indexer.keys");
+            CHECK(!r.store_is_disk && r.store_spec.kind == VELRI_LOC_RAM && r.store_dev == cpu_dev,
+                  "example-moe indexer.keys resolves to ram:0");
+            CHECK_OK(velri_placement_resolve(&mplan, "hidden-layers/moe/routed-experts", 0, &r,
+                                             err, sizeof(err)),
+                     "example-moe resolve layer 0 routed-experts");
+            CHECK(r.store_dev == cpu_dev && r.compute_dev == cpu_dev && r.prefill_dev == vk_dev,
+                  "example-moe layer 0 routed-experts: ram:0 / cpu:0 / prefill vulkan:0");
+            CHECK_OK(velri_placement_resolve(&mplan, "hidden-layers/moe/routed-experts", 32, &r,
+                                             err, sizeof(err)),
+                     "example-moe resolve layer 32 routed-experts");
+            CHECK(r.store_dev == vk_dev && r.compute_dev == vk_dev && r.prefill_dev == vk_dev,
+                  "example-moe layer 32 routed-experts: vram:0 / vulkan:0");
+        }
+        velri_engine_config_destroy(&cfg);
+        free(txt);
+    }
+    printf("  [PASS] shipped examples (serve-dense & example-moe runnable; example-dense kv-quant rejected)\n");
 }
 
 static void test_format_registry(void) {
@@ -1136,7 +1298,6 @@ int main(void) {
     printf("=== Velri Config, Streaming JSON & Cascading Placement Suite ===\n");
     test_json_scanner();
     test_format_registry();
-    test_shipped_example_files();
 
     const velri_backend_option c_opts[] = {
         {.backend_name = "cpu", .key = "threads", .value = "4"},
@@ -1153,6 +1314,7 @@ int main(void) {
     bool has_vk = (velri_context_find_device(ctx, "vulkan", 0U, &vk_dev) == VELRI_OK);
 
     test_example_configs_and_cascade(ctx, cpu_dev, has_vk, vk_dev);
+    test_shipped_example_files(ctx, cpu_dev, has_vk, vk_dev);
     test_placement_validation_errors(ctx, cpu_dev);
     test_json_driven_gpt2_hybrid(ctx, cpu_dev, has_vk, vk_dev);
     test_prefill_chunk_precedence(has_vk);

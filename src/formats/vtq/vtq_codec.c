@@ -434,6 +434,227 @@ static velri_rc parse_formats_array(velri_json_reader *r, struct velri_format_re
     return VELRI_RC_OK;
 }
 
+static bool parse_u64_decimal_str(const char *s, size_t n, uint64_t *out) {
+    if (!s || n == 0U) {
+        return false;
+    }
+    uint64_t v = 0ULL;
+    for (size_t i = 0U; i < n; ++i) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) {
+            return false;
+        }
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return true;
+}
+
+static velri_rc add_int_buffer_entry(struct velri_format_reader *rd, const char *canon_name,
+                                     uint64_t *values, size_t len, char *err_msg, size_t err_cap) {
+    for (uint32_t i = 0U; i < rd->num_int_buffers; ++i) {
+        if (strcmp(rd->int_buffers[i].name, canon_name) == 0) {
+            bool match = (rd->int_buffers[i].len == len) &&
+                         (len == 0U ||
+                          memcmp(rd->int_buffers[i].values, values, len * sizeof(uint64_t)) == 0);
+            free(values);
+            if (!match) {
+                velri_set_errf(err_msg, err_cap,
+                               "vtq: quantization.int_buffers '%s' mismatch across shards",
+                               canon_name);
+                return VELRI_RC_ERR_INVALID;
+            }
+            return VELRI_RC_OK;
+        }
+    }
+    if (rd->num_int_buffers == rd->cap_int_buffers) {
+        if (rd->cap_int_buffers > UINT32_MAX / 2U) {
+            free(values);
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        uint32_t nc = rd->cap_int_buffers ? rd->cap_int_buffers * 2U : 16U;
+        vtq_int_buffer_entry *nb = (vtq_int_buffer_entry *)realloc(
+            rd->int_buffers, (size_t)nc * sizeof(*rd->int_buffers));
+        if (!nb) {
+            free(values);
+            velri_set_errf(err_msg, err_cap, "vtq: out of memory allocating int_buffers");
+            return VELRI_RC_ERR_NOMEM;
+        }
+        rd->int_buffers = nb;
+        rd->cap_int_buffers = nc;
+    }
+    vtq_int_buffer_entry *ent = &rd->int_buffers[rd->num_int_buffers++];
+    memset(ent, 0, sizeof(*ent));
+    snprintf(ent->name, sizeof(ent->name), "%s", canon_name);
+    ent->values = values;
+    ent->len = len;
+    return VELRI_RC_OK;
+}
+
+static velri_rc parse_single_int_buffer(velri_json_reader *r, struct velri_format_reader *rd,
+                                        const char *canon_name, char *err_msg, size_t err_cap) {
+    velri_json_iter it;
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "vtq: int_buffers['%s']: %s", canon_name, r->err_msg);
+        return VELRI_RC_ERR_INVALID;
+    }
+    uint64_t *vals = nullptr;
+    size_t n_vals = 0U;
+    size_t cap_vals = 0U;
+    bool has_values = false;
+    bool has_shape = false;
+    uint64_t shape_elems = 1ULL;
+
+    bool more = false;
+    velri_json_str k;
+    velri_rc st;
+    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
+        if (velri_json_str_eq(k, "shape")) {
+            velri_json_iter ait;
+            if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
+                free(vals);
+                velri_set_errf(err_msg, err_cap, "vtq: int_buffers['%s'].shape: %s", canon_name,
+                               r->err_msg);
+                return VELRI_RC_ERR_INVALID;
+            }
+            uint64_t prod = 1ULL;
+            uint32_t dims_seen = 0U;
+            bool amore = false;
+            while ((st = velri_json_next_elem(r, &ait, &amore)) == VELRI_RC_OK && amore) {
+                uint64_t dv = 0ULL;
+                if (velri_json_read_u64(r, &dv) != VELRI_RC_OK || dv == 0ULL ||
+                    dv > UINT64_MAX / prod) {
+                    free(vals);
+                    velri_set_errf(err_msg, err_cap, "vtq: int_buffers['%s'] invalid shape",
+                                   canon_name);
+                    return VELRI_RC_ERR_INVALID;
+                }
+                prod *= dv;
+                dims_seen++;
+            }
+            if (st != VELRI_RC_OK || dims_seen == 0U) {
+                free(vals);
+                velri_set_errf(err_msg, err_cap, "vtq: int_buffers['%s'] invalid shape array",
+                               canon_name);
+                return VELRI_RC_ERR_INVALID;
+            }
+            has_shape = true;
+            shape_elems = prod;
+        } else if (velri_json_str_eq(k, "values")) {
+            velri_json_iter ait;
+            if (velri_json_begin_array(r, &ait) != VELRI_RC_OK) {
+                free(vals);
+                velri_set_errf(err_msg, err_cap, "vtq: int_buffers['%s'].values: %s", canon_name,
+                               r->err_msg);
+                return VELRI_RC_ERR_INVALID;
+            }
+            free(vals);
+            vals = nullptr;
+            n_vals = 0U;
+            cap_vals = 0U;
+            bool amore = false;
+            while ((st = velri_json_next_elem(r, &ait, &amore)) == VELRI_RC_OK && amore) {
+                uint64_t uv = 0ULL;
+                velri_json_type vt = velri_json_peek(r);
+                if (vt == VELRI_JSON_STRING) {
+                    char sbuf[32];
+                    size_t slen = 0U;
+                    if (velri_json_read_string_buf(r, sbuf, sizeof(sbuf), &slen) != VELRI_RC_OK ||
+                        !parse_u64_decimal_str(sbuf, slen, &uv)) {
+                        free(vals);
+                        velri_set_errf(err_msg, err_cap,
+                                       "vtq: int_buffers['%s'] invalid u64 string value",
+                                       canon_name);
+                        return VELRI_RC_ERR_INVALID;
+                    }
+                } else if (vt == VELRI_JSON_NUMBER) {
+                    if (velri_json_read_u64(r, &uv) != VELRI_RC_OK) {
+                        free(vals);
+                        velri_set_errf(err_msg, err_cap,
+                                       "vtq: int_buffers['%s'] invalid u64 numeric value",
+                                       canon_name);
+                        return VELRI_RC_ERR_INVALID;
+                    }
+                } else {
+                    free(vals);
+                    velri_set_errf(err_msg, err_cap,
+                                   "vtq: int_buffers['%s'] value must be decimal string or integer",
+                                   canon_name);
+                    return VELRI_RC_ERR_INVALID;
+                }
+                if (n_vals == cap_vals) {
+                    size_t nc = cap_vals ? cap_vals * 2U : 16U;
+                    if (nc > SIZE_MAX / sizeof(uint64_t)) {
+                        free(vals);
+                        return VELRI_RC_ERR_OVERFLOW;
+                    }
+                    uint64_t *nv = (uint64_t *)realloc(vals, nc * sizeof(uint64_t));
+                    if (!nv) {
+                        free(vals);
+                        return VELRI_RC_ERR_NOMEM;
+                    }
+                    vals = nv;
+                    cap_vals = nc;
+                }
+                vals[n_vals++] = uv;
+            }
+            if (st != VELRI_RC_OK) {
+                free(vals);
+                velri_set_errf(err_msg, err_cap, "vtq: int_buffers['%s'].values: %s", canon_name,
+                               r->err_msg);
+                return VELRI_RC_ERR_INVALID;
+            }
+            has_values = true;
+        } else if (velri_json_skip(r) != VELRI_RC_OK) {
+            free(vals);
+            velri_set_errf(err_msg, err_cap, "vtq: int_buffers['%s']: %s", canon_name, r->err_msg);
+            return VELRI_RC_ERR_INVALID;
+        }
+    }
+    if (st != VELRI_RC_OK || !has_values || (has_shape && (uint64_t)n_vals != shape_elems)) {
+        free(vals);
+        velri_set_errf(err_msg, err_cap, "vtq: incomplete or mismatched int_buffers['%s']",
+                       canon_name);
+        return VELRI_RC_ERR_INVALID;
+    }
+    return add_int_buffer_entry(rd, canon_name, vals, n_vals, err_msg, err_cap);
+}
+
+static velri_rc parse_int_buffers_object(velri_json_reader *r, struct velri_format_reader *rd,
+                                         char *err_msg, size_t err_cap) {
+    velri_json_iter it;
+    if (velri_json_begin_object(r, &it) != VELRI_RC_OK) {
+        velri_set_errf(err_msg, err_cap, "vtq: quantization.int_buffers: %s", r->err_msg);
+        return VELRI_RC_ERR_INVALID;
+    }
+    bool more = false;
+    velri_json_str k;
+    velri_rc st;
+    while ((st = velri_json_next_member(r, &it, &k, &more)) == VELRI_RC_OK && more) {
+        char raw_name[VELRI_FORMAT_TENSOR_NAME_MAX];
+        char canon_name[VELRI_FORMAT_TENSOR_NAME_MAX];
+        size_t nlen = 0U;
+        velri_rc dst = velri_json_str_decode(k, raw_name, sizeof(raw_name), &nlen);
+        if (dst != VELRI_RC_OK || memchr(raw_name, '\0', nlen) != nullptr) {
+            velri_set_errf(err_msg, err_cap, "vtq: int_buffers key exceeds %u bytes or has NUL",
+                           (unsigned)(VELRI_FORMAT_TENSOR_NAME_MAX - 1U));
+            return (dst == VELRI_RC_ERR_OVERFLOW) ? VELRI_RC_ERR_OVERFLOW : VELRI_RC_ERR_INVALID;
+        }
+        velri_rc crc = velri_vtq_canonicalize_name(raw_name, canon_name, sizeof(canon_name));
+        if (crc != VELRI_RC_OK) {
+            return crc;
+        }
+        velri_rc rc = parse_single_int_buffer(r, rd, canon_name, err_msg, err_cap);
+        if (rc != VELRI_RC_OK) {
+            return rc;
+        }
+    }
+    return (st == VELRI_RC_OK) ? VELRI_RC_OK : VELRI_RC_ERR_INVALID;
+}
+
 velri_rc velri_vtq_parse_quantization(velri_json_reader *r, struct velri_format_reader *rd,
                                       char *err_msg, size_t err_cap) {
     velri_json_iter it;
@@ -466,6 +687,22 @@ velri_rc velri_vtq_parse_quantization(velri_json_reader *r, struct velri_format_
                 velri_rc rc = parse_formats_array(r, rd, err_msg, err_cap);
                 if (rc != VELRI_RC_OK) return rc;
             } else if (velri_json_skip(r) != VELRI_RC_OK) {
+                return VELRI_RC_ERR_INVALID;
+            }
+        } else if (velri_json_str_eq(k, "int_buffers")) {
+            if (velri_json_peek(r) == VELRI_JSON_OBJECT) {
+                velri_rc rc = parse_int_buffers_object(r, rd, err_msg, err_cap);
+                if (rc != VELRI_RC_OK) return rc;
+            } else if (velri_json_skip(r) != VELRI_RC_OK) {
+                velri_set_errf(err_msg, err_cap, "vtq: int_buffers: %s", r->err_msg);
+                return VELRI_RC_ERR_INVALID;
+            }
+        } else if (velri_json_str_eq(k, "int8_rows")) {
+            if (velri_json_peek(r) == VELRI_JSON_OBJECT) {
+                rd->has_int8_rows = true;
+            }
+            if (velri_json_skip(r) != VELRI_RC_OK) {
+                velri_set_errf(err_msg, err_cap, "vtq: int8_rows: %s", r->err_msg);
                 return VELRI_RC_ERR_INVALID;
             }
         } else if (velri_json_skip(r) != VELRI_RC_OK) {
@@ -674,4 +911,152 @@ velri_rc velri_vtq_read_quant_codecs(const velri_format_reader *reader, const ch
     *out_data = reader->codecs;
     *out_bytes = (size_t)reader->num_codecs * sizeof(vtq_trellis_codec_entry);
     return VELRI_RC_OK;
+}
+
+velri_rc velri_vtq_read_u64_buffer(const velri_format_reader *reader, const char *canonical_name,
+                                   const uint64_t **out_data, size_t *out_len) {
+    if (!reader || !canonical_name || canonical_name[0] == '\0' || !out_data || !out_len) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    *out_data = nullptr;
+    *out_len = 0U;
+    char canon[VELRI_FORMAT_TENSOR_NAME_MAX];
+    const char *lookup = canonical_name;
+    if (strncmp(canonical_name, "model.language_model.", 21U) == 0 &&
+        velri_vtq_canonicalize_name(canonical_name, canon, sizeof(canon)) == VELRI_RC_OK) {
+        lookup = canon;
+    }
+    for (uint32_t i = 0U; i < reader->num_int_buffers; ++i) {
+        if (strcmp(reader->int_buffers[i].name, lookup) == 0) {
+            *out_data = reader->int_buffers[i].values;
+            *out_len = reader->int_buffers[i].len;
+            return VELRI_RC_OK;
+        }
+    }
+    return VELRI_RC_ERR_NOT_FOUND;
+}
+
+static size_t vtq_align16(size_t n) {
+    return (n + 15U) & ~(size_t)15U;
+}
+
+bool velri_vtq_query_trellis_moe(const velri_format_reader *reader, const char *expert_prefix,
+                                 const char *proj_name, uint32_t num_experts,
+                                 vtq_trellis_moe_info *out_info) {
+    if (!reader || !proj_name || proj_name[0] == '\0' || num_experts == 0U || !out_info ||
+        reader->num_codecs == 0U) {
+        return false;
+    }
+    const bool has_pfx = (expert_prefix && expert_prefix[0] != '\0');
+    vtq_trellis_weight_info q0;
+    char wname[VELRI_MANIFEST_NAME_MAX];
+    int n = has_pfx ? snprintf(wname, sizeof(wname), "%s.0.%s.weight", expert_prefix, proj_name)
+                    : snprintf(wname, sizeof(wname), "0.%s.weight", proj_name);
+    if (n <= 0 || (size_t)n >= sizeof(wname)) {
+        return false;
+    }
+    if (!velri_vtq_query_trellis_weight(reader, wname, &q0)) {
+        return false;
+    }
+    if (q0.data_bytes > (size_t)UINT32_MAX - 15U) {
+        return false;
+    }
+
+    size_t total_data = vtq_align16(q0.data_bytes);
+    uint64_t total_slices = (uint64_t)q0.num_slices;
+    uint32_t min_orig_m = q0.orig_m;
+    uint32_t min_orig_k = q0.orig_k;
+
+    for (uint32_t e = 1U; e < num_experts; ++e) {
+        n = has_pfx ? snprintf(wname, sizeof(wname), "%s.%u.%s.weight", expert_prefix, e, proj_name)
+                    : snprintf(wname, sizeof(wname), "%u.%s.weight", e, proj_name);
+        if (n <= 0 || (size_t)n >= sizeof(wname)) {
+            return false;
+        }
+        vtq_trellis_weight_info qe;
+        if (!velri_vtq_query_trellis_weight(reader, wname, &qe)) {
+            return false;
+        }
+        if (qe.padded_m != q0.padded_m || qe.padded_k != q0.padded_k ||
+            qe.rot_kind != q0.rot_kind || qe.rot_block_size != q0.rot_block_size ||
+            qe.d_row_dtype != q0.d_row_dtype || qe.has_suh != q0.has_suh ||
+            (q0.has_suh && qe.suh_dtype != q0.suh_dtype) || qe.slice_cols != q0.slice_cols ||
+            qe.data_bytes > (size_t)UINT32_MAX - 15U) {
+            return false;
+        }
+        size_t aligned_db = vtq_align16(qe.data_bytes);
+        if (aligned_db > SIZE_MAX - total_data) {
+            return false;
+        }
+        total_data += aligned_db;
+        if ((uint64_t)qe.num_slices > (uint64_t)UINT32_MAX - total_slices) {
+            return false;
+        }
+        total_slices += (uint64_t)qe.num_slices;
+        if (qe.orig_m != 0U && (min_orig_m == 0U || qe.orig_m < min_orig_m)) {
+            min_orig_m = qe.orig_m;
+        }
+        if (qe.orig_k != 0U && (min_orig_k == 0U || qe.orig_k < min_orig_k)) {
+            min_orig_k = qe.orig_k;
+        }
+    }
+
+    const size_t dr_elem = (q0.d_row_dtype == VELRI_DTYPE_F16) ? 2U : 4U;
+    const size_t suh_elem = (q0.suh_dtype == VELRI_DTYPE_F16) ? 2U : 4U;
+
+    size_t off = (size_t)VTQ_MOE_META_HDR_BYTES_VAL;
+    size_t descs_off = off;
+    if ((size_t)num_experts > (size_t)UINT32_MAX / sizeof(vtq_moe_expert_desc)) {
+        return false;
+    }
+    size_t descs_bytes = (size_t)num_experts * sizeof(vtq_moe_expert_desc);
+    if (descs_bytes > (size_t)UINT32_MAX - off - 15U) return false;
+    off = vtq_align16(off + descs_bytes);
+
+    size_t slices_off = off;
+    if (total_slices > (uint64_t)UINT32_MAX / ((uint64_t)q0.slice_cols * sizeof(int32_t))) {
+        return false;
+    }
+    size_t slices_bytes = (size_t)total_slices * (size_t)q0.slice_cols * sizeof(int32_t);
+    if (slices_bytes > (size_t)UINT32_MAX - off - 15U) return false;
+    off = vtq_align16(off + slices_bytes);
+
+    size_t d_row_off = off;
+    uint64_t dr_elems = (uint64_t)num_experts * (uint64_t)q0.padded_m;
+    if (dr_elems > (uint64_t)UINT32_MAX / dr_elem) return false;
+    size_t dr_bytes = (size_t)(dr_elems * dr_elem);
+    if (dr_bytes > (size_t)UINT32_MAX - off - 15U) return false;
+    off = vtq_align16(off + dr_bytes);
+
+    size_t suh_off = 0U;
+    if (q0.has_suh) {
+        suh_off = off;
+        uint64_t suh_elems = (uint64_t)num_experts * (uint64_t)q0.padded_k;
+        if (suh_elems > (uint64_t)UINT32_MAX / suh_elem) return false;
+        size_t suh_bytes = (size_t)(suh_elems * suh_elem);
+        if (suh_bytes > (size_t)UINT32_MAX - off - 15U) return false;
+        off = vtq_align16(off + suh_bytes);
+    }
+
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->num_experts = num_experts;
+    out_info->rot_kind = q0.rot_kind;
+    out_info->rot_block_size = q0.rot_block_size;
+    out_info->orig_m = min_orig_m;
+    out_info->orig_k = min_orig_k;
+    out_info->padded_m = q0.padded_m;
+    out_info->padded_k = q0.padded_k;
+    out_info->d_row_dtype = q0.d_row_dtype;
+    out_info->suh_dtype = q0.suh_dtype;
+    out_info->has_suh = q0.has_suh;
+    out_info->slice_cols = q0.slice_cols;
+    out_info->total_slices = (uint32_t)total_slices;
+    out_info->num_codecs = reader->num_codecs;
+    out_info->total_data_bytes = total_data;
+    out_info->total_meta_bytes = off;
+    out_info->descs_byte_off = (uint32_t)descs_off;
+    out_info->slices_byte_off = (uint32_t)slices_off;
+    out_info->d_row_byte_off = (uint32_t)d_row_off;
+    out_info->suh_byte_off = (uint32_t)suh_off;
+    return true;
 }

@@ -31,6 +31,7 @@
 #define VTQ_CAT2(a, b) a##b
 #define VTQ_CAT(a, b) VTQ_CAT2(a, b)
 #define VTQ_LINEAR_FN VTQ_CAT(vtq_trellis_linear_, VELRI_VTQ_ISA)
+#define VTQ_MOE_FN VTQ_CAT(vtq_trellis_moe_, VELRI_VTQ_ISA)
 #define VTQ_ROW16_VECS (16U / (uint32_t)VELRI_VTQ_VEC_F32)
 
 /* ---- Portable C23 SIMD Vector Types & Helpers (0 UB) ---- */
@@ -707,6 +708,224 @@ void VTQ_LINEAR_FN(const float *x, uint32_t x_stride, uint32_t x_cols, const uin
     }
 }
 
+/* ---- Multi-ISA Packed Routed MoE Entrypoint (`vtq_trellis_moe_<isa>`) ---- */
+
+static void moe_eval_band(const float *x_in, uint32_t x_len, const uint8_t *w_data,
+                          const void *d_row, bool d_row_f16, const int32_t *slices,
+                          uint32_t num_slices, uint32_t slice_cols,
+                          const vtq_trellis_codec_entry *codecs, const vtq_trellis_luts *luts,
+                          uint32_t padded_k, uint32_t band_r0, uint32_t n_rows, float *out_band) {
+    const uint32_t nsb = padded_k / VTQ_TRELLIS_TILE_COLS;
+    float dr_band[VTQ_TRELLIS_SUPER_ROWS];
+    vtq_trellis_load_drow_band(d_row, d_row_f16, band_r0, n_rows, dr_band);
+
+    /* Fast path: entire band lies aligned inside a single slice. */
+    for (uint32_t s = 0U; s < num_slices; ++s) {
+        const int32_t *srow = slices + (size_t)s * (size_t)slice_cols;
+        uint32_t r0 = (uint32_t)srow[0];
+        uint32_t r1 = (uint32_t)srow[1];
+        if (band_r0 >= r0 && band_r0 + n_rows <= r1 && ((band_r0 - r0) & 15U) == 0U) {
+            const vtq_trellis_codec_entry *codec = &codecs[(uint32_t)srow[2]];
+            const uint32_t nl = codec->nl;
+            const uint32_t nl_idx = (nl == 4U) ? 0U : ((nl == 8U) ? 1U : 2U);
+            const uint32_t u_shift = (uint32_t)(codec->k_bits - 1U);
+            const uint32_t lut_len = nl << u_shift;
+            alignas(64) float lut_f32[512];
+            build_slice_lut_f32(codec, lut_len, lut_f32);
+            uint32_t local_bg = (band_r0 - r0) >> 4U;
+            const uint8_t *bg_base = w_data + (size_t)(uint32_t)srow[3] +
+                                     (size_t)local_bg * (size_t)nsb * (size_t)codec->st_bytes;
+            gemv_band_t1(x_in, x_len, bg_base, nsb, codec, luts, lut_f32, nl_idx, u_shift, lut_len,
+                         n_rows, out_band);
+            for (uint32_t r = 0U; r < n_rows; ++r) {
+                out_band[r] *= dr_band[r];
+            }
+            return;
+        }
+    }
+
+    /* Mixed/unaligned slice boundary fallback: decode each row individually. */
+    alignas(64) float row_buf[VTQ_MOE_MAX_CPU_K_VAL];
+    for (uint32_t r = 0U; r < n_rows; ++r) {
+        uint32_t row_idx = band_r0 + r;
+        float acc = 0.0f;
+        for (uint32_t s = 0U; s < num_slices; ++s) {
+            const int32_t *srow = slices + (size_t)s * (size_t)slice_cols;
+            uint32_t r0 = (uint32_t)srow[0];
+            uint32_t r1 = (uint32_t)srow[1];
+            if (row_idx < r0 || row_idx >= r1) continue;
+            const vtq_trellis_codec_entry *codec = &codecs[(uint32_t)srow[2]];
+            uint32_t local_r = row_idx - r0;
+            uint32_t bg = local_r >> 4U;
+            uint32_t lr = local_r & 15U;
+            const uint8_t *bg_base = w_data + (size_t)(uint32_t)srow[3] +
+                                     (size_t)bg * (size_t)nsb * (size_t)codec->st_bytes;
+            vtq_trellis_decode_single_row_base(bg_base, dr_band[r], codec, lr, padded_k, row_buf);
+            for (uint32_t k = 0U; k < x_len; ++k) {
+                acc += row_buf[k] * x_in[k];
+            }
+            break;
+        }
+        out_band[r] = acc;
+    }
+}
+
+void VTQ_MOE_FN(const float *x, uint32_t x_t_stride, uint32_t x_r_stride, bool x_is_3d,
+                uint32_t x_cols, const int32_t *topk_ids, uint32_t idx_stride,
+                const float *topk_weights, uint32_t wt_stride, const uint8_t *packed_data,
+                const uint8_t *packed_meta, const vtq_trellis_codec_entry *codecs, float *y,
+                uint32_t y_t_stride, uint32_t y_r_stride, uint32_t active_t, uint32_t r_count,
+                uint32_t orig_m, bool reduce_sum, size_t worker_id, size_t num_workers) {
+    if (active_t == 0U || r_count == 0U || orig_m == 0U || num_workers == 0U ||
+        worker_id >= num_workers) {
+        return;
+    }
+    vtq_moe_meta_header hdr;
+    memcpy(&hdr, packed_meta, sizeof(hdr));
+    if (hdr.magic != VTQ_MOE_META_MAGIC_VAL || hdr.num_experts == 0U ||
+        hdr.padded_k > VTQ_MOE_MAX_CPU_K_VAL) {
+        return;
+    }
+
+    const vtq_trellis_luts *luts = vtq_trellis_get_luts();
+    const vtq_moe_expert_desc *descs =
+        (const vtq_moe_expert_desc *)(packed_meta + hdr.descs_byte_off);
+    const int32_t *all_slices = (const int32_t *)(packed_meta + hdr.slices_byte_off);
+    const uint8_t *all_d_row = packed_meta + hdr.d_row_byte_off;
+    const bool d_row_f16 = (hdr.flags & VTQ_MOE_FLAG_D_ROW_F16) != 0U;
+    const bool has_suh = (hdr.flags & VTQ_MOE_FLAG_HAS_SUH) != 0U;
+    const bool suh_f16 = (hdr.flags & VTQ_MOE_FLAG_SUH_F16) != 0U;
+    const uint8_t *all_suh = has_suh ? (packed_meta + hdr.suh_byte_off) : nullptr;
+    const size_t dr_elem_bytes = d_row_f16 ? 2U : 4U;
+    const size_t suh_elem_bytes = suh_f16 ? 2U : 4U;
+    const vtq_rot_kind rot_kind = (vtq_rot_kind)hdr.rot_kind;
+    const bool need_rot = (rot_kind != VTQ_ROT_NONE) || has_suh;
+    const uint32_t n_bands = (orig_m + VTQ_TRELLIS_SUPER_ROWS - 1U) / VTQ_TRELLIS_SUPER_ROWS;
+
+    alignas(64) float x_rot_buf[VTQ_MOE_MAX_CPU_K_VAL];
+
+    if (!reduce_sum) {
+        const uint64_t total_work = (uint64_t)active_t * (uint64_t)r_count * (uint64_t)n_bands;
+        const uint64_t w0 = (total_work * (uint64_t)worker_id) / (uint64_t)num_workers;
+        const uint64_t w1 = (total_work * (uint64_t)(worker_id + 1U)) / (uint64_t)num_workers;
+        uint32_t last_t = UINT32_MAX;
+        uint32_t last_r = UINT32_MAX;
+        const float *cur_x = nullptr;
+        uint32_t cur_x_len = 0U;
+
+        for (uint64_t w = w0; w < w1; ++w) {
+            uint64_t slot = w / (uint64_t)n_bands;
+            uint32_t bg = (uint32_t)(w - slot * (uint64_t)n_bands);
+            uint32_t t = (uint32_t)(slot / (uint64_t)r_count);
+            uint32_t r = (uint32_t)(slot - (uint64_t)t * (uint64_t)r_count);
+            uint32_t band_r0 = bg * VTQ_TRELLIS_SUPER_ROWS;
+            uint32_t n_rows = orig_m - band_r0;
+            if (n_rows > VTQ_TRELLIS_SUPER_ROWS) n_rows = VTQ_TRELLIS_SUPER_ROWS;
+
+            float *y_dst = y + (size_t)t * (size_t)y_t_stride + (size_t)r * (size_t)y_r_stride +
+                           band_r0;
+            int32_t e = topk_ids[(size_t)t * (size_t)idx_stride + r];
+            if (e < 0 || (uint32_t)e >= hdr.num_experts) {
+                memset(y_dst, 0, (size_t)n_rows * sizeof(float));
+                continue;
+            }
+            const vtq_moe_expert_desc *ed = &descs[(uint32_t)e];
+            if (t != last_t || r != last_r) {
+                const float *x_src = x + (size_t)t * (size_t)x_t_stride +
+                                     (x_is_3d ? ((size_t)r * (size_t)x_r_stride) : 0U);
+                if (need_rot) {
+                    const void *suh_e =
+                        has_suh ? (all_suh + (size_t)ed->suh_off * suh_elem_bytes) : nullptr;
+                    vtq_trellis_apply_rot_f32(x_src, x_cols, suh_e, suh_f16, rot_kind,
+                                              hdr.rot_block_size, hdr.padded_k, false, x_rot_buf);
+                    cur_x = x_rot_buf;
+                    cur_x_len = hdr.padded_k;
+                } else {
+                    cur_x = x_src;
+                    cur_x_len = x_cols;
+                }
+                last_t = t;
+                last_r = r;
+            }
+
+            float band_out[VTQ_TRELLIS_SUPER_ROWS];
+            moe_eval_band(cur_x, cur_x_len, packed_data + ed->data_byte_off,
+                          all_d_row + (size_t)ed->d_row_off * dr_elem_bytes, d_row_f16,
+                          all_slices + (size_t)ed->slice_off * (size_t)hdr.slice_cols,
+                          ed->num_slices, hdr.slice_cols, codecs, luts, hdr.padded_k, band_r0,
+                          n_rows, band_out);
+            if (topk_weights) {
+                float wt = topk_weights[(size_t)t * (size_t)wt_stride + r];
+                for (uint32_t row = 0U; row < n_rows; ++row) {
+                    y_dst[row] = band_out[row] * wt;
+                }
+            } else {
+                memcpy(y_dst, band_out, (size_t)n_rows * sizeof(float));
+            }
+        }
+        return;
+    }
+
+    /* reduce_sum == true: partition (t, bg) bands; per token sub-range, rotate each active r once. */
+    const uint64_t total_work = (uint64_t)active_t * (uint64_t)n_bands;
+    const uint64_t w0 = (total_work * (uint64_t)worker_id) / (uint64_t)num_workers;
+    const uint64_t w1 = (total_work * (uint64_t)(worker_id + 1U)) / (uint64_t)num_workers;
+
+    uint64_t cur = w0;
+    while (cur < w1) {
+        uint32_t t = (uint32_t)(cur / (uint64_t)n_bands);
+        uint32_t bg_a = (uint32_t)(cur - (uint64_t)t * (uint64_t)n_bands);
+        uint64_t tok_end = ((uint64_t)t + 1ULL) * (uint64_t)n_bands;
+        if (tok_end > w1) tok_end = w1;
+        uint32_t bg_b = (uint32_t)(tok_end - (uint64_t)t * (uint64_t)n_bands);
+
+        uint32_t row_start = bg_a * VTQ_TRELLIS_SUPER_ROWS;
+        uint32_t row_end = bg_b * VTQ_TRELLIS_SUPER_ROWS;
+        if (row_end > orig_m) row_end = orig_m;
+        float *yt = y + (size_t)t * (size_t)y_t_stride;
+        memset(yt + row_start, 0, (size_t)(row_end - row_start) * sizeof(float));
+
+        const int32_t *id_row = topk_ids + (size_t)t * (size_t)idx_stride;
+        const float *wt_row = topk_weights + (size_t)t * (size_t)wt_stride;
+
+        for (uint32_t r = 0U; r < r_count; ++r) {
+            int32_t e = id_row[r];
+            float wt = wt_row[r];
+            if (e < 0 || (uint32_t)e >= hdr.num_experts || wt == 0.0f) {
+                continue;
+            }
+            const vtq_moe_expert_desc *ed = &descs[(uint32_t)e];
+            const float *x_src = x + (size_t)t * (size_t)x_t_stride +
+                                 (x_is_3d ? ((size_t)r * (size_t)x_r_stride) : 0U);
+            const float *x_in = x_src;
+            uint32_t x_len = x_cols;
+            if (need_rot) {
+                const void *suh_e =
+                    has_suh ? (all_suh + (size_t)ed->suh_off * suh_elem_bytes) : nullptr;
+                vtq_trellis_apply_rot_f32(x_src, x_cols, suh_e, suh_f16, rot_kind,
+                                          hdr.rot_block_size, hdr.padded_k, false, x_rot_buf);
+                x_in = x_rot_buf;
+                x_len = hdr.padded_k;
+            }
+            for (uint32_t bg = bg_a; bg < bg_b; ++bg) {
+                uint32_t band_r0 = bg * VTQ_TRELLIS_SUPER_ROWS;
+                uint32_t n_rows = orig_m - band_r0;
+                if (n_rows > VTQ_TRELLIS_SUPER_ROWS) n_rows = VTQ_TRELLIS_SUPER_ROWS;
+                float band_out[VTQ_TRELLIS_SUPER_ROWS];
+                moe_eval_band(x_in, x_len, packed_data + ed->data_byte_off,
+                              all_d_row + (size_t)ed->d_row_off * dr_elem_bytes, d_row_f16,
+                              all_slices + (size_t)ed->slice_off * (size_t)hdr.slice_cols,
+                              ed->num_slices, hdr.slice_cols, codecs, luts, hdr.padded_k, band_r0,
+                              n_rows, band_out);
+                for (uint32_t row = 0U; row < n_rows; ++row) {
+                    yt[band_r0 + row] += wt * band_out[row];
+                }
+            }
+        }
+        cur = tok_end;
+    }
+}
+
 #if VELRI_VTQ_IS_BASE
 /* ---- Gather & Full Dequantization (Compiled Once on `base` using 128-bit Vector Decode) ---- */
 
@@ -734,15 +953,47 @@ static inline void decode_group16_row_base(const uint8_t *st, const vtq_trellis_
     }
 }
 
+void vtq_trellis_decode_single_row_base(const uint8_t *bg_data, float dr,
+                                        const vtq_trellis_codec_entry *codec, uint32_t local_row,
+                                        uint32_t padded_k, float *out_row) {
+    if (!bg_data || !codec || !out_row || padded_k == 0U || local_row >= VTQ_TRELLIS_SUPER_ROWS) {
+        return;
+    }
+    const vtq_trellis_luts *luts = vtq_trellis_get_luts();
+    const uint32_t nsb = padded_k / VTQ_TRELLIS_TILE_COLS;
+    const uint32_t nl = codec->nl;
+    const uint32_t nl_idx = (nl == 4U) ? 0U : ((nl == 8U) ? 1U : 2U);
+    const uint32_t u_shift = (uint32_t)(codec->k_bits - 1U);
+    const uint32_t lut_len = nl << u_shift;
+    const uint32_t h_bits = codec->h_bits;
+    const uint32_t hdr_off = codec->hdr_offset;
+    const float unit_mul = codec->tab_unit * codec->usb_unit;
+    alignas(64) float lut_f32[512];
+    build_slice_lut_f32(codec, lut_len, lut_f32);
+
+    for (uint32_t sb = 0U; sb < nsb; ++sb) {
+        const uint8_t *st = bg_data + (size_t)sb * (size_t)codec->st_bytes;
+        const uint8_t *usb = st + (uint32_t)codec->st_bytes - 16U;
+        float sb_mul = ((float)usb[local_row] * unit_mul) * dr;
+        float *dst_sb = out_row + (size_t)sb * VTQ_TRELLIS_TILE_COLS;
+
+        for (uint32_t g = 0U; g < 16U; ++g) {
+            uint16_t hdr_g[3];
+            vtq_trellis_read_hdr_g(st, hdr_off, h_bits, g, hdr_g);
+            float scale = codec->gain_f32[vtq_trellis_gain_idx(hdr_g, h_bits, local_row)] * sb_mul;
+            decode_group16_row_base(st, codec, luts, lut_f32, nl_idx, u_shift, lut_len,
+                                    st + (g << 5U), g, local_row, scale, dst_sb + (g << 4U));
+        }
+    }
+}
+
 void vtq_trellis_gather_base(const int32_t *ids, const uint8_t *w_data, const void *d_row,
                              bool d_row_f16, const int32_t *slices, uint32_t num_slices,
                              uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
                              uint32_t y_stride, uint32_t orig_m, uint32_t padded_k,
                              uint32_t t_start, uint32_t t_end) {
     if (t_start >= t_end || padded_k == 0U) return;
-    const vtq_trellis_luts *luts = vtq_trellis_get_luts();
     const uint32_t nsb = padded_k / VTQ_TRELLIS_TILE_COLS;
-    alignas(64) float lut_f32[512];
 
     for (uint32_t t = t_start; t < t_end; ++t) {
         float *yt = y + (size_t)t * (size_t)y_stride;
@@ -760,15 +1011,6 @@ void vtq_trellis_gather_base(const int32_t *ids, const uint8_t *w_data, const vo
             if (row_idx < r0 || row_idx >= r1) continue;
             found = true;
             const vtq_trellis_codec_entry *codec = &codecs[(uint32_t)srow[2]];
-            const uint32_t nl = codec->nl;
-            const uint32_t nl_idx = (nl == 4U) ? 0U : ((nl == 8U) ? 1U : 2U);
-            const uint32_t u_shift = (uint32_t)(codec->k_bits - 1U);
-            const uint32_t lut_len = nl << u_shift;
-            const uint32_t h_bits = codec->h_bits;
-            const uint32_t hdr_off = codec->hdr_offset;
-            const float unit_mul = codec->tab_unit * codec->usb_unit;
-            build_slice_lut_f32(codec, lut_len, lut_f32);
-
             float dr = 0.0f;
             vtq_trellis_load_drow_band(d_row, d_row_f16, row_idx, 1U, &dr);
 
@@ -777,21 +1019,7 @@ void vtq_trellis_gather_base(const int32_t *ids, const uint8_t *w_data, const vo
             uint32_t r = local_r & 15U;
             const uint8_t *bg_base = w_data + (size_t)(uint32_t)srow[3] +
                                      (size_t)bg * (size_t)nsb * (size_t)codec->st_bytes;
-
-            for (uint32_t sb = 0U; sb < nsb; ++sb) {
-                const uint8_t *st = bg_base + (size_t)sb * (size_t)codec->st_bytes;
-                const uint8_t *usb = st + (uint32_t)codec->st_bytes - 16U;
-                float sb_mul = ((float)usb[r] * unit_mul) * dr;
-                float *dst_sb = yt + (size_t)sb * VTQ_TRELLIS_TILE_COLS;
-
-                for (uint32_t g = 0U; g < 16U; ++g) {
-                    uint16_t hdr_g[3];
-                    vtq_trellis_read_hdr_g(st, hdr_off, h_bits, g, hdr_g);
-                    float scale = codec->gain_f32[vtq_trellis_gain_idx(hdr_g, h_bits, r)] * sb_mul;
-                    decode_group16_row_base(st, codec, luts, lut_f32, nl_idx, u_shift, lut_len,
-                                            st + (g << 5U), g, r, scale, dst_sb + (g << 4U));
-                }
-            }
+            vtq_trellis_decode_single_row_base(bg_base, dr, codec, r, padded_k, yt);
             break;
         }
         if (!found) memset(yt, 0, (size_t)padded_k * sizeof(float));

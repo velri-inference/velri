@@ -86,10 +86,29 @@ struct velri_program {
     float *auto_rope_local_cos;
     float *auto_rope_local_sin;
     size_t auto_rope_local_bytes;
+    float *auto_rope_shifted_cos;
+    float *auto_rope_shifted_sin;
+    size_t auto_rope_shifted_bytes;
+    float *auto_qsa_mean_w;
+    size_t auto_qsa_mean_bytes;
+
+    bool has_recurrent_state;
+    velri_ple_hash_plan ple_hash_plans[VELRI_MAX_PLE_LAYERS];
+    uint32_t num_ple_hash_plans;
 
     void **owned_host_weights;
     uint32_t num_owned_host_weights;
     uint32_t cap_owned_host_weights;
+
+    /* File-backed random-access row reader for `store: "disk"` tables. */
+    void *disk_ctx;
+    struct {
+        char name[VELRI_MANIFEST_NAME_MAX];
+        void *handle;
+        uint64_t disk_bytes;
+    } *disk_tables;
+    uint32_t num_disk_tables;
+    uint64_t disk_bytes_total;
 
     uint32_t max_ctx;
     uint32_t prefill_chunk_size;
@@ -111,6 +130,22 @@ struct velri_session {
     float *logits_buf;
     size_t logits_bytes;
     int32_t *committed_tokens; /* [max_ctx] committed token history for O(delta) prefix reuse */
+
+    /* Pre-allocated host F32 staging for `store: "disk"` inputs (0 B hot-path allocs). */
+    float *disk_staging_buf;
+    size_t disk_staging_bytes;
+    size_t *decode_disk_offsets;
+    void **decode_disk_handles;
+    size_t *prefill_disk_offsets;
+    void **prefill_disk_handles;
+
+    /* Pre-allocated host PLE row-ID buffers (0 B hot-path allocs). */
+    int32_t *ple_row_ids_buf;
+    size_t ple_row_ids_elems;
+    size_t *decode_ple_offsets;
+    size_t *prefill_ple_offsets;
+    int32_t *ple_disk_ids_scratch;
+    size_t ple_disk_ids_cap;
 
     velri_sampler sampler;
 
@@ -168,6 +203,7 @@ velri_rc velri_rt_program_build_batch_plan(velri_program *prog, uint32_t max_bat
                                            velri_manifest *out_manifest, velri_plan **out_plan);
 velri_rc velri_rt_fill_batch_memory_report(const velri_program *prog, const velri_plan *batch_plan,
                                            velri_program_mem_report *out_report);
+void *velri_rt_program_find_disk_table(const velri_program *prog, const char *name);
 velri_rc velri_rt_check_backend_options(const velri_ctx *ctx,
                                         const velri_cfg_backend_option *req_opts,
                                         uint32_t num_req_opts, char *err_msg, size_t err_cap);

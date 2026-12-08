@@ -24,6 +24,7 @@
 #define VELRI_VTQ_CODECS_TENSOR_NAME "__velri_quant_codecs"
 #define VELRI_VTQ_TRELLIS_EXT_OP_NAME "vtq.trellis_16x256"
 #define VELRI_VTQ_TRELLIS_GATHER_EXT_OP_NAME "vtq.trellis_gather_16x256"
+#define VELRI_VTQ_TRELLIS_MOE_EXT_OP_NAME "vtq.moe_trellis_16x256"
 
 typedef enum {
     VTQ_ROT_NONE = 0,
@@ -113,10 +114,101 @@ typedef struct {
     uint32_t padded_k;
 } vtq_trellis_gather_params;
 
+/* Opaque parameter payload stored in `VELRI_OP_CUSTOM` for `vtq.moe_trellis_16x256`. */
+typedef struct {
+    uint32_t num_experts;
+    uint32_t orig_m;
+    uint32_t padded_m;
+    uint32_t padded_k;
+    uint32_t rot_kind;
+    uint32_t rot_block_size;
+    uint32_t flags; /* Bitmask of VTQ_MOE_FLAG_* */
+    uint32_t pad;
+} vtq_trellis_moe_params;
+
+/* Packed 64-byte POD header at offset 0 of `<expert_prefix>.<proj_name>.vtq_moe.meta`. */
+typedef struct {
+    uint32_t magic;
+    uint32_t num_experts;
+    uint32_t padded_m;
+    uint32_t padded_k;
+    uint32_t total_slices;
+    uint32_t slice_cols;
+    uint32_t rot_kind;
+    uint32_t rot_block_size;
+    uint32_t flags;
+    uint32_t descs_byte_off;
+    uint32_t slices_byte_off;
+    uint32_t d_row_byte_off;
+    uint32_t suh_byte_off;
+    uint32_t total_meta_bytes;
+    uint64_t total_data_bytes;
+} vtq_moe_meta_header;
+
+/* Packed 32-byte per-expert descriptor inside `vtq_moe.meta`. */
+typedef struct {
+    uint64_t data_byte_off;
+    uint32_t data_bytes;
+    uint32_t slice_off;
+    uint32_t num_slices;
+    uint32_t d_row_off;
+    uint32_t suh_off;
+    uint32_t pad;
+} vtq_moe_expert_desc;
+
 static_assert(sizeof(vtq_trellis_op_params) <= VELRI_EXT_OP_PARAMS_MAX,
               "vtq_trellis_op_params fits in custom op params");
 static_assert(sizeof(vtq_trellis_gather_params) <= VELRI_EXT_OP_PARAMS_MAX,
               "vtq_trellis_gather_params fits in custom op params");
+static_assert(sizeof(vtq_trellis_moe_params) <= VELRI_EXT_OP_PARAMS_MAX,
+              "vtq_trellis_moe_params fits in custom op params");
+static_assert(sizeof(vtq_moe_meta_header) == VTQ_MOE_META_HDR_BYTES_VAL,
+              "vtq_moe_meta_header size");
+static_assert(offsetof(vtq_moe_meta_header, magic) == VTQ_MOE_HDR_OFF_MAGIC, "moe.magic");
+static_assert(offsetof(vtq_moe_meta_header, num_experts) == VTQ_MOE_HDR_OFF_NUM_EXPERTS, "moe.E");
+static_assert(offsetof(vtq_moe_meta_header, padded_m) == VTQ_MOE_HDR_OFF_PADDED_M, "moe.pm");
+static_assert(offsetof(vtq_moe_meta_header, padded_k) == VTQ_MOE_HDR_OFF_PADDED_K, "moe.pk");
+static_assert(offsetof(vtq_moe_meta_header, total_slices) == VTQ_MOE_HDR_OFF_TOTAL_SLICES, "moe.ts");
+static_assert(offsetof(vtq_moe_meta_header, slice_cols) == VTQ_MOE_HDR_OFF_SLICE_COLS, "moe.sc");
+static_assert(offsetof(vtq_moe_meta_header, rot_kind) == VTQ_MOE_HDR_OFF_ROT_KIND, "moe.rk");
+static_assert(offsetof(vtq_moe_meta_header, rot_block_size) == VTQ_MOE_HDR_OFF_ROT_BLOCK_SIZE, "moe.rbs");
+static_assert(offsetof(vtq_moe_meta_header, flags) == VTQ_MOE_HDR_OFF_FLAGS, "moe.flags");
+static_assert(offsetof(vtq_moe_meta_header, descs_byte_off) == VTQ_MOE_HDR_OFF_DESCS_OFF, "moe.do");
+static_assert(offsetof(vtq_moe_meta_header, slices_byte_off) == VTQ_MOE_HDR_OFF_SLICES_OFF, "moe.so");
+static_assert(offsetof(vtq_moe_meta_header, d_row_byte_off) == VTQ_MOE_HDR_OFF_D_ROW_OFF, "moe.dro");
+static_assert(offsetof(vtq_moe_meta_header, suh_byte_off) == VTQ_MOE_HDR_OFF_SUH_OFF, "moe.suho");
+static_assert(offsetof(vtq_moe_meta_header, total_meta_bytes) == VTQ_MOE_HDR_OFF_TOTAL_META_BYTES, "moe.tmb");
+static_assert(offsetof(vtq_moe_meta_header, total_data_bytes) == VTQ_MOE_HDR_OFF_TOTAL_DATA_BYTES, "moe.tdb");
+static_assert(sizeof(vtq_moe_expert_desc) == VTQ_MOE_EXPERT_DESC_BYTES_VAL,
+              "vtq_moe_expert_desc size");
+static_assert(offsetof(vtq_moe_expert_desc, data_byte_off) == VTQ_MOE_DESC_OFF_DATA_BYTE_OFF, "desc.dbo");
+static_assert(offsetof(vtq_moe_expert_desc, data_bytes) == VTQ_MOE_DESC_OFF_DATA_BYTES, "desc.db");
+static_assert(offsetof(vtq_moe_expert_desc, slice_off) == VTQ_MOE_DESC_OFF_SLICE_OFF, "desc.so");
+static_assert(offsetof(vtq_moe_expert_desc, num_slices) == VTQ_MOE_DESC_OFF_NUM_SLICES, "desc.ns");
+static_assert(offsetof(vtq_moe_expert_desc, d_row_off) == VTQ_MOE_DESC_OFF_D_ROW_OFF, "desc.dro");
+static_assert(offsetof(vtq_moe_expert_desc, suh_off) == VTQ_MOE_DESC_OFF_SUH_OFF, "desc.suho");
+
+typedef struct {
+    uint32_t num_experts;
+    vtq_rot_kind rot_kind;
+    uint32_t rot_block_size;
+    uint32_t orig_m; /* Min explicit orig_m across experts (0 if 5-col slices) */
+    uint32_t orig_k; /* Min explicit orig_k across experts (0 if 5-col slices) */
+    uint32_t padded_m;
+    uint32_t padded_k;
+    velri_dtype d_row_dtype;
+    velri_dtype suh_dtype;
+    bool has_suh;
+    uint32_t slice_cols;
+    uint32_t total_slices;
+    uint32_t num_codecs;
+    size_t total_data_bytes;
+    size_t total_meta_bytes;
+    uint32_t descs_byte_off;
+    uint32_t slices_byte_off;
+    uint32_t d_row_byte_off;
+    uint32_t suh_byte_off;
+} vtq_trellis_moe_info;
 
 typedef struct {
     vtq_rot_kind rot_kind;
@@ -280,6 +372,12 @@ typedef struct {
     uint32_t shard_idx;
 } vtq_tensor_entry;
 
+typedef struct {
+    char name[VELRI_FORMAT_TENSOR_NAME_MAX];
+    uint64_t *values;
+    size_t len;
+} vtq_int_buffer_entry;
+
 struct velri_format_reader {
     vtq_shard *shards;
     uint32_t num_shards;
@@ -297,6 +395,11 @@ struct velri_format_reader {
     vtq_trellis_codec_entry *codecs;
     uint32_t num_codecs;
     bool has_ring_tensors;
+    bool has_int8_rows;
+
+    vtq_int_buffer_entry *int_buffers;
+    uint32_t num_int_buffers;
+    uint32_t cap_int_buffers;
 };
 
 /* Shared GF(2)-linear Galois-1024 + Gosset LUTs (52 KiB total, 16 KiB active in L1d). */
@@ -310,6 +413,7 @@ typedef struct {
 #include "util/errf.h"
 
 bool velri_vtq_has_suffix(const char *s, const char *suffix);
+velri_rc velri_vtq_canonicalize_name(const char *native_name, char *out_canonical, size_t out_cap);
 velri_rc velri_vtq_find_tensor(const velri_format_reader *reader, const char *name,
                                velri_format_tensor_desc *out_desc, const void **out_data);
 
@@ -363,23 +467,46 @@ velri_rc velri_vtq_parse_quantization(velri_json_reader *r, struct velri_format_
 bool velri_vtq_query_trellis_weight(const velri_format_reader *reader,
                                     const char *logical_weight_name,
                                     vtq_trellis_weight_info *out_info);
+bool velri_vtq_query_trellis_moe(const velri_format_reader *reader, const char *expert_prefix,
+                                 const char *proj_name, uint32_t num_experts,
+                                 vtq_trellis_moe_info *out_info);
 velri_rc velri_vtq_read_quant_codecs(const velri_format_reader *reader, const char **out_name,
                                      const void **out_data, size_t *out_bytes);
+velri_rc velri_vtq_read_u64_buffer(const velri_format_reader *reader, const char *canonical_name,
+                                   const uint64_t **out_data, size_t *out_len);
 
 /* vtq_trellis_host.c & multi-ISA vtq_trellis_cpu.c (base / avx2 / avx512) */
 const vtq_trellis_luts *vtq_trellis_get_luts(void);
+void vtq_trellis_apply_rot_f32(const float *x, uint32_t x_cols, const void *suh, bool suh_f16,
+                               vtq_rot_kind rot_kind, uint32_t rot_block_size, uint32_t padded_k,
+                               bool inverse, float *out);
 void vtq_trellis_linear_host(const float *x, uint32_t x_stride, uint32_t x_cols,
                              const uint8_t *w_data, const float *bias, const void *d_row,
                              bool d_row_f16, const int32_t *slices, uint32_t num_slices,
                              uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
                              uint32_t y_stride, uint32_t rows, uint32_t orig_m, uint32_t padded_k,
                              uint32_t bg_start, uint32_t bg_end, uint32_t host_isa_mask);
+void vtq_trellis_moe_host(const float *x, uint32_t x_t_stride, uint32_t x_r_stride, bool x_is_3d,
+                          uint32_t x_cols, const int32_t *topk_ids, uint32_t idx_stride,
+                          const float *topk_weights, uint32_t wt_stride,
+                          const uint8_t *packed_data, const uint8_t *packed_meta,
+                          const vtq_trellis_codec_entry *codecs, float *y, uint32_t y_t_stride,
+                          uint32_t y_r_stride, uint32_t active_t, uint32_t r_count, uint32_t orig_m,
+                          bool reduce_sum, size_t worker_id, size_t num_workers,
+                          uint32_t host_isa_mask);
 void vtq_trellis_linear_base(const float *x, uint32_t x_stride, uint32_t x_cols,
                              const uint8_t *w_data, const float *bias, const void *d_row,
                              bool d_row_f16, const int32_t *slices, uint32_t num_slices,
                              uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
                              uint32_t y_stride, uint32_t rows, uint32_t orig_m, uint32_t padded_k,
                              uint32_t bg_start, uint32_t bg_end);
+void vtq_trellis_moe_base(const float *x, uint32_t x_t_stride, uint32_t x_r_stride, bool x_is_3d,
+                          uint32_t x_cols, const int32_t *topk_ids, uint32_t idx_stride,
+                          const float *topk_weights, uint32_t wt_stride,
+                          const uint8_t *packed_data, const uint8_t *packed_meta,
+                          const vtq_trellis_codec_entry *codecs, float *y, uint32_t y_t_stride,
+                          uint32_t y_r_stride, uint32_t active_t, uint32_t r_count, uint32_t orig_m,
+                          bool reduce_sum, size_t worker_id, size_t num_workers);
 #if defined(VELRI_VTQ_X86_VARIANTS) && VELRI_VTQ_X86_VARIANTS
 void vtq_trellis_linear_avx2(const float *x, uint32_t x_stride, uint32_t x_cols,
                              const uint8_t *w_data, const float *bias, const void *d_row,
@@ -387,13 +514,30 @@ void vtq_trellis_linear_avx2(const float *x, uint32_t x_stride, uint32_t x_cols,
                              uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
                              uint32_t y_stride, uint32_t rows, uint32_t orig_m, uint32_t padded_k,
                              uint32_t bg_start, uint32_t bg_end);
+void vtq_trellis_moe_avx2(const float *x, uint32_t x_t_stride, uint32_t x_r_stride, bool x_is_3d,
+                          uint32_t x_cols, const int32_t *topk_ids, uint32_t idx_stride,
+                          const float *topk_weights, uint32_t wt_stride,
+                          const uint8_t *packed_data, const uint8_t *packed_meta,
+                          const vtq_trellis_codec_entry *codecs, float *y, uint32_t y_t_stride,
+                          uint32_t y_r_stride, uint32_t active_t, uint32_t r_count, uint32_t orig_m,
+                          bool reduce_sum, size_t worker_id, size_t num_workers);
 void vtq_trellis_linear_avx512(const float *x, uint32_t x_stride, uint32_t x_cols,
                                const uint8_t *w_data, const float *bias, const void *d_row,
                                bool d_row_f16, const int32_t *slices, uint32_t num_slices,
                                uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
                                uint32_t y_stride, uint32_t rows, uint32_t orig_m, uint32_t padded_k,
                                uint32_t bg_start, uint32_t bg_end);
+void vtq_trellis_moe_avx512(const float *x, uint32_t x_t_stride, uint32_t x_r_stride, bool x_is_3d,
+                            uint32_t x_cols, const int32_t *topk_ids, uint32_t idx_stride,
+                            const float *topk_weights, uint32_t wt_stride,
+                            const uint8_t *packed_data, const uint8_t *packed_meta,
+                            const vtq_trellis_codec_entry *codecs, float *y, uint32_t y_t_stride,
+                            uint32_t y_r_stride, uint32_t active_t, uint32_t r_count,
+                            uint32_t orig_m, bool reduce_sum, size_t worker_id, size_t num_workers);
 #endif
+void vtq_trellis_decode_single_row_base(const uint8_t *bg_data, float dr,
+                                        const vtq_trellis_codec_entry *codec, uint32_t local_row,
+                                        uint32_t padded_k, float *out_row);
 void vtq_trellis_gather_base(const int32_t *ids, const uint8_t *w_data, const void *d_row,
                              bool d_row_f16, const int32_t *slices, uint32_t num_slices,
                              uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
@@ -421,12 +565,25 @@ void velri_vtq_release_host_pages(const velri_format_reader *reader, const void 
 velri_status velri_vtq_register_ext_ops(velri_context *vl_ctx, velri_ext_op_id *out_trellis_id);
 velri_status velri_vtq_register_gather_ext_op(velri_context *vl_ctx,
                                               velri_ext_op_id *out_gather_id);
+velri_status velri_vtq_register_moe_ext_op(velri_context *vl_ctx, velri_ext_op_id *out_moe_id);
 velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_context *vl_ctx,
                                   velri_model_builder *mb, const velri_format_attach_opts *opts,
                                   velri_format_builder_ctx *bctx);
 velri_rc velri_vtq_materialize_weight(const velri_format_reader *reader, const char *name,
                                       velri_dtype dst_dtype, uint32_t rank, const size_t *dims,
                                       void *dst, size_t dst_bytes);
+
+/* vtq_disk.c */
+void *velri_vtq_disk_open(const velri_format_reader *reader, uint32_t io_threads, char *err_msg,
+                          size_t err_cap);
+velri_rc velri_vtq_disk_query_table(const velri_format_reader *reader, const char *canonical_name,
+                                    velri_format_disk_table_info *out_info);
+velri_rc velri_vtq_disk_prepare_table(void *disk_ctx, const char *canonical_name,
+                                      void **out_table_handle,
+                                      velri_format_disk_table_info *out_info);
+velri_rc velri_vtq_disk_read_rows(void *disk_ctx, void *table_handle, const int32_t *row_ids,
+                                  size_t num_rows, float *out_f32, size_t row_dim);
+void velri_vtq_disk_close(void *disk_ctx);
 
 #if __has_include(<velri_lib/backend_vulkan_ext.h>)
 #include <velri_lib/backend_vulkan_ext.h>

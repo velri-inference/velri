@@ -102,10 +102,11 @@ velri_rc velri_model_create_synthetic(velri_ctx *ctx, const velri_model_desc *de
                                "model_create_synthetic: invalid dtype, activation, or rotary mode");
         goto fail;
     }
+    const bool has_ffn =
+        (norm.intermediate_size > 0U) || (norm.num_experts > 0U && norm.moe_intermediate_size > 0U);
     if (norm.vocab_size == 0U || norm.vocab_size > (uint32_t)INT32_MAX ||
         norm.max_position_embeddings == 0U || norm.hidden_size == 0U ||
-        norm.num_hidden_layers == 0U || norm.num_attention_heads == 0U ||
-        norm.intermediate_size == 0U) {
+        norm.num_hidden_layers == 0U || norm.num_attention_heads == 0U || !has_ffn) {
         velri_rt_ctx_set_error(ctx,
                                "model_create_synthetic: model dimensions must be non-zero and valid");
         goto fail;
@@ -471,6 +472,47 @@ velri_rc velri_tokenizer_load_from_metadata(const velri_format_metadata *meta,
         return velri_tokenizer_build_from_source(&src, out_tok, err_msg, err_cap);
     }
     if (!meta->tokenizer_json || meta->tokenizer_len == 0U) {
+        /* Fallback for containers embedding `tokenizer_config` (e.g. Qwen4 `.vtq`) paired with
+         * a sibling `tiktoken.model` rank table in the same directory as the container file. */
+        if (meta->tokenizer_config_json && meta->tokenizer_config_len > 0U &&
+            meta->container_path && meta->container_path[0] != '\0') {
+            const char *slash = strrchr(meta->container_path, '/');
+            const char *bslash = strrchr(meta->container_path, '\\');
+            if (bslash && (!slash || bslash > slash)) slash = bslash;
+            size_t dir_prefix = slash ? (size_t)(slash - meta->container_path) + 1U : 0U;
+            static const char k_tt_file[] = "tiktoken.model";
+            size_t path_cap = dir_prefix + sizeof(k_tt_file);
+            char *tt_path = (char *)malloc(path_cap);
+            if (!tt_path) {
+                return VELRI_RC_ERR_NOMEM;
+            }
+            if (dir_prefix > 0U) {
+                memcpy(tt_path, meta->container_path, dir_prefix);
+            }
+            memcpy(tt_path + dir_prefix, k_tt_file, sizeof(k_tt_file));
+            velri_sys_mmap *tt_map = nullptr;
+            velri_sys_mmap_status mst = velri_sys_mmap_open_ro(tt_path, &tt_map, nullptr, 0U);
+            free(tt_path);
+            if (mst == VELRI_SYS_MMAP_OK && tt_map) {
+                const velri_tok_hf_buffers bufs = {
+                    .tokenizer_json = nullptr,
+                    .tokenizer_len = 0U,
+                    .config_json = meta->config_json,
+                    .config_len = meta->config_len,
+                    .tokenizer_config_json = meta->tokenizer_config_json,
+                    .tokenizer_config_len = meta->tokenizer_config_len,
+                    .generation_config_json = meta->generation_config_json,
+                    .generation_config_len = meta->generation_config_len,
+                    .chat_template = meta->chat_template,
+                    .chat_template_len = meta->chat_template_len,
+                };
+                velri_rc trc = velri_tokenizer_load_from_tiktoken_hf(
+                    (const char *)velri_sys_mmap_data(tt_map), velri_sys_mmap_size(tt_map), &bufs,
+                    out_tok, err_msg, err_cap);
+                velri_sys_mmap_close(tt_map);
+                return trc;
+            }
+        }
         velri_set_errf(err_msg, err_cap,
                        "container provides neither typed tokenizer source nor 'tokenizer' JSON");
         return VELRI_RC_ERR_NOT_FOUND;

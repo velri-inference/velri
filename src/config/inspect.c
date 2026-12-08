@@ -31,11 +31,19 @@ velri_program_device_mem velri_device_memory_from_plan(const velri_device_memory
     };
 }
 
-void velri_inspect_memory_summary(velri_text_writer *sb, size_t total, size_t staging,
-                                  uint64_t transfers) {
-    velri_text_appendf(sb,
-                       "Memory Plan: total=%zu B | ram_staging=%zu B | ram_transfers=%" PRIu64 "\n",
-                       total, staging, transfers);
+void velri_inspect_memory_summary(velri_text_writer *sb, size_t total, size_t disk_bytes,
+                                  size_t staging, uint64_t transfers) {
+    if (disk_bytes > 0U) {
+        velri_text_appendf(
+            sb,
+            "Memory Plan: total=%zu B | disk=%zu B | ram_staging=%zu B | ram_transfers=%" PRIu64
+            "\n",
+            total, disk_bytes, staging, transfers);
+    } else {
+        velri_text_appendf(
+            sb, "Memory Plan: total=%zu B | ram_staging=%zu B | ram_transfers=%" PRIu64 "\n", total,
+            staging, transfers);
+    }
 }
 
 void velri_inspect_memory_device(velri_text_writer *sb, const velri_context *ctx,
