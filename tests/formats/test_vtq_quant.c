@@ -442,19 +442,31 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
     uint32_t ndev = velri_context_device_count(ctx);
     CHECK(ndev >= 1U, "at least one device");
 
-    /* Also create a forced portable-base host context to verify AVX2 vs Portable bit parity. */
-    velri_backend_option base_opt = {.backend_name = "cpu", .key = "variant", .value = "base"};
+    /* Create per-ISA host contexts (`base`, and `avx2` / `avx512` when supported by host CPU)
+     * to verify exact multi-ISA parity across every compiled variant. */
+    const char *isa_names[3] = {"base", "avx2", "avx512"};
+    velri_context *isa_ctx[3] = {nullptr, nullptr, nullptr};
+    velri_ext_op_id isa_tid[3] = {VELRI_EXT_OP_INVALID_ID, VELRI_EXT_OP_INVALID_ID,
+                                  VELRI_EXT_OP_INVALID_ID};
     const char *only_cpu[1] = {"cpu"};
-    velri_context_config base_cfg = {
-        .options = &base_opt,
-        .num_options = 1U,
-        .enabled_backends = only_cpu,
-        .num_enabled_backends = 1U,
-    };
-    velri_context *base_ctx = nullptr;
-    velri_ext_op_id base_tid = VELRI_EXT_OP_INVALID_ID;
-    CHECK_OK(velri_context_create(&base_cfg, &base_ctx), "base host ctx");
-    CHECK_OK(velri_vtq_register_ext_ops(base_ctx, &base_tid), "register ext op on base ctx");
+    for (int vi = 0; vi < 3; ++vi) {
+        velri_backend_option vopt = {.backend_name = "cpu", .key = "variant", .value = isa_names[vi]};
+        velri_context_config vcfg = {
+            .options = &vopt,
+            .num_options = 1U,
+            .enabled_backends = only_cpu,
+            .num_enabled_backends = 1U,
+        };
+        velri_status vst = velri_context_create(&vcfg, &isa_ctx[vi]);
+        if (vi == 0) {
+            CHECK_OK(vst, "base host ctx");
+        } else if (vst == VELRI_ERR_UNSUPPORTED) {
+            continue;
+        } else {
+            CHECK_OK(vst, "optional host ISA ctx");
+        }
+        CHECK_OK(velri_vtq_register_ext_ops(isa_ctx[vi], &isa_tid[vi]), "register ext op on isa ctx");
+    }
 
     /* Build 10 codecs covering all 6 u_layout, all 4 frac_kind, nl in {4, 8, 16}, h in {1, 2, 3}. */
     uint64_t seed = 0xCAFEBABE12345678ULL;
@@ -506,10 +518,10 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
     }
     for (uint32_t r = 0U; r < orig_m; ++r) bias[r] = rng_f32(&seed, -0.5f, 0.5f);
 
-    /* Cover T=1 (fused GEMV), T=4 (4-tok), T=16,17,64,73,128,145,512 (0-scratch CoopMat F16 prefill,
-     * including partial m1 T=73 and partial sub_chunk 1 T=145). */
-    const uint32_t test_rows[9] = {1U, 4U, 16U, 17U, 64U, 73U, 128U, 145U, 512U};
-    for (int ri = 0; ri < 9; ++ri) {
+    /* Cover T=1 (fused GEMV), T=4,15 (combined AVX-512 8+4+1 tail), T=16,17,64,73,128,145,512
+     * (0-scratch CoopMat F16 prefill, including partial m1 T=73 and partial sub_chunk 1 T=145). */
+    const uint32_t test_rows[10] = {1U, 4U, 15U, 16U, 17U, 64U, 73U, 128U, 145U, 512U};
+    for (int ri = 0; ri < 10; ++ri) {
         uint32_t rows = test_rows[ri];
         float *hx = (float *)malloc((size_t)rows * x_cols * sizeof(float));
         float *y_base = (float *)malloc((size_t)rows * orig_m * sizeof(float));
@@ -520,25 +532,42 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
         for (int f16_mode = 0; f16_mode < 2; ++f16_mode) {
             const void *dr = f16_mode ? (const void *)drow_f16 : (const void *)drow_f32;
             const float *bi = f16_mode ? bias : nullptr;
-            run_trellis_linear_on_dev(base_ctx, base_tid, 0U, rows, orig_m, padded_m, x_cols,
+            run_trellis_linear_on_dev(isa_ctx[0], isa_tid[0], 0U, rows, orig_m, padded_m, x_cols,
                                       padded_k, hx, w_data, total_bytes, bi, dr, f16_mode != 0,
                                       slices, 10U, 7U, codecs, 10U, y_base);
             run_trellis_linear_on_dev(ctx, trellis_id, 0U, rows, orig_m, padded_m, x_cols, padded_k,
                                       hx, w_data, total_bytes, bi, dr, f16_mode != 0, slices, 10U,
                                       7U, codecs, 10U, y_ref);
             float sum_abs = 0.0f;
-            float base_vs_avx_err = 0.0f;
+            float base_vs_ref_err = 0.0f;
             for (size_t i = 0U; i < (size_t)rows * orig_m; ++i) {
                 CHECK(isfinite(y_ref[i]), "trellis output finite");
                 sum_abs += fabsf(y_ref[i]);
                 float eb = fabsf(y_base[i] - y_ref[i]);
-                if (eb > base_vs_avx_err) base_vs_avx_err = eb;
+                if (eb > base_vs_ref_err) base_vs_ref_err = eb;
             }
             CHECK(sum_abs > 1.0f, "trellis output non-zero");
-            if (base_vs_avx_err > 1e-4f) {
-                fprintf(stderr, "Trellis portable vs AVX2 mismatch (rows=%u f16=%d): err=%g\n",
-                        rows, f16_mode, base_vs_avx_err);
+            if (base_vs_ref_err > 1e-4f) {
+                fprintf(stderr, "Trellis base vs auto mismatch (rows=%u f16=%d): err=%g\n",
+                        rows, f16_mode, base_vs_ref_err);
                 exit(1);
+            }
+            for (int vi = 1; vi < 3; ++vi) {
+                if (!isa_ctx[vi]) continue;
+                run_trellis_linear_on_dev(isa_ctx[vi], isa_tid[vi], 0U, rows, orig_m, padded_m,
+                                          x_cols, padded_k, hx, w_data, total_bytes, bi, dr,
+                                          f16_mode != 0, slices, 10U, 7U, codecs, 10U, y_cur);
+                float isa_err = 0.0f;
+                for (size_t i = 0U; i < (size_t)rows * orig_m; ++i) {
+                    CHECK(isfinite(y_cur[i]), "trellis ISA output finite");
+                    float e = fabsf(y_base[i] - y_cur[i]);
+                    if (e > isa_err) isa_err = e;
+                }
+                if (isa_err > 1e-4f) {
+                    fprintf(stderr, "Trellis base vs %s mismatch (rows=%u f16=%d): err=%g\n",
+                            isa_names[vi], rows, f16_mode, isa_err);
+                    exit(1);
+                }
             }
 
             float tol = (rows >= 16U) ? 2e-2f : 1e-4f;
@@ -612,7 +641,7 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
                 const void *dr = f16_mode ? (const void *)u_dr_f16 : (const void *)u_dr_f32;
                 const float *bi = f16_mode ? u_bias : nullptr;
 
-                run_trellis_linear_on_dev(base_ctx, base_tid, 0U, rows, u_orig_m, u_padded_m,
+                run_trellis_linear_on_dev(isa_ctx[0], isa_tid[0], 0U, rows, u_orig_m, u_padded_m,
                                           u_x_cols, u_padded_k, hx, uw, u_wbytes, bi, dr, f16_mode,
                                           u_sl, 1U, 7U, c, 1U, y_base);
                 run_trellis_linear_on_dev(ctx, trellis_id, 0U, rows, u_orig_m, u_padded_m, u_x_cols,
@@ -623,7 +652,23 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
                     float e = fabsf(y_base[i] - y_ref[i]);
                     if (e > base_err) base_err = e;
                 }
-                CHECK(base_err <= 1e-4f, "uniform Trellis portable vs AVX2 parity");
+                CHECK(base_err <= 1e-4f, "uniform Trellis base vs auto parity");
+                for (int vi = 1; vi < 3; ++vi) {
+                    if (!isa_ctx[vi]) continue;
+                    run_trellis_linear_on_dev(isa_ctx[vi], isa_tid[vi], 0U, rows, u_orig_m,
+                                              u_padded_m, u_x_cols, u_padded_k, hx, uw, u_wbytes,
+                                              bi, dr, f16_mode, u_sl, 1U, 7U, c, 1U, y_cur);
+                    float isa_err = 0.0f;
+                    for (size_t i = 0U; i < (size_t)rows * u_orig_m; ++i) {
+                        float e = fabsf(y_base[i] - y_cur[i]);
+                        if (e > isa_err) isa_err = e;
+                    }
+                    if (isa_err > 1e-4f) {
+                        fprintf(stderr, "Uniform Trellis base vs %s mismatch (codec=%d rows=%u): err=%g\n",
+                                isa_names[vi], ci, rows, isa_err);
+                        exit(1);
+                    }
+                }
 
                 for (uint32_t d = 1U; d < ndev; ++d) {
                     run_trellis_linear_on_dev(ctx, trellis_id, d, rows, u_orig_m, u_padded_m,
@@ -652,9 +697,17 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
         }
     }
 
-    velri_context_destroy(base_ctx);
-    printf("  [OK] VTQ Trellis plugin parity across %u device(s) (portable vs AVX2 vs 0-scratch SPIR-V decode & CoopMat prefill T=1,4,16,17,64,73,128,145,512; uniform & mixed slices; 0 B scratch)\n",
-           ndev);
+    char isa_summary[64] = "base";
+    for (int vi = 1; vi < 3; ++vi) {
+        if (isa_ctx[vi]) {
+            strncat(isa_summary, "+", sizeof(isa_summary) - strlen(isa_summary) - 1U);
+            strncat(isa_summary, isa_names[vi], sizeof(isa_summary) - strlen(isa_summary) - 1U);
+            velri_context_destroy(isa_ctx[vi]);
+        }
+    }
+    velri_context_destroy(isa_ctx[0]);
+    printf("  [OK] VTQ Trellis plugin parity across %u device(s) (host ISAs [%s] vs 0-scratch SPIR-V decode & CoopMat prefill T=1,4,16,17,64,73,128,145,512; uniform & mixed slices; 0 B scratch)\n",
+           ndev, isa_summary);
 }
 
 #if __has_include(<velri_lib/backend_vulkan_ext.h>)

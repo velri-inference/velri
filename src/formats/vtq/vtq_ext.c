@@ -22,7 +22,7 @@
 /*
  * `.vtq` External Operation Plugin (`vtq.trellis_16x256`) & Graph Builder Hook.
  *
- * Bridges `.vtq` container metadata, host C23/AVX2 Trellis kernels, and SPIR-V BDA
+ * Bridges `.vtq` container metadata, multi-ISA C23 Trellis kernels, and SPIR-V BDA
  * compute shaders into `velri-lib` through the generic `velri_ext_op_desc` ABI —
  * keeping `velri-lib` 100% format-agnostic and `Velri/src/` 100% backend-name-free.
  */
@@ -249,17 +249,9 @@ static void vtq_trellis_host_exec(const velri_ext_host_exec_ctx *ctx, size_t wor
     uint32_t x_cols = (uint32_t)op->inputs[0].dims[1];
     uint32_t ys = (uint32_t)op->outputs[0].strides[0];
 
-#if VELRI_VTQ_X86_AVX2
-    if ((ctx->host_isa_mask & VELRI_EXT_HOST_ISA_AVX2) != 0U) {
-        vtq_trellis_linear_avx2_f32(x, xs, x_cols, w_data, bias, d_row, dr_f16, slices, num_slices,
-                                    slice_cols, codecs, y, ys, ctx->active_rows, orig_m, p.padded_k,
-                                    bg0, bg1);
-        return;
-    }
-#endif
-    vtq_trellis_linear_portable_f32(x, xs, x_cols, w_data, bias, d_row, dr_f16, slices, num_slices,
-                                    slice_cols, codecs, y, ys, ctx->active_rows, orig_m, p.padded_k,
-                                    bg0, bg1);
+    vtq_trellis_linear_host(x, xs, x_cols, w_data, bias, d_row, dr_f16, slices, num_slices,
+                            slice_cols, codecs, y, ys, ctx->active_rows, orig_m, p.padded_k, bg0,
+                            bg1, ctx->host_isa_mask);
 }
 #endif /* VELRI_VTQ_HAS_HOST_EXT */
 

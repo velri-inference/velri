@@ -17,7 +17,7 @@
  * Private `.vtq` v2 Container, Trellis Codec Tables, and External Kernel Plugin Definitions.
  *
  * Everything `.vtq`-specific (16x256 Galois-1024 trellis super-tiles, 22 format codes,
- * 5/7-column slices, 640-byte codec entries, host AVX2 + SPIR-V BDA kernels) stays
+ * 5/7-column slices, 640-byte codec entries, multi-ISA C23 + SPIR-V BDA kernels) stays
  * strictly encapsulated inside `src/formats/vtq/`. `velri-lib` knows zero `.vtq` details.
  */
 
@@ -61,7 +61,7 @@ enum {
 };
 
 /*
- * Fixed 640-byte POD codec entry shared byte-for-byte between host C23/AVX2 and SPIR-V.
+ * Fixed 640-byte POD codec entry shared byte-for-byte between host C23 and SPIR-V.
  */
 typedef struct {
     uint8_t k_bits;
@@ -366,14 +366,43 @@ bool velri_vtq_query_trellis_weight(const velri_format_reader *reader,
 velri_rc velri_vtq_read_quant_codecs(const velri_format_reader *reader, const char **out_name,
                                      const void **out_data, size_t *out_bytes);
 
-/* vtq_trellis_host.c & vtq_trellis_avx2.c */
+/* vtq_trellis_host.c & multi-ISA vtq_trellis_cpu.c (base / avx2 / avx512) */
 const vtq_trellis_luts *vtq_trellis_get_luts(void);
-void vtq_trellis_linear_portable_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
-                                     const uint8_t *w_data, const float *bias, const void *d_row,
-                                     bool d_row_f16, const int32_t *slices, uint32_t num_slices,
-                                     uint32_t slice_cols, const vtq_trellis_codec_entry *codecs,
-                                     float *y, uint32_t y_stride, uint32_t rows, uint32_t orig_m,
-                                     uint32_t padded_k, uint32_t bg_start, uint32_t bg_end);
+void vtq_trellis_linear_host(const float *x, uint32_t x_stride, uint32_t x_cols,
+                             const uint8_t *w_data, const float *bias, const void *d_row,
+                             bool d_row_f16, const int32_t *slices, uint32_t num_slices,
+                             uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
+                             uint32_t y_stride, uint32_t rows, uint32_t orig_m, uint32_t padded_k,
+                             uint32_t bg_start, uint32_t bg_end, uint32_t host_isa_mask);
+void vtq_trellis_linear_base(const float *x, uint32_t x_stride, uint32_t x_cols,
+                             const uint8_t *w_data, const float *bias, const void *d_row,
+                             bool d_row_f16, const int32_t *slices, uint32_t num_slices,
+                             uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
+                             uint32_t y_stride, uint32_t rows, uint32_t orig_m, uint32_t padded_k,
+                             uint32_t bg_start, uint32_t bg_end);
+#if defined(VELRI_VTQ_X86_VARIANTS) && VELRI_VTQ_X86_VARIANTS
+void vtq_trellis_linear_avx2(const float *x, uint32_t x_stride, uint32_t x_cols,
+                             const uint8_t *w_data, const float *bias, const void *d_row,
+                             bool d_row_f16, const int32_t *slices, uint32_t num_slices,
+                             uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
+                             uint32_t y_stride, uint32_t rows, uint32_t orig_m, uint32_t padded_k,
+                             uint32_t bg_start, uint32_t bg_end);
+void vtq_trellis_linear_avx512(const float *x, uint32_t x_stride, uint32_t x_cols,
+                               const uint8_t *w_data, const float *bias, const void *d_row,
+                               bool d_row_f16, const int32_t *slices, uint32_t num_slices,
+                               uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
+                               uint32_t y_stride, uint32_t rows, uint32_t orig_m, uint32_t padded_k,
+                               uint32_t bg_start, uint32_t bg_end);
+#endif
+void vtq_trellis_gather_base(const int32_t *ids, const uint8_t *w_data, const void *d_row,
+                             bool d_row_f16, const int32_t *slices, uint32_t num_slices,
+                             uint32_t slice_cols, const vtq_trellis_codec_entry *codecs, float *y,
+                             uint32_t y_stride, uint32_t orig_m, uint32_t padded_k,
+                             uint32_t t_start, uint32_t t_end);
+void vtq_trellis_dequant_base(const uint8_t *w_data, const void *d_row, bool d_row_f16,
+                              const int32_t *slices, uint32_t num_slices, uint32_t slice_cols,
+                              const vtq_trellis_codec_entry *codecs, float *out, uint32_t orig_m,
+                              uint32_t padded_k);
 void vtq_trellis_gather_host_f32(const int32_t *ids, const uint8_t *w_data, const void *d_row,
                                  bool d_row_f16, const int32_t *slices, uint32_t num_slices,
                                  uint32_t slice_cols, const vtq_trellis_codec_entry *codecs,
@@ -383,14 +412,6 @@ void vtq_trellis_dequant_host_f32(const uint8_t *w_data, const void *d_row, bool
                                   const int32_t *slices, uint32_t num_slices, uint32_t slice_cols,
                                   const vtq_trellis_codec_entry *codecs, float *out,
                                   uint32_t orig_m, uint32_t padded_k);
-#if defined(VELRI_VTQ_X86_AVX2) && VELRI_VTQ_X86_AVX2
-void vtq_trellis_linear_avx2_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
-                                 const uint8_t *w_data, const float *bias, const void *d_row,
-                                 bool d_row_f16, const int32_t *slices, uint32_t num_slices,
-                                 uint32_t slice_cols, const vtq_trellis_codec_entry *codecs,
-                                 float *y, uint32_t y_stride, uint32_t rows, uint32_t orig_m,
-                                 uint32_t padded_k, uint32_t bg_start, uint32_t bg_end);
-#endif
 
 const velri_format_vtable *velri_format_vtq_vtable(void);
 void velri_vtq_release_host_pages(const velri_format_reader *reader, const void *data,

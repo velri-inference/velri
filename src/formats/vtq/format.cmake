@@ -44,15 +44,27 @@ if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
 endif()
 
 include(CheckCSourceCompiles)
-set(VELRI_VTQ_X86_AVX2 0)
+set(_velri_vtq_msvc OFF)
+if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(_velri_vtq_msvc ON)
+endif()
+
+set(VELRI_VTQ_X86_VARIANTS 0)
 check_c_source_compiles("
 #if !defined(__x86_64__) && !defined(_M_X64)
 #error Not x86-64
 #endif
 int main(void) { return 0; }
 " _velri_vtq_is_x86_64)
-if(_velri_vtq_is_x86_64)
-    set(VELRI_VTQ_X86_AVX2 1)
+if(_velri_vtq_is_x86_64 AND (NOT DEFINED VELRI_CPU_MULTIVERSION OR VELRI_CPU_MULTIVERSION))
+    set(VELRI_VTQ_X86_VARIANTS 1)
+endif()
+
+set(_velri_vtq_base_flags)
+if(DEFINED VELRI_BASE_FLAGS)
+    set(_velri_vtq_base_flags ${VELRI_BASE_FLAGS})
+elseif(_velri_vtq_is_x86_64 AND NOT _velri_vtq_msvc AND NOT ANDROID)
+    set(_velri_vtq_base_flags -march=x86-64)
 endif()
 
 target_sources(${VELRI_FORMAT_TARGET} PRIVATE
@@ -63,24 +75,45 @@ target_sources(${VELRI_FORMAT_TARGET} PRIVATE
     ${VELRI_VTQ_SPV_HEADER}
 )
 
-if(VELRI_VTQ_X86_AVX2)
-    add_library(velri_vtq_trellis_avx2 OBJECT "${VELRI_FORMAT_DIR}/vtq_trellis_avx2.c")
-    set_target_properties(velri_vtq_trellis_avx2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(velri_vtq_trellis_avx2 PRIVATE
+# Single-source multi-ISA C23 `.vtq` Trellis CPU kernel (`base`, `avx2`, `avx512`).
+function(velri_add_vtq_cpu_variant isa vec_f32 is_base)
+    set(target velri_vtq_trellis_${isa})
+    add_library(${target} OBJECT "${VELRI_FORMAT_DIR}/vtq_trellis_cpu.c")
+    set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(${target} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${velri_generated_include_dir}")
-    target_link_libraries(velri_vtq_trellis_avx2 PRIVATE VelriLib::velri)
-    velri_strict_target(velri_vtq_trellis_avx2)
-    if(MSVC OR CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-        target_compile_options(velri_vtq_trellis_avx2 PRIVATE /arch:AVX2)
-    else()
-        target_compile_options(velri_vtq_trellis_avx2 PRIVATE -mavx2 -mfma)
+    target_link_libraries(${target} PRIVATE VelriLib::velri)
+    velri_strict_target(${target})
+    target_compile_definitions(${target} PRIVATE
+        VELRI_VTQ_ISA=${isa}
+        VELRI_VTQ_VEC_F32=${vec_f32}
+        VELRI_VTQ_IS_BASE=${is_base}
+        VELRI_VTQ_X86_VARIANTS=${VELRI_VTQ_X86_VARIANTS}
+    )
+    set(flags ${ARGN})
+    if(NOT _velri_vtq_msvc)
+        list(APPEND flags -ffp-contract=fast -fno-math-errno)
     endif()
-    target_sources(${VELRI_FORMAT_TARGET} PRIVATE $<TARGET_OBJECTS:velri_vtq_trellis_avx2>)
+    target_compile_options(${target} PRIVATE ${flags})
+    target_sources(${VELRI_FORMAT_TARGET} PRIVATE $<TARGET_OBJECTS:${target}>)
+endfunction()
+
+velri_add_vtq_cpu_variant(base 4 1 ${_velri_vtq_base_flags})
+if(VELRI_VTQ_X86_VARIANTS)
+    if(_velri_vtq_msvc)
+        set(_vtq_avx2_flags /arch:AVX2)
+        set(_vtq_avx512_flags /arch:AVX512 /clang:-mprefer-vector-width=512)
+    else()
+        set(_vtq_avx2_flags ${_velri_vtq_base_flags} -mavx2 -mfma)
+        set(_vtq_avx512_flags ${_velri_vtq_base_flags} -mavx2 -mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mprefer-vector-width=512)
+    endif()
+    velri_add_vtq_cpu_variant(avx2 8 0 ${_vtq_avx2_flags})
+    velri_add_vtq_cpu_variant(avx512 16 0 ${_vtq_avx512_flags})
 endif()
 
 target_compile_definitions(${VELRI_FORMAT_TARGET} PRIVATE
     VELRI_VTQ_HAS_SPIRV=${VELRI_VTQ_HAS_SPIRV}
-    VELRI_VTQ_X86_AVX2=${VELRI_VTQ_X86_AVX2}
+    VELRI_VTQ_X86_VARIANTS=${VELRI_VTQ_X86_VARIANTS}
 )
