@@ -48,6 +48,8 @@ foreach(source IN LISTS velri_arch_sources)
         set(arch_id VELRI_ARCH_GPT2)
     elseif(arch STREQUAL "llama")
         set(arch_id VELRI_ARCH_LLAMA)
+    elseif(arch STREQUAL "qwen4")
+        set(arch_id VELRI_ARCH_QWEN4)
     else()
         string(SHA256 digest "${arch}")
         string(SUBSTRING "${digest}" 0 8 prefix)
@@ -193,6 +195,9 @@ add_library(velri_engine_support STATIC
     src/blocks/embedding.c
     src/blocks/attention.c
     src/blocks/mlp.c
+    src/blocks/hyper_conn.c
+    src/blocks/gdn.c
+    src/blocks/ple.c
     src/blocks/lm_head.c
     src/blocks/pre_norm.c
     src/config/inspect.c
@@ -202,6 +207,8 @@ add_library(velri_engine_support STATIC
     src/config/placement_inspect.c
     src/formats/format_helpers.c
     src/models/layers.c
+    src/models/layers/gdn_layer.c
+    src/models/layers/qsa_layer.c
     ${velri_arch_modules}
     src/models/arch_registry.c
 )
@@ -343,6 +350,14 @@ if(BUILD_TESTING)
         target_link_libraries(test_gpt2_blocks PRIVATE velri_engine VelriLib::velri)
         velri_strict_target(test_gpt2_blocks)
         add_test(NAME gpt2_blocks COMMAND test_gpt2_blocks)
+
+        add_executable(test_qwen4_blocks tests/models/test_qwen4_blocks.c)
+        target_include_directories(test_qwen4_blocks PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        target_link_libraries(test_qwen4_blocks PRIVATE velri_engine VelriLib::velri)
+        velri_strict_target(test_qwen4_blocks)
+        add_test(NAME qwen4_blocks COMMAND test_qwen4_blocks)
 
         add_executable(test_config_placement tests/config/test_config_placement.c)
         target_include_directories(test_config_placement PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

@@ -198,6 +198,23 @@ bool velri_mb_has_manifest(const velri_model_builder *mb) {
     return mb && mb->manifest != nullptr;
 }
 
+void velri_mb_set_disk_resolver(velri_model_builder *mb, velri_placement_is_disk_fn fn, void *user) {
+    if (!mb) {
+        return;
+    }
+    mb->is_disk_fn = fn;
+    mb->is_disk_user = user;
+}
+
+bool velri_mb_store_is_disk(const velri_model_builder *mb) {
+    if (!mb || !mb->is_disk_fn || velri_mb_status(mb) != VELRI_OK) {
+        return false;
+    }
+    char path[VELRI_BUILDER_MAX_SCOPE_PATH];
+    format_scope_path(mb, path);
+    return mb->is_disk_fn(path, mb->current_layer, mb->is_disk_user);
+}
+
 void velri_mb_set_custom_linear(velri_model_builder *mb, velri_custom_linear_fn fn, void *user) {
     if (!mb) {
         return;
@@ -212,6 +229,28 @@ void velri_mb_set_custom_gather(velri_model_builder *mb, velri_custom_gather_fn 
     }
     mb->custom_gather_fn = fn;
     mb->custom_gather_user = user;
+}
+
+void velri_mb_set_custom_moe_linear(velri_model_builder *mb, velri_custom_moe_linear_fn fn,
+                                    void *user) {
+    if (!mb) {
+        return;
+    }
+    mb->custom_moe_linear_fn = fn;
+    mb->custom_moe_linear_user = user;
+}
+
+bool velri_mb_try_custom_moe_linear(velri_model_builder *mb, const char *expert_prefix,
+                                    const char *proj_name, uint32_t num_experts, velri_tensor x_f32,
+                                    velri_tensor topk_ids, velri_tensor topk_weights_or_none,
+                                    size_t out_dim, bool reduce_sum, velri_tensor *out_result) {
+    if (!mb || !mb->custom_moe_linear_fn || !out_result || velri_mb_status(mb) != VELRI_OK) {
+        return false;
+    }
+    velri_blocks_flush_pending_add(mb);
+    return mb->custom_moe_linear_fn(mb, expert_prefix, proj_name, num_experts, x_f32, topk_ids,
+                                    topk_weights_or_none, out_dim, reduce_sum,
+                                    mb->custom_moe_linear_user, out_result);
 }
 
 velri_status velri_mb_status(const velri_model_builder *mb) {

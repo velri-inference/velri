@@ -74,6 +74,85 @@ void velri_arch_copy_hf_common(const velri_hf_config *raw, velri_model_desc *d) 
     d->final_logit_softcap = raw->final_logit_softcap;
 }
 
+velri_rc velri_arch_copy_hf_hybrid(const velri_hf_config *raw, velri_model_desc *d, char *err_buf,
+                                   size_t err_cap) {
+    /* Hyper-Connections */
+    d->hc_count = raw->hc_count;
+    d->hc_lowrank = raw->hc_lowrank;
+
+    /* Hybrid layer types (explicit list or periodic full_attention_interval) */
+    d->full_attention_interval = raw->full_attention_interval;
+    if (raw->num_layer_types > 0U) {
+        uint32_t n = raw->num_layer_types;
+        if (n > VELRI_MAX_LAYERS) {
+            n = VELRI_MAX_LAYERS;
+        }
+        memcpy(d->layer_types, raw->layer_types, n);
+    } else if (d->full_attention_interval > 0U && d->num_hidden_layers <= VELRI_MAX_LAYERS) {
+        for (uint32_t i = 0U; i < d->num_hidden_layers; ++i) {
+            bool is_full = (((i + 1U) % d->full_attention_interval) == 0U);
+            d->layer_types[i] =
+                is_full ? (uint8_t)VELRI_LAYER_FULL_ATTN : (uint8_t)VELRI_LAYER_LINEAR_ATTN;
+        }
+    }
+
+    /* GatedDeltaNet linear attention */
+    d->linear_conv_kernel_dim = raw->linear_conv_kernel_dim ? raw->linear_conv_kernel_dim : 4U;
+    d->linear_key_head_dim = raw->linear_key_head_dim;
+    d->linear_value_head_dim = raw->linear_value_head_dim;
+    d->linear_num_key_heads = raw->linear_num_key_heads;
+    d->linear_num_value_heads = raw->linear_num_value_heads;
+    if (raw->output_gate_type[0] != '\0') {
+        if (strcmp(raw->output_gate_type, "sigmoid") == 0) {
+            d->linear_output_gate_sigmoid = true;
+        } else if (strcmp(raw->output_gate_type, "silu") == 0) {
+            d->linear_output_gate_sigmoid = false;
+        } else {
+            if (err_buf && err_cap > 0U) {
+                snprintf(err_buf, err_cap, "unsupported output_gate_type '%s'",
+                         raw->output_gate_type);
+            }
+            return VELRI_RC_ERR_UNSUPPORTED;
+        }
+    } else {
+        d->linear_output_gate_sigmoid = false;
+    }
+
+    /* Mixture-of-Experts (num_experts == 0 => dense MLP) */
+    d->num_experts = raw->num_experts;
+    d->num_experts_per_tok = raw->num_experts_per_tok;
+    d->moe_intermediate_size = raw->moe_intermediate_size;
+    d->shared_expert_intermediate_size = raw->shared_expert_intermediate_size;
+    d->norm_topk_prob = raw->has_norm_topk_prob ? raw->norm_topk_prob : true;
+    d->has_shared_expert_gate = (d->shared_expert_intermediate_size > 0U);
+
+    /* QSA Sparse Attention Indexer */
+    d->indexer_n_heads = raw->indexer_n_heads;
+    d->indexer_kv_heads = raw->indexer_kv_heads;
+    d->indexer_head_dim = raw->indexer_head_dim;
+    d->indexer_budget = raw->indexer_budget;
+    d->indexer_compress_ratio = raw->indexer_compress_ratio;
+
+    /* Optional N-gram PLE */
+    d->ple_num_layers = raw->ple_num_layers;
+    if (d->ple_num_layers > VELRI_MAX_PLE_LAYERS) {
+        d->ple_num_layers = VELRI_MAX_PLE_LAYERS;
+    }
+    for (uint32_t i = 0U; i < d->ple_num_layers; ++i) {
+        d->ple_layer_ids[i] = raw->ple_layer_ids[i];
+    }
+    d->ple_embed_dim = raw->ple_embed_dim;
+    d->ple_conv_kernel_size = raw->ple_conv_kernel_size ? raw->ple_conv_kernel_size : 4U;
+    d->ngram_size = raw->ngram_size ? raw->ngram_size : 3U;
+    d->heads_per_ngram = raw->heads_per_ngram;
+    d->ngram_vocab_size_base = raw->ngram_vocab_size_base;
+    d->make_ngram_vocab_size_divisible_by =
+        raw->make_ngram_vocab_size_divisible_by ? raw->make_ngram_vocab_size_divisible_by : 128U;
+    d->ple_seed = raw->has_ple_seed ? raw->ple_seed : 1234U;
+    d->eos_token_id = raw->has_eos_token_id ? raw->eos_token_id : 0;
+    return VELRI_RC_OK;
+}
+
 velri_status velri_arch_build_rms_pre_norm_graph(velri_model_builder *b, const velri_model_params *p,
                                                  bool force_rms_unit_offset) {
     if (!p) {
@@ -250,6 +329,100 @@ velri_rc velri_arch_validate_rope_desc(velri_model_desc *norm, char *err_buf, si
     } else if (norm->rope_scaling_type != VELRI_ROPE_SCALING_NONE) {
         snprintf(err_buf, err_cap, "unsupported rope_scaling_type %d", (int)norm->rope_scaling_type);
         return VELRI_RC_ERR_UNSUPPORTED;
+    }
+    return VELRI_RC_OK;
+}
+
+velri_rc velri_arch_validate_hybrid_desc(velri_model_desc *norm, char *err_buf, size_t err_cap) {
+    velri_rc rc = velri_arch_validate_rope_desc(norm, err_buf, err_cap);
+    if (rc != VELRI_RC_OK) {
+        return rc;
+    }
+    if (norm->num_hidden_layers > VELRI_MAX_LAYERS) {
+        snprintf(err_buf, err_cap, "num_hidden_layers (%u) exceeds VELRI_MAX_LAYERS (%u)",
+                 norm->num_hidden_layers, (unsigned)VELRI_MAX_LAYERS);
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (norm->hc_count > 1U && norm->hc_lowrank == 0U) {
+        snprintf(err_buf, err_cap, "hc_count=%u requires hc_lowrank > 0", norm->hc_count);
+        return VELRI_RC_ERR_INVALID;
+    }
+
+    bool any_linear = false;
+    bool any_full = false;
+    for (uint32_t i = 0U; i < norm->num_hidden_layers; ++i) {
+        if (norm->layer_types[i] == (uint8_t)VELRI_LAYER_LINEAR_ATTN) {
+            any_linear = true;
+        } else if (norm->layer_types[i] == (uint8_t)VELRI_LAYER_FULL_ATTN) {
+            any_full = true;
+        } else {
+            snprintf(err_buf, err_cap, "invalid layer_types[%u]=%u", i,
+                     (unsigned)norm->layer_types[i]);
+            return VELRI_RC_ERR_INVALID;
+        }
+    }
+    if (any_linear) {
+        if (norm->linear_conv_kernel_dim == 0U) {
+            norm->linear_conv_kernel_dim = 4U;
+        }
+        if (norm->linear_num_key_heads == 0U || norm->linear_num_value_heads == 0U ||
+            (norm->linear_num_value_heads % norm->linear_num_key_heads) != 0U ||
+            norm->linear_key_head_dim == 0U || norm->linear_value_head_dim == 0U ||
+            norm->linear_conv_kernel_dim > 16U) {
+            snprintf(err_buf, err_cap, "invalid GatedDeltaNet linear_attention parameters");
+            return VELRI_RC_ERR_INVALID;
+        }
+    }
+    if (any_full && norm->indexer_budget > 0U) {
+        if (norm->indexer_n_heads == 0U || norm->indexer_kv_heads != 1U ||
+            norm->indexer_head_dim == 0U || norm->indexer_compress_ratio == 0U ||
+            norm->indexer_compress_ratio > 16U ||
+            (norm->indexer_budget % norm->indexer_compress_ratio) != 0U ||
+            norm->rotary_dim > norm->indexer_head_dim) {
+            snprintf(err_buf, err_cap, "invalid QSA indexer parameters");
+            return VELRI_RC_ERR_INVALID;
+        }
+    }
+    if (norm->num_experts > 0U) {
+        if (norm->num_experts_per_tok == 0U || norm->num_experts_per_tok > norm->num_experts ||
+            norm->moe_intermediate_size == 0U) {
+            snprintf(err_buf, err_cap, "invalid MoE parameters");
+            return VELRI_RC_ERR_INVALID;
+        }
+    } else if (norm->intermediate_size == 0U) {
+        snprintf(err_buf, err_cap, "dense model requires intermediate_size > 0");
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (norm->ple_num_layers > 0U) {
+        if (norm->ple_num_layers > VELRI_MAX_PLE_LAYERS) {
+            snprintf(err_buf, err_cap, "ple_num_layers (%u) exceeds %u", norm->ple_num_layers,
+                     (unsigned)VELRI_MAX_PLE_LAYERS);
+            return VELRI_RC_ERR_INVALID;
+        }
+        if (norm->ple_conv_kernel_size == 0U) {
+            norm->ple_conv_kernel_size = 4U;
+        }
+        if (norm->ngram_size == 0U) {
+            norm->ngram_size = 3U;
+        }
+        if (norm->ple_embed_dim == 0U || norm->heads_per_ngram == 0U ||
+            norm->ngram_vocab_size_base == 0U || norm->ple_conv_kernel_size > 16U) {
+            snprintf(err_buf, err_cap, "invalid PLE parameters");
+            return VELRI_RC_ERR_INVALID;
+        }
+        for (uint32_t j = 0U; j < norm->ple_num_layers; ++j) {
+            if (norm->ple_layer_ids[j] == 0U || norm->ple_layer_ids[j] > norm->num_hidden_layers) {
+                snprintf(err_buf, err_cap, "ple_layer_ids[%u]=%u out of range [1, %u]", j,
+                         norm->ple_layer_ids[j], norm->num_hidden_layers);
+                return VELRI_RC_ERR_INVALID;
+            }
+            velri_ple_hash_plan hp;
+            if (velri_ple_build_hash_plan(norm, j, &hp) != VELRI_OK ||
+                (norm->ple_embed_dim % hp.n_heads) != 0U) {
+                snprintf(err_buf, err_cap, "invalid PLE hash/head geometry for ple_layer %u", j);
+                return VELRI_RC_ERR_INVALID;
+            }
+        }
     }
     return VELRI_RC_OK;
 }

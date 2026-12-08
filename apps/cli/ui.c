@@ -388,6 +388,11 @@ void cli_ui_print_server_info(const velri_ctx *ctx, const velri_model *model,
         fmt_bytes((uint64_t)dm->scratch_packed_bytes, scs, sizeof(scs));
         fprintf(stderr, " | %s:%u(w=%s, kv=%s, scratch=%s)", bname, lidx, ws, ss, scs);
     }
+    if (mr.disk_bytes > 0U) {
+        char ds[32];
+        fmt_bytes((uint64_t)mr.disk_bytes, ds, sizeof(ds));
+        fprintf(stderr, " | disk=%s", ds);
+    }
     fputc('\n', stderr);
 
     /* Surface any out-of-range layer selector warnings from the structured memory report. */
@@ -631,12 +636,13 @@ void cli_ui_print_inspect_program(const velri_ctx *ctx, const velri_model *model
 
         fprintf(stdout,
                 "],\"memory\":{\"total_physical_bytes\":%zu,\"server_total_physical_bytes\":%zu,"
+                "\"disk_bytes\":%zu,"
                 "\"ram_staging_bytes\":%zu,\"ram_transfers_decode\":%u,\"ram_transfers_prefill\":%u,"
                 "\"num_replicated_weights\":%u,\"replicated_weight_bytes\":%zu,"
                 "\"replicated_weights\":[",
-                mr.total_physical_bytes, srv_mr.total_physical_bytes, mr.ram_staging_bytes,
-                mr.num_ram_transfers_decode, mr.num_ram_transfers_prefill, mr.num_replicated_weights,
-                mr.replicated_weight_bytes);
+                mr.total_physical_bytes, srv_mr.total_physical_bytes, mr.disk_bytes,
+                mr.ram_staging_bytes, mr.num_ram_transfers_decode, mr.num_ram_transfers_prefill,
+                mr.num_replicated_weights, mr.replicated_weight_bytes);
         uint32_t r_shown = (mr.num_replicated_weights < VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS)
                                ? mr.num_replicated_weights
                                : (uint32_t)VELRI_PROGRAM_MAX_REPLICATED_WEIGHTS;

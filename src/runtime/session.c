@@ -15,13 +15,144 @@ static void session_cleanup_partial(velri_session *sess) {
     velri_sampler_destroy(&sess->sampler);
     velri_os_aligned_free(sess->token_ids_buf);
     velri_os_aligned_free(sess->logits_buf);
+    velri_os_aligned_free(sess->disk_staging_buf);
+    free(sess->decode_disk_offsets);
+    free(sess->decode_disk_handles);
+    free(sess->prefill_disk_offsets);
+    free(sess->prefill_disk_handles);
+    velri_os_aligned_free(sess->ple_row_ids_buf);
+    free(sess->decode_ple_offsets);
+    free(sess->prefill_ple_offsets);
+    velri_os_aligned_free(sess->ple_disk_ids_scratch);
     free(sess->committed_tokens);
     free(sess);
 }
 
-static velri_status bind_slot_io(velri_slot *slot, const velri_manifest *m, velri_session *sess) {
-    velri_status st =
-        velri_slot_bind_host(slot, m->token_ids_in, sess->token_ids_buf, sess->token_ids_bytes);
+static velri_rc prepare_manifest_ple_bindings(const velri_manifest *m, size_t **out_offsets,
+                                              size_t *out_total_elems, size_t *io_max_disk_ids) {
+    *out_offsets = nullptr;
+    *out_total_elems = 0U;
+    if (!m) {
+        return VELRI_RC_OK;
+    }
+    for (uint32_t i = 0U; i < m->num_disk_inputs; ++i) {
+        const velri_manifest_disk_input *di = &m->disk_inputs[i];
+        if (di->kind != VELRI_DISK_INPUT_ROW_IDS) {
+            continue;
+        }
+        if ((size_t)di->max_seq_len > SIZE_MAX / (size_t)di->rows_per_token) {
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        size_t need = (size_t)di->max_seq_len * (size_t)di->rows_per_token;
+        if (need > *io_max_disk_ids) {
+            *io_max_disk_ids = need;
+        }
+    }
+    if (m->num_ple_inputs == 0U) {
+        return VELRI_RC_OK;
+    }
+    size_t *offsets = (size_t *)calloc((size_t)m->num_ple_inputs, sizeof(*offsets));
+    if (!offsets) {
+        return VELRI_RC_ERR_NOMEM;
+    }
+    size_t cur_off = 0U;
+    for (uint32_t i = 0U; i < m->num_ple_inputs; ++i) {
+        const velri_manifest_ple_input *pi = &m->ple_inputs[i];
+        if ((size_t)pi->n_heads > SIZE_MAX / (size_t)pi->max_seq_len) {
+            free(offsets);
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        size_t elems = (size_t)pi->n_heads * (size_t)pi->max_seq_len;
+        if (elems > SIZE_MAX - 15U) {
+            free(offsets);
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        size_t aligned = (elems + 15U) & ~(size_t)15U;
+        if (cur_off > SIZE_MAX - aligned) {
+            free(offsets);
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        offsets[i] = cur_off;
+        cur_off += aligned;
+    }
+    *out_offsets = offsets;
+    *out_total_elems = cur_off;
+    return VELRI_RC_OK;
+}
+
+static velri_rc prepare_manifest_disk_bindings(const velri_program *prog, const velri_manifest *m,
+                                               size_t **out_offsets, void ***out_handles,
+                                               size_t *out_total_floats) {
+    *out_offsets = nullptr;
+    *out_handles = nullptr;
+    *out_total_floats = 0U;
+    if (!m || m->num_disk_inputs == 0U) {
+        return VELRI_RC_OK;
+    }
+    size_t *offsets = (size_t *)calloc((size_t)m->num_disk_inputs, sizeof(*offsets));
+    void **handles = (void **)calloc((size_t)m->num_disk_inputs, sizeof(*handles));
+    if (!offsets || !handles) {
+        free(offsets);
+        free(handles);
+        return VELRI_RC_ERR_NOMEM;
+    }
+    size_t cur_off = 0U;
+    for (uint32_t i = 0U; i < m->num_disk_inputs; ++i) {
+        const velri_manifest_disk_input *di = &m->disk_inputs[i];
+        void *h = velri_rt_program_find_disk_table(prog, di->name);
+        if (!h) {
+            free(offsets);
+            free(handles);
+            return VELRI_RC_ERR_NOT_FOUND;
+        }
+        if ((size_t)di->max_seq_len > SIZE_MAX / (size_t)di->dim) {
+            free(offsets);
+            free(handles);
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        size_t elems = (size_t)di->max_seq_len * (size_t)di->dim;
+        if (elems > SIZE_MAX - 15U) {
+            free(offsets);
+            free(handles);
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        size_t aligned = (elems + 15U) & ~(size_t)15U;
+        if (cur_off > SIZE_MAX - aligned) {
+            free(offsets);
+            free(handles);
+            return VELRI_RC_ERR_OVERFLOW;
+        }
+        offsets[i] = cur_off;
+        handles[i] = h;
+        cur_off += aligned;
+    }
+    *out_offsets = offsets;
+    *out_handles = handles;
+    *out_total_floats = cur_off;
+    return VELRI_RC_OK;
+}
+
+static velri_status bind_slot_io(velri_slot *slot, const velri_manifest *m, const size_t *disk_offs,
+                                 const size_t *ple_offs, velri_session *sess) {
+    velri_status st = VELRI_OK;
+    if (m->token_ids_in != VELRI_INVALID_ID) {
+        st = velri_slot_bind_host(slot, m->token_ids_in, sess->token_ids_buf, sess->token_ids_bytes);
+    }
+    for (uint32_t i = 0U; st == VELRI_OK && i < m->num_disk_inputs; ++i) {
+        const velri_manifest_disk_input *di = &m->disk_inputs[i];
+        size_t bytes = (size_t)di->max_seq_len * (size_t)di->dim * sizeof(float);
+        st = velri_slot_bind_host(slot, di->storage_id, sess->disk_staging_buf + disk_offs[i],
+                                  bytes);
+    }
+    for (uint32_t i = 0U; st == VELRI_OK && i < m->num_ple_inputs; ++i) {
+        const velri_manifest_ple_input *pi = &m->ple_inputs[i];
+        int32_t *base = sess->ple_row_ids_buf + ple_offs[i];
+        size_t head_bytes = (size_t)pi->max_seq_len * sizeof(int32_t);
+        for (uint32_t h = 0U; st == VELRI_OK && h < pi->n_heads; ++h) {
+            st = velri_slot_bind_host(slot, pi->row_ids_in[h],
+                                      base + (size_t)h * (size_t)pi->max_seq_len, head_bytes);
+        }
+    }
     if (st == VELRI_OK) {
         st = velri_slot_bind_host(slot, m->logits_out, sess->logits_buf, sess->logits_bytes);
     }
@@ -66,10 +197,13 @@ static velri_rc session_validate_step(const velri_session *sess, uint32_t cur_kv
 }
 
 static velri_rc session_execute_chunks(velri_session *sess, velri_slot *active_slot,
-                                       const int32_t *token_ids, uint32_t num_tokens,
-                                       velri_cancel_token *vl_cancel, int32_t *greedy_argmax_out,
-                                       velri_step_result *out) {
+                                       const velri_manifest *active_manifest,
+                                       const size_t *disk_offsets, void *const *disk_handles,
+                                       const size_t *ple_offsets, const int32_t *token_ids,
+                                       uint32_t num_tokens, velri_cancel_token *vl_cancel,
+                                       int32_t *greedy_argmax_out, velri_step_result *out) {
     bool any_chunk_committed = false;
+    const velri_format_vtable *fvt = sess->prog->model->format_vt;
 
     while (out->tokens_processed < num_tokens) {
         if (vl_cancel && velri_cancel_is_requested(vl_cancel)) {
@@ -84,7 +218,66 @@ static velri_rc session_execute_chunks(velri_session *sess, velri_slot *active_s
         uint32_t rem = num_tokens - offset;
         uint32_t chunk = (rem > sess->prefill_chunk_size) ? sess->prefill_chunk_size : rem;
         bool is_last_chunk = (offset + chunk >= num_tokens);
-        memcpy(sess->token_ids_buf, token_ids + offset, (size_t)chunk * sizeof(int32_t));
+        if (active_manifest->token_ids_in != VELRI_INVALID_ID) {
+            memcpy(sess->token_ids_buf, token_ids + offset, (size_t)chunk * sizeof(int32_t));
+        }
+        for (uint32_t i = 0U; i < active_manifest->num_disk_inputs; ++i) {
+            const velri_manifest_disk_input *di = &active_manifest->disk_inputs[i];
+            const int32_t *row_ids_ptr = nullptr;
+            size_t total_rows = 0U;
+            if (di->kind == VELRI_DISK_INPUT_TOKEN_EMBED) {
+                row_ids_ptr = token_ids + offset;
+                total_rows = (size_t)chunk;
+            } else if (di->kind == VELRI_DISK_INPUT_ROW_IDS) {
+                if (di->ple_layer_index >= sess->prog->num_ple_hash_plans ||
+                    !sess->ple_disk_ids_scratch) {
+                    if (any_chunk_committed) {
+                        atomic_store_explicit(&sess->needs_reset, true, memory_order_release);
+                    }
+                    out->stop_reason = VELRI_STEP_STOP_ERROR;
+                    velri_rt_ctx_set_error(sess->prog->ctx,
+                                           "session_step: missing PLE hash plan for '%s'", di->name);
+                    return VELRI_RC_ERR_INVALID;
+                }
+                velri_ple_hash_chunk(&sess->prog->ple_hash_plans[di->ple_layer_index],
+                                     sess->committed_tokens, out->kv_len, token_ids + offset, chunk,
+                                     sess->ple_disk_ids_scratch, false, 0U);
+                row_ids_ptr = sess->ple_disk_ids_scratch;
+                total_rows = (size_t)chunk * (size_t)di->rows_per_token;
+            } else {
+                continue;
+            }
+            velri_rc drc = fvt->disk_read_rows(sess->prog->disk_ctx, disk_handles[i], row_ids_ptr,
+                                               total_rows,
+                                               sess->disk_staging_buf + disk_offsets[i],
+                                               (size_t)di->row_dim);
+            if (drc != VELRI_RC_OK) {
+                if (any_chunk_committed) {
+                    atomic_store_explicit(&sess->needs_reset, true, memory_order_release);
+                }
+                out->stop_reason = VELRI_STEP_STOP_ERROR;
+                velri_rt_ctx_set_error(sess->prog->ctx,
+                                       "session_step: disk row read failed for '%s' (%s)", di->name,
+                                       velri_rc_str(drc));
+                return drc;
+            }
+        }
+        for (uint32_t i = 0U; i < active_manifest->num_ple_inputs; ++i) {
+            const velri_manifest_ple_input *pi = &active_manifest->ple_inputs[i];
+            if (pi->ple_layer_index >= sess->prog->num_ple_hash_plans || !sess->ple_row_ids_buf) {
+                if (any_chunk_committed) {
+                    atomic_store_explicit(&sess->needs_reset, true, memory_order_release);
+                }
+                out->stop_reason = VELRI_STEP_STOP_ERROR;
+                velri_rt_ctx_set_error(sess->prog->ctx,
+                                       "session_step: missing PLE hash plan for layer %u",
+                                       pi->ple_layer_index);
+                return VELRI_RC_ERR_INVALID;
+            }
+            velri_ple_hash_chunk(&sess->prog->ple_hash_plans[pi->ple_layer_index],
+                                 sess->committed_tokens, out->kv_len, token_ids + offset, chunk,
+                                 sess->ple_row_ids_buf + ple_offsets[i], true, pi->max_seq_len);
+        }
 
         velri_step_params sp = {
             .pos_offset_override = (size_t)out->kv_len,
@@ -189,6 +382,83 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     memset(sess->token_ids_buf, 0, sess->token_ids_bytes);
     memset(sess->logits_buf, 0, sess->logits_bytes);
 
+    size_t dec_disk_floats = 0U;
+    size_t pre_disk_floats = 0U;
+    fail_rc = prepare_manifest_disk_bindings(prog, &prog->decode_manifest,
+                                             &sess->decode_disk_offsets, &sess->decode_disk_handles,
+                                             &dec_disk_floats);
+    if (fail_rc == VELRI_RC_OK && prog->has_distinct_prefill && prog->prefill_plan) {
+        fail_rc = prepare_manifest_disk_bindings(prog, &prog->prefill_manifest,
+                                                 &sess->prefill_disk_offsets,
+                                                 &sess->prefill_disk_handles, &pre_disk_floats);
+    }
+    if (fail_rc != VELRI_RC_OK) {
+        velri_rt_ctx_set_error(prog->ctx, "session_create: disk input staging setup failed (%s)",
+                               velri_rc_str(fail_rc));
+        goto fail;
+    }
+    size_t max_disk_floats = (pre_disk_floats > dec_disk_floats) ? pre_disk_floats : dec_disk_floats;
+    if (max_disk_floats > 0U) {
+        if (max_disk_floats > SIZE_MAX / sizeof(float)) {
+            velri_rt_ctx_set_error(prog->ctx, "session_create: disk staging buffer overflow");
+            fail_rc = VELRI_RC_ERR_OVERFLOW;
+            goto fail;
+        }
+        sess->disk_staging_bytes = max_disk_floats * sizeof(float);
+        sess->disk_staging_buf = (float *)velri_os_aligned_alloc(64U, sess->disk_staging_bytes);
+        if (!sess->disk_staging_buf) {
+            velri_rt_ctx_set_error(prog->ctx,
+                                   "session_create: out of memory allocating disk staging buffer");
+            fail_rc = VELRI_RC_ERR_NOMEM;
+            goto fail;
+        }
+        memset(sess->disk_staging_buf, 0, sess->disk_staging_bytes);
+    }
+
+    size_t dec_ple_elems = 0U;
+    size_t pre_ple_elems = 0U;
+    size_t max_disk_ids = 0U;
+    fail_rc = prepare_manifest_ple_bindings(&prog->decode_manifest, &sess->decode_ple_offsets,
+                                            &dec_ple_elems, &max_disk_ids);
+    if (fail_rc == VELRI_RC_OK && prog->has_distinct_prefill && prog->prefill_plan) {
+        fail_rc = prepare_manifest_ple_bindings(&prog->prefill_manifest, &sess->prefill_ple_offsets,
+                                                &pre_ple_elems, &max_disk_ids);
+    }
+    if (fail_rc != VELRI_RC_OK) {
+        velri_rt_ctx_set_error(prog->ctx, "session_create: PLE row-ID buffer setup failed (%s)",
+                               velri_rc_str(fail_rc));
+        goto fail;
+    }
+    size_t max_ple_elems = (pre_ple_elems > dec_ple_elems) ? pre_ple_elems : dec_ple_elems;
+    if (max_ple_elems > 0U) {
+        if (max_ple_elems > SIZE_MAX / sizeof(int32_t)) {
+            fail_rc = VELRI_RC_ERR_OVERFLOW;
+            goto fail;
+        }
+        sess->ple_row_ids_elems = max_ple_elems;
+        sess->ple_row_ids_buf =
+            (int32_t *)velri_os_aligned_alloc(64U, max_ple_elems * sizeof(int32_t));
+        if (!sess->ple_row_ids_buf) {
+            fail_rc = VELRI_RC_ERR_NOMEM;
+            goto fail;
+        }
+        memset(sess->ple_row_ids_buf, 0, max_ple_elems * sizeof(int32_t));
+    }
+    if (max_disk_ids > 0U) {
+        if (max_disk_ids > SIZE_MAX / sizeof(int32_t)) {
+            fail_rc = VELRI_RC_ERR_OVERFLOW;
+            goto fail;
+        }
+        sess->ple_disk_ids_cap = max_disk_ids;
+        sess->ple_disk_ids_scratch =
+            (int32_t *)velri_os_aligned_alloc(64U, max_disk_ids * sizeof(int32_t));
+        if (!sess->ple_disk_ids_scratch) {
+            fail_rc = VELRI_RC_ERR_NOMEM;
+            goto fail;
+        }
+        memset(sess->ple_disk_ids_scratch, 0, max_disk_ids * sizeof(int32_t));
+    }
+
     uint64_t seed =
         velri_rt_default_seed(prog, opts && opts->has_prng_seed, opts ? opts->prng_seed : 0ULL);
     fail_rc = velri_sampler_init(&sess->sampler, prog->vocab_size, seed);
@@ -199,7 +469,8 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
 
     velri_status st = velri_slot_create(prog->decode_plan, &sess->decode_slot);
     if (st == VELRI_OK) {
-        st = bind_slot_io(sess->decode_slot, &prog->decode_manifest, sess);
+        st = bind_slot_io(sess->decode_slot, &prog->decode_manifest, sess->decode_disk_offsets,
+                          sess->decode_ple_offsets, sess);
     }
     if (st != VELRI_OK) {
         velri_rt_ctx_set_error(prog->ctx, "session_create: decode slot setup failed (%s)",
@@ -212,7 +483,8 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
         st = velri_slot_create_ex(prog->prefill_plan, sess->decode_slot, VELRI_SLOT_NO_CAPTURE,
                                   &sess->prefill_slot);
         if (st == VELRI_OK) {
-            st = bind_slot_io(sess->prefill_slot, &prog->prefill_manifest, sess);
+            st = bind_slot_io(sess->prefill_slot, &prog->prefill_manifest,
+                              sess->prefill_disk_offsets, sess->prefill_ple_offsets, sess);
         }
         if (st != VELRI_OK) {
             velri_rt_ctx_set_error(prog->ctx,
@@ -284,17 +556,25 @@ velri_rc velri_session_step(velri_session *sess, const int32_t *token_ids, uint3
         goto done;
     }
 
-    velri_slot *active_slot =
-        (sess->prog->has_distinct_prefill && num_tokens > 1U && sess->prefill_slot)
-            ? sess->prefill_slot
-            : sess->decode_slot;
+    bool use_prefill =
+        (sess->prog->has_distinct_prefill && num_tokens > 1U && sess->prefill_slot != nullptr);
+    velri_slot *active_slot = use_prefill ? sess->prefill_slot : sess->decode_slot;
+    const velri_manifest *active_manifest =
+        use_prefill ? &sess->prog->prefill_manifest : &sess->prog->decode_manifest;
+    const size_t *active_disk_offs =
+        use_prefill ? sess->prefill_disk_offsets : sess->decode_disk_offsets;
+    void *const *active_disk_handles =
+        use_prefill ? sess->prefill_disk_handles : sess->decode_disk_handles;
+    const size_t *active_ple_offs =
+        use_prefill ? sess->prefill_ple_offsets : sess->decode_ple_offsets;
     velri_cancel_token *vl_cancel = cancel ? &cancel->tok : nullptr;
 
     int32_t gpu_argmax = -1;
     bool want_gpu_argmax = (sampling != nullptr && sampling->temperature == 0.0f &&
                             sampling->skip_logits);
-    rc = session_execute_chunks(sess, active_slot, token_ids, num_tokens, vl_cancel,
-                                want_gpu_argmax ? &gpu_argmax : nullptr, out_result);
+    rc = session_execute_chunks(sess, active_slot, active_manifest, active_disk_offs,
+                                active_disk_handles, active_ple_offs, token_ids, num_tokens,
+                                vl_cancel, want_gpu_argmax ? &gpu_argmax : nullptr, out_result);
     if (rc != VELRI_RC_OK) {
         goto done;
     }
@@ -374,9 +654,10 @@ uint32_t velri_session_common_prefix(const velri_session *sess, const int32_t *t
     if (cur_kv == 0U) {
         return 0U;
     }
-    /* If ring-buffered sliding-window KV already wrapped past `sliding_window`, earlier slots were
-     * overwritten and cannot be rewound safely (only an exact extension at `cur_kv` is valid). */
-    if (sess->sliding_window > 0U && cur_kv > sess->sliding_window) {
+    /* Models with persistent recurrent state (GDN/PLE/QSA) or wrapped ring-buffered sliding-window
+     * KV cannot be rewound earlier than `cur_kv`; only an exact extension at `cur_kv` is valid. */
+    if ((sess->prog && sess->prog->has_recurrent_state) ||
+        (sess->sliding_window > 0U && cur_kv > sess->sliding_window)) {
         if (num_tokens < cur_kv) {
             return 0U;
         }
@@ -416,6 +697,14 @@ velri_rc velri_session_rewind_to(velri_session *sess, uint32_t prefix_len) {
                                "session_rewind_to: prefix_len (%u) exceeds live kv_len (%u)",
                                prefix_len, cur_kv);
         return VELRI_RC_ERR_INVALID;
+    }
+    if (sess->prog && sess->prog->has_recurrent_state && prefix_len < cur_kv) {
+        atomic_store_explicit(&sess->in_step, false, memory_order_release);
+        velri_rt_ctx_set_error(
+            sess->prog->ctx,
+            "session_rewind_to: partial prefix rewind (%u < %u) is unsupported for recurrent-state models; use velri_session_reset()",
+            prefix_len, cur_kv);
+        return VELRI_RC_ERR_UNSUPPORTED;
     }
     if (sess->sliding_window > 0U && cur_kv > sess->sliding_window && prefix_len < cur_kv) {
         /* Wrapped ring buffer cannot rewind earlier than `cur_kv`; fall back to clean reset. */

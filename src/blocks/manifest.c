@@ -375,6 +375,8 @@ void velri_manifest_destroy(velri_manifest *m) {
     }
     free(m->weights);
     free(m->states);
+    free(m->disk_inputs);
+    free(m->ple_inputs);
     velri_manifest_init(m);
 }
 
@@ -385,6 +387,117 @@ const velri_manifest_entry *velri_manifest_find_weight(const velri_manifest *m, 
 
 const velri_manifest_entry *velri_manifest_find_state(const velri_manifest *m, const char *name) {
     return find_state(m, name);
+}
+
+const velri_manifest_disk_input *velri_manifest_find_disk_input(const velri_manifest *m,
+                                                                const char *name) {
+    if (!m || !name || name[0] == '\0') {
+        return nullptr;
+    }
+    for (uint32_t i = 0U; i < m->num_disk_inputs; ++i) {
+        if (m->disk_inputs[i].name && strcmp(m->disk_inputs[i].name, name) == 0) {
+            return &m->disk_inputs[i];
+        }
+    }
+    return nullptr;
+}
+
+velri_status velri_mb_register_disk_input_ex(velri_model_builder *mb, const char *name,
+                                             velri_disk_input_kind kind, velri_tensor input_tensor,
+                                             uint32_t vocab_size, uint32_t dim,
+                                             uint32_t rows_per_token, uint32_t row_dim,
+                                             uint32_t max_seq_len, uint32_t ple_layer_index) {
+    if (!mb) {
+        return VELRI_ERR_INVALID;
+    }
+    if (velri_mb_status(mb) != VELRI_OK) {
+        return velri_mb_status(mb);
+    }
+    if (!name || name[0] == '\0' || !input_tensor.valid || vocab_size == 0U || dim == 0U ||
+        rows_per_token == 0U || row_dim == 0U || max_seq_len == 0U ||
+        (uint64_t)rows_per_token * (uint64_t)row_dim != (uint64_t)dim) {
+        velri_mb_set_error(mb, VELRI_ERR_INVALID);
+        return VELRI_ERR_INVALID;
+    }
+    velri_manifest *m = mb->manifest;
+    if (!m) {
+        return VELRI_OK;
+    }
+    struct velri_manifest_index *idx = ensure_index(m);
+    if (!idx) {
+        velri_mb_set_error(mb, VELRI_ERR_NOMEM);
+        return VELRI_ERR_NOMEM;
+    }
+    const char *intern_name = manifest_intern(idx, name, strlen(name));
+    if (!intern_name) {
+        velri_mb_set_error(mb, VELRI_ERR_NOMEM);
+        return VELRI_ERR_NOMEM;
+    }
+    void *new_entries = nullptr;
+    if (!velri_blocks_vec_ensure(m->disk_inputs, &new_entries, &m->cap_disk_inputs,
+                                 m->num_disk_inputs, 1U, sizeof(*m->disk_inputs))) {
+        velri_mb_set_error(mb, VELRI_ERR_NOMEM);
+        return VELRI_ERR_NOMEM;
+    }
+    m->disk_inputs = (velri_manifest_disk_input *)new_entries;
+    m->disk_inputs[m->num_disk_inputs++] = (velri_manifest_disk_input){
+        .name = intern_name,
+        .kind = kind,
+        .storage_id = input_tensor.storage_id,
+        .device_id = input_tensor.device_id,
+        .vocab_size = vocab_size,
+        .dim = dim,
+        .rows_per_token = rows_per_token,
+        .row_dim = row_dim,
+        .max_seq_len = max_seq_len,
+        .ple_layer_index = ple_layer_index,
+    };
+    return VELRI_OK;
+}
+
+velri_status velri_mb_register_disk_input(velri_model_builder *mb, const char *name,
+                                          velri_disk_input_kind kind, velri_tensor input_tensor,
+                                          uint32_t vocab_size, uint32_t dim,
+                                          uint32_t rows_per_token, uint32_t row_dim,
+                                          uint32_t max_seq_len) {
+    return velri_mb_register_disk_input_ex(mb, name, kind, input_tensor, vocab_size, dim,
+                                           rows_per_token, row_dim, max_seq_len, 0U);
+}
+
+velri_status velri_mb_register_ple_input(velri_model_builder *mb, uint32_t ple_layer_index,
+                                         uint32_t n_heads, uint32_t max_seq_len,
+                                         const velri_storage_id *row_ids_in) {
+    if (!mb) {
+        return VELRI_ERR_INVALID;
+    }
+    if (velri_mb_status(mb) != VELRI_OK) {
+        return velri_mb_status(mb);
+    }
+    if (n_heads == 0U || n_heads > VELRI_MAX_PLE_HEADS || max_seq_len == 0U || !row_ids_in) {
+        velri_mb_set_error(mb, VELRI_ERR_INVALID);
+        return VELRI_ERR_INVALID;
+    }
+    velri_manifest *m = mb->manifest;
+    if (!m) {
+        return VELRI_OK;
+    }
+    void *new_entries = nullptr;
+    if (!velri_blocks_vec_ensure(m->ple_inputs, &new_entries, &m->cap_ple_inputs,
+                                 m->num_ple_inputs, 1U, sizeof(*m->ple_inputs))) {
+        velri_mb_set_error(mb, VELRI_ERR_NOMEM);
+        return VELRI_ERR_NOMEM;
+    }
+    m->ple_inputs = (velri_manifest_ple_input *)new_entries;
+    velri_manifest_ple_input pi;
+    memset(&pi, 0, sizeof(pi));
+    pi.ple_layer_index = ple_layer_index;
+    pi.n_heads = n_heads;
+    pi.max_seq_len = max_seq_len;
+    for (uint32_t h = 0U; h < VELRI_MAX_PLE_HEADS; ++h) {
+        pi.row_ids_in[h] = (h < n_heads) ? row_ids_in[h] : VELRI_INVALID_ID;
+    }
+    m->ple_inputs[m->num_ple_inputs++] = pi;
+    return VELRI_OK;
 }
 
 static velri_tensor alloc_graph_storage(velri_model_builder *mb, bool is_weight,
@@ -585,8 +698,30 @@ static velri_tensor resolve_weight(velri_model_builder *mb, const char *name, co
 
     const velri_manifest_entry *src = find_weight(mb->manifest, lookup, true);
     if (tie_to && !src) {
-        velri_mb_set_error(mb, VELRI_ERR_NOT_FOUND);
-        return VELRI_TENSOR_NONE;
+        const velri_manifest_disk_input *disk_src =
+            velri_manifest_find_disk_input(mb->manifest, tie_to);
+        if (!disk_src) {
+            velri_mb_set_error(mb, VELRI_ERR_NOT_FOUND);
+            return VELRI_TENSOR_NONE;
+        }
+        /* Source table is disk-backed (not in manifest->weights); materialize the tied consumer
+         * weight directly on this scope's store device under canonical name `tie_to`. */
+        velri_device_id dev = 0U;
+        if (!velri_mb_prepare_store_device(mb, &dev)) {
+            return VELRI_TENSOR_NONE;
+        }
+        velri_tensor t =
+            alloc_registered_tensor(mb, true, dev, tie_to, nullptr, true, dtype, rank, dims, 0U);
+        if (t.valid && name && strcmp(name, tie_to) != 0) {
+            const velri_manifest_entry *created =
+                &mb->manifest->weights[mb->manifest->num_weights - 1U];
+            velri_status ast = remember_weight_alias(mb->manifest, name, created, false);
+            if (ast != VELRI_OK) {
+                velri_mb_set_error(mb, ast);
+                return VELRI_TENSOR_NONE;
+            }
+        }
+        return t;
     }
     if (src && (src->dtype != dtype || src->rank != rank ||
                 memcmp(src->dims, dims, rank * sizeof(*dims)) != 0)) {

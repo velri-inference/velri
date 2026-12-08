@@ -11,8 +11,10 @@ if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
     set(_vtq_spv_dir "${VELRI_FORMAT_GEN_DIR}/vtq_spv")
     file(MAKE_DIRECTORY "${_vtq_spv_dir}")
     set(_vtq_comp "${VELRI_FORMAT_DIR}/kernels/vtq_trellis.comp")
+    set(_vtq_moe_comp "${VELRI_FORMAT_DIR}/kernels/vtq_trellis_moe.comp")
     set(_vtq_const "${VELRI_FORMAT_DIR}/vtq_trellis_constants.h")
     set(_vtq_entries vtq_trellis_linear_f32 vtq_trellis_prefill_coopmat_f16 vtq_trellis_gather_f32)
+    set(_vtq_all_entries ${_vtq_entries} vtq_trellis_moe_f32)
     set(_vtq_spvs "")
     foreach(_e IN LISTS _vtq_entries)
         set(_spv "${_vtq_spv_dir}/${_e}.spv")
@@ -26,8 +28,18 @@ if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
         )
         list(APPEND _vtq_spvs "${_spv}")
     endforeach()
+    set(_moe_spv "${_vtq_spv_dir}/vtq_trellis_moe_f32.spv")
+    velri_add_glsl_spv_command(
+        SOURCE "${_vtq_moe_comp}"
+        OUTPUT "${_moe_spv}"
+        INCLUDE_DIRS "${VELRI_FORMAT_DIR}"
+        DEFINES "VTQ_ENTRY_vtq_trellis_moe_f32=1"
+        DEPENDS "${_vtq_const}"
+        COMMENT "VTQ plugin GLSL 460 SPIR-V: vtq_trellis_moe_f32.spv"
+    )
+    list(APPEND _vtq_spvs "${_moe_spv}")
     set(VELRI_VTQ_SPV_HEADER "${VELRI_FORMAT_GEN_DIR}/vtq_trellis_spv.h")
-    string(JOIN ";" _vtq_entry_arg ${_vtq_entries})
+    string(JOIN ";" _vtq_entry_arg ${_vtq_all_entries})
     add_custom_command(
         OUTPUT "${VELRI_VTQ_SPV_HEADER}"
         COMMAND "${CMAKE_COMMAND}"
@@ -70,6 +82,7 @@ endif()
 target_sources(${VELRI_FORMAT_TARGET} PRIVATE
     "${VELRI_FORMAT_DIR}/vtq.c"
     "${VELRI_FORMAT_DIR}/vtq_codec.c"
+    "${VELRI_FORMAT_DIR}/vtq_disk.c"
     "${VELRI_FORMAT_DIR}/vtq_trellis_host.c"
     "${VELRI_FORMAT_DIR}/vtq_ext.c"
     ${VELRI_VTQ_SPV_HEADER}

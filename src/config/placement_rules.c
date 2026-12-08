@@ -22,15 +22,16 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
             velri_set_errf(err_msg, err_cap, "'disk' is store-only and cannot be used for compute");
             return VELRI_ERR_INVALID;
         }
-        velri_set_errf(err_msg, err_cap, "'disk' storage streaming is not yet implemented");
-        return VELRI_ERR_UNSUPPORTED;
+        out_spec->kind = VELRI_LOC_DISK;
+        return VELRI_OK;
     }
 
     const char *colon = strchr(text, ':');
     if (!colon || colon == text || colon[1] == '\0' || strchr(colon + 1, ':') != nullptr) {
         if (is_store) {
             velri_set_errf(err_msg, err_cap,
-                           "invalid store location '%s': expected 'vram:<index>' or 'ram:0'", text);
+                           "invalid store location '%s': expected 'vram:<index>', 'ram:0', or 'disk'",
+                           text);
         } else {
             velri_set_errf(err_msg, err_cap,
                            "invalid compute device spec '%s': expected '<backend>:<index>'", text);
@@ -97,7 +98,7 @@ velri_status velri_device_spec_parse(const char *text, bool is_store,
             return VELRI_OK;
         }
         velri_set_errf(err_msg, err_cap,
-                       "'store' expects a storage location ('vram:<index>' or 'ram:0'), not '%s'",
+                       "'store' expects a storage location ('vram:<index>', 'ram:0', or 'disk'), not '%s'",
                        text);
         return VELRI_ERR_INVALID;
     }
@@ -131,6 +132,8 @@ void velri_device_spec_format(const velri_device_spec *spec, char *out, size_t o
         snprintf(out, out_cap, "ram:0");
     } else if (spec->kind == VELRI_LOC_VRAM) {
         snprintf(out, out_cap, "vram:%u", spec->local_index);
+    } else if (spec->kind == VELRI_LOC_DISK) {
+        snprintf(out, out_cap, "disk");
     } else {
         snprintf(out, out_cap, "%s:%u", spec->backend_name, spec->local_index);
     }
@@ -345,15 +348,34 @@ bool velri_cfg_scope_is_store_only(const char *scope_path) {
         return false;
     }
     return strcmp(scope_path, VELRI_SCOPE_INPUT_LAYER) == 0 ||
-           strcmp(scope_path, VELRI_SCOPE_HL_KV_CACHE) == 0;
+           strcmp(scope_path, VELRI_SCOPE_PLE_TABLE) == 0 ||
+           strcmp(scope_path, VELRI_SCOPE_HL_KV_CACHE) == 0 ||
+           strcmp(scope_path, VELRI_SCOPE_HL_INDEXER_KEYS) == 0;
+}
+
+bool velri_cfg_scope_allows_disk(const char *scope_path) {
+    if (!scope_path) {
+        return false;
+    }
+    return strcmp(scope_path, VELRI_SCOPE_INPUT_LAYER) == 0 ||
+           strcmp(scope_path, VELRI_SCOPE_PLE) == 0 ||
+           strcmp(scope_path, VELRI_SCOPE_PLE_TABLE) == 0;
 }
 
 static bool try_read_placement_field(velri_json_reader *r, velri_json_str key,
-                                     velri_placement_rule *rule, const char *display_rule,
-                                     bool store_only, velri_status *out_st, char *err_msg,
-                                     size_t err_cap) {
+                                     velri_placement_rule *rule, const char *scope_path,
+                                     const char *display_rule, bool store_only,
+                                     velri_status *out_st, char *err_msg, size_t err_cap) {
     if (velri_json_str_eq(key, "store")) {
         *out_st = read_placement_field(r, "store", true, &rule->store, display_rule, err_msg, err_cap);
+        if (*out_st == VELRI_OK && rule->store.kind == VELRI_LOC_DISK &&
+            !velri_cfg_scope_allows_disk(scope_path)) {
+            velri_set_errf(err_msg, err_cap,
+                           "%s.store: 'disk' storage is only supported on 'input-layer', 'ple', "
+                           "and 'ple.table' scopes",
+                           display_rule);
+            *out_st = VELRI_ERR_UNSUPPORTED;
+        }
         return true;
     }
     if (velri_json_str_eq(key, "compute")) {
@@ -401,17 +423,33 @@ struct placement_schema {
 
 static const placement_schema k_schema_leaf = {nullptr, 0U, false, false, false};
 static const placement_schema k_schema_store_leaf = {nullptr, 0U, false, true, false};
+static const placement_child k_ple_ch[] = {
+    {VELRI_SCOPE_KEY_TABLE, &k_schema_store_leaf, true},
+};
+static const placement_schema k_schema_ple = {
+    k_ple_ch, VELRI_CFG_ARRAY_COUNT(k_ple_ch), false, false, false};
+static const placement_child k_indexer_ch[] = {
+    {VELRI_SCOPE_KEY_KEYS, &k_schema_store_leaf, true},
+};
+static const placement_schema k_schema_indexer = {
+    k_indexer_ch, VELRI_CFG_ARRAY_COUNT(k_indexer_ch), false, false, false};
 static const placement_child k_attn_ch[] = {
     {VELRI_SCOPE_KEY_KV_CACHE, &k_schema_store_leaf, true},
-    {"indexer", nullptr, false},
+    {VELRI_SCOPE_KEY_INDEXER, &k_schema_indexer, true},
 };
 static const placement_schema k_schema_attn = {
     k_attn_ch, VELRI_CFG_ARRAY_COUNT(k_attn_ch), false, false, false};
+static const placement_child k_moe_ch[] = {
+    {VELRI_SCOPE_KEY_ROUTED_EXP, &k_schema_leaf, true},
+    {VELRI_SCOPE_KEY_SHARED_EXP, &k_schema_leaf, true},
+};
+static const placement_schema k_schema_moe = {
+    k_moe_ch, VELRI_CFG_ARRAY_COUNT(k_moe_ch), false, false, false};
 static const placement_child k_hl_ch[] = {
     {VELRI_SCOPE_KEY_ATTENTION, &k_schema_attn, true},
     {VELRI_SCOPE_KEY_DENSE_MLP, &k_schema_leaf, true},
-    {"moe", nullptr, false},
-    {"gdn", nullptr, false},
+    {VELRI_SCOPE_KEY_MOE, &k_schema_moe, true},
+    {VELRI_SCOPE_KEY_GDN, &k_schema_leaf, true},
     {"conv", nullptr, false},
 };
 static const placement_schema k_schema_hl_sub = {
@@ -421,7 +459,7 @@ static const placement_schema k_schema_hl_root = {
 static const placement_child k_model_ch[] = {
     {VELRI_SCOPE_INPUT_LAYER, &k_schema_store_leaf, true},
     {VELRI_SCOPE_LM_HEAD, &k_schema_leaf, true},
-    {"ple", nullptr, false},
+    {VELRI_SCOPE_PLE, &k_schema_ple, true},
     {VELRI_SCOPE_HIDDEN_LAYERS, &k_schema_hl_root, true},
 };
 static const placement_schema k_schema_model = {
@@ -472,7 +510,7 @@ static velri_status parse_placement_node(velri_json_reader *r, velri_engine_conf
     velri_json_str key;
     while ((st = velri_cfg_st_from_rc(velri_json_next_member(r, &it, &key, &more))) == VELRI_OK &&
            more) {
-        if (try_read_placement_field(r, key, &cfg->rules[rule_idx], display_rule,
+        if (try_read_placement_field(r, key, &cfg->rules[rule_idx], scope_path, display_rule,
                                      schema->store_only, &st, err_msg, err_cap)) {
             if (st != VELRI_OK) return st;
             continue;

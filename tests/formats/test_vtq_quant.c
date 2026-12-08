@@ -1192,10 +1192,10 @@ static void qtest_push_tensor(qtest_tensor_list *l, const char *name, const char
     t->byte_size = byte_size;
 }
 
-static void qtest_add_trellis_weight(qtest_tensor_list *l, const char *base, uint32_t orig_m,
-                                     uint32_t orig_k, uint32_t padded_k, int32_t rot_block,
-                                     bool add_suh, bool drow_f16, uint32_t codec_idx,
-                                     uint32_t st_bytes, uint64_t *seed) {
+static void qtest_add_trellis_weight_ex(qtest_tensor_list *l, const char *base, uint32_t orig_m,
+                                        uint32_t orig_k, uint32_t padded_k, int32_t rot_block,
+                                        int suh_mode, bool drow_f16, uint32_t codec_idx,
+                                        uint32_t st_bytes, uint64_t *seed) {
     uint32_t padded_m = (orig_m + 15U) & ~15U;
     uint32_t nbg = padded_m / 16U;
     uint32_t nsb = padded_k / 256U;
@@ -1243,16 +1243,33 @@ static void qtest_add_trellis_weight(qtest_tensor_list *l, const char *base, uin
     snprintf(tname, sizeof(tname), "%s.vtq.d_row", base);
     qtest_push_tensor(l, tname, drow_f16 ? "f16" : "f32", 1U, ddr, dr, dr_bytes);
 
-    if (add_suh) {
+    if (suh_mode == 1) {
         uint16_t *suh = (uint16_t *)malloc((size_t)padded_k * sizeof(uint16_t));
-        CHECK(suh != nullptr, "malloc suh");
+        CHECK(suh != nullptr, "malloc suh f16");
         for (uint32_t c = 0U; c < padded_k; ++c) {
             suh[c] = f32_to_f16((rng_u32(seed) & 1U) ? 1.0f : -1.0f);
         }
         size_t dsuh[1] = {padded_k};
         snprintf(tname, sizeof(tname), "%s.vtq.suh", base);
         qtest_push_tensor(l, tname, "f16", 1U, dsuh, suh, (size_t)padded_k * sizeof(uint16_t));
+    } else if (suh_mode == 2) {
+        float *suh = (float *)malloc((size_t)padded_k * sizeof(float));
+        CHECK(suh != nullptr, "malloc suh f32");
+        for (uint32_t c = 0U; c < padded_k; ++c) {
+            suh[c] = (rng_u32(seed) & 1U) ? 1.0f : -1.0f;
+        }
+        size_t dsuh[1] = {padded_k};
+        snprintf(tname, sizeof(tname), "%s.vtq.suh", base);
+        qtest_push_tensor(l, tname, "f32", 1U, dsuh, suh, (size_t)padded_k * sizeof(float));
     }
+}
+
+static void qtest_add_trellis_weight(qtest_tensor_list *l, const char *base, uint32_t orig_m,
+                                     uint32_t orig_k, uint32_t padded_k, int32_t rot_block,
+                                     bool add_suh, bool drow_f16, uint32_t codec_idx,
+                                     uint32_t st_bytes, uint64_t *seed) {
+    qtest_add_trellis_weight_ex(l, base, orig_m, orig_k, padded_k, rot_block, add_suh ? 1 : 0,
+                                drow_f16, codec_idx, st_bytes, seed);
 }
 
 static void qtest_write_u32_le(uint8_t *p, uint32_t v) {
@@ -2041,6 +2058,1526 @@ static void test_vtq_weight_type_ignores_i8_tables(void) {
     printf("  [PASS] Trellis .vtq weight_type unchanged by I8 n-gram/MTP tables\n");
 }
 
+static size_t qtest_push_dense_mat(qtest_tensor_list *list, const char *name,
+                                   const char *dtype_str, size_t r, size_t c, bool is_norm,
+                                   uint64_t *seed) {
+    const bool is_f16 = (strcmp(dtype_str, "f16") == 0);
+    const bool is_bf16 = (strcmp(dtype_str, "bf16") == 0);
+    const size_t eb = (is_f16 || is_bf16) ? 2U : 4U;
+    size_t elems = r * c;
+    size_t bytes = elems * eb;
+    void *buf = malloc(bytes);
+    CHECK(buf != nullptr, "malloc dense mat");
+    for (size_t i = 0U; i < elems; ++i) {
+        float v = is_norm ? (1.0f + rng_f32(seed, -0.05f, 0.05f)) : rng_f32(seed, -0.15f, 0.15f);
+        if (is_f16) {
+            ((uint16_t *)buf)[i] = velri_f32_to_f16(v);
+        } else if (is_bf16) {
+            ((uint16_t *)buf)[i] = velri_f32_to_bf16(v);
+        } else {
+            ((float *)buf)[i] = v;
+        }
+    }
+    size_t dims[2] = {r, c};
+    qtest_push_tensor(list, name, dtype_str, (c == 1U && is_norm) ? 1U : 2U, dims, buf, bytes);
+    return bytes;
+}
+
+static void qtest_build_dense_llama_vtq(const char *vpath, const char *dtype_str, bool tied,
+                                        size_t *out_embed_bytes) {
+    enum {
+        VOCAB = 32, MAX_POS = 32, HIDDEN = 64, LAYERS = 1, HEADS = 4, KV_HEADS = 2, HD = 16, FF = 128
+    };
+    uint64_t seed = 0xD15C0001CAFE0001ULL ^ (uint64_t)(dtype_str[0] * 131) ^ (tied ? 7ULL : 0ULL);
+    qtest_tensor_list list = {0};
+
+    size_t emb_b =
+        qtest_push_dense_mat(&list, "model.embed_tokens.weight", dtype_str, VOCAB, HIDDEN, false, &seed);
+    if (out_embed_bytes) {
+        *out_embed_bytes = emb_b;
+    }
+    qtest_push_dense_mat(&list, "model.layers.0.input_layernorm.weight", dtype_str, HIDDEN, 1U,
+                         true, &seed);
+    qtest_push_dense_mat(&list, "model.layers.0.post_attention_layernorm.weight", dtype_str, HIDDEN,
+                         1U, true, &seed);
+    qtest_push_dense_mat(&list, "model.layers.0.self_attn.q_proj.weight", dtype_str, HEADS * HD,
+                         HIDDEN, false, &seed);
+    qtest_push_dense_mat(&list, "model.layers.0.self_attn.k_proj.weight", dtype_str, KV_HEADS * HD,
+                         HIDDEN, false, &seed);
+    qtest_push_dense_mat(&list, "model.layers.0.self_attn.v_proj.weight", dtype_str, KV_HEADS * HD,
+                         HIDDEN, false, &seed);
+    qtest_push_dense_mat(&list, "model.layers.0.self_attn.o_proj.weight", dtype_str, HIDDEN,
+                         HEADS * HD, false, &seed);
+    qtest_push_dense_mat(&list, "model.layers.0.mlp.gate_proj.weight", dtype_str, FF, HIDDEN, false,
+                         &seed);
+    qtest_push_dense_mat(&list, "model.layers.0.mlp.up_proj.weight", dtype_str, FF, HIDDEN, false,
+                         &seed);
+    qtest_push_dense_mat(&list, "model.layers.0.mlp.down_proj.weight", dtype_str, HIDDEN, FF, false,
+                         &seed);
+    qtest_push_dense_mat(&list, "model.norm.weight", dtype_str, HIDDEN, 1U, true, &seed);
+    if (!tied) {
+        qtest_push_dense_mat(&list, "lm_head.weight", dtype_str, VOCAB, HIDDEN, false, &seed);
+    }
+
+    char footer[1024];
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+             "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
+             "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
+             "\"intermediate_size\":%d,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+             "\"rope_theta\":10000.0,\"tie_word_embeddings\":%s,\"attention_bias\":false}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF, tied ? "true" : "false");
+    qtest_write_vtq(vpath, footer, &list);
+    for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+}
+
+static void qtest_build_trellis_llama_vtq_ex(const char *vpath, uint32_t hidden, int32_t embed_rot,
+                                             bool tied, size_t *out_embed_disk_bytes) {
+    const uint32_t vocab = 30U, max_pos = 32U, layers = 1U, heads = 4U, kv_heads = 2U;
+    const uint32_t hd = hidden / heads;
+    const uint32_t ff = 240U;
+    uint64_t seed = 0x51A7D15C00001234ULL ^ (uint64_t)(embed_rot * 17) ^ (uint64_t)hidden ^
+                    (tied ? 3ULL : 0ULL);
+    qtest_tensor_list list = {0};
+
+    size_t before = list.count;
+    qtest_add_trellis_weight(&list, "model.embed_tokens", vocab, hidden, hidden, embed_rot, true,
+                             true, 0U, 1072U, &seed);
+    size_t emb_disk = 0U;
+    for (size_t i = before; i < list.count; ++i) {
+        emb_disk += list.items[i].byte_size;
+    }
+    if (out_embed_disk_bytes) {
+        *out_embed_disk_bytes = emb_disk;
+    }
+
+    size_t dnorm[1] = {hidden};
+    float *n1 = (float *)malloc((size_t)hidden * sizeof(float));
+    float *n2 = (float *)malloc((size_t)hidden * sizeof(float));
+    float *fn = (float *)malloc((size_t)hidden * sizeof(float));
+    CHECK(n1 && n2 && fn, "malloc trellis norms");
+    for (uint32_t i = 0U; i < hidden; ++i) {
+        n1[i] = 1.0f + rng_f32(&seed, -0.05f, 0.05f);
+        n2[i] = 1.0f + rng_f32(&seed, -0.05f, 0.05f);
+        fn[i] = 1.0f;
+    }
+    qtest_push_tensor(&list, "model.layers.0.input_layernorm.weight", "f32", 1U, dnorm, n1,
+                      (size_t)hidden * sizeof(float));
+    qtest_push_tensor(&list, "model.layers.0.post_attention_layernorm.weight", "f32", 1U, dnorm, n2,
+                      (size_t)hidden * sizeof(float));
+    qtest_add_trellis_weight(&list, "model.layers.0.self_attn.q_proj", heads * hd, hidden, hidden,
+                             64, true, true, 0U, 1072U, &seed);
+    qtest_add_trellis_weight(&list, "model.layers.0.self_attn.k_proj", kv_heads * hd, hidden,
+                             hidden, 64, true, true, 0U, 1072U, &seed);
+    qtest_add_trellis_weight(&list, "model.layers.0.self_attn.v_proj", kv_heads * hd, hidden,
+                             hidden, 64, true, true, 0U, 1072U, &seed);
+    qtest_add_trellis_weight(&list, "model.layers.0.self_attn.o_proj", hidden, heads * hd, hidden,
+                             64, true, true, 0U, 1072U, &seed);
+    qtest_add_trellis_weight(&list, "model.layers.0.mlp.gate_proj", ff, hidden, hidden, 64, true,
+                             true, 0U, 1072U, &seed);
+    qtest_add_trellis_weight(&list, "model.layers.0.mlp.up_proj", ff, hidden, hidden, 64, true, true,
+                             0U, 1072U, &seed);
+    qtest_add_trellis_weight(&list, "model.layers.0.mlp.down_proj", hidden, ff, 256U, 64, true, true,
+                             0U, 1072U, &seed);
+    qtest_push_tensor(&list, "model.norm.weight", "f32", 1U, dnorm, fn,
+                      (size_t)hidden * sizeof(float));
+    if (!tied) {
+        qtest_add_trellis_weight(&list, "lm_head", vocab, hidden, hidden, -1, true, true, 0U, 1072U,
+                                 &seed);
+    }
+
+    char footer[2048];
+    snprintf(footer, sizeof(footer),
+             "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%u,"
+             "\"max_position_embeddings\":%u,\"hidden_size\":%u,\"num_hidden_layers\":%u,"
+             "\"num_attention_heads\":%u,\"num_key_value_heads\":%u,\"head_dim\":%u,"
+             "\"intermediate_size\":%u,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+             "\"rope_theta\":10000.0,\"tie_word_embeddings\":%s,\"attention_bias\":false},"
+             "\"quantization\":{\"quant_method\":\"vtq\",\"formats\":["
+             "{\"fmt_code\":20,\"gain_u8\":[48,80],\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,"
+             "\"tab_div\":64,\"tab_u8\":[4,12,20,28,36,44,52,60,68,76,84,92,100,108,116,124]}}]}",
+             vocab, max_pos, hidden, layers, heads, kv_heads, hd, ff, tied ? "true" : "false");
+    qtest_write_vtq(vpath, footer, &list);
+    for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+}
+
+static void verify_disk_vs_mem_model(velri_ctx *ectx, const char *vpath, const char *store_loc,
+                                     const char *comp_dev, size_t expected_disk_bytes,
+                                     bool expect_weight_reduction, bool test_batch) {
+    velri_model *model = nullptr;
+    CHECK_RC(velri_model_load_file(ectx, vpath, &model), "load vtq for disk test");
+    velri_model_desc md;
+    CHECK_RC(velri_model_get_desc(model, &md), "get desc");
+
+    char mem_json[512];
+    char disk_json[512];
+    snprintf(mem_json, sizeof(mem_json),
+             "{\"model\":{\"store\":\"%s\",\"compute\":\"%s\"}}", store_loc, comp_dev);
+    snprintf(disk_json, sizeof(disk_json),
+             "{\"model\":{\"store\":\"%s\",\"compute\":\"%s\","
+             "\"input-layer\":{\"store\":\"disk\"}},\"disk\":{\"io-threads\":4}}",
+             store_loc, comp_dev);
+
+    /* Dry-run check first. */
+    velri_program_options dry_opts = {
+        .max_ctx = 24U,
+        .prefill_chunk_size = 4U,
+        .dry_run = true,
+        .placement_json = disk_json,
+        .placement_json_len = strlen(disk_json),
+    };
+    velri_program *dry_prog = nullptr;
+    CHECK_RC(velri_program_prepare(ectx, model, &dry_opts, &dry_prog), "dry-run disk prepare");
+    velri_program_mem_report dry_rep;
+    CHECK_RC(velri_program_memory_report(dry_prog, &dry_rep), "dry-run disk mem report");
+    CHECK(dry_rep.disk_bytes == expected_disk_bytes, "dry-run disk_bytes matches expected");
+    char inspect_buf[4096] = {0};
+    CHECK(velri_program_inspect(dry_prog, inspect_buf, sizeof(inspect_buf)) > 0U &&
+              strstr(inspect_buf, "store=disk") != nullptr &&
+              strstr(inspect_buf, "disk=") != nullptr,
+          "dry-run inspect displays store=disk and disk= bytes");
+    CHECK_RC(velri_program_destroy(dry_prog), "destroy dry-run disk prog");
+
+    /* Live in-memory baseline vs disk-backed program. */
+    velri_program_options mem_opts = {
+        .max_ctx = 24U,
+        .prefill_chunk_size = 4U,
+        .placement_json = mem_json,
+        .placement_json_len = strlen(mem_json),
+    };
+    velri_program_options disk_opts = {
+        .max_ctx = 24U,
+        .prefill_chunk_size = 4U,
+        .placement_json = disk_json,
+        .placement_json_len = strlen(disk_json),
+    };
+    velri_program *mem_prog = nullptr, *disk_prog = nullptr;
+    CHECK_RC(velri_program_prepare(ectx, model, &mem_opts, &mem_prog), "prepare mem baseline");
+    CHECK_RC(velri_program_prepare(ectx, model, &disk_opts, &disk_prog), "prepare disk program");
+
+    velri_program_mem_report mem_rep, disk_rep;
+    CHECK_RC(velri_program_memory_report(mem_prog, &mem_rep), "mem report");
+    CHECK_RC(velri_program_memory_report(disk_prog, &disk_rep), "disk report");
+    CHECK(mem_rep.disk_bytes == 0U && disk_rep.disk_bytes == expected_disk_bytes,
+          "live disk_bytes matches expected");
+    if (expect_weight_reduction) {
+        size_t mem_w = 0U, disk_w = 0U;
+        for (uint32_t d = 0U; d < mem_rep.num_devices; ++d) mem_w += mem_rep.devices[d].weight_bytes;
+        for (uint32_t d = 0U; d < disk_rep.num_devices; ++d) disk_w += disk_rep.devices[d].weight_bytes;
+        CHECK(mem_w >= disk_w && (mem_w - disk_w) == expected_disk_bytes,
+              "weight_bytes reduced by exact disk table bytes");
+    }
+
+    velri_session *mem_sess = nullptr, *disk_sess = nullptr;
+    CHECK_RC(velri_session_create(mem_prog, nullptr, &mem_sess), "create mem sess");
+    CHECK_RC(velri_session_create(disk_prog, nullptr, &disk_sess), "create disk sess");
+
+    /* 1. Chunked prefill (10 tokens across 4+4+2 chunks). */
+    const int32_t prompt[10] = {1, 5, 12, 3, 27, 8, 19, 0, 14, 6};
+    velri_step_result mr = {0}, dr = {0};
+    CHECK_RC(velri_session_step(mem_sess, prompt, 10U, nullptr, nullptr, &mr), "mem chunked prefill");
+    CHECK_RC(velri_session_step(disk_sess, prompt, 10U, nullptr, nullptr, &dr), "disk chunked prefill");
+    CHECK(dr.last_step_allocs == 0ULL, "disk chunked prefill has 0 B hot-path allocs");
+    float max_diff = 0.0f;
+    for (uint32_t v = 0U; v < md.vocab_size; ++v) {
+        float d = fabsf(mr.logits[v] - dr.logits[v]);
+        if (d > max_diff) max_diff = d;
+    }
+    CHECK(max_diff <= 1e-5f, "disk vs mem chunked prefill logits match <= 1e-5");
+
+    /* 2. Single-token decode steps. */
+    const int32_t dec_toks[3] = {2, 11, 23};
+    for (uint32_t s = 0U; s < 3U; ++s) {
+        CHECK_RC(velri_session_step(mem_sess, &dec_toks[s], 1U, nullptr, nullptr, &mr), "mem decode");
+        CHECK_RC(velri_session_step(disk_sess, &dec_toks[s], 1U, nullptr, nullptr, &dr), "disk decode");
+        CHECK(dr.last_step_allocs == 0ULL, "disk single-token decode has 0 B hot-path allocs");
+        max_diff = 0.0f;
+        for (uint32_t v = 0U; v < md.vocab_size; ++v) {
+            float d = fabsf(mr.logits[v] - dr.logits[v]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff <= 1e-5f, "disk vs mem single-token decode logits match <= 1e-5");
+    }
+
+    /* 3. Multi-token single-chunk prefill after reset. */
+    CHECK_RC(velri_session_reset(mem_sess), "reset mem sess");
+    CHECK_RC(velri_session_reset(disk_sess), "reset disk sess");
+    CHECK_RC(velri_session_step(mem_sess, prompt, 4U, nullptr, nullptr, &mr), "mem 4-tok prefill");
+    CHECK_RC(velri_session_step(disk_sess, prompt, 4U, nullptr, nullptr, &dr), "disk 4-tok prefill");
+    CHECK(dr.last_step_allocs == 0ULL, "disk 4-tok prefill has 0 B hot-path allocs");
+    max_diff = 0.0f;
+    for (uint32_t v = 0U; v < md.vocab_size; ++v) {
+        float d = fabsf(mr.logits[v] - dr.logits[v]);
+        if (d > max_diff) max_diff = d;
+    }
+    CHECK(max_diff <= 1e-5f, "disk vs mem 4-tok prefill logits match <= 1e-5");
+
+    /* 4. Optional continuous batching (`velri_batch_step`) with disk input-layer. */
+    if (test_batch) {
+        velri_batch_options bopts = {
+            .max_batch_seqs = 2U,
+            .max_batch_tokens = 12U,
+            .kv_block_size = 4U,
+            .num_kv_blocks = 12U,
+        };
+        velri_batch_engine *beng = nullptr;
+        CHECK_RC(velri_batch_engine_create(disk_prog, &bopts, &beng), "create disk batch engine");
+        velri_program_mem_report brep;
+        CHECK_RC(velri_batch_engine_memory_report(beng, &brep), "disk batch mem report");
+        CHECK(brep.disk_bytes == expected_disk_bytes, "batch report preserves disk_bytes");
+        uint32_t s0 = 0U, s1 = 0U, c0 = 0U, c1 = 0U;
+        CHECK_RC(velri_batch_seq_alloc(beng, prompt, 4U, false, 0ULL, &s0, &c0), "alloc s0");
+        CHECK_RC(velri_batch_seq_alloc(beng, prompt, 4U, false, 0ULL, &s1, &c1), "alloc s1");
+        const velri_batch_seq_step_in bins[2] = {
+            {.seq_id = s0, .token_ids = prompt, .num_tokens = 4U, .want_logits = true},
+            {.seq_id = s1, .token_ids = prompt, .num_tokens = 4U, .want_logits = true},
+        };
+        velri_batch_seq_step_out bouts[2] = {0};
+        uint64_t ballocs = 0ULL;
+        CHECK_RC(velri_batch_step(beng, bins, 2U, nullptr, bouts, &ballocs), "disk batch step");
+        CHECK(ballocs == 0ULL, "disk batch step has 0 B hot-path allocs");
+        max_diff = 0.0f;
+        for (uint32_t v = 0U; v < md.vocab_size; ++v) {
+            float d0 = fabsf(mr.logits[v] - bouts[0].logits[v]);
+            float d1 = fabsf(mr.logits[v] - bouts[1].logits[v]);
+            if (d0 > max_diff) max_diff = d0;
+            if (d1 > max_diff) max_diff = d1;
+        }
+        CHECK(max_diff <= 1e-5f, "disk batch step logits match mem baseline <= 1e-5");
+        CHECK_RC(velri_batch_seq_free(beng, s0), "free s0");
+        CHECK_RC(velri_batch_seq_free(beng, s1), "free s1");
+        CHECK_RC(velri_batch_engine_destroy(beng), "destroy disk batch engine");
+    }
+
+    CHECK_RC(velri_session_destroy(disk_sess), "destroy disk sess");
+    CHECK_RC(velri_session_destroy(mem_sess), "destroy mem sess");
+    CHECK_RC(velri_program_destroy(disk_prog), "destroy disk prog");
+    CHECK_RC(velri_program_destroy(mem_prog), "destroy mem prog");
+    CHECK_RC(velri_model_destroy(model), "destroy model");
+}
+
+static void test_vtq_disk_aux_int8_direct(void) {
+    enum { ROWS = 128U, DIM = 96U };
+    char vpath[256];
+    snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_disk_i8_%ld.vtq",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+
+    uint64_t seed = 0xAA11BB22CC33DD44ULL;
+    int8_t *qdata = (int8_t *)malloc((size_t)ROWS * (size_t)DIM);
+    float *sdata = (float *)malloc((size_t)ROWS * sizeof(float));
+    CHECK(qdata && sdata, "malloc aux_int8 table");
+    for (uint32_t r = 0U; r < ROWS; ++r) {
+        sdata[r] = rng_f32(&seed, 0.001f, 0.05f);
+        for (uint32_t c = 0U; c < DIM; ++c) {
+            qdata[(size_t)r * DIM + c] = (int8_t)((int32_t)(rng_u32(&seed) % 255U) - 127);
+        }
+    }
+
+    qtest_tensor_list list = {0};
+    size_t d_q[2] = {ROWS, DIM};
+    size_t d_s[1] = {ROWS};
+    qtest_push_tensor(&list, "model.ple.ngram_embedding.weight", "i8", 2U, d_q, qdata,
+                      (size_t)ROWS * (size_t)DIM);
+    qtest_push_tensor(&list, "model.ple.ngram_embedding.weight_scale", "f32", 1U, d_s, sdata,
+                      (size_t)ROWS * sizeof(float));
+    qtest_write_vtq(vpath, "\"config\":{\"model_type\":\"llama\"}", &list);
+
+    const velri_format_vtable *vt = velri_format_find("vtq");
+    CHECK(vt && vt->disk_open && vt->disk_query_table && vt->disk_prepare_table &&
+              vt->disk_read_rows && vt->disk_close,
+          "vtq disk vtable populated");
+
+    char err[256] = {0};
+    velri_format_reader *rd = nullptr;
+    CHECK_RC(vt->open(vpath, &rd, err, sizeof(err)), "open aux_int8 vtq");
+
+    velri_format_disk_table_info qinfo;
+    CHECK_RC(vt->disk_query_table(rd, "model.ple.ngram_embedding.weight", &qinfo),
+             "query aux_int8 disk bytes");
+    CHECK(qinfo.disk_bytes == (uint64_t)ROWS * (uint64_t)DIM + (uint64_t)ROWS * sizeof(float) &&
+              qinfo.num_rows == ROWS && qinfo.cols == DIM && !qinfo.cols_padded,
+          "aux_int8 disk_query_table returns exact bytes & shape");
+
+    void *dctx = vt->disk_open(rd, 4U, err, sizeof(err));
+    CHECK(dctx != nullptr, "disk_open io_threads=4");
+    void *handle = nullptr;
+    velri_format_disk_table_info pinfo;
+    CHECK_RC(vt->disk_prepare_table(dctx, "model.ple.ngram_embedding.weight", &handle, &pinfo),
+             "disk_prepare_table aux_int8");
+    CHECK(handle != nullptr && pinfo.disk_bytes == qinfo.disk_bytes && pinfo.num_rows == ROWS &&
+              pinfo.cols == DIM,
+          "prepare returns matching handle, bytes & shape");
+
+    /* Test both inline fast path (3 rows) and parallel worker-pool path (64 rows, io_threads=4). */
+    const size_t test_counts[2] = {3U, 64U};
+    for (size_t tc = 0U; tc < 2U; ++tc) {
+        size_t n = test_counts[tc];
+        int32_t ids[64];
+        float out[64 * DIM];
+        for (size_t i = 0U; i < n; ++i) {
+            ids[i] = (int32_t)((i * 19U + 7U) % ROWS);
+        }
+        CHECK_RC(vt->disk_read_rows(dctx, handle, ids, n, out, DIM), "disk_read_rows aux_int8");
+        float max_diff = 0.0f;
+        for (size_t i = 0U; i < n; ++i) {
+            uint32_t r = (uint32_t)ids[i];
+            for (uint32_t c = 0U; c < DIM; ++c) {
+                float ref = (float)qdata[(size_t)r * DIM + c] * sdata[r];
+                float diff = fabsf(out[i * DIM + c] - ref);
+                if (diff > max_diff) max_diff = diff;
+            }
+        }
+        CHECK(max_diff == 0.0f, "aux_int8 disk_read_rows exact 0.0f max diff");
+    }
+
+    /* Out-of-range row ID must fail cleanly. */
+    int32_t bad_id = (int32_t)ROWS;
+    float bad_out[DIM];
+    CHECK(vt->disk_read_rows(dctx, handle, &bad_id, 1U, bad_out, DIM) == VELRI_RC_ERR_INVALID,
+          "aux_int8 rejects out-of-range row_id");
+
+    vt->disk_close(dctx);
+    vt->close(rd);
+    for (size_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+    remove(vpath);
+    printf("  [PASS] VTQ disk_read_rows aux_int8 (i8 + f32 _scale, inline & 4-thread parallel)\n");
+}
+
+static void test_vtq_disk_shape_mismatch_prepare_rejection(velri_ctx *ectx) {
+    /* Verify mismatched disk-table dimensions (truncated vocab rows OR wrong hidden cols) fail
+     * eagerly at `velri_program_prepare` in BOTH dry_run and live modes. */
+    const struct {
+        size_t emb_rows;
+        size_t emb_cols;
+        const char *label;
+    } bad_cases[2] = {
+        {28U, 64U, "truncated rows"},
+        {32U, 48U, "wrong cols"},
+    };
+    const char *disk_json = "{\"model\":{\"input-layer\":{\"store\":\"disk\"}}}";
+
+    for (size_t i = 0U; i < 2U; ++i) {
+        char vpath[256];
+        snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_disk_badshape_%zu_%ld.vtq", i,
+#if !defined(_WIN32)
+                 (long)getpid()
+#else
+                 1L
+#endif
+        );
+        uint64_t seed = 0xBAD54A9E00000001ULL + i;
+        qtest_tensor_list list = {0};
+        qtest_push_dense_mat(&list, "model.embed_tokens.weight", "f32", bad_cases[i].emb_rows,
+                             bad_cases[i].emb_cols, false, &seed);
+        qtest_push_dense_mat(&list, "model.layers.0.input_layernorm.weight", "f32", 64U, 1U, true,
+                             &seed);
+        qtest_push_dense_mat(&list, "model.layers.0.post_attention_layernorm.weight", "f32", 64U,
+                             1U, true, &seed);
+        qtest_push_dense_mat(&list, "model.layers.0.self_attn.q_proj.weight", "f32", 64U, 64U,
+                             false, &seed);
+        qtest_push_dense_mat(&list, "model.layers.0.self_attn.k_proj.weight", "f32", 32U, 64U,
+                             false, &seed);
+        qtest_push_dense_mat(&list, "model.layers.0.self_attn.v_proj.weight", "f32", 32U, 64U,
+                             false, &seed);
+        qtest_push_dense_mat(&list, "model.layers.0.self_attn.o_proj.weight", "f32", 64U, 64U,
+                             false, &seed);
+        qtest_push_dense_mat(&list, "model.layers.0.mlp.gate_proj.weight", "f32", 128U, 64U, false,
+                             &seed);
+        qtest_push_dense_mat(&list, "model.layers.0.mlp.up_proj.weight", "f32", 128U, 64U, false,
+                             &seed);
+        qtest_push_dense_mat(&list, "model.layers.0.mlp.down_proj.weight", "f32", 64U, 128U, false,
+                             &seed);
+        qtest_push_dense_mat(&list, "model.norm.weight", "f32", 64U, 1U, true, &seed);
+        qtest_push_dense_mat(&list, "lm_head.weight", "f32", 32U, 64U, false, &seed);
+
+        const char *footer =
+            "\"config\":{\"model_type\":\"llama\",\"vocab_size\":32,"
+            "\"max_position_embeddings\":32,\"hidden_size\":64,\"num_hidden_layers\":1,"
+            "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":16,"
+            "\"intermediate_size\":128,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+            "\"rope_theta\":10000.0,\"tie_word_embeddings\":false,\"attention_bias\":false}";
+        qtest_write_vtq(vpath, footer, &list);
+        for (size_t t = 0U; t < list.count; ++t) free(list.items[t].data);
+        free(list.items);
+
+        velri_model *m = nullptr;
+        CHECK_RC(velri_model_load_file(ectx, vpath, &m), "load mismatched-shape vtq");
+        for (int dry = 0; dry < 2; ++dry) {
+            velri_program_options opts = {
+                .max_ctx = 16U,
+                .prefill_chunk_size = 4U,
+                .dry_run = (dry != 0),
+                .placement_json = disk_json,
+                .placement_json_len = strlen(disk_json),
+            };
+            velri_program *p = nullptr;
+            velri_rc rc = velri_program_prepare(ectx, m, &opts, &p);
+            CHECK(rc == VELRI_RC_ERR_INVALID && p == nullptr,
+                  "prepare eagerly rejects mismatched disk table dimensions");
+            CHECK(strstr(velri_ctx_last_error(ectx), "incompatible") != nullptr,
+                  "prepare mismatch diagnostic reports incompatible shape");
+        }
+        CHECK_RC(velri_model_destroy(m), "destroy mismatched-shape model");
+        remove(vpath);
+    }
+    printf("  [PASS] VTQ disk table prepare-time shape mismatch rejection (dry-run & live)\n");
+}
+
+static void test_vtq_disk_streaming_e2e(void) {
+    test_vtq_disk_aux_int8_direct();
+
+    velri_ctx *ectx = nullptr;
+    CHECK_RC(velri_ctx_create(nullptr, &ectx), "create ctx for disk e2e");
+    test_vtq_disk_shape_mismatch_prepare_rejection(ectx);
+    uint32_t ndev = velri_ctx_device_count(ectx);
+    bool has_cpu = false, has_vk = false;
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        velri_device_info di;
+        CHECK_RC(velri_ctx_device_info(ectx, d, &di), "device info");
+        if (di.is_host_memory) has_cpu = true;
+        else has_vk = true;
+    }
+
+    char vpath[256];
+    const char *dense_dtypes[3] = {"f32", "f16", "bf16"};
+    for (size_t di = 0U; di < 3U; ++di) {
+        for (int tied = 0; tied < 2; ++tied) {
+            snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_disk_%s_%d_%ld.vtq", dense_dtypes[di],
+                     tied,
+#if !defined(_WIN32)
+                     (long)getpid()
+#else
+                     1L
+#endif
+            );
+            size_t emb_bytes = 0U;
+            qtest_build_dense_llama_vtq(vpath, dense_dtypes[di], tied != 0, &emb_bytes);
+            if (has_cpu) {
+                verify_disk_vs_mem_model(ectx, vpath, "ram:0", "cpu:0", emb_bytes, tied == 0,
+                                         di == 0U && tied == 0);
+            }
+            if (has_vk) {
+                verify_disk_vs_mem_model(ectx, vpath, "vram:0", "vulkan:0", emb_bytes, tied == 0,
+                                         di == 0U && tied == 0);
+            }
+            remove(vpath);
+        }
+    }
+    printf("  [PASS] Dense .vtq (F32/F16/BF16, untied & tied, batch) store='disk' E2E parity\n");
+
+    /* Quantized Trellis .vtq (Inner-DCT rot_block=-1 with q=1 & q=3, Block-FWHT rot_block=64,
+     * untied & tied). */
+    const struct {
+        uint32_t hidden;
+        int32_t rot;
+        bool tied;
+    } trellis_cases[] = {
+        {256U, -1, false},
+        {256U, -1, true},
+        {768U, -1, false}, /* Exercises odd-q=3 Inner-DCT (768 = 256 * 3)! */
+        {256U, 64, false},
+        {256U, 64, true},
+    };
+    for (size_t ci = 0U; ci < sizeof(trellis_cases) / sizeof(trellis_cases[0]); ++ci) {
+        snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_disk_trellis_%zu_%ld.vtq", ci,
+#if !defined(_WIN32)
+                 (long)getpid()
+#else
+                 1L
+#endif
+        );
+        size_t emb_disk_bytes = 0U;
+        qtest_build_trellis_llama_vtq_ex(vpath, trellis_cases[ci].hidden, trellis_cases[ci].rot,
+                                         trellis_cases[ci].tied, &emb_disk_bytes);
+        if (has_cpu) {
+            verify_disk_vs_mem_model(ectx, vpath, "ram:0", "cpu:0", emb_disk_bytes, false, false);
+        }
+        if (has_vk) {
+            verify_disk_vs_mem_model(ectx, vpath, "vram:0", "vulkan:0", emb_disk_bytes, false,
+                                     false);
+        }
+        remove(vpath);
+    }
+    printf("  [PASS] Quantized Trellis .vtq (Inner-DCT q=1/q=3 & Block-FWHT, untied & tied) store='disk' E2E parity\n");
+
+    CHECK_RC(velri_ctx_destroy(ectx), "destroy disk e2e ctx");
+}
+
+static void test_vtq_v2_canonical_int_buffers_and_rope_params(void) {
+    char vpath[256];
+    snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_v2_meta_%ld.vtq",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+
+    qtest_tensor_list list = {0};
+    enum { V = 16, H = 64, HD = 16 };
+    float *emb = (float *)calloc((size_t)V * H, sizeof(float));
+    float *qproj = (float *)calloc((size_t)H * H, sizeof(float));
+    float *hc = (float *)calloc((size_t)H, sizeof(float));
+    int8_t *vis = (int8_t *)calloc((size_t)H * H, sizeof(int8_t));
+    int8_t *mtp = (int8_t *)calloc((size_t)H * H, sizeof(int8_t));
+    CHECK(emb && qproj && hc && vis && mtp, "alloc v2 meta test tensors");
+    size_t d_emb[2] = {V, H};
+    size_t d_sq[2] = {H, H};
+    size_t d_1d[1] = {H};
+    qtest_push_tensor(&list, "model.language_model.embed_tokens.weight", "f32", 2U, d_emb, emb,
+                      (size_t)V * H * sizeof(float));
+    qtest_push_tensor(&list, "model.language_model.layers.0.self_attn.q_proj.weight", "f32", 2U,
+                      d_sq, qproj, (size_t)H * H * sizeof(float));
+    qtest_push_tensor(&list, "model.language_model.hyper_connection_mixer.hc_norm.weight", "f32",
+                      1U, d_1d, hc, (size_t)H * sizeof(float));
+    qtest_push_tensor(&list, "model.visual.blocks.0.attn.q_proj.weight", "i8", 2U, d_sq, vis,
+                      (size_t)H * H);
+    qtest_push_tensor(&list, "mtp.layers.0.self_attn.q_proj.weight", "i8", 2U, d_sq, mtp,
+                      (size_t)H * H);
+
+    const char *extra =
+        "\"config\":{\"model_type\":\"qwen2\",\"text_config\":{"
+        "\"vocab_size\":16,\"max_position_embeddings\":64,\"hidden_size\":64,"
+        "\"num_hidden_layers\":1,\"num_attention_heads\":4,\"num_key_value_heads\":2,"
+        "\"head_dim\":16,\"intermediate_size\":128,\"rms_norm_eps\":1e-6,"
+        "\"hidden_act\":\"silu\",\"tie_word_embeddings\":true,"
+        "\"rope_parameters\":{\"mrope_interleaved\":true,\"mrope_section\":[11,11,10],"
+        "\"partial_rotary_factor\":0.25,\"rope_theta\":10000000,\"rope_type\":\"default\"}}},"
+        "\"quantization\":{\"quant_method\":\"vtq\",\"formats\":[],"
+        "\"int_buffers\":{"
+        "\"model.language_model.layers.1.ple.ple_embedding.layer_multipliers\":{"
+        "\"shape\":[3],\"values\":[\"23703573157769\",\"9007199254740993\",\"18446744073709551615\"]},"
+        "\"model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets\":{"
+        "\"shape\":[4],\"values\":[0,\"10000000000000000\",42,\"1234567890123456789\"]}},"
+        "\"int8_rows\":{\"scheme\":\"symmetric per-row\",\"qmax\":127,\"scale_suffix\":\"_scale\","
+        "\"scale_dtype\":\"f32\",\"tensors\":[\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight\"]}}";
+
+    qtest_write_vtq(vpath, extra, &list);
+
+    const velri_format_vtable *vt = velri_format_find("vtq");
+    CHECK(vt != nullptr && vt->open && vt->read_u64_buffer && vt->canonical_name,
+          "vtq vtable has canonical_name and read_u64_buffer");
+    velri_format_reader *rd = nullptr;
+    char err[256] = {0};
+    CHECK_RC(vt->open(vpath, &rd, err, sizeof(err)), "open v2 meta vtq");
+
+    /* 1. tensor_at() exposes canonical model.* names; find_tensor accepts BOTH forms. */
+    CHECK(vt->tensor_count(rd) == 5U, "tensor count == 5");
+    velri_format_tensor_desc td;
+    CHECK_RC(vt->tensor_at(rd, 0U, &td, nullptr), "tensor_at 0");
+    CHECK(strcmp(td.name, "model.embed_tokens.weight") == 0, "canonical embed_tokens name");
+    CHECK_RC(vt->tensor_at(rd, 2U, &td, nullptr), "tensor_at 2");
+    CHECK(strcmp(td.name, "model.hyper_connection_mixer.hc_norm.weight") == 0,
+          "canonical hyper_connection_mixer name");
+    CHECK_RC(vt->find_tensor(rd, "model.layers.0.self_attn.q_proj.weight", &td, nullptr),
+             "find canonical q_proj");
+    CHECK_RC(vt->find_tensor(rd, "model.language_model.layers.0.self_attn.q_proj.weight", &td,
+                             nullptr),
+             "find raw model.language_model.* q_proj");
+    CHECK(strcmp(td.name, "model.layers.0.self_attn.q_proj.weight") == 0,
+          "returned desc.name is canonical");
+
+    /* 2. quantization.int_buffers preserves exact >2^53 uint64_t precision & canonicalizes key. */
+    const uint64_t *mult = nullptr;
+    size_t mult_len = 0U;
+    CHECK_RC(vt->read_u64_buffer(rd, "model.layers.1.ple.ple_embedding.layer_multipliers", &mult,
+                                 &mult_len),
+             "read_u64_buffer canonical name");
+    CHECK(mult != nullptr && mult_len == 3U && mult[0] == 23703573157769ULL &&
+              mult[1] == 9007199254740993ULL && mult[2] == 18446744073709551615ULL,
+          "exact 64-bit int_buffers values preserved");
+    const uint64_t *mult_raw = nullptr;
+    size_t mult_raw_len = 0U;
+    CHECK_RC(vt->read_u64_buffer(
+                 rd, "model.language_model.layers.1.ple.ple_embedding.layer_multipliers", &mult_raw,
+                 &mult_raw_len),
+             "read_u64_buffer raw model.language_model.* name");
+    CHECK(mult_raw == mult && mult_raw_len == 3U, "raw lookup matches canonical buffer");
+
+    const uint64_t *offs = nullptr;
+    size_t offs_len = 0U;
+    CHECK_RC(vt->read_u64_buffer(rd, "model.layers.1.ple.ple_embedding.ngram_heads_offsets", &offs,
+                                 &offs_len),
+             "read_u64_buffer mixed int/string array");
+    CHECK(offs != nullptr && offs_len == 4U && offs[0] == 0ULL &&
+              offs[1] == 10000000000000000ULL && offs[2] == 42ULL &&
+              offs[3] == 1234567890123456789ULL,
+          "mixed JSON int & decimal string uint64 values preserved");
+    CHECK(vt->read_u64_buffer(rd, "model.nonexistent", &offs, &offs_len) == VELRI_RC_ERR_NOT_FOUND,
+          "missing int_buffer returns NOT_FOUND");
+
+    /* 3. rope_parameters inside text_config + visual/mtp subtree hygiene on weight_type. */
+    velri_model_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    CHECK_RC(vt->read_desc(rd, &desc, err, sizeof(err)), "read_desc with rope_parameters");
+    CHECK(fabsf(desc.rope_theta - 10000000.0f) < 1.0f, "rope_parameters.rope_theta parsed");
+    CHECK(desc.rotary_dim == (uint32_t)(HD / 4), "rope_parameters.partial_rotary_factor=0.25");
+    CHECK(desc.weight_type == VELRI_TYPE_F32,
+          "model.visual.* and mtp.* I8 weights ignored in weight_type");
+
+    /* 4. container_path populated in read_metadata. */
+    velri_format_metadata meta;
+    memset(&meta, 0, sizeof(meta));
+    CHECK_RC(vt->read_metadata(rd, &meta), "read_metadata");
+    CHECK(meta.container_path != nullptr && strcmp(meta.container_path, vpath) == 0,
+          "read_metadata populates container_path");
+
+    vt->close(rd);
+    for (uint32_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+    remove(vpath);
+    printf("  [PASS] .vtq v2 canonical names, int_buffers (u64 >2^53), int8_rows & rope_parameters\n");
+}
+
+/* ---- Batch 11.3: Packed Routed MoE VTQ (`vtq.moe_trellis_16x256`) Parity & Fallback ---- */
+
+typedef struct {
+    velri_device_id dev;
+} qtest_single_dev_consumer;
+
+static velri_status qtest_single_dev_query_consumers(velri_model_builder *mb, bool is_gather,
+                                                     bool is_tied, void *user,
+                                                     velri_format_weight_consumers *out_consumers) {
+    (void)mb;
+    (void)is_tied;
+    const qtest_single_dev_consumer *c = (const qtest_single_dev_consumer *)user;
+    memset(out_consumers, 0, sizeof(*out_consumers));
+    if (c->dev >= 64U) {
+        out_consumers->force_fallback = true;
+    } else if (is_gather) {
+        out_consumers->gather_consumers = UINT64_C(1) << c->dev;
+    } else {
+        out_consumers->linear_consumers = UINT64_C(1) << c->dev;
+    }
+    return VELRI_OK;
+}
+
+static void qtest_run_moe_case(const velri_format_vtable *vt, const velri_format_reader *rd,
+                               velri_context *vl_ctx, velri_device_id dev,
+                               uint64_t disabled_provider_mask, const char *expert_prefix,
+                               const char *proj_name, uint32_t num_experts, uint32_t max_t,
+                               uint32_t active_t, uint32_t r_count, uint32_t out_m, uint32_t k_dim,
+                               bool x_is_3d, bool reduce_sum, bool has_weights,
+                               const float *x_host, const int32_t *ids_host,
+                               const float *wt_host, float *y_out,
+                               bool expect_native_moe_weight) {
+    velri_graph *g = nullptr;
+    velri_manifest man;
+    velri_manifest_init(&man);
+    CHECK_OK(velri_graph_create(&g), "moe graph create");
+    velri_model_builder *mb = nullptr;
+    CHECK_OK(velri_mb_create(g, &man, dev, dev, nullptr, nullptr, &mb), "moe mb create");
+
+    qtest_single_dev_consumer cinfo = {.dev = dev};
+    velri_format_attach_opts aopts = {
+        .disabled_provider_mask = disabled_provider_mask,
+        .query_consumers = qtest_single_dev_query_consumers,
+        .query_consumers_user = &cinfo,
+    };
+    velri_format_builder_ctx bctx;
+    memset(&bctx, 0, sizeof(bctx));
+    CHECK_RC(vt->attach_builder(rd, vl_ctx, mb, &aopts, &bctx), "moe attach_builder");
+
+    velri_builder *gb = velri_mb_compute(mb);
+    velri_tensor x_t = VELRI_TENSOR_NONE;
+    if (x_is_3d) {
+        const size_t xd[3] = {max_t, r_count, k_dim};
+        x_t = velri_b_input(gb, VELRI_DTYPE_F32, 3U, xd);
+    } else {
+        const size_t xd[2] = {max_t, k_dim};
+        x_t = velri_b_input(gb, VELRI_DTYPE_F32, 2U, xd);
+    }
+    x_t.is_seq_dynamic = true;
+    const size_t idd[2] = {max_t, r_count};
+    velri_tensor ids_t = velri_b_input(gb, VELRI_DTYPE_I32, 2U, idd);
+    ids_t.is_seq_dynamic = true;
+    velri_tensor wt_t = VELRI_TENSOR_NONE;
+    if (has_weights) {
+        wt_t = velri_b_input(gb, VELRI_DTYPE_F32, 2U, idd);
+        wt_t.is_seq_dynamic = true;
+    }
+
+    velri_tensor y_scratch = VELRI_TENSOR_NONE;
+    bool handled = velri_mb_try_custom_moe_linear(mb, expert_prefix, proj_name, num_experts, x_t,
+                                                  ids_t, wt_t, out_m, reduce_sum, &y_scratch);
+    CHECK(handled && velri_mb_status(mb) == VELRI_OK && y_scratch.valid,
+          "velri_mb_try_custom_moe_linear succeeded");
+
+    /* Copy scratch into graph OUTPUT via VEC_AXPBY (alpha=1, beta=0). */
+    velri_tensor y_out_t = velri_b_output(gb, VELRI_DTYPE_F32, y_scratch.rank, y_scratch.dims);
+    velri_op_desc copy_op;
+    memset(&copy_op, 0, sizeof(copy_op));
+    copy_op.kind = VELRI_OP_VEC_AXPBY;
+    copy_op.dynamic_seq = true;
+    copy_op.num_inputs = 1U;
+    copy_op.num_outputs = 1U;
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) copy_op.inputs[i] = VELRI_INVALID_ID;
+    copy_op.inputs[0] = y_scratch.view_id;
+    copy_op.outputs[0] = y_out_t.view_id;
+    copy_op.attr.axpby.alpha = 1.0f;
+    copy_op.attr.axpby.beta = 0.0f;
+    CHECK_OK(velri_graph_add_op(g, &copy_op, dev, nullptr), "add moe copy-out op");
+    velri_mb_destroy(mb);
+
+    char w_chk[VELRI_MANIFEST_NAME_MAX];
+    snprintf(w_chk, sizeof(w_chk), "%s.%s.%s", expert_prefix, proj_name,
+             expect_native_moe_weight ? "vtq_moe.data" : "vtq_moe.deq");
+    CHECK(velri_manifest_find_weight(&man, w_chk) != nullptr,
+          "manifest bound expected packed MoE weight representation");
+
+    velri_plan *plan = nullptr;
+    CHECK_OK(velri_plan_prepare(vl_ctx, g, nullptr, &plan), "prepare moe plan");
+
+    /* Bind every manifest weight via container codecs or materialize_weight. */
+    const char *codecs_name = nullptr;
+    const void *codecs_data = nullptr;
+    size_t codecs_bytes = 0U;
+    CHECK_RC(vt->read_quant_codecs(rd, &codecs_name, &codecs_data, &codecs_bytes), "read codecs");
+    void **owned_host = (void **)calloc(man.num_weights ? man.num_weights : 1U, sizeof(void *));
+    CHECK(owned_host != nullptr, "alloc owned_host array");
+    for (uint32_t wi = 0U; wi < man.num_weights; ++wi) {
+        const velri_manifest_entry *e = &man.weights[wi];
+        const char *src_name = velri_manifest_weight_source(e);
+        if (strcmp(src_name, codecs_name) == 0) {
+            CHECK_OK(velri_plan_bind_weight_host(plan, e->storage_id, codecs_data, codecs_bytes),
+                     "bind codecs");
+            continue;
+        }
+        size_t bytes = velri_dtype_bytes(e->dtype);
+        for (uint32_t d = 0U; d < e->rank; ++d) bytes *= e->dims[d];
+        void *buf = velri_os_aligned_alloc(64U, bytes);
+        CHECK(buf != nullptr, "alloc materialized weight");
+        CHECK_RC(vt->materialize_weight(rd, src_name, e->dtype, e->rank, e->dims, buf, bytes),
+                 "materialize packed MoE weight");
+        CHECK_OK(velri_plan_bind_weight_host(plan, e->storage_id, buf, bytes),
+                 "bind materialized weight");
+        owned_host[wi] = buf;
+    }
+
+    velri_slot *slot = nullptr;
+    CHECK_OK(velri_slot_create(plan, &slot), "create moe slot");
+
+    const size_t x_bytes =
+        (size_t)max_t * (x_is_3d ? (size_t)r_count : 1U) * (size_t)k_dim * sizeof(float);
+    const size_t ids_bytes = (size_t)max_t * (size_t)r_count * sizeof(int32_t);
+    const size_t wt_bytes = (size_t)max_t * (size_t)r_count * sizeof(float);
+    const size_t y_max_bytes =
+        (size_t)max_t * (reduce_sum ? 1U : (size_t)r_count) * (size_t)out_m * sizeof(float);
+    const size_t y_act_bytes =
+        (size_t)active_t * (reduce_sum ? 1U : (size_t)r_count) * (size_t)out_m * sizeof(float);
+    float *y_full = (float *)calloc(y_max_bytes / sizeof(float), sizeof(float));
+    CHECK(y_full != nullptr, "alloc y_full");
+
+    CHECK_OK(velri_slot_bind_host(slot, x_t.storage_id, (void *)(uintptr_t)x_host, x_bytes),
+             "bind moe x");
+    CHECK_OK(velri_slot_bind_host(slot, ids_t.storage_id, (void *)(uintptr_t)ids_host, ids_bytes),
+             "bind moe ids");
+    if (has_weights) {
+        CHECK_OK(velri_slot_bind_host(slot, wt_t.storage_id, (void *)(uintptr_t)wt_host, wt_bytes),
+                 "bind moe weights");
+    }
+    CHECK_OK(velri_slot_bind_host(slot, y_out_t.storage_id, y_full, y_max_bytes), "bind moe y");
+
+    velri_step_params sp = {.has_seq_len = true, .seq_len_override = active_t};
+    CHECK_OK(velri_slot_run(slot, &sp, nullptr), "run moe slot");
+    CHECK(velri_slot_last_run_allocs(slot) == 0ULL, "0 B hot-path allocs in moe slot run");
+    memcpy(y_out, y_full, y_act_bytes);
+    free(y_full);
+
+    velri_slot_destroy(slot);
+    velri_plan_destroy(plan);
+    for (uint32_t wi = 0U; wi < man.num_weights; ++wi) velri_os_aligned_free(owned_host[wi]);
+    free(owned_host);
+    velri_manifest_destroy(&man);
+    velri_graph_destroy(g);
+}
+
+static void test_vtq_packed_moe_parity(void) {
+    char vpath[256];
+    snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_moe_%ld.vtq",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+
+    enum { E = 8, R = 2, MAX_T = 8 };
+    uint64_t seed = 0x90E11337C0FFEE42ULL;
+    qtest_tensor_list list = {0};
+
+    /* 6 MoE projections stored under model.language_model.* to test canonicalization + packing:
+     *   1) gate_up_proj:       Inner-DCT (rot=-1), M=48, K=300 <= padded_k=768 (q=3!), F16 d_row, F16 suh
+     *   2) down_proj:          Inner-DCT (rot=-1), M=64, K=512 == padded_k=512 (q=1),  F32 d_row, F16 suh
+     *   3) gate_up_proj_fwht:  Block-FWHT (rot=64), M=36, K=256 == padded_k=256,       F16 d_row, F16 suh
+     *   4) down_proj_fwht:     Block-FWHT (rot=64), M=40, K=256 == padded_k=256,       F16 d_row, F16 suh
+     *   5) gate_up_proj_nosuh: No-rot (rot=0), has_suh=false, M=32, K=256,             F16 d_row
+     *   6) down_proj_f32suh:   Block-FWHT (rot=64), F32 suh, M=48, K=512,              F32 d_row */
+    for (uint32_t e = 0U; e < E; ++e) {
+        char base[128];
+        snprintf(base, sizeof(base), "model.language_model.layers.0.mlp.experts.%u.gate_up_proj",
+                 e);
+        qtest_add_trellis_weight(&list, base, 48U, 300U, 768U, -1, true, true, 0U, 1072U, &seed);
+
+        snprintf(base, sizeof(base), "model.language_model.layers.0.mlp.experts.%u.down_proj", e);
+        qtest_add_trellis_weight(&list, base, 64U, 512U, 512U, -1, true, false, 1U, 1328U, &seed);
+
+        snprintf(base, sizeof(base),
+                 "model.language_model.layers.0.mlp.experts.%u.gate_up_proj_fwht", e);
+        qtest_add_trellis_weight(&list, base, 36U, 256U, 256U, 64, true, true, 0U, 1072U, &seed);
+
+        snprintf(base, sizeof(base), "model.language_model.layers.0.mlp.experts.%u.down_proj_fwht",
+                 e);
+        qtest_add_trellis_weight(&list, base, 40U, 256U, 256U, 64, true, true, 1U, 1328U, &seed);
+
+        snprintf(base, sizeof(base),
+                 "model.language_model.layers.0.mlp.experts.%u.gate_up_proj_nosuh", e);
+        qtest_add_trellis_weight_ex(&list, base, 32U, 256U, 256U, 0, 0, true, 0U, 1072U, &seed);
+
+        snprintf(base, sizeof(base),
+                 "model.language_model.layers.0.mlp.experts.%u.down_proj_f32suh", e);
+        qtest_add_trellis_weight_ex(&list, base, 48U, 512U, 512U, 64, 2, false, 1U, 1328U, &seed);
+    }
+
+    const char *extra =
+        "\"quantization\":{\"quant_method\":\"vtq\",\"formats\":["
+        "{\"fmt_code\":20,\"gain_u8\":[40,88],"
+        "\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,\"tab_div\":64,"
+        "\"tab_u8\":[8,14,20,26,32,38,44,50,56,62,68,74,80,86,92,98]}},"
+        "{\"fmt_code\":25,\"gain_u8\":[36,92],"
+        "\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,\"tab_div\":64,"
+        "\"tab_u8\":[4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,"
+        "68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,126]}}]}";
+    qtest_write_vtq(vpath, extra, &list);
+
+    const velri_format_vtable *vt = velri_format_find("vtq");
+    velri_format_reader *rd = nullptr;
+    char err[256] = {0};
+    CHECK_RC(vt->open(vpath, &rd, err, sizeof(err)), "open moe vtq");
+
+    velri_context *vl_ctx = nullptr;
+    CHECK_OK(velri_context_create(nullptr, &vl_ctx), "create vl_ctx for moe parity");
+    const uint32_t ndev = velri_context_device_count(vl_ctx);
+
+    const struct {
+        const char *proj_name;
+        uint32_t out_m;
+        uint32_t k_dim;
+        bool x_is_3d;
+        bool reduce_sum;
+        bool has_weights;
+    } cases[6] = {
+        {"gate_up_proj", 48U, 300U, false, false, false},
+        {"down_proj", 64U, 512U, true, true, true},
+        {"gate_up_proj_fwht", 36U, 256U, false, false, true},
+        {"down_proj_fwht", 40U, 256U, true, true, true},
+        {"gate_up_proj_nosuh", 32U, 256U, false, false, false},
+        {"down_proj_f32suh", 48U, 512U, true, true, true},
+    };
+    const uint32_t active_ts[2] = {1U, 5U};
+
+    float max_all_diff = 0.0f;
+    for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const size_t x_elems =
+            (size_t)MAX_T * (cases[ci].x_is_3d ? (size_t)R : 1U) * (size_t)cases[ci].k_dim;
+        float *x_host = (float *)malloc(x_elems * sizeof(float));
+        int32_t ids_host[MAX_T * R];
+        float wt_host[MAX_T * R];
+        CHECK(x_host != nullptr, "alloc moe x_host");
+        for (size_t i = 0U; i < x_elems; ++i) x_host[i] = rng_f32(&seed, -1.0f, 1.0f);
+        for (uint32_t t = 0U; t < MAX_T; ++t) {
+            ids_host[t * R + 0U] = (int32_t)((t * 3U + (uint32_t)ci) % E);
+            ids_host[t * R + 1U] =
+                (t == 3U) ? -1 : (int32_t)((t * 5U + 1U + (uint32_t)ci) % E);
+            wt_host[t * R + 0U] = 0.65f;
+            wt_host[t * R + 1U] = 0.35f;
+        }
+
+        for (size_t ti = 0U; ti < 2U; ++ti) {
+            const uint32_t act_t = active_ts[ti];
+            const size_t y_elems = (size_t)act_t *
+                                   (cases[ci].reduce_sum ? 1U : (size_t)R) *
+                                   (size_t)cases[ci].out_m;
+            float *y_ref = (float *)calloc(y_elems, sizeof(float));
+            float *y_got = (float *)calloc(y_elems, sizeof(float));
+            CHECK(y_ref && y_got, "alloc moe outputs");
+
+            /* Reference: CPU pure-MatOp VELRI_OP_INDEXED_LINEAR fallback (disabled_provider_mask=~0). */
+            qtest_run_moe_case(vt, rd, vl_ctx, 0U, ~UINT64_C(0), "model.layers.0.mlp.experts",
+                               cases[ci].proj_name, E, MAX_T, act_t, R, cases[ci].out_m,
+                               cases[ci].k_dim, cases[ci].x_is_3d, cases[ci].reduce_sum,
+                               cases[ci].has_weights, x_host, ids_host, wt_host, y_ref, false);
+
+            /* Verify native provider AND fallback on EVERY available device (CPU + Vulkan). */
+            for (uint32_t d = 0U; d < ndev; ++d) {
+                for (int mode = 0; mode < 2; ++mode) {
+                    const uint64_t dmask = (mode == 0) ? 0ULL : ~UINT64_C(0);
+                    qtest_run_moe_case(vt, rd, vl_ctx, d, dmask, "model.layers.0.mlp.experts",
+                                       cases[ci].proj_name, E, MAX_T, act_t, R, cases[ci].out_m,
+                                       cases[ci].k_dim, cases[ci].x_is_3d, cases[ci].reduce_sum,
+                                       cases[ci].has_weights, x_host, ids_host, wt_host, y_got,
+                                       mode == 0);
+                    float max_diff = 0.0f;
+                    for (size_t i = 0U; i < y_elems; ++i) {
+                        float diff = fabsf(y_got[i] - y_ref[i]);
+                        if (diff > max_diff) max_diff = diff;
+                    }
+                    if (max_diff > max_all_diff) max_all_diff = max_diff;
+                    if (max_diff > 1e-4f) {
+                        fprintf(stderr,
+                                "MOE MISMATCH proj=%s T=%u dev=%u mode=%s max_diff=%.6e\n",
+                                cases[ci].proj_name, act_t, d, mode == 0 ? "native" : "fallback",
+                                max_diff);
+                    }
+                    CHECK(max_diff <= 1e-4f, "packed MoE native/fallback matches reference <= 1e-4");
+                }
+            }
+            free(y_ref);
+            free(y_got);
+        }
+        free(x_host);
+    }
+
+    velri_context_destroy(vl_ctx);
+    vt->close(rd);
+    for (uint32_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+    remove(vpath);
+    printf("  [PASS] Packed MoE vtq.moe_trellis_16x256 parity across %u device(s) "
+           "(Inner-DCT q=1/3, Block-FWHT, no-suh rot=0, F32 suh, T=1/5, reduce_sum=0/1, "
+           "max_diff=%.2e, 0 B hot-path allocs)\n",
+           ndev, max_all_diff);
+}
+
+static void qtest_build_moe_neg_plan(velri_context *ctx, velri_ext_op_id moe_id, velri_device_id d,
+                                     size_t data_bytes, size_t meta_bytes, size_t cb_bytes,
+                                     velri_graph **out_g, velri_plan **out_plan,
+                                     velri_storage_id *out_s_data, velri_storage_id *out_s_meta,
+                                     velri_storage_id *out_s_cb) {
+    velri_graph *g = nullptr;
+    CHECK_OK(velri_graph_create(&g), "moe neg graph");
+    velri_storage_id s_x, s_ids, s_wt, s_data, s_meta, s_cb, s_y;
+    velri_view_id v_x, v_ids, v_wt, v_data, v_meta, v_cb, v_y;
+    add_store_view_2d(g, d, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, 1U, 256U, &s_x, &v_x);
+    add_store_view_2d(g, d, VELRI_STORAGE_INPUT, VELRI_DTYPE_I32, 1U, 2U, &s_ids, &v_ids);
+    add_store_view_2d(g, d, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, 1U, 2U, &s_wt, &v_wt);
+    add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, data_bytes, &s_data, &v_data);
+    add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, meta_bytes, &s_meta, &v_meta);
+    add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, cb_bytes, &s_cb, &v_cb);
+    add_store_view_2d(g, d, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, 1U, 32U, &s_y, &v_y);
+
+    velri_op_desc op;
+    memset(&op, 0, sizeof(op));
+    op.kind = VELRI_OP_CUSTOM;
+    op.dynamic_seq = true;
+    op.num_inputs = 6U;
+    op.num_outputs = 1U;
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) op.inputs[i] = VELRI_INVALID_ID;
+    op.inputs[0] = v_x;
+    op.inputs[1] = v_ids;
+    op.inputs[2] = v_wt;
+    op.inputs[3] = v_data;
+    op.inputs[4] = v_meta;
+    op.inputs[5] = v_cb;
+    op.outputs[0] = v_y;
+
+    vtq_trellis_moe_params mp = {
+        .num_experts = 2U,
+        .orig_m = 32U,
+        .padded_m = 32U,
+        .padded_k = 256U,
+        .rot_kind = VTQ_ROT_NONE,
+        .rot_block_size = 0U,
+        .flags = VTQ_MOE_FLAG_HAS_SUH | VTQ_MOE_FLAG_SUH_F16 | VTQ_MOE_FLAG_REDUCE_SUM,
+        .pad = 0U,
+    };
+    op.attr.custom.ext_op_id = moe_id;
+    op.attr.custom.params_size = (uint32_t)sizeof(mp);
+    memcpy(op.attr.custom.params, &mp, sizeof(mp));
+    CHECK_OK(velri_graph_add_op(g, &op, d, nullptr), "add moe neg op");
+
+    velri_plan *plan = nullptr;
+    CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare moe neg plan");
+    *out_g = g;
+    *out_plan = plan;
+    *out_s_data = s_data;
+    *out_s_meta = s_meta;
+    *out_s_cb = s_cb;
+}
+
+static void test_vtq_packed_moe_edge_and_negative(void) {
+    velri_context *vl_ctx = nullptr;
+    CHECK_OK(velri_context_create(nullptr, &vl_ctx), "create vl_ctx for moe neg/edge");
+    velri_ext_op_id moe_id = VELRI_EXT_OP_INVALID_ID;
+    CHECK_OK(velri_vtq_register_moe_ext_op(vl_ctx, &moe_id), "register moe ext op");
+    const uint32_t ndev = velri_context_device_count(vl_ctx);
+
+    /* ---- Part A: Negative validate_bind cases across CPU + Vulkan in BOTH bind orders ---- */
+    uint64_t seed = 0xBAD511CE12345678ULL;
+    vtq_trellis_codec_entry good_cb =
+        make_synth_codec(6, VTQ_TRELLIS_FRAC_PLAIN, 16, 3, VTQ_TRELLIS_U_EO_U4, 3184, &seed);
+    const size_t exp_data_bytes = 3184U * 2U; /* 2 super-rows (padded_m=32), 1 super-col (256) */
+    const size_t total_data_bytes = exp_data_bytes * 2U;
+
+    /* Valid packed meta layout: header (64) | descs (2*32=64) | slices (2*5*4=40 -> 48) |
+     * d_row (2*32*4=256) | suh (2*256*2=1024). Total = 1456 bytes. */
+    const uint32_t descs_off = 64U;
+    const uint32_t slices_off = 128U;
+    const uint32_t d_row_off = 176U;
+    const uint32_t suh_off = 432U;
+    const uint32_t meta_bytes = 1456U;
+
+    uint8_t *good_meta = (uint8_t *)velri_os_aligned_alloc(64U, meta_bytes + 16U);
+    uint8_t *bad_meta = (uint8_t *)velri_os_aligned_alloc(64U, meta_bytes + 16U);
+    CHECK(good_meta != nullptr && bad_meta != nullptr, "alloc moe neg meta");
+    memset(good_meta, 0, meta_bytes + 16U);
+
+    vtq_moe_meta_header hdr = {
+        .magic = VTQ_MOE_META_MAGIC_VAL,
+        .num_experts = 2U,
+        .padded_m = 32U,
+        .padded_k = 256U,
+        .total_slices = 2U,
+        .slice_cols = 5U,
+        .rot_kind = VTQ_ROT_NONE,
+        .rot_block_size = 0U,
+        .flags = VTQ_MOE_FLAG_HAS_SUH | VTQ_MOE_FLAG_SUH_F16,
+        .descs_byte_off = descs_off,
+        .slices_byte_off = slices_off,
+        .d_row_byte_off = d_row_off,
+        .suh_byte_off = suh_off,
+        .total_meta_bytes = meta_bytes,
+        .total_data_bytes = total_data_bytes,
+    };
+    memcpy(good_meta, &hdr, sizeof(hdr));
+    for (uint32_t e = 0U; e < 2U; ++e) {
+        vtq_moe_expert_desc ed = {
+            .data_byte_off = (uint64_t)e * (uint64_t)exp_data_bytes,
+            .data_bytes = (uint32_t)exp_data_bytes,
+            .slice_off = e,
+            .num_slices = 1U,
+            .d_row_off = e * 32U,
+            .suh_off = e * 256U,
+            .pad = 0U,
+        };
+        memcpy(good_meta + descs_off + (size_t)e * sizeof(ed), &ed, sizeof(ed));
+        int32_t sl[5] = {0, 32, 0, 0, 0};
+        memcpy(good_meta + slices_off + (size_t)e * sizeof(sl), sl, sizeof(sl));
+    }
+
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        velri_device_caps dcaps;
+        CHECK_OK(velri_context_device_caps(vl_ctx, d, &dcaps), "moe neg caps");
+
+        /* 1. codecs -> meta order: test all malformed meta cases */
+        {
+            velri_graph *g = nullptr;
+            velri_plan *plan = nullptr;
+            velri_storage_id s_data, s_meta, s_cb;
+            qtest_build_moe_neg_plan(vl_ctx, moe_id, d, total_data_bytes, meta_bytes,
+                                     sizeof(good_cb), &g, &plan, &s_data, &s_meta, &s_cb);
+            CHECK_OK(velri_plan_bind_weight_host(plan, s_cb, &good_cb, sizeof(good_cb)),
+                     "moe neg bind good cb first");
+
+            /* Bad magic */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            vtq_moe_meta_header bh = hdr;
+            bh.magic = 0xDEADBEEFU;
+            memcpy(bad_meta, &bh, sizeof(bh));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe rejects bad magic");
+
+            /* Overflowed total_slices */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            bh = hdr;
+            bh.total_slices = UINT32_MAX;
+            memcpy(bad_meta, &bh, sizeof(bh));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe rejects overflowed total_slices");
+
+            /* Out-of-bounds descs_byte_off */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            bh = hdr;
+            bh.descs_byte_off = meta_bytes + 16U;
+            memcpy(bad_meta, &bh, sizeof(bh));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe rejects OOB descs_byte_off");
+
+            /* Unaligned descs_byte_off */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            bh = hdr;
+            bh.descs_byte_off = 68U;
+            memcpy(bad_meta, &bh, sizeof(bh));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe rejects unaligned descs_byte_off");
+
+            /* Overflowed / truncated d_row_byte_off & suh_byte_off */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            bh = hdr;
+            bh.d_row_byte_off = meta_bytes - 16U;
+            memcpy(bad_meta, &bh, sizeof(bh));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe rejects truncated d_row_byte_off");
+
+            memcpy(bad_meta, good_meta, meta_bytes);
+            bh = hdr;
+            bh.suh_byte_off = meta_bytes - 16U;
+            memcpy(bad_meta, &bh, sizeof(bh));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe rejects truncated suh_byte_off");
+
+            /* Unaligned w_meta host pointer */
+            memcpy(bad_meta + 1U, good_meta, meta_bytes);
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta + 1U, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe rejects unaligned w_meta pointer");
+
+            /* OOB slice data offset (off >= ed.data_bytes) */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            int32_t oob_off_sl[5] = {0, 32, 0, (int32_t)exp_data_bytes, 0};
+            memcpy(bad_meta + slices_off, oob_off_sl, sizeof(oob_off_sl));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe codecs->meta rejects OOB slice offset");
+
+            /* OOB slice fmt_idx (fi >= num_codecs) */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            int32_t oob_fi_sl[5] = {0, 32, 1, 0, 0};
+            memcpy(bad_meta + slices_off, oob_fi_sl, sizeof(oob_fi_sl));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe codecs->meta rejects OOB fmt_idx");
+
+            /* Codec-dependent slice overrun (off < ed.data_bytes, off + 2*st_bytes > ed.data_bytes) */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            int32_t overrun_sl[5] = {0, 32, 0, (int32_t)(exp_data_bytes - 16U), 0};
+            memcpy(bad_meta + slices_off, overrun_sl, sizeof(overrun_sl));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe codecs->meta rejects codec-dependent slice overrun");
+
+            /* Valid meta succeeds */
+            CHECK_OK(velri_plan_bind_weight_host(plan, s_meta, good_meta, meta_bytes),
+                     "moe codecs->meta accepts valid meta");
+
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+        }
+
+        /* 2. Reverse bind order: meta -> codecs (must still reject OOB offset/fmt_idx on CPU + GPU,
+         * and on CPU also catch codec-dependent slice overrun when codecs binds second!) */
+        {
+            velri_graph *g = nullptr;
+            velri_plan *plan = nullptr;
+            velri_storage_id s_data, s_meta, s_cb;
+            qtest_build_moe_neg_plan(vl_ctx, moe_id, d, total_data_bytes, meta_bytes,
+                                     sizeof(good_cb), &g, &plan, &s_data, &s_meta, &s_cb);
+
+            /* OOB slice offset rejected at meta bind even before codecs binds */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            int32_t oob_off_sl[5] = {0, 32, 0, (int32_t)exp_data_bytes, 0};
+            memcpy(bad_meta + slices_off, oob_off_sl, sizeof(oob_off_sl));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe meta->codecs rejects OOB slice offset");
+
+            /* OOB fmt_idx rejected at meta bind even before codecs binds */
+            memcpy(bad_meta, good_meta, meta_bytes);
+            int32_t oob_fi_sl[5] = {0, 32, 1, 0, 0};
+            memcpy(bad_meta + slices_off, oob_fi_sl, sizeof(oob_fi_sl));
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe meta->codecs rejects OOB fmt_idx");
+
+            /* Unaligned w_meta rejected at meta bind */
+            memcpy(bad_meta + 1U, good_meta, meta_bytes);
+            CHECK(velri_plan_bind_weight_host(plan, s_meta, bad_meta + 1U, meta_bytes) ==
+                      VELRI_ERR_INVALID,
+                  "moe meta->codecs rejects unaligned w_meta");
+
+            if (dcaps.is_host_memory) {
+                /* On host-memory device, meta with codec-dependent overrun passes basic check
+                 * and MUST be caught when codecs binds second! */
+                memcpy(bad_meta, good_meta, meta_bytes);
+                int32_t overrun_sl[5] = {0, 32, 0, (int32_t)(exp_data_bytes - 16U), 0};
+                memcpy(bad_meta + slices_off, overrun_sl, sizeof(overrun_sl));
+                CHECK_OK(velri_plan_bind_weight_host(plan, s_meta, bad_meta, meta_bytes),
+                         "moe meta->codecs basic meta bind");
+                CHECK(velri_plan_bind_weight_host(plan, s_cb, &good_cb, sizeof(good_cb)) ==
+                          VELRI_ERR_INVALID,
+                      "moe meta->codecs cross-validates overrun on codec bind");
+            }
+
+            /* Valid meta -> valid codecs succeeds */
+            CHECK_OK(velri_plan_bind_weight_host(plan, s_meta, good_meta, meta_bytes),
+                     "moe meta->codecs accepts valid meta");
+            CHECK_OK(velri_plan_bind_weight_host(plan, s_cb, &good_cb, sizeof(good_cb)),
+                     "moe meta->codecs accepts valid codecs");
+
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+        }
+    }
+    velri_os_aligned_free(good_meta);
+    velri_os_aligned_free(bad_meta);
+
+    /* ---- Part B: padded_k > 4096 automatic fallback to `.vtq_moe.deq` ---- */
+    char vpath_bigk[256];
+    snprintf(vpath_bigk, sizeof(vpath_bigk), "/tmp/velri_vtq_moe_bigk_%ld.vtq",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+    {
+        enum { E_BK = 2, R_BK = 2, T_BK = 2, M_BK = 16, K_BK = 4352 };
+        qtest_tensor_list list = {0};
+        for (uint32_t e = 0U; e < E_BK; ++e) {
+            char base[128];
+            snprintf(base, sizeof(base), "model.layers.0.mlp.experts.%u.bigk_proj", e);
+            qtest_add_trellis_weight_ex(&list, base, M_BK, K_BK, K_BK, 0, 0, false, 0U, 1072U,
+                                        &seed);
+        }
+        const char *extra =
+            "\"quantization\":{\"quant_method\":\"vtq\",\"formats\":["
+            "{\"fmt_code\":20,\"gain_u8\":[40,88],"
+            "\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,\"tab_div\":64,"
+            "\"tab_u8\":[8,14,20,26,32,38,44,50,56,62,68,74,80,86,92,98]}}]}";
+        qtest_write_vtq(vpath_bigk, extra, &list);
+
+        const velri_format_vtable *vt = velri_format_find("vtq");
+        velri_format_reader *rd = nullptr;
+        char err[256] = {0};
+        CHECK_RC(vt->open(vpath_bigk, &rd, err, sizeof(err)), "open bigk moe vtq");
+
+        float *x_host = (float *)malloc((size_t)T_BK * K_BK * sizeof(float));
+        CHECK(x_host != nullptr, "alloc bigk x_host");
+        for (size_t i = 0U; i < (size_t)T_BK * K_BK; ++i) x_host[i] = rng_f32(&seed, -0.5f, 0.5f);
+        int32_t ids_host[T_BK * R_BK] = {0, 1, 1, -1};
+        float wt_host[T_BK * R_BK] = {0.7f, 0.3f, 0.5f, 0.5f};
+        float y_ref[T_BK * M_BK] = {0};
+        float y_got[T_BK * M_BK] = {0};
+
+        qtest_run_moe_case(vt, rd, vl_ctx, 0U, ~UINT64_C(0), "model.layers.0.mlp.experts",
+                           "bigk_proj", E_BK, T_BK, T_BK, R_BK, M_BK, K_BK, false, true, true,
+                           x_host, ids_host, wt_host, y_ref, false);
+        for (uint32_t d = 0U; d < ndev; ++d) {
+            /* With disabled_provider_mask=0, padded_k=4352 > 4096 MUST auto-fallback to .vtq_moe.deq! */
+            qtest_run_moe_case(vt, rd, vl_ctx, d, 0ULL, "model.layers.0.mlp.experts", "bigk_proj",
+                               E_BK, T_BK, T_BK, R_BK, M_BK, K_BK, false, true, true, x_host,
+                               ids_host, wt_host, y_got, false);
+            for (size_t i = 0U; i < (size_t)T_BK * M_BK; ++i) {
+                CHECK(fabsf(y_got[i] - y_ref[i]) <= 1e-4f, "bigk >4096 fallback matches ref");
+            }
+        }
+        free(x_host);
+        vt->close(rd);
+        for (uint32_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+        free(list.items);
+        remove(vpath_bigk);
+    }
+
+    /* ---- Part C: reduce_sum == true with ALL ids == -1 and ALL wt == 0.0f writes exact 0.0f ---- */
+    char vpath_zero[256];
+    snprintf(vpath_zero, sizeof(vpath_zero), "/tmp/velri_vtq_moe_zero_%ld.vtq",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+    {
+        enum { E_Z = 4, R_Z = 2, T_Z = 4, M_Z = 32, K_Z = 256 };
+        qtest_tensor_list list = {0};
+        for (uint32_t e = 0U; e < E_Z; ++e) {
+            char base[128];
+            snprintf(base, sizeof(base), "model.layers.0.mlp.experts.%u.down_proj", e);
+            qtest_add_trellis_weight(&list, base, M_Z, K_Z, K_Z, -1, true, false, 0U, 1072U, &seed);
+        }
+        const char *extra =
+            "\"quantization\":{\"quant_method\":\"vtq\",\"formats\":["
+            "{\"fmt_code\":20,\"gain_u8\":[40,88],"
+            "\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,\"tab_div\":64,"
+            "\"tab_u8\":[8,14,20,26,32,38,44,50,56,62,68,74,80,86,92,98]}}]}";
+        qtest_write_vtq(vpath_zero, extra, &list);
+
+        const velri_format_vtable *vt = velri_format_find("vtq");
+        velri_format_reader *rd = nullptr;
+        char err[256] = {0};
+        CHECK_RC(vt->open(vpath_zero, &rd, err, sizeof(err)), "open zero moe vtq");
+
+        float x_host[T_Z * R_Z * K_Z];
+        for (size_t i = 0U; i < sizeof(x_host) / sizeof(x_host[0]); ++i) {
+            x_host[i] = rng_f32(&seed, 0.25f, 1.0f);
+        }
+        int32_t ids_valid[T_Z * R_Z] = {0, 1, 2, 3, 1, 0, 3, 2};
+        int32_t ids_all_neg[T_Z * R_Z] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        float wt_valid[T_Z * R_Z] = {0.6f, 0.4f, 0.5f, 0.5f, 0.3f, 0.7f, 0.8f, 0.2f};
+        float wt_all_zero[T_Z * R_Z] = {0};
+
+        for (uint32_t d = 0U; d < ndev; ++d) {
+            velri_graph *g = nullptr;
+            velri_manifest man;
+            velri_manifest_init(&man);
+            CHECK_OK(velri_graph_create(&g), "moe zero graph");
+            velri_model_builder *mb = nullptr;
+            CHECK_OK(velri_mb_create(g, &man, d, d, nullptr, nullptr, &mb), "moe zero mb");
+
+            qtest_single_dev_consumer cinfo = {.dev = d};
+            velri_format_attach_opts aopts = {
+                .disabled_provider_mask = 0ULL,
+                .query_consumers = qtest_single_dev_query_consumers,
+                .query_consumers_user = &cinfo,
+            };
+            velri_format_builder_ctx bctx;
+            memset(&bctx, 0, sizeof(bctx));
+            CHECK_RC(vt->attach_builder(rd, vl_ctx, mb, &aopts, &bctx), "moe zero attach");
+
+            velri_builder *gb = velri_mb_compute(mb);
+            const size_t xd[3] = {T_Z, R_Z, K_Z};
+            const size_t idd[2] = {T_Z, R_Z};
+            velri_tensor x_t = velri_b_input(gb, VELRI_DTYPE_F32, 3U, xd);
+            velri_tensor ids_t = velri_b_input(gb, VELRI_DTYPE_I32, 2U, idd);
+            velri_tensor wt_t = velri_b_input(gb, VELRI_DTYPE_F32, 2U, idd);
+            x_t.is_seq_dynamic = true;
+            ids_t.is_seq_dynamic = true;
+            wt_t.is_seq_dynamic = true;
+
+            velri_tensor y_scratch = VELRI_TENSOR_NONE;
+            CHECK(velri_mb_try_custom_moe_linear(mb, "model.layers.0.mlp.experts", "down_proj", E_Z,
+                                                 x_t, ids_t, wt_t, M_Z, true, &y_scratch) &&
+                      y_scratch.valid,
+                  "moe zero custom op");
+            velri_tensor y_out_t =
+                velri_b_output(gb, VELRI_DTYPE_F32, y_scratch.rank, y_scratch.dims);
+            velri_op_desc copy_op;
+            memset(&copy_op, 0, sizeof(copy_op));
+            copy_op.kind = VELRI_OP_VEC_AXPBY;
+            copy_op.dynamic_seq = true;
+            copy_op.num_inputs = 1U;
+            copy_op.num_outputs = 1U;
+            for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) copy_op.inputs[i] = VELRI_INVALID_ID;
+            copy_op.inputs[0] = y_scratch.view_id;
+            copy_op.outputs[0] = y_out_t.view_id;
+            copy_op.attr.axpby.alpha = 1.0f;
+            copy_op.attr.axpby.beta = 0.0f;
+            CHECK_OK(velri_graph_add_op(g, &copy_op, d, nullptr), "moe zero copy op");
+            velri_mb_destroy(mb);
+
+            velri_plan *plan = nullptr;
+            CHECK_OK(velri_plan_prepare(vl_ctx, g, nullptr, &plan), "moe zero plan");
+            const char *codecs_name = nullptr;
+            const void *codecs_data = nullptr;
+            size_t codecs_bytes = 0U;
+            CHECK_RC(vt->read_quant_codecs(rd, &codecs_name, &codecs_data, &codecs_bytes),
+                     "moe zero codecs");
+            void **owned = (void **)calloc(man.num_weights ? man.num_weights : 1U, sizeof(void *));
+            CHECK(owned != nullptr, "moe zero owned");
+            for (uint32_t wi = 0U; wi < man.num_weights; ++wi) {
+                const velri_manifest_entry *e = &man.weights[wi];
+                const char *src_name = velri_manifest_weight_source(e);
+                if (strcmp(src_name, codecs_name) == 0) {
+                    CHECK_OK(velri_plan_bind_weight_host(plan, e->storage_id, codecs_data,
+                                                         codecs_bytes),
+                             "moe zero bind codecs");
+                    continue;
+                }
+                size_t bytes = velri_dtype_bytes(e->dtype);
+                for (uint32_t k = 0U; k < e->rank; ++k) bytes *= e->dims[k];
+                void *buf = velri_os_aligned_alloc(64U, bytes);
+                CHECK(buf != nullptr, "moe zero alloc w");
+                CHECK_RC(vt->materialize_weight(rd, src_name, e->dtype, e->rank, e->dims, buf,
+                                                bytes),
+                         "moe zero mat w");
+                CHECK_OK(velri_plan_bind_weight_host(plan, e->storage_id, buf, bytes),
+                         "moe zero bind w");
+                owned[wi] = buf;
+            }
+
+            velri_slot *slot = nullptr;
+            CHECK_OK(velri_slot_create(plan, &slot), "moe zero slot");
+            float y_buf[T_Z * M_Z];
+            velri_step_params sp = {.has_seq_len = true, .seq_len_override = T_Z};
+            CHECK_OK(velri_slot_bind_host(slot, x_t.storage_id, x_host, sizeof(x_host)),
+                     "moe zero bind x");
+            CHECK_OK(velri_slot_bind_host(slot, y_out_t.storage_id, y_buf, sizeof(y_buf)),
+                     "moe zero bind y");
+
+            /* Step 1: valid ids & weights -> dirty scratch with non-zero values */
+            CHECK_OK(velri_slot_bind_host(slot, ids_t.storage_id, ids_valid, sizeof(ids_valid)),
+                     "moe zero bind ids_valid");
+            CHECK_OK(velri_slot_bind_host(slot, wt_t.storage_id, wt_valid, sizeof(wt_valid)),
+                     "moe zero bind wt_valid");
+            CHECK_OK(velri_slot_run(slot, &sp, nullptr), "moe zero run 1");
+            float max_abs = 0.0f;
+            for (size_t i = 0U; i < T_Z * M_Z; ++i) {
+                if (fabsf(y_buf[i]) > max_abs) max_abs = fabsf(y_buf[i]);
+            }
+            CHECK(max_abs > 1e-5f, "moe zero step 1 produced non-zero output");
+
+            /* Step 2: ALL slots == -1 on SAME slot -> MUST overwrite output with exact 0.0f */
+            for (size_t i = 0U; i < T_Z * M_Z; ++i) y_buf[i] = 777.0f;
+            CHECK_OK(velri_slot_bind_host(slot, ids_t.storage_id, ids_all_neg, sizeof(ids_all_neg)),
+                     "moe zero bind ids_all_neg");
+            CHECK_OK(velri_slot_run(slot, &sp, nullptr), "moe zero run 2 (all -1)");
+            for (size_t i = 0U; i < T_Z * M_Z; ++i) {
+                CHECK(y_buf[i] == 0.0f, "reduce_sum all ids==-1 wrote exact 0.0f");
+            }
+
+            /* Step 3: re-dirty scratch with non-zero output */
+            CHECK_OK(velri_slot_bind_host(slot, ids_t.storage_id, ids_valid, sizeof(ids_valid)),
+                     "moe zero bind ids_valid 2");
+            CHECK_OK(velri_slot_run(slot, &sp, nullptr), "moe zero run 3");
+            max_abs = 0.0f;
+            for (size_t i = 0U; i < T_Z * M_Z; ++i) {
+                if (fabsf(y_buf[i]) > max_abs) max_abs = fabsf(y_buf[i]);
+            }
+            CHECK(max_abs > 1e-5f, "moe zero step 3 produced non-zero output");
+
+            /* Step 4: ALL wt == 0.0f on SAME slot -> MUST overwrite output with exact 0.0f */
+            for (size_t i = 0U; i < T_Z * M_Z; ++i) y_buf[i] = 888.0f;
+            CHECK_OK(velri_slot_bind_host(slot, wt_t.storage_id, wt_all_zero, sizeof(wt_all_zero)),
+                     "moe zero bind wt_all_zero");
+            CHECK_OK(velri_slot_run(slot, &sp, nullptr), "moe zero run 4 (all wt==0)");
+            for (size_t i = 0U; i < T_Z * M_Z; ++i) {
+                CHECK(y_buf[i] == 0.0f, "reduce_sum all wt==0.0f wrote exact 0.0f");
+            }
+
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            for (uint32_t wi = 0U; wi < man.num_weights; ++wi) velri_os_aligned_free(owned[wi]);
+            free(owned);
+            velri_manifest_destroy(&man);
+            velri_graph_destroy(g);
+        }
+
+        vt->close(rd);
+        for (uint32_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+        free(list.items);
+        remove(vpath_zero);
+    }
+
+    velri_context_destroy(vl_ctx);
+    printf("  [PASS] Packed MoE negative validate_bind (both orders), padded_k>4096 fallback, "
+           "and reduce_sum all-masked/zero-weight zeroing across %u device(s)\n",
+           ndev);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--verify-vtq") == 0) {
         verify_vtq_file_against_ref(argv[2], argv[3]);
@@ -2083,6 +3620,10 @@ int main(int argc, char **argv) {
     velri_context_destroy(ctx);
     test_vtq_trellis_custom_op_fallback_parity();
     test_vtq_weight_type_ignores_i8_tables();
-    printf("ALL Stage 1+2+3+F4 VTQ plugin, quantization & fallback tests PASSED!\n");
+    test_vtq_disk_streaming_e2e();
+    test_vtq_v2_canonical_int_buffers_and_rope_params();
+    test_vtq_packed_moe_parity();
+    test_vtq_packed_moe_edge_and_negative();
+    printf("ALL Stage 1+2+3+F4+11.2+11.3 VTQ plugin, quantization, MoE & fallback tests PASSED!\n");
     return 0;
 }

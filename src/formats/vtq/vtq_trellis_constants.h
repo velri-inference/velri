@@ -40,4 +40,41 @@
 #define VTQ_TRELLIS_CODEC_OFF_HW_TB       96U
 #define VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT  128U
 
+/* Packed Routed MoE (`vtq.moe_trellis_16x256`) POD metadata layout constants. */
+#define VTQ_MOE_META_MAGIC_VAL            0x31454F4DU /* "MOE1" */
+#define VTQ_MOE_META_HDR_BYTES_VAL        64U
+#define VTQ_MOE_EXPERT_DESC_BYTES_VAL     32U
+#define VTQ_MOE_MAX_SMEM_K_VAL            4096U
+#define VTQ_MOE_MAX_CPU_K_VAL             8192U
+
+#define VTQ_MOE_HDR_OFF_MAGIC             0U
+#define VTQ_MOE_HDR_OFF_NUM_EXPERTS       4U
+#define VTQ_MOE_HDR_OFF_PADDED_M          8U
+#define VTQ_MOE_HDR_OFF_PADDED_K          12U
+#define VTQ_MOE_HDR_OFF_TOTAL_SLICES      16U
+#define VTQ_MOE_HDR_OFF_SLICE_COLS        20U
+#define VTQ_MOE_HDR_OFF_ROT_KIND          24U
+#define VTQ_MOE_HDR_OFF_ROT_BLOCK_SIZE    28U
+#define VTQ_MOE_HDR_OFF_FLAGS             32U
+#define VTQ_MOE_HDR_OFF_DESCS_OFF         36U
+#define VTQ_MOE_HDR_OFF_SLICES_OFF        40U
+#define VTQ_MOE_HDR_OFF_D_ROW_OFF         44U
+#define VTQ_MOE_HDR_OFF_SUH_OFF           48U
+#define VTQ_MOE_HDR_OFF_TOTAL_META_BYTES  52U
+#define VTQ_MOE_HDR_OFF_TOTAL_DATA_BYTES  56U
+
+#define VTQ_MOE_DESC_OFF_DATA_BYTE_OFF    0U
+#define VTQ_MOE_DESC_OFF_DATA_BYTES       8U
+#define VTQ_MOE_DESC_OFF_SLICE_OFF        12U
+#define VTQ_MOE_DESC_OFF_NUM_SLICES       16U
+#define VTQ_MOE_DESC_OFF_D_ROW_OFF        20U
+#define VTQ_MOE_DESC_OFF_SUH_OFF          24U
+
+#define VTQ_MOE_FLAG_D_ROW_F16            1U
+#define VTQ_MOE_FLAG_HAS_SUH              2U
+#define VTQ_MOE_FLAG_SUH_F16              4U
+#define VTQ_MOE_FLAG_REDUCE_SUM           8U
+#define VTQ_MOE_FLAG_X_IS_3D              16U
+#define VTQ_MOE_FLAG_HAS_WEIGHTS          32U
+
 #endif /* VELRI_FORMATS_VTQ_TRELLIS_CONSTANTS_H */

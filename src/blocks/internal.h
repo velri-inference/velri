@@ -25,6 +25,8 @@ struct velri_model_builder {
     velri_device_id cur_compute_dev;
     velri_placement_resolve_fn resolve_fn;
     void *resolve_user;
+    velri_placement_is_disk_fn is_disk_fn;
+    void *is_disk_user;
 
     const char *scopes[VELRI_BUILDER_MAX_SCOPE_DEPTH];
     uint32_t scope_depth;
@@ -38,6 +40,8 @@ struct velri_model_builder {
     void *custom_linear_user;
     velri_custom_gather_fn custom_gather_fn;
     void *custom_gather_user;
+    velri_custom_moe_linear_fn custom_moe_linear_fn;
+    void *custom_moe_linear_user;
 
     /* Deferred in-place residual add (`pending_res += pending_delta` on `pending_dev`),
      * consumed by the immediately following RMSNorm into `VELRI_REGION_ADD_RMSNORM` or

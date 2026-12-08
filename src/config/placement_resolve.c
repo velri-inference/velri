@@ -65,7 +65,7 @@ static velri_status resolve_spec_to_dev(const velri_context *ctx, velri_device_i
                                         bool has_host_ram_dev, const velri_device_spec *spec,
                                         const char *rule_label, const char *field_name,
                                         velri_device_id *out_dev, char *err_msg, size_t err_cap) {
-    if (spec->kind == VELRI_LOC_UNSET) {
+    if (spec->kind == VELRI_LOC_UNSET || spec->kind == VELRI_LOC_DISK) {
         return VELRI_OK;
     }
     if (spec->kind == VELRI_LOC_RAM) {
@@ -151,6 +151,13 @@ velri_status velri_placement_plan_bind(const velri_engine_config *cfg, const vel
 
     for (uint32_t i = 0U; i < cfg->num_rules; ++i) {
         const velri_placement_rule *rule = &cfg->rules[i];
+        if (rule->store.kind == VELRI_LOC_DISK && !velri_cfg_scope_allows_disk(rule->scope_path)) {
+            velri_set_errf(err_msg, err_cap,
+                           "%s.store: 'disk' storage is only supported on 'input-layer', 'ple', "
+                           "and 'ple.table' scopes",
+                           rule->display_rule);
+            return VELRI_ERR_UNSUPPORTED;
+        }
         velri_status st = resolve_spec_to_dev(ctx, host_dev, has_host, &rule->store,
                                               rule->display_rule, "store", nullptr, err_msg,
                                               err_cap);
@@ -341,11 +348,15 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
 
     velri_status st = VELRI_OK;
     if (found.store) {
-        st = resolve_spec_to_dev(plan->ctx, plan->host_ram_dev, plan->has_host_ram_dev,
-                                 &out->store_spec, out->store_source, "store", &out->store_dev,
-                                 err_msg, err_cap);
-        if (st != VELRI_OK) {
-            return st;
+        if (out->store_spec.kind == VELRI_LOC_DISK) {
+            out->store_is_disk = true;
+        } else {
+            st = resolve_spec_to_dev(plan->ctx, plan->host_ram_dev, plan->has_host_ram_dev,
+                                     &out->store_spec, out->store_source, "store", &out->store_dev,
+                                     err_msg, err_cap);
+            if (st != VELRI_OK) {
+                return st;
+            }
         }
     } else {
         out->store_dev = plan->default_store_dev;
@@ -353,7 +364,7 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
                           sizeof(out->store_source));
     }
 
-    if (velri_cfg_scope_is_store_only(path)) {
+    if (velri_cfg_scope_is_store_only(path) && !out->store_is_disk) {
         out->compute_dev = out->store_dev;
         out->prefill_dev = out->compute_dev;
         fill_device_spec(plan->ctx, out->compute_dev, false, &out->compute_spec);
@@ -374,6 +385,12 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
         out->compute_dev = plan->default_compute_dev;
         fill_default_spec(plan->ctx, out->compute_dev, false, &out->compute_spec,
                           out->compute_source, sizeof(out->compute_source));
+    }
+
+    if (out->store_is_disk) {
+        /* Auxiliary non-table weights (e.g. GPT-2 pos_weight or PLE projections) live on
+         * `compute_dev` so `store_dev` is always a real device ID even on accelerator-only builds. */
+        out->store_dev = out->compute_dev;
     }
 
     if (found.prefill) {
@@ -408,9 +425,21 @@ velri_status velri_placement_builder_cb(const char *scope_path, int32_t layer_id
         *out_compute = ad->is_prefill ? res.prefill_dev : res.compute_dev;
         ad->distinct_compute |= res.prefill_dev != res.compute_dev;
     }
-    if (ad->plan->has_host_ram_dev && res.store_dev == ad->plan->host_ram_dev &&
+    if (!res.store_is_disk && ad->plan->has_host_ram_dev && res.store_dev == ad->plan->host_ram_dev &&
         res.prefill_dev != res.store_dev) {
         ad->prefill_transfers_host_weight = true;
     }
     return VELRI_OK;
+}
+
+bool velri_placement_builder_is_disk_cb(const char *scope_path, int32_t layer_idx, void *user) {
+    velri_placement_builder_adapter *ad = user;
+    if (!ad || !ad->plan) {
+        return false;
+    }
+    velri_resolved_placement res;
+    if (velri_placement_resolve(ad->plan, scope_path, layer_idx, &res, nullptr, 0U) != VELRI_OK) {
+        return false;
+    }
+    return res.store_is_disk;
 }

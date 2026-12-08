@@ -137,6 +137,7 @@ const char *velri_ctx_last_error(const velri_ctx *ctx);
 typedef enum {
     VELRI_ARCH_GPT2 = 0,
     VELRI_ARCH_LLAMA = 1,
+    VELRI_ARCH_QWEN4 = 2,
     VELRI_ARCH_ID_MAX = INT32_MAX /* Upper bound for architecture IDs. */
 } velri_arch;
 
@@ -177,6 +178,16 @@ typedef enum {
     VELRI_ROPE_SCALING_YARN = 3,
     VELRI_ROPE_SCALING_DYNAMIC = 4
 } velri_rope_scaling_type;
+
+enum {
+    VELRI_MAX_LAYERS = 256U,
+    VELRI_MAX_PLE_LAYERS = 8U
+};
+
+typedef enum {
+    VELRI_LAYER_FULL_ATTN = 0,
+    VELRI_LAYER_LINEAR_ATTN = 1
+} velri_layer_type;
 
 typedef struct {
     velri_arch arch;
@@ -223,6 +234,50 @@ typedef struct {
     float rope_yarn_beta_fast;       /* 0.0f => 32.0f */
     float rope_yarn_beta_slow;       /* 0.0f => 1.0f */
     float rope_yarn_mscale;          /* 0.0f => auto */
+
+    /* Hybrid recurrent/attention, Hyper-Connections, MoE, QSA Indexer & PLE (zero-default). */
+    uint8_t layer_types[VELRI_MAX_LAYERS]; /* velri_layer_type per layer (0 = full/indexed, 1 = linear) */
+    uint32_t full_attention_interval;      /* Fallback if layer_types all 0: every N-th layer is full */
+    bool attn_gated_q;                     /* q_proj outputs [q | gate] interleaved per head (2*n_heads*D) */
+
+    /* Hyper-Connections (hc_count <= 1 => standard single residual stream). */
+    uint32_t hc_count;
+    uint32_t hc_lowrank;
+
+    /* Linear attention (GatedDeltaNet). */
+    uint32_t linear_conv_kernel_dim;
+    uint32_t linear_key_head_dim;
+    uint32_t linear_value_head_dim;
+    uint32_t linear_num_key_heads;
+    uint32_t linear_num_value_heads;
+    bool linear_output_gate_sigmoid; /* True => sigmoid (Qwen4); False => hidden_act/silu */
+
+    /* Mixture-of-Experts (num_experts == 0 => dense MLP). */
+    uint32_t num_experts;
+    uint32_t num_experts_per_tok;
+    uint32_t moe_intermediate_size;
+    uint32_t shared_expert_intermediate_size;
+    bool norm_topk_prob;
+    bool has_shared_expert_gate;
+
+    /* QSA Sparse Attention Indexer (indexer_budget == 0 => dense attention). */
+    uint32_t indexer_n_heads;
+    uint32_t indexer_kv_heads;
+    uint32_t indexer_head_dim;
+    uint32_t indexer_budget;
+    uint32_t indexer_compress_ratio;
+
+    /* Optional N-gram Per-Layer Embeddings (ple_num_layers == 0 => disabled). */
+    uint32_t ple_num_layers;
+    uint32_t ple_layer_ids[VELRI_MAX_PLE_LAYERS]; /* 1-indexed HF layer IDs (e.g. [2] => layer 1) */
+    uint32_t ple_embed_dim;
+    uint32_t ple_conv_kernel_size;
+    uint32_t ngram_size;
+    uint32_t heads_per_ngram;
+    uint32_t ngram_vocab_size_base;
+    uint32_t make_ngram_vocab_size_divisible_by;
+    uint32_t ple_seed;
+    int32_t eos_token_id;
 } velri_model_desc;
 
 velri_rc velri_model_create_synthetic(velri_ctx *ctx, const velri_model_desc *desc,
@@ -331,6 +386,7 @@ typedef struct {
     uint32_t num_ram_transfers_decode;
     uint32_t num_ram_transfers_prefill;
     size_t total_physical_bytes; /* Exact de-duplicated concurrent budget (1x weights + 1x state) */
+    size_t disk_bytes;           /* File-backed random-access table bytes (`store: "disk"`, 0 B RAM/VRAM) */
     bool has_distinct_prefill_plan;
     uint32_t max_ctx;
     uint32_t prefill_chunk_size;
@@ -430,7 +486,10 @@ uint32_t velri_session_common_prefix(const velri_session *sess, const int32_t *t
 /* Rewind logical KV length to `prefix_len <= velri_session_kv_len(sess)` without clearing valid
  * earlier KV cache entries, enabling O(delta) prefix-cached prefill. If the model uses a wrapped
  * sliding-window ring KV (`kv_len > sliding_window`) and `prefix_len < kv_len`, falls back safely
- * to a full `velri_session_reset` (leaving `velri_session_kv_len(sess) == 0`). */
+ * to a full `velri_session_reset` (leaving `velri_session_kv_len(sess) == 0`). Returns
+ * `VELRI_RC_ERR_UNSUPPORTED` when `prefix_len > 0` (and `< kv_len`) on models with persistent
+ * recurrent state (e.g. GatedDeltaNet, Conv1D, or PLE), since recurrent states cannot be unwound
+ * mid-sequence; `prefix_len == 0` always resets cleanly. */
 velri_rc velri_session_rewind_to(velri_session *sess, uint32_t prefix_len);
 
 bool velri_session_needs_reset(const velri_session *sess);

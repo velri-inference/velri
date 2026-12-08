@@ -7,10 +7,10 @@
  * Velri Engine Configuration & Cascading Device Placement.
  *
  * Parses JSON configs (via `<velri/json.h>` with 0 external dependencies), validates
- * schema keys, placement locations (`store`: `vram:<index>` | `ram:0`, rejecting unimplemented
- * `disk` with `VELRI_ERR_UNSUPPORTED`; `compute`/`prefill-compute`: `<backend>:<index>`,
- * rejecting ambiguous `device:N`), non-overlapping layer selectors (`"N"`, `"N-M"`),
- * and generic `backends.<name>.*` options validated by each owning backend brick.
+ * schema keys, placement locations (`store`: `vram:<index>` | `ram:0` | `disk` on supported
+ * row-gathered scopes; `compute`/`prefill-compute`: `<backend>:<index>`, rejecting ambiguous
+ * `device:N`), non-overlapping layer selectors (`"N"`, `"N-M"`), and generic `backends.<name>.*`
+ * options validated by each owning backend brick.
  */
 
 enum {
@@ -27,7 +27,8 @@ typedef enum {
     VELRI_LOC_UNSET = 0,
     VELRI_LOC_BACKEND = 1, /* "<backend>:<index>" (compute / prefill-compute only) */
     VELRI_LOC_RAM = 2,     /* "ram:0"             (store-only; maps to host-memory device) */
-    VELRI_LOC_VRAM = 3     /* "vram:<index>"      (store-only; maps to N-th non-host device) */
+    VELRI_LOC_VRAM = 3,    /* "vram:<index>"      (store-only; maps to N-th non-host device) */
+    VELRI_LOC_DISK = 4     /* "disk"              (store-only; random-access row streaming) */
 } velri_loc_kind;
 
 typedef struct {
@@ -115,6 +116,7 @@ typedef struct {
     velri_device_id store_dev;
     velri_device_id compute_dev;
     velri_device_id prefill_dev;
+    bool store_is_disk;
 
     char store_source[VELRI_CFG_RULE_LABEL_MAX];
     char compute_source[VELRI_CFG_RULE_LABEL_MAX];
@@ -166,7 +168,7 @@ velri_status velri_engine_config_parse_backends(const char *json_data, size_t js
                                                 size_t err_cap);
 
 /* Parse a placement location string:
- * - `is_store == true`  (`store`):                     `vram:<index>` or `ram:0`.
+ * - `is_store == true`  (`store`):                     `vram:<index>`, `ram:0`, or `disk`.
  * - `is_store == false` (`compute`/`prefill-compute`): `<backend>:<index>`. */
 velri_status velri_device_spec_parse(const char *text, bool is_store,
                                      velri_device_spec *out_spec, char *err_msg, size_t err_cap);
@@ -197,6 +199,8 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
 
 velri_status velri_placement_builder_cb(const char *scope_path, int32_t layer_idx, void *user,
                                         velri_device_id *out_store, velri_device_id *out_compute);
+
+bool velri_placement_builder_is_disk_cb(const char *scope_path, int32_t layer_idx, void *user);
 
 size_t velri_placement_format_inspect(const velri_placement_plan *plan, uint32_t num_hidden_layers,
                                       const velri_memory_report *mem_report, char *out_buf,

@@ -39,6 +39,7 @@ velri_status velri_cfg_parse_sampling(velri_json_reader *r, velri_sampling_confi
 
 /* Placement tree & selector rules in placement_rules.c */
 bool velri_cfg_scope_is_store_only(const char *scope_path);
+bool velri_cfg_scope_allows_disk(const char *scope_path);
 bool velri_cfg_selector_matches_layer(const velri_layer_selector *sel, uint32_t layer);
 velri_status velri_cfg_parse_model_object(velri_json_reader *r, velri_engine_config *cfg,
                                           char *err_msg, size_t err_cap);

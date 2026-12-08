@@ -50,6 +50,13 @@ velri_rc velri_tokenizer_load_from_tiktoken(const char *tiktoken_data, size_t ti
                                             size_t num_special_tokens, velri_tokenizer **out_tok,
                                             char *err_msg, size_t err_cap);
 
+/* Load a `.tiktoken` rank table paired with HuggingFace `tokenizer_config` (extracting
+ * `pretokenize_regex`, `added_tokens_decoder`, special-token roles, and `chat_template`). */
+velri_rc velri_tokenizer_load_from_tiktoken_hf(const char *tiktoken_data, size_t tiktoken_len,
+                                               const velri_tok_hf_buffers *bufs,
+                                               velri_tokenizer **out_tok, char *err_msg,
+                                               size_t err_cap);
+
 /* Load a SentencePiece `.model` protobuf binary (Unigram or BPE, with Precompiled charsmap). */
 velri_rc velri_tokenizer_load_from_sentencepiece(const uint8_t *model_bytes, size_t model_len,
                                                  velri_tokenizer **out_tok, char *err_msg,

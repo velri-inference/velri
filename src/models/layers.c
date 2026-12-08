@@ -1,7 +1,9 @@
 #include "models/layers.h"
+#include "models/layers/hybrid_internal.h"
 #include "config/placement_scopes.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 velri_tensor velri_layer_embedding(velri_model_builder *b, const velri_model_params *p,
@@ -134,6 +136,177 @@ velri_tensor velri_layers_pre_norm_repeat(velri_model_builder *b, velri_tensor x
             return VELRI_TENSOR_NONE;
         }
     }
+    return (velri_mb_status(b) == VELRI_OK) ? x : VELRI_TENSOR_NONE;
+}
+
+static bool find_ple_ordinal(const velri_model_desc *d, uint32_t layer_idx, uint32_t *out_ord) {
+    for (uint32_t j = 0U; j < d->ple_num_layers; ++j) {
+        if (d->ple_layer_ids[j] == layer_idx + 1U) {
+            *out_ord = j;
+            return true;
+        }
+    }
+    return false;
+}
+
+velri_tensor velri_hybrid_layer_begin(velri_model_builder *b, velri_tensor x, uint32_t layer_idx,
+                                      const velri_model_params *p,
+                                      const velri_hybrid_layer_desc *cfg,
+                                      char lpfx[VELRI_MANIFEST_NAME_MAX], velri_tensor *out_res,
+                                      velri_tensor *out_inj) {
+    const velri_model_desc *d = p->desc;
+    const uint32_t hc_count = (d->hc_count > 1U) ? d->hc_count : 1U;
+    const bool use_hc = (hc_count > 1U);
+    const char *pfx = cfg->prefix ? cfg->prefix : "model.layers";
+
+    int n = snprintf(lpfx, VELRI_MANIFEST_NAME_MAX, "%s.%u", pfx, layer_idx);
+    if (n < 0 || (size_t)n >= VELRI_MANIFEST_NAME_MAX) {
+        velri_mb_set_error(b, VELRI_ERR_OVERFLOW);
+        return VELRI_TENSOR_NONE;
+    }
+
+    /* Optional PLE injection (top-level `ple` / `ple/table` scope, BEFORE token mixer HC). */
+    uint32_t ple_ord = 0U;
+    if (find_ple_ordinal(d, layer_idx, &ple_ord)) {
+        velri_ple_hash_plan hp;
+        velri_status hst = velri_ple_build_hash_plan(d, ple_ord, &hp);
+        if (hst != VELRI_OK) {
+            velri_mb_set_error(b, hst);
+            return VELRI_TENSOR_NONE;
+        }
+        const char *ple_mod = cfg->ple_module ? cfg->ple_module : "ple";
+        const velri_ple_spec ple_spec = {
+            .scope = VELRI_SCOPE_PLE,
+            .table_scope = VELRI_SCOPE_KEY_TABLE,
+            .module_name = ple_mod,
+            .state_prefix = ple_mod,
+            .ple_layer_index = ple_ord,
+            .hc_count = hc_count,
+            .hidden_size = p->hidden_size,
+            .ple_embed_dim = d->ple_embed_dim,
+            .n_heads = hp.n_heads,
+            .table_vocab_size = hp.padded_vocab_size,
+            .conv_kernel_size = d->ple_conv_kernel_size ? d->ple_conv_kernel_size : 4U,
+            .conv_dilation = d->ngram_size ? d->ngram_size : 3U,
+            .max_seq_len = p->max_seq_len,
+            .norm_eps = p->norm_eps,
+            .dtype = p->dtype,
+        };
+        x = velri_block_ple(b, x, lpfx, &ple_spec);
+        if (velri_mb_status(b) != VELRI_OK) {
+            return VELRI_TENSOR_NONE;
+        }
+    }
+
+    velri_mb_push_scope(b, VELRI_SCOPE_HIDDEN_LAYERS);
+    velri_mb_push_layer(b, (int32_t)layer_idx);
+    *out_res = x;
+    *out_inj = VELRI_TENSOR_NONE;
+
+    if (use_hc) {
+        const velri_hc_spec hc_spec = {
+            .scope = nullptr,
+            .hc_count = hc_count,
+            .hc_lowrank = d->hc_lowrank,
+            .eps = p->norm_eps,
+            .dtype = p->dtype,
+            .has_inject = true,
+        };
+        const char *hc_name = cfg->attn_hc_name ? cfg->attn_hc_name : "attn_hyper_connection";
+        return velri_block_hc_mix(b, x, lpfx, hc_name, &hc_spec, out_inj);
+    }
+    const velri_norm_spec norm = {
+        .kind = VELRI_NORM_RMS,
+        .eps = p->norm_eps,
+        .has_bias = false,
+        .rms_unit_offset = d->rms_unit_offset,
+    };
+    return velri_block_norm(b, x, lpfx, cfg->norm1 ? cfg->norm1 : "input_layernorm", &norm);
+}
+
+velri_tensor velri_hybrid_layer_end(velri_model_builder *b, velri_tensor res, velri_tensor tok_out,
+                                    velri_tensor tok_inj, const char *lpfx,
+                                    const velri_model_params *p,
+                                    const velri_hybrid_layer_desc *cfg) {
+    const velri_model_desc *d = p->desc;
+    const uint32_t hc_count = (d->hc_count > 1U) ? d->hc_count : 1U;
+    const bool use_hc = (hc_count > 1U);
+
+    velri_tensor x = use_hc ? velri_block_hc_combine(b, res, tok_out, tok_inj, hc_count)
+                            : velri_b_add_inplace(velri_mb_compute(b), res, tok_out);
+
+    /* Optionally slice [T, ...] -> [1, ...] after token mixer once all caches/states are updated. */
+    if (cfg->last_row_only && x.dims[0] > 1U) {
+        x = velri_b_copy_last_row(velri_mb_graph(b), x);
+    }
+
+    velri_tensor mlp_inj = VELRI_TENSOR_NONE;
+    velri_tensor mlp_in = VELRI_TENSOR_NONE;
+    if (use_hc) {
+        const velri_hc_spec hc_spec = {
+            .scope = nullptr,
+            .hc_count = hc_count,
+            .hc_lowrank = d->hc_lowrank,
+            .eps = p->norm_eps,
+            .dtype = p->dtype,
+            .has_inject = true,
+        };
+        const char *hc_name = cfg->mlp_hc_name ? cfg->mlp_hc_name : "mlp_hyper_connection";
+        mlp_in = velri_block_hc_mix(b, x, lpfx, hc_name, &hc_spec, &mlp_inj);
+    } else {
+        const velri_norm_spec norm = {
+            .kind = VELRI_NORM_RMS,
+            .eps = p->norm_eps,
+            .has_bias = false,
+            .rms_unit_offset = d->rms_unit_offset,
+        };
+        mlp_in = velri_block_norm(b, x, lpfx, cfg->norm2 ? cfg->norm2 : "post_attention_layernorm",
+                                  &norm);
+    }
+
+    velri_tensor mlp_out = VELRI_TENSOR_NONE;
+    if (d->num_experts > 0U) {
+        const velri_moe_spec moe_spec = {
+            .scope = VELRI_SCOPE_KEY_MOE,
+            .routed_scope = VELRI_SCOPE_KEY_ROUTED_EXP,
+            .shared_scope = VELRI_SCOPE_KEY_SHARED_EXP,
+            .router_name = cfg->moe_router ? cfg->moe_router : "mlp.gate",
+            .experts_prefix = cfg->moe_experts ? cfg->moe_experts : "mlp.experts",
+            .shared_prefix = cfg->moe_shared ? cfg->moe_shared : "mlp.shared_expert",
+            .shared_gate_name = d->has_shared_expert_gate
+                                    ? (cfg->moe_shared_gate ? cfg->moe_shared_gate
+                                                            : "mlp.shared_expert_gate")
+                                    : nullptr,
+            .num_experts = d->num_experts,
+            .num_experts_per_tok = d->num_experts_per_tok,
+            .moe_intermediate_size = d->moe_intermediate_size,
+            .shared_intermediate_size = d->shared_expert_intermediate_size,
+            .act = p->hidden_act,
+            .norm_topk_prob = d->norm_topk_prob,
+            .dtype = p->dtype,
+        };
+        mlp_out = velri_block_moe(b, mlp_in, lpfx, &moe_spec);
+    } else {
+        const velri_mlp_spec mlp_spec = {
+            .scope = VELRI_SCOPE_KEY_DENSE_MLP,
+            .gate_name = cfg->mlp_gate ? cfg->mlp_gate : "mlp.gate_proj",
+            .up_name = cfg->mlp_up ? cfg->mlp_up : "mlp.up_proj",
+            .down_name = cfg->mlp_down ? cfg->mlp_down : "mlp.down_proj",
+            .intermediate_size = p->intermediate_size,
+            .act = p->hidden_act,
+            .clamp_limit = p->mlp_clamp,
+            .is_gated = true,
+            .has_bias = p->mlp_bias,
+            .dtype = p->dtype,
+        };
+        mlp_out = velri_block_mlp(b, mlp_in, lpfx, &mlp_spec);
+    }
+
+    x = use_hc ? velri_block_hc_combine(b, x, mlp_out, mlp_inj, hc_count)
+               : velri_b_add_inplace(velri_mb_compute(b), x, mlp_out);
+
+    velri_mb_pop_layer(b);
+    velri_mb_pop_scope(b);
     return (velri_mb_status(b) == VELRI_OK) ? x : VELRI_TENSOR_NONE;
 }
 
@@ -291,4 +464,156 @@ velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t 
 velri_status velri_fill_rope_tables(float *cos_out, float *sin_out, uint32_t max_ctx,
                                     uint32_t rotary_dim, float theta) {
     return velri_fill_rope_tables_ex(cos_out, sin_out, max_ctx, rotary_dim, theta, nullptr);
+}
+
+/* ---- N-gram PLE Prime Table & SplitMix64 Host Hash ---- */
+
+static uint64_t ple_splitmix64(uint64_t x) {
+    x += UINT64_C(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30U)) * UINT64_C(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27U)) * UINT64_C(0x94D049BB133111EB);
+    return x ^ (x >> 31U);
+}
+
+static bool ple_is_prime(uint64_t v) {
+    if (v < 2ULL) {
+        return false;
+    }
+    if ((v & 1ULL) == 0ULL) {
+        return v == 2ULL;
+    }
+    for (uint64_t d = 3ULL; d <= v / d; d += 2ULL) {
+        if ((v % d) == 0ULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t ple_find_nth_prime_after(uint64_t start, uint32_t count) {
+    uint64_t p = start;
+    for (uint32_t i = 0U; i < count; ++i) {
+        p++;
+        while (!ple_is_prime(p)) {
+            p++;
+        }
+    }
+    return p;
+}
+
+velri_status velri_ple_build_hash_plan(const velri_model_desc *desc, uint32_t ple_layer_index,
+                                       velri_ple_hash_plan *out) {
+    if (!desc || !out) {
+        return VELRI_ERR_INVALID;
+    }
+    const uint32_t ngram_size = desc->ngram_size;
+    const uint32_t heads_per = desc->heads_per_ngram;
+    if (ngram_size < 2U || ngram_size > VELRI_MAX_NGRAM_SIZE || heads_per == 0U ||
+        desc->vocab_size == 0U || desc->ngram_vocab_size_base == 0U) {
+        return VELRI_ERR_INVALID;
+    }
+    const uint32_t n_heads = (ngram_size - 1U) * heads_per;
+    if (n_heads == 0U || n_heads > VELRI_MAX_PLE_HEADS) {
+        return VELRI_ERR_INVALID;
+    }
+
+    velri_ple_hash_plan plan = {
+        .ple_layer_index = ple_layer_index,
+        .ngram_size = ngram_size,
+        .heads_per_ngram = heads_per,
+        .n_heads = n_heads,
+        .eos_token_id = desc->eos_token_id,
+    };
+
+    const uint64_t max_long = (UINT64_C(1) << 63U) - 1ULL;
+    const uint64_t mult_max = max_long / (uint64_t)desc->vocab_size;
+    const uint64_t half_bound = (mult_max / 2ULL) > 1ULL ? (mult_max / 2ULL) : 1ULL;
+    const uint64_t base_seed =
+        (uint64_t)desc->ple_seed + UINT64_C(10007) * (uint64_t)ple_layer_index;
+    for (uint32_t idx = 0U; idx < ngram_size; ++idx) {
+        uint64_t val = base_seed + UINT64_C(0x9E3779B97F4A7C15) * (uint64_t)(idx + 1U);
+        plan.multipliers[idx] = 2ULL * (ple_splitmix64(val) % half_bound) + 1ULL;
+    }
+
+    uint64_t total_vocab = 0ULL;
+    const uint64_t start_prime_base = (uint64_t)desc->ngram_vocab_size_base - 1ULL;
+    for (uint32_t h = 0U; h < n_heads; ++h) {
+        uint32_t global_h = ple_layer_index * n_heads + h;
+        uint64_t sz = ple_find_nth_prime_after(start_prime_base, global_h + 1U);
+        if (sz > (uint64_t)UINT32_MAX || total_vocab > (uint64_t)UINT32_MAX - sz) {
+            return VELRI_ERR_OVERFLOW;
+        }
+        plan.vocab_sizes[h] = sz;
+        plan.offsets[h] = total_vocab;
+        total_vocab += sz;
+    }
+
+    uint64_t div = desc->make_ngram_vocab_size_divisible_by
+                       ? (uint64_t)desc->make_ngram_vocab_size_divisible_by
+                       : 1ULL;
+    uint64_t padded = ((total_vocab + div - 1ULL) / div) * div;
+    if (padded == 0ULL || padded > (uint64_t)INT32_MAX) {
+        return VELRI_ERR_OVERFLOW;
+    }
+    plan.padded_vocab_size = (uint32_t)padded;
+    *out = plan;
+    return VELRI_OK;
+}
+
+void velri_ple_hash_chunk(const velri_ple_hash_plan *plan, const int32_t *committed_tokens,
+                          uint32_t kv_pos, const int32_t *chunk_tokens, uint32_t num_tokens,
+                          int32_t *out_row_ids, bool head_major, uint32_t head_stride) {
+    if (!plan || !chunk_tokens || !out_row_ids || num_tokens == 0U) {
+        return;
+    }
+    const uint32_t ngram_size = plan->ngram_size;
+    const uint32_t heads_per = plan->heads_per_ngram;
+    const uint32_t n_heads = plan->n_heads;
+    const int32_t eos = plan->eos_token_id;
+    uint64_t ctx[VELRI_MAX_NGRAM_SIZE];
+
+    for (uint32_t i = 0U; i < num_tokens; ++i) {
+        ctx[0] = (uint64_t)(uint32_t)chunk_tokens[i];
+        bool cut = false;
+        for (uint32_t s = 1U; s < ngram_size; ++s) {
+            if (cut) {
+                ctx[s] = (uint64_t)(uint32_t)eos;
+                continue;
+            }
+            int32_t prev = eos;
+            if (i >= s) {
+                prev = chunk_tokens[i - s];
+            } else {
+                uint32_t back = s - i;
+                if (committed_tokens && kv_pos >= back) {
+                    prev = committed_tokens[kv_pos - back];
+                } else {
+                    cut = true;
+                    ctx[s] = (uint64_t)(uint32_t)eos;
+                    continue;
+                }
+            }
+            if (prev == eos) {
+                cut = true;
+                ctx[s] = (uint64_t)(uint32_t)eos;
+            } else {
+                ctx[s] = (uint64_t)(uint32_t)prev;
+            }
+        }
+
+        uint64_t mixed = ctx[0] * plan->multipliers[0];
+        for (uint32_t n = 2U; n <= ngram_size; ++n) {
+            mixed ^= ctx[n - 1U] * plan->multipliers[n - 1U];
+            uint32_t base_h = (n - 2U) * heads_per;
+            for (uint32_t g = 0U; g < heads_per; ++g) {
+                uint32_t hi = base_h + g;
+                int32_t row_id = (int32_t)((mixed % plan->vocab_sizes[hi]) + plan->offsets[hi]);
+                if (head_major) {
+                    out_row_ids[(size_t)hi * (size_t)head_stride + (size_t)i] = row_id;
+                } else {
+                    out_row_ids[(size_t)i * (size_t)n_heads + (size_t)hi] = row_id;
+                }
+            }
+        }
+    }
 }
