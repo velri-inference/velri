@@ -27,7 +27,6 @@ Computation, kernel launch graphs, and device backends live in **`velri-lib/`** 
 | [Performance Methodology](performance.md) | How we measure speed (TFLOPS/TOPS, GB/s), ceiling references, and comparison tables |
 | [Roadmap](roadmap.md) | Milestones from `velri-lib` core and MatOps through regions, C23/GLSL migration, and advanced architectures |
 | [Glossary](glossary.md) | Terminology specific to Velri, `velri-lib`, kernels, and target model architectures |
-| [Model Architecture Reference](models/README.md) | Family specifications (`Gemma 4`, `Qwen3.5 / Next`, `Qwen3.8-Flash-Next`, etc.; not a list of working models) |
 
 ### Computation Library (`velri-lib/docs/EN/`)
 | Document | Contents |

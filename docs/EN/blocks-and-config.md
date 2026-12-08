@@ -59,7 +59,7 @@ Attention descriptions separate five independent concerns:
 5. **State storage** (see [K/V roles in Velri-lib](../../velri-lib/docs/EN/architecture.md#3-memory-views-and-kv-roles)): separate buffers, one shared buffer, `V`-only storage with `K = RoPE(V * w_k)` derivation, or recurrent `GDN` state.
 
 ### Checklist for adding a new model
-1. Document exact formulas, parameters, weights, and state updates (see [models/README.md](models/README.md)).
+1. Document exact formulas, parameters, weights, and state updates.
 2. Implement metadata parsing and checkpoint tensor-name mapping in the family adapter.
 3. Assemble layers and auxiliary branches from reusable blocks (adding any missing general operation + C23 reference to `velri-lib`).
 4. Verify logits and state evolution across multiple steps against an independent reference, including prefill vs. decode equivalence and zero stray allocations.

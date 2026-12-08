@@ -36,7 +36,6 @@
 - [TinyLlama W8A8 64-Token Decode Report (EN)](https://github.com/velri-inference/velri/blob/main/docs/performance/decode64/README.EN.md): Full CPU (9950X) and Vulkan (RTX 5070 Ti) decode benchmark and reproduction commands.
 - [Roadmap (EN)](https://github.com/velri-inference/velri/blob/main/docs/EN/roadmap.md): Implementation stages and acceptance criteria.
 - [Glossary (EN)](https://github.com/velri-inference/velri/blob/main/docs/EN/glossary.md): Terminology for Velri, `velri-lib`, kernels, and target architectures.
-- [Model Architectures Reference (EN)](https://github.com/velri-inference/velri/blob/main/docs/EN/models/README.md): Reference specs for Gemma 4, Qwen3.5/Next, and related families.
 
 ## Velri Ecosystem
 
