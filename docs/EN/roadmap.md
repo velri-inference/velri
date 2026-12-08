@@ -38,7 +38,7 @@ Streaming C23 JSON & cascading placement (`src/json/json.c`, `src/config/`), dec
 ---
 
 ### Stage 4 *(Completed)* — Real Models and Applications
-Plug-in weight formats (`src/formats/<name>/`, starting with `.vtq`), typed-source BPE tokenizer (`src/tokenizer/`), real weight binding for GPT-2 and Llama/Qwen2 family adapters, UNIX CLI (`apps/cli`) and OpenAI-compatible HTTP server with chat templates (`apps/oai`).
+Plug-in weight formats (`src/formats/<name>/`, starting with `.vtq`), tokenizer (`src/tokenizer/`), real weight binding for GPT-2 and Llama/Qwen2 family adapters, UNIX CLI (`apps/cli`), and OpenAI-compatible HTTP/SSE server (`apps/oai`) with chat templates, client-disconnect cancellation, paged-KV continuous batching (`velri_batch_engine`), and **KV Prefix Reuse**: O(delta) session rewind (`velri_session_common_prefix` / `velri_session_rewind_to`), O(1) LRU paged-KV prefix block cache with cross-request zero-copy deduplication, and `prompt_tokens_details.cached_tokens` reporting.
 
 ---
 
@@ -117,4 +117,4 @@ MoE first (new atomic MatOps such as `TOPK`, expert-indexed linear, weighted com
 - **Portability:** AArch64/RISC-V builds and QEMU tests, Windows (Clang + native worker pool), Android NDK, guard-page contract tests for CPU kernels.
 - **Vulkan breadth:** measurements across GPU vendors and Android; clean Vulkan validation and synchronization layers.
 - **Hybrid execution:** disk-backed tables (PLE), transfer p50/p99 latencies, peak-memory verification across `vram`/`ram`/`disk` placements.
-- **Serving:** multi-request batching, prefix reuse, speculative decoding (`MTP`), multimodal encoders (`ViT`, `Conformer`), bounded queues with backpressure and cancellation on client disconnect.
+- **Serving:** speculative decoding (`MTP`), multimodal encoders (`ViT`, `Conformer`), adaptive backpressure queue policies. *(Paged-KV continuous batching, O(1) LRU prefix reuse, and client-disconnect cancellation are already implemented in `velri_batch_engine` and `apps/oai/`.)*

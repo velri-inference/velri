@@ -19,7 +19,8 @@ Long-lived objects are opaque C handles with paired create/destroy functions:
 | `Context` | Owns the `velri-lib` device context, CPU pool, and platform resources. Must outlive all dependent objects |
 | `Model` | Holds configuration, weights, and immutable prepared representations. Shared across multiple sessions |
 | `Program` | Holds a validated, prepared execution plan for a specific `Model`, `Context`, and workload limits |
-| `Session` | Holds mutable sequence state (history, KV/GDN state) and reserved execution slots |
+| `Session` | Holds mutable sequence state (history, KV/GDN state), execution slots, and O(delta) prefix reuse (`velri_session_common_prefix` / `velri_session_rewind_to`) |
+| `BatchEngine` | Shared paged-KV block pool with O(1) LRU prefix-block caching, zero-copy cross-request block deduplication, and ragged continuous batching (`velri_batch_seq_alloc` / `velri_batch_step`) |
 
 Destroying an object that still has live dependents (e.g., destroying `Context` while a `Session` is alive) returns an explicit error. Public headers never expose `VkBuffer`, SIMD, or third-party types. A stable binary ABI is not promised in v1.
 
