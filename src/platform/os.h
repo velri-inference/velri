@@ -101,4 +101,7 @@ void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes
  * `[offset, offset + bytes)` (aligned outward to full page boundaries). Safe no-op if unsupported. */
 void velri_sys_mmap_prefetch(const velri_sys_mmap *map, size_t offset, size_t bytes);
 
+/* Create directory `path` if it does not already exist (UTF-8). Returns true on success or exists. */
+bool velri_sys_mkdir(const char *path);
+
 #endif /* VELRI_ENGINE_PLATFORM_OS_H */

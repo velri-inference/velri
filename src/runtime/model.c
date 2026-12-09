@@ -296,7 +296,7 @@ velri_rc velri_model_load_file(velri_ctx *ctx, const char *path, velri_model **o
                     ctx, "model_load_file: ring-quantized tensors are not yet supported");
                 return VELRI_RC_ERR_UNSUPPORTED;
             }
-            if (meta.has_quantized_weights && !has_codecs) {
+            if (meta.has_quantized_weights && vt->read_quant_codecs && !has_codecs) {
                 vt->close(reader);
                 velri_rt_ctx_set_error(
                     ctx, "model_load_file: quantized container is missing quantization.formats codecs");

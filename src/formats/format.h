@@ -137,6 +137,9 @@ typedef struct {
 typedef struct velri_format_vtable {
     const char *name;
     bool (*probe)(const uint8_t *magic, size_t magic_len);
+    /* Optional directory probe for multi-file container layouts (e.g. HuggingFace EXL3
+     * safetensors directories). Invoked by `velri_format_probe_file` when `path` is a directory. */
+    bool (*probe_dir)(const char *dir_path);
     velri_rc (*open)(const char *path, velri_format_reader **out_reader, char *err_msg,
                      size_t err_cap);
     velri_rc (*read_desc)(const velri_format_reader *reader, velri_model_desc *out_desc,
@@ -261,5 +264,14 @@ velri_rc velri_format_rc_from_status(velri_status st);
 velri_rc velri_tokenizer_load_from_metadata(const velri_format_metadata *meta,
                                             velri_tokenizer **out_tok, char *err_msg,
                                             size_t err_cap);
+
+/* Parse a HuggingFace `config.json` UTF-8 slice into a typed `velri_model_desc` using the
+ * registered architecture policies and `detect_from_tensors` probe (shared across HF-based
+ * weight formats such as `.vtq` and `exl3`). Does not set `out_desc->weight_type` or
+ * `out_desc->is_quantized` — caller sets format-specific weight precision metadata. */
+velri_rc velri_format_read_hf_desc(const char *config_json, size_t config_len,
+                                   const velri_format_vtable *vt,
+                                   const velri_format_reader *reader, velri_model_desc *out_desc,
+                                   char *err_msg, size_t err_cap);
 
 #endif /* VELRI_FORMATS_FORMAT_H */

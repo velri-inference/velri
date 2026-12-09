@@ -296,7 +296,7 @@ static void format_ctx_device_store(const velri_ctx *ctx, uint32_t dev_id, char 
 
 static const char *model_weight_label(const velri_model_desc *md) {
     if (md && md->is_quantized) {
-        return "VTQ-Trellis";
+        return "Quantized";
     }
     return dtype_name(md ? md->weight_type : VELRI_TYPE_F32);
 }

@@ -360,3 +360,17 @@ void velri_sys_mmap_prefetch(const velri_sys_mmap *map, size_t offset, size_t by
     (void)offset;
     (void)bytes;
 }
+
+bool velri_sys_mkdir(const char *path) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    wchar_t *wpath = utf8_to_wide(path);
+    if (!wpath) {
+        return false;
+    }
+    BOOL ok = CreateDirectoryW(wpath, nullptr);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    free(wpath);
+    return ok != FALSE || err == ERROR_ALREADY_EXISTS;
+}
