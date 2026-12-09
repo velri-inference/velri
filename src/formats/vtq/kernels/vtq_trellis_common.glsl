@@ -59,6 +59,9 @@ float vtq_read_f16_or_f32(uint64_t base, uint idx, bool is_f16) {
         uint bits = uint(b.v[0]) | (uint(b.v[1]) << 8u);
         return unpackHalf2x16(bits).x;
     }
+    if ((uint(base) & 3u) == 0u) {
+        return PtrF32RO(base + uint64_t(idx) * 4ul).v[0];
+    }
     PtrU8RO b = PtrU8RO(base + uint64_t(idx) * 4ul);
     uint bits = uint(b.v[0]) | (uint(b.v[1]) << 8u) |
                 (uint(b.v[2]) << 16u) | (uint(b.v[3]) << 24u);
@@ -93,34 +96,9 @@ void vtq_galois_swar16_nl16(uint bits25, out uint lb0, out uint lb1, out uint lb
     lb3 = b_com ^ (bits25 >> 4u) ^ (bits25 >> 5u) ^ (bits25 >> 8u);
 }
 
-/* Unified fast-mode IDs covering ALL 20 `nl==16` VTQ format codes (100% uvec4 + SWAR). */
-const uint kVtqFastNone    = 0u;
-const uint kVtqFastK3Plain = 1u; /* VTQ_300 (code 31): k=3, GENERAL_EO_LSB, PLAIN */
-const uint kVtqFastK3Frac  = 2u; /* VTQ_225/250/275:   k=3, GENERAL_EO_LSB, GOSSET84/D4/D4_EQ */
-const uint kVtqFastK4Frac  = 3u; /* VTQ_325/350/375:   k=4, GENERAL_EO_LSB, GOSSET84/D4/D4_EQ */
-const uint kVtqFastK4U2    = 4u; /* VTQ_400 (code 40): k=4, EO_U2, PLAIN */
-const uint kVtqFastK5Frac  = 5u; /* VTQ_425/450/475:   k=5, GENERAL_EO_LSB, GOSSET84/D4/D4_EQ */
-const uint kVtqFastK5U2Eo  = 6u; /* VTQ_500 (code 51): k=5, EO_U2_EO, PLAIN */
-const uint kVtqFastK6Frac  = 7u; /* VTQ_550/575:       k=6, GENERAL_EO_LSB, GOSSET84/D4/D4_EQ */
-const uint kVtqFastK6U4    = 8u; /* VTQ_600 (code 60): k=6, EO_U4, PLAIN */
-const uint kVtqFastK2Frac  = 9u; /* VTQ_150/175:       k=2, LSB_ONLY, GOSSET84/D4/D4_EQ */
-const uint kVtqFastK2Plain = 10u;/* VTQ_200 (code 20): k=2, EO1, PLAIN */
-
-uint vtq_classify_fast_mode(uint k_bits, uint frac_kind, uint nl, uint h_bits, uint u_layout) {
-    if (nl != 16u || h_bits < 1u || h_bits > 3u) return kVtqFastNone;
-    if (u_layout == kVtqUGeneralEoLsb) {
-        if (k_bits == 3u) return (frac_kind == kVtqFracPlain) ? kVtqFastK3Plain : kVtqFastK3Frac;
-        if (k_bits == 4u && frac_kind != kVtqFracPlain) return kVtqFastK4Frac;
-        if (k_bits == 5u && frac_kind != kVtqFracPlain) return kVtqFastK5Frac;
-        if (k_bits == 6u && frac_kind != kVtqFracPlain) return kVtqFastK6Frac;
-        return kVtqFastNone;
-    }
-    if (u_layout == kVtqUEoU2 && k_bits == 4u) return kVtqFastK4U2;
-    if (u_layout == kVtqUEoU2Eo && k_bits == 5u) return kVtqFastK5U2Eo;
-    if (u_layout == kVtqUEoU4 && k_bits == 6u) return kVtqFastK6U4;
-    if (u_layout == kVtqULsbOnly && k_bits == 2u && frac_kind != kVtqFracPlain) return kVtqFastK2Frac;
-    if (u_layout == kVtqUEo1 && k_bits == 2u) return kVtqFastK2Plain;
-    return kVtqFastNone;
+/* True for ALL 20 nl==16 VTQ format codes (100% uvec4 + unified SWAR). */
+bool vtq_is_fast_nl16(uint k_bits, uint nl, uint h_bits) {
+    return (nl == 16u) && (k_bits >= 2u) && (k_bits <= 6u) && (h_bits >= 1u) && (h_bits <= 3u);
 }
 
 /* Aligned 32-bit gain-index header reader for h_bits in {1, 2, 3} (st and hdr_off are 16B-aligned). */
@@ -144,131 +122,26 @@ uint vtq_read_hdr_g_idx_u32(uint64_t st, uint hdr_off, uint h_bits, uint g, uint
     return ((w0 >> (16u + r)) & 1u) | (((w1 >> r) & 1u) << 1u) | (((w1 >> (16u + r)) & 1u) << 2u);
 }
 
-/* SWAR 4-weight byte-packed LUT index builders covering ALL nl==16 formats (k=2..6). */
-uint vtq_swar_idx4_k2(uint lb0, uint lb1, uint lb2, uint lb3, uint lsb16, uint sh0) {
-    return (((((lsb16 >> sh0) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u) |
-           (((((lb0 >> sh0) & 0xFu) * 0x08040201u) >> 2u) & 0x02020202u) |
-           (((((lb1 >> sh0) & 0xFu) * 0x08040201u) >> 1u) & 0x04040404u) |
-           ((((lb2 >> sh0) & 0xFu) * 0x08040201u) & 0x08080808u) |
-           ((((lb3 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u);
-}
-
-uint vtq_swar_idx4_k2_plain(uint lb0, uint lb1, uint lb2, uint lb3, uint w_e0, uint p, uint sh0) {
-    return ((w_e0 >> p) & 0x01010101u) |
-           (((((lb0 >> sh0) & 0xFu) * 0x08040201u) >> 2u) & 0x02020202u) |
-           (((((lb1 >> sh0) & 0xFu) * 0x08040201u) >> 1u) & 0x04040404u) |
-           ((((lb2 >> sh0) & 0xFu) * 0x08040201u) & 0x08080808u) |
-           ((((lb3 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u);
-}
-
-uint vtq_swar_idx4_k3_plain(uint lb0, uint lb1, uint lb2, uint lb3,
-                            uint w_e1, uint w_e0, uint p, uint sh0) {
-    uint idx4 = ((w_e0 >> p) & 0x01010101u) | (((w_e1 >> p) & 0x01010101u) << 1u);
-    idx4 |= (((((lb0 >> sh0) & 0xFu) * 0x08040201u) >> 1u) & 0x04040404u) |
-            ((((lb1 >> sh0) & 0xFu) * 0x08040201u) & 0x08080808u) |
-            ((((lb2 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u) |
-            ((((lb3 >> sh0) & 0xFu) * 0x20100804u) & 0x20202020u);
-    return idx4;
-}
-
-uint vtq_swar_idx4_k3(uint lb0, uint lb1, uint lb2, uint lb3, uint lsb16,
-                      uint w_e1, uint p, uint sh0) {
-    uint idx4 = ((((lsb16 >> sh0) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u;
-    idx4 |= (((w_e1 >> p) & 0x01010101u) << 1u);
-    idx4 |= (((((lb0 >> sh0) & 0xFu) * 0x08040201u) >> 1u) & 0x04040404u) |
-            ((((lb1 >> sh0) & 0xFu) * 0x08040201u) & 0x08080808u) |
-            ((((lb2 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u) |
-            ((((lb3 >> sh0) & 0xFu) * 0x20100804u) & 0x20202020u);
-    return idx4;
-}
-
-uint vtq_swar_idx4_k4(uint lb0, uint lb1, uint lb2, uint lb3, uint lsb16,
-                      uint w_e2, uint w_e1, uint p, uint sh0) {
-    uint idx4 = ((((lsb16 >> sh0) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u;
-    idx4 |= (((w_e1 >> p) & 0x01010101u) << 1u) | (((w_e2 >> p) & 0x01010101u) << 2u);
-    idx4 |= ((((lb0 >> sh0) & 0xFu) * 0x08040201u) & 0x08080808u) |
-            ((((lb1 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u) |
-            ((((lb2 >> sh0) & 0xFu) * 0x20100804u) & 0x20202020u) |
-            ((((lb3 >> sh0) & 0xFu) * 0x40201008u) & 0x40404040u);
-    return idx4;
-}
-
-uint vtq_swar_idx4_k4_u2(uint lb0, uint lb1, uint lb2, uint lb3,
-                         uint w_e2, uint w_u2, uint p, uint k2sh, uint sh0) {
-    uint idx4 = ((w_u2 >> k2sh) & 0x03030303u) | (((w_e2 >> p) & 0x01010101u) << 2u);
-    idx4 |= ((((lb0 >> sh0) & 0xFu) * 0x08040201u) & 0x08080808u) |
-            ((((lb1 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u) |
-            ((((lb2 >> sh0) & 0xFu) * 0x20100804u) & 0x20202020u) |
-            ((((lb3 >> sh0) & 0xFu) * 0x40201008u) & 0x40404040u);
-    return idx4;
-}
-
-uint vtq_swar_idx4_k5(uint lb0, uint lb1, uint lb2, uint lb3, uint lsb16,
-                      uint w_e3, uint w_e2, uint w_e1, uint p, uint sh0) {
-    uint idx4 = ((((lsb16 >> sh0) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u;
-    idx4 |= (((w_e1 >> p) & 0x01010101u) << 1u) | (((w_e2 >> p) & 0x01010101u) << 2u) |
-            (((w_e3 >> p) & 0x01010101u) << 3u);
-    idx4 |= ((((lb0 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u) |
-            ((((lb1 >> sh0) & 0xFu) * 0x20100804u) & 0x20202020u) |
-            ((((lb2 >> sh0) & 0xFu) * 0x40201008u) & 0x40404040u) |
-            ((((lb3 >> sh0) & 0xFu) * 0x80402010u) & 0x80808080u);
-    return idx4;
-}
-
-uint vtq_swar_idx4_k5_u2eo(uint lb0, uint lb1, uint lb2, uint lb3,
-                           uint w_e3, uint w_e2, uint w_u2, uint p, uint k2sh, uint sh0) {
-    uint idx4 = ((w_u2 >> k2sh) & 0x03030303u) | (((w_e2 >> p) & 0x01010101u) << 2u) |
-                (((w_e3 >> p) & 0x01010101u) << 3u);
-    idx4 |= ((((lb0 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u) |
-            ((((lb1 >> sh0) & 0xFu) * 0x20100804u) & 0x20202020u) |
-            ((((lb2 >> sh0) & 0xFu) * 0x40201008u) & 0x40404040u) |
-            ((((lb3 >> sh0) & 0xFu) * 0x80402010u) & 0x80808080u);
-    return idx4;
-}
-
 /* Spread 4 bits (b0..b3) to reversed nibble positions {12, 8, 4, 0} for D4/D4_EQ SWAR LSB. */
 uint vtq_spread4_rev(uint b) {
     return ((b & 1u) << 12u) | ((b & 2u) << 7u) | ((b & 4u) << 2u) | ((b >> 3u) & 1u);
 }
 
-/* Compute 16-bit LSB mask (bit 15-j = col j) for GOSSET84, D4, or D4_EQ in one shot. */
-uint vtq_lsb16_u32(uint64_t lsb_plane, uint frac_kind, uint g, uint r) {
-    PtrU8RO p = PtrU8RO(lsb_plane);
-    if (frac_kind == kVtqFracGosset84) {
-        uint hb = uint(p.v[(g << 4u) + r]);
-        return (vtq_ham_cw8(hb & 0x0Fu) << 8u) | vtq_ham_cw8(hb >> 4u);
-    }
-    uint byte_idx = (g << 3u) + (r >> 1u);
-    uint sh = (r & 1u) << 2u;
-    uint b0 = (uint(p.v[byte_idx]) >> sh) & 0x0Fu;
-    if (frac_kind == kVtqFracD4) {
-        uint b1 = (uint(p.v[128u + byte_idx]) >> sh) & 0x0Fu;
-        uint b2 = (uint(p.v[256u + byte_idx]) >> sh) & 0x0Fu;
-        uint b3 = b0 ^ b1 ^ b2;
-        return (vtq_spread4_rev(b0) << 3u) | (vtq_spread4_rev(b1) << 2u) |
-               (vtq_spread4_rev(b2) << 1u) | vtq_spread4_rev(b3);
-    }
-    return vtq_spread4_rev(b0) * 0xFu;
+/* Spread 16-bit LSB mask (bit 15-j = col j) into 16 byte-packed {0,1} lanes in uvec4. */
+uvec4 vtq_spread_lsb16_u4(uint lsb16) {
+    return uvec4(
+        ((((lsb16 >> 12u) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u,
+        ((((lsb16 >>  8u) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u,
+        ((((lsb16 >>  4u) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u,
+        (((lsb16          & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u);
 }
 
-/* SWAR 4-weight byte-packed label & u builders for k=6 (9-bit LUT index: (lb << 5) | u). */
+/* SWAR 4-weight byte-packed Galois-1024 label builder (nl==16, each byte in 0..15). */
 uint vtq_swar_lb4_nl16(uint lb0, uint lb1, uint lb2, uint lb3, uint sh0) {
     return (((((lb0 >> sh0) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u) |
            (((((lb1 >> sh0) & 0xFu) * 0x08040201u) >> 2u) & 0x02020202u) |
            (((((lb2 >> sh0) & 0xFu) * 0x08040201u) >> 1u) & 0x04040404u) |
            ((((lb3 >> sh0) & 0xFu) * 0x08040201u) & 0x08080808u);
-}
-
-uint vtq_swar_u4_k6(uint lsb16, uint w_e4, uint w_e3, uint w_e2, uint w_e1, uint p, uint sh0) {
-    return (((((lsb16 >> sh0) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u) |
-           (((w_e1 >> p) & 0x01010101u) << 1u) |
-           (((w_e2 >> p) & 0x01010101u) << 2u) |
-           (((w_e3 >> p) & 0x01010101u) << 3u) |
-           (((w_e4 >> p) & 0x01010101u) << 4u);
-}
-
-uint vtq_swar_u4_k6_u4(uint w_e4, uint w_u4, uint p, uint k4sh) {
-    return ((w_u4 >> k4sh) & 0x0F0F0F0Fu) | (((w_e4 >> p) & 0x01010101u) << 4u);
 }
 
 uvec4 vtq_pack_f16x8(vec4 lo, vec4 hi) {
@@ -353,14 +226,157 @@ uint vtq_unpack_u(uint64_t st, uint k_bits, uint frac_kind, uint u_layout,
 #endif /* VTQ_NEED_GENERIC_UNPACK */
 
 #if defined(VTQ_NEED_SWAR_DOT_F32) || defined(VTQ_NEED_SWAR_DECODE_F16)
-/* Shared LUT / band metadata for Wave32 SWAR decode + CoopMat F16 prefill (dense & MoE).
- * `s_vtq_lut` holds exact integers in [-127, 127] as native 32-bit float (2 KiB SMEM).
- * `s_vtq_gain[i]` stores `gain_f32[i] * (tab_unit * usb_unit)` to save 1 FMUL/sub-block. */
+
 shared float s_vtq_lut[512];
 shared float s_vtq_gain[8];
-#endif
+shared uint8_t s_vtq_ham[16];
+
+void vtq_load_lut_smem(uint tid, uint64_t cp, uint nl, uint k_bits) {
+    float unit_mul =
+        uintBitsToFloat(PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)).v[0]) *
+        uintBitsToFloat(PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_USB_UNIT)).v[0]);
+    if (tid < 8u) {
+        s_vtq_gain[tid] =
+            uintBitsToFloat(PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_GAIN_F32)).v[tid]) *
+            unit_mul;
+    }
+    if (tid < 16u) {
+        s_vtq_ham[tid] = uint8_t(vtq_ham_cw8(tid));
+    }
+    uint lut_len = nl << (k_bits - 1u);
+    if ((tid << 2u) < lut_len) {
+        uint w4 = PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT)).v[tid];
+        uint base_i = tid << 2u;
+        s_vtq_lut[base_i + 0u] = float(int(w4 << 24u) >> 24);
+        s_vtq_lut[base_i + 1u] = float(int(w4 << 16u) >> 24);
+        s_vtq_lut[base_i + 2u] = float(int(w4 << 8u) >> 24);
+        s_vtq_lut[base_i + 3u] = float(int(w4) >> 24);
+    }
+}
+
+/* Fast SMEM-assisted 16-bit LSB mask (zero bank conflicts on 16-byte s_vtq_ham). */
+uint vtq_lsb16_fast_u32(uint64_t lsb_plane, uint frac_kind, uint g, uint r) {
+    PtrU8RO p = PtrU8RO(lsb_plane);
+    if (frac_kind == kVtqFracGosset84) {
+        uint hb = uint(p.v[(g << 4u) + r]);
+        return (uint(s_vtq_ham[hb & 0x0Fu]) << 8u) | uint(s_vtq_ham[hb >> 4u]);
+    }
+    uint byte_idx = (g << 3u) + (r >> 1u);
+    uint sh = (r & 1u) << 2u;
+    uint b0 = (uint(p.v[byte_idx]) >> sh) & 0x0Fu;
+    if (frac_kind == kVtqFracD4) {
+        uint b1 = (uint(p.v[128u + byte_idx]) >> sh) & 0x0Fu;
+        uint b2 = (uint(p.v[256u + byte_idx]) >> sh) & 0x0Fu;
+        uint b3 = b0 ^ b1 ^ b2;
+        return (vtq_spread4_rev(b0) << 3u) | (vtq_spread4_rev(b1) << 2u) |
+               (vtq_spread4_rev(b2) << 1u) | vtq_spread4_rev(b3);
+    }
+    return vtq_spread4_rev(b0) * 0xFu;
+}
+
+/* Flat back-to-back LDG.128 16-column byte-packed `u` extractor covering ALL 20 nl==16 formats.
+ * Single inlined vtq_lsb16_fast_u32 + zero branches between global eo loads. */
+uvec4 vtq_unpack_u16_swar(uint64_t st, uint g, uint r, uint odd, uint p, uint eo_off,
+                          uint k_bits, uint frac_kind, uint u_layout) {
+    uvec4 u4 = uvec4(0u);
+    uint lsb_off = 0u;
+    if (u_layout == kVtqUGeneralEoLsb) {
+        if (k_bits == 3u) {
+            uvec4 e1 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+            if (frac_kind == kVtqFracPlain) {
+                uvec4 e0 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
+                return (((e1 >> p) & 0x01010101u) << 1u) | ((e0 >> p) & 0x01010101u);
+            }
+            u4 = ((e1 >> p) & 0x01010101u) << 1u;
+            lsb_off = 1024u;
+        } else if (k_bits == 4u) {
+            uvec4 e2 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+            uvec4 e1 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
+            u4 = (((e2 >> p) & 0x01010101u) << 2u) | (((e1 >> p) & 0x01010101u) << 1u);
+            lsb_off = 1536u;
+        } else if (k_bits == 5u) {
+            uvec4 e3 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+            uvec4 e2 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
+            uvec4 e1 = PtrU32v4RO(st + uint64_t(1536u + eo_off)).v[0];
+            u4 = (((e3 >> p) & 0x01010101u) << 3u) | (((e2 >> p) & 0x01010101u) << 2u) |
+                 (((e1 >> p) & 0x01010101u) << 1u);
+            lsb_off = 2048u;
+        } else { /* k_bits == 6u */
+            uvec4 e4 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+            uvec4 e3 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
+            u4 = (((e4 >> p) & 0x01010101u) << 4u) | (((e3 >> p) & 0x01010101u) << 3u);
+            uvec4 e2 = PtrU32v4RO(st + uint64_t(1536u + eo_off)).v[0];
+            uvec4 e1 = PtrU32v4RO(st + uint64_t(2048u + eo_off)).v[0];
+            u4 |= (((e2 >> p) & 0x01010101u) << 2u) | (((e1 >> p) & 0x01010101u) << 1u);
+            lsb_off = 2560u;
+        }
+    } else if (u_layout == kVtqULsbOnly) {
+        lsb_off = 512u;
+    } else if (u_layout == kVtqUEo1) {
+        return (PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0] >> p) & 0x01010101u;
+    } else if (u_layout == kVtqUEoU2) {
+        uint u2_off = (g << 6u) + ((r >> 3u) << 5u) + (odd << 4u);
+        uint k2sh = ((r >> 1u) & 3u) << 1u;
+        uvec4 eo2 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+        uvec4 u2v = PtrU32v4RO(st + uint64_t(1024u + u2_off)).v[0];
+        return (((eo2 >> p) & 0x01010101u) << 2u) | ((u2v >> k2sh) & 0x03030303u);
+    } else if (u_layout == kVtqUEoU2Eo) {
+        uint u2_off = (g << 6u) + ((r >> 3u) << 5u) + (odd << 4u);
+        uint k2sh = ((r >> 1u) & 3u) << 1u;
+        uvec4 eo3 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+        uvec4 u2v = PtrU32v4RO(st + uint64_t(1024u + u2_off)).v[0];
+        uvec4 eo2 = PtrU32v4RO(st + uint64_t(2048u + eo_off)).v[0];
+        return (((eo3 >> p) & 0x01010101u) << 3u) | (((eo2 >> p) & 0x01010101u) << 2u) |
+               ((u2v >> k2sh) & 0x03030303u);
+    } else { /* kVtqUEoU4 */
+        uint u4_off = (g << 7u) + ((r >> 2u) << 5u) + (odd << 4u);
+        uint k4sh = ((r >> 1u) & 1u) << 2u;
+        uvec4 eo4 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+        uvec4 u4v = PtrU32v4RO(st + uint64_t(1024u + u4_off)).v[0];
+        return (((eo4 >> p) & 0x01010101u) << 4u) | ((u4v >> k4sh) & 0x0F0F0F0Fu);
+    }
+    if (frac_kind == kVtqFracPlain) {
+        return u4 | ((PtrU32v4RO(st + uint64_t(lsb_off + eo_off)).v[0] >> p) & 0x01010101u);
+    }
+    return u4 | vtq_spread_lsb16_u4(vtq_lsb16_fast_u32(st + uint64_t(lsb_off), frac_kind, g, r));
+}
+
+#endif /* VTQ_NEED_SWAR_DOT_F32 || VTQ_NEED_SWAR_DECODE_F16 */
 
 #if defined(VTQ_NEED_SWAR_DOT_F32)
+
+/* Direct SWAR 4-weight LUT index builders for the 3 hottest formats (VTQ_300, k=4 frac, k=5 frac). */
+uint vtq_swar_idx4_k3_plain(uint lb0, uint lb1, uint lb2, uint lb3,
+                            uint w_e1, uint w_e0, uint p, uint sh0) {
+    return ((w_e0 >> p) & 0x01010101u) | (((w_e1 >> p) & 0x01010101u) << 1u) |
+           (((((lb0 >> sh0) & 0xFu) * 0x08040201u) >> 1u) & 0x04040404u) |
+           ((((lb1 >> sh0) & 0xFu) * 0x08040201u) & 0x08080808u) |
+           ((((lb2 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u) |
+           ((((lb3 >> sh0) & 0xFu) * 0x20100804u) & 0x20202020u);
+}
+
+uint vtq_swar_idx4_k4(uint lb0, uint lb1, uint lb2, uint lb3, uint lsb16,
+                      uint w_e2, uint w_e1, uint p, uint sh0) {
+    uint idx4 = ((((lsb16 >> sh0) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u;
+    idx4 |= (((w_e1 >> p) & 0x01010101u) << 1u) | (((w_e2 >> p) & 0x01010101u) << 2u);
+    idx4 |= ((((lb0 >> sh0) & 0xFu) * 0x08040201u) & 0x08080808u) |
+            ((((lb1 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u) |
+            ((((lb2 >> sh0) & 0xFu) * 0x20100804u) & 0x20202020u) |
+            ((((lb3 >> sh0) & 0xFu) * 0x40201008u) & 0x40404040u);
+    return idx4;
+}
+
+uint vtq_swar_idx4_k5(uint lb0, uint lb1, uint lb2, uint lb3, uint lsb16,
+                      uint w_e3, uint w_e2, uint w_e1, uint p, uint sh0) {
+    uint idx4 = ((((lsb16 >> sh0) & 0xFu) * 0x08040201u) >> 3u) & 0x01010101u;
+    idx4 |= (((w_e1 >> p) & 0x01010101u) << 1u) | (((w_e2 >> p) & 0x01010101u) << 2u) |
+            (((w_e3 >> p) & 0x01010101u) << 3u);
+    idx4 |= ((((lb0 >> sh0) & 0xFu) * 0x10080402u) & 0x10101010u) |
+            ((((lb1 >> sh0) & 0xFu) * 0x20100804u) & 0x20202020u) |
+            ((((lb2 >> sh0) & 0xFu) * 0x40201008u) & 0x40404040u) |
+            ((((lb3 >> sh0) & 0xFu) * 0x80402010u) & 0x80808080u);
+    return idx4;
+}
 
 float vtq_dot4_lut(uint idx4, vec4 xv, float d0) {
     d0 = fma(s_vtq_lut[idx4 & 0xFFu], xv.x, d0);
@@ -378,100 +394,70 @@ float vtq_dot4_lut9(uint lb4, uint u4, vec4 xv, float d0) {
     return d0;
 }
 
-/* Unified 16-weight SWAR F32 dot product covering ALL 20 nl==16 VTQ formats (`fast_mode` 1..10). */
+/* Unified 16-weight SWAR F32 dot product covering ALL 20 nl==16 VTQ formats (9-XOR Galois).
+ * Dedicated direct paths for VTQ_300 (k=3 PLAIN), k=4 frac, k=5 frac + unified path for all others. */
 float vtq_swar_dot16_f32(uint64_t st, uint g, uint r, uint odd, uint p, uint eo_off,
-                         uint fast_mode, uint frac_kind, uint lb0, uint lb1, uint lb2, uint lb3,
-                         PtrF32v4RO xp) {
+                         uint k_bits, uint frac_kind, uint u_layout,
+                         uint w_cur, uint lane_prev, PtrF32v4RO xp) {
     float d0 = 0.0f;
-    if (fast_mode == kVtqFastK3Plain) {
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 eo0 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint idx4 = vtq_swar_idx4_k3_plain(lb0, lb1, lb2, lb3, eo1[q], eo0[q], p,
-                                               12u - (q << 2u));
-            d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
+    if (u_layout == kVtqUGeneralEoLsb) {
+        if (k_bits == 3u && frac_kind == kVtqFracPlain) {
+            uvec4 eo1 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+            uvec4 eo0 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
+            uint w_prev = subgroupShuffle(w_cur, lane_prev);
+            uint lb0, lb1, lb2, lb3;
+            vtq_galois_swar16_nl16(((w_prev & 0x1FFu) << 16u) | w_cur, lb0, lb1, lb2, lb3);
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                uint idx4 = vtq_swar_idx4_k3_plain(lb0, lb1, lb2, lb3, eo1[q], eo0[q], p,
+                                                   12u - (q << 2u));
+                d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
+            }
+            return d0;
         }
-    } else if (fast_mode == kVtqFastK4Frac) {
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
-        uint lsb16 = vtq_lsb16_u32(st + 1536ul, frac_kind, g, r);
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint idx4 = vtq_swar_idx4_k4(lb0, lb1, lb2, lb3, lsb16, eo2[q], eo1[q], p,
-                                         12u - (q << 2u));
-            d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
+        if (k_bits == 4u && frac_kind != kVtqFracPlain) {
+            uvec4 eo2 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+            uvec4 eo1 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
+            uint lsb16 = vtq_lsb16_fast_u32(st + 1536ul, frac_kind, g, r);
+            uint w_prev = subgroupShuffle(w_cur, lane_prev);
+            uint lb0, lb1, lb2, lb3;
+            vtq_galois_swar16_nl16(((w_prev & 0x1FFu) << 16u) | w_cur, lb0, lb1, lb2, lb3);
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                uint idx4 = vtq_swar_idx4_k4(lb0, lb1, lb2, lb3, lsb16, eo2[q], eo1[q], p,
+                                             12u - (q << 2u));
+                d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
+            }
+            return d0;
         }
-    } else if (fast_mode == kVtqFastK5Frac) {
-        uvec4 eo3 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(1536u + eo_off)).v[0];
-        uint lsb16 = vtq_lsb16_u32(st + 2048ul, frac_kind, g, r);
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint idx4 = vtq_swar_idx4_k5(lb0, lb1, lb2, lb3, lsb16, eo3[q], eo2[q], eo1[q], p,
-                                         12u - (q << 2u));
-            d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
+        if (k_bits == 5u && frac_kind != kVtqFracPlain) {
+            uvec4 eo3 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
+            uvec4 eo2 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
+            uvec4 eo1 = PtrU32v4RO(st + uint64_t(1536u + eo_off)).v[0];
+            uint lsb16 = vtq_lsb16_fast_u32(st + 2048ul, frac_kind, g, r);
+            uint w_prev = subgroupShuffle(w_cur, lane_prev);
+            uint lb0, lb1, lb2, lb3;
+            vtq_galois_swar16_nl16(((w_prev & 0x1FFu) << 16u) | w_cur, lb0, lb1, lb2, lb3);
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                uint idx4 = vtq_swar_idx4_k5(lb0, lb1, lb2, lb3, lsb16, eo3[q], eo2[q], eo1[q], p,
+                                             12u - (q << 2u));
+                d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
+            }
+            return d0;
         }
-    } else if (fast_mode == kVtqFastK6Frac) {
-        uvec4 eo4 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 eo3 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(1536u + eo_off)).v[0];
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(2048u + eo_off)).v[0];
-        uint lsb16 = vtq_lsb16_u32(st + 2560ul, frac_kind, g, r);
+    }
+    uvec4 u_pack = vtq_unpack_u16_swar(st, g, r, odd, p, eo_off, k_bits, frac_kind, u_layout);
+    uint w_prev = subgroupShuffle(w_cur, lane_prev);
+    uint lb0, lb1, lb2, lb3;
+    vtq_galois_swar16_nl16(((w_prev & 0x1FFu) << 16u) | w_cur, lb0, lb1, lb2, lb3);
+    if (k_bits <= 5u) {
+        uint u_shift = k_bits - 1u;
         [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint sh0 = 12u - (q << 2u);
-            uint lb4 = vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, sh0);
-            uint u4 = vtq_swar_u4_k6(lsb16, eo4[q], eo3[q], eo2[q], eo1[q], p, sh0);
-            d0 = vtq_dot4_lut9(lb4, u4, xp.v[q], d0);
+            uint lb4 = vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 12u - (q << 2u));
+            d0 = vtq_dot4_lut((lb4 << u_shift) | u_pack[q], xp.v[q], d0);
         }
-    } else if (fast_mode == kVtqFastK5U2Eo) {
-        uint u2_off = (g << 6u) + ((r >> 3u) << 5u) + (odd << 4u);
-        uint k2sh = ((r >> 1u) & 3u) << 1u;
-        uvec4 eo3 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 u2v = PtrU32v4RO(st + uint64_t(1024u + u2_off)).v[0];
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(2048u + eo_off)).v[0];
+    } else {
         [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint idx4 = vtq_swar_idx4_k5_u2eo(lb0, lb1, lb2, lb3, eo3[q], eo2[q], u2v[q], p, k2sh,
-                                              12u - (q << 2u));
-            d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
-        }
-    } else if (fast_mode == kVtqFastK4U2) {
-        uint u2_off = (g << 6u) + ((r >> 3u) << 5u) + (odd << 4u);
-        uint k2sh = ((r >> 1u) & 3u) << 1u;
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 u2v = PtrU32v4RO(st + uint64_t(1024u + u2_off)).v[0];
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint idx4 = vtq_swar_idx4_k4_u2(lb0, lb1, lb2, lb3, eo2[q], u2v[q], p, k2sh,
-                                            12u - (q << 2u));
-            d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
-        }
-    } else if (fast_mode == kVtqFastK3Frac) {
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uint lsb16 = vtq_lsb16_u32(st + 1024ul, frac_kind, g, r);
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint idx4 = vtq_swar_idx4_k3(lb0, lb1, lb2, lb3, lsb16, eo1[q], p, 12u - (q << 2u));
-            d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
-        }
-    } else if (fast_mode == kVtqFastK6U4) {
-        uint u4_off = (g << 7u) + ((r >> 2u) << 5u) + (odd << 4u);
-        uint k4sh = ((r >> 1u) & 1u) << 2u;
-        uvec4 eo4 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 u4v = PtrU32v4RO(st + uint64_t(1024u + u4_off)).v[0];
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint sh0 = 12u - (q << 2u);
-            uint lb4 = vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, sh0);
-            uint u4 = vtq_swar_u4_k6_u4(eo4[q], u4v[q], p, k4sh);
-            d0 = vtq_dot4_lut9(lb4, u4, xp.v[q], d0);
-        }
-    } else if (fast_mode == kVtqFastK2Frac) {
-        uint lsb16 = vtq_lsb16_u32(st + 512ul, frac_kind, g, r);
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint idx4 = vtq_swar_idx4_k2(lb0, lb1, lb2, lb3, lsb16, 12u - (q << 2u));
-            d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
-        }
-    } else { /* kVtqFastK2Plain */
-        uvec4 eo0 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint idx4 = vtq_swar_idx4_k2_plain(lb0, lb1, lb2, lb3, eo0[q], p, 12u - (q << 2u));
-            d0 = vtq_dot4_lut(idx4, xp.v[q], d0);
+            uint lb4 = vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 12u - (q << 2u));
+            d0 = vtq_dot4_lut9(lb4, u_pack[q], xp.v[q], d0);
         }
     }
     return d0;
@@ -507,137 +493,46 @@ uvec2 vtq_lut4_pack_f16_k6(uint lb4, uint u4, float scale) {
     return uvec2(packHalf2x16(f4.xy), packHalf2x16(f4.zw));
 }
 
-/* Unified 16-weight SWAR F16 decode helper covering ALL 20 nl==16 VTQ formats (`fast_mode` 1..10). */
-void vtq_decode_sub16_swar_f16(uint64_t st, uint g, uint r, uint odd, uint p, uint eo_off,
-                               float scale, uint fast_mode, uint frac_kind,
-                               uint lb0, uint lb1, uint lb2, uint lb3,
+/* Fast-path 16-weight low-register SWAR F16 decode covering ALL 20 nl==16 VTQ formats.
+ * Issues ALL super-tile global loads (cg, hdr, eo/lsb) BEFORE subgroupShuffle(w_cur, lane_prev)! */
+void vtq_decode_sub16_fast_f16(uint64_t st, uint g, uint r, uint odd, uint p,
+                               uint cg_u32_off, uint eo_off, float usb_f,
+                               uint hdr_off, uint h_bits, uint k_bits, uint frac_kind,
+                               uint u_layout, uint lane_prev,
                                out uvec4 out0, out uvec4 out1) {
+    uint w32 = PtrU32RO(st + uint64_t(cg_u32_off)).v[0];
+    uint g_idx = vtq_read_hdr_g_idx_u32(st, hdr_off, h_bits, g, r);
+    uvec4 u_pack = vtq_unpack_u16_swar(st, g, r, odd, p, eo_off, k_bits, frac_kind, u_layout);
+
+    uint w_cur = (w32 >> (odd << 4u)) & 0xFFFFu;
+    uint w_prev = subgroupShuffle(w_cur, lane_prev);
+    uint lb0, lb1, lb2, lb3;
+    vtq_galois_swar16_nl16(((w_prev & 0x1FFu) << 16u) | w_cur, lb0, lb1, lb2, lb3);
+    float scale = s_vtq_gain[g_idx] * usb_f;
+
     uvec2 p0, p1, p2, p3;
-    if (fast_mode == kVtqFastK3Plain) {
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 eo0 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
-        p0 = vtq_lut4_pack_f16(vtq_swar_idx4_k3_plain(lb0, lb1, lb2, lb3, eo1.x, eo0.x, p, 12u), scale);
-        p1 = vtq_lut4_pack_f16(vtq_swar_idx4_k3_plain(lb0, lb1, lb2, lb3, eo1.y, eo0.y, p, 8u),  scale);
-        p2 = vtq_lut4_pack_f16(vtq_swar_idx4_k3_plain(lb0, lb1, lb2, lb3, eo1.z, eo0.z, p, 4u),  scale);
-        p3 = vtq_lut4_pack_f16(vtq_swar_idx4_k3_plain(lb0, lb1, lb2, lb3, eo1.w, eo0.w, p, 0u),  scale);
-    } else if (fast_mode == kVtqFastK4Frac) {
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
-        uint lsb16 = vtq_lsb16_u32(st + 1536ul, frac_kind, g, r);
-        p0 = vtq_lut4_pack_f16(vtq_swar_idx4_k4(lb0, lb1, lb2, lb3, lsb16, eo2.x, eo1.x, p, 12u), scale);
-        p1 = vtq_lut4_pack_f16(vtq_swar_idx4_k4(lb0, lb1, lb2, lb3, lsb16, eo2.y, eo1.y, p, 8u),  scale);
-        p2 = vtq_lut4_pack_f16(vtq_swar_idx4_k4(lb0, lb1, lb2, lb3, lsb16, eo2.z, eo1.z, p, 4u),  scale);
-        p3 = vtq_lut4_pack_f16(vtq_swar_idx4_k4(lb0, lb1, lb2, lb3, lsb16, eo2.w, eo1.w, p, 0u),  scale);
-    } else if (fast_mode == kVtqFastK5Frac) {
-        uvec4 eo3 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(1536u + eo_off)).v[0];
-        uint lsb16 = vtq_lsb16_u32(st + 2048ul, frac_kind, g, r);
-        p0 = vtq_lut4_pack_f16(vtq_swar_idx4_k5(lb0, lb1, lb2, lb3, lsb16, eo3.x, eo2.x, eo1.x, p, 12u), scale);
-        p1 = vtq_lut4_pack_f16(vtq_swar_idx4_k5(lb0, lb1, lb2, lb3, lsb16, eo3.y, eo2.y, eo1.y, p, 8u),  scale);
-        p2 = vtq_lut4_pack_f16(vtq_swar_idx4_k5(lb0, lb1, lb2, lb3, lsb16, eo3.z, eo2.z, eo1.z, p, 4u),  scale);
-        p3 = vtq_lut4_pack_f16(vtq_swar_idx4_k5(lb0, lb1, lb2, lb3, lsb16, eo3.w, eo2.w, eo1.w, p, 0u),  scale);
-    } else if (fast_mode == kVtqFastK6Frac) {
-        uvec4 eo4 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 eo3 = PtrU32v4RO(st + uint64_t(1024u + eo_off)).v[0];
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(1536u + eo_off)).v[0];
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(2048u + eo_off)).v[0];
-        uint lsb16 = vtq_lsb16_u32(st + 2560ul, frac_kind, g, r);
-        p0 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 12u),
-                                  vtq_swar_u4_k6(lsb16, eo4.x, eo3.x, eo2.x, eo1.x, p, 12u), scale);
-        p1 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 8u),
-                                  vtq_swar_u4_k6(lsb16, eo4.y, eo3.y, eo2.y, eo1.y, p, 8u), scale);
-        p2 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 4u),
-                                  vtq_swar_u4_k6(lsb16, eo4.z, eo3.z, eo2.z, eo1.z, p, 4u), scale);
-        p3 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 0u),
-                                  vtq_swar_u4_k6(lsb16, eo4.w, eo3.w, eo2.w, eo1.w, p, 0u), scale);
-    } else if (fast_mode == kVtqFastK5U2Eo) {
-        uint u2_off = (g << 6u) + ((r >> 3u) << 5u) + (odd << 4u);
-        uint k2sh = ((r >> 1u) & 3u) << 1u;
-        uvec4 eo3 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 u2v = PtrU32v4RO(st + uint64_t(1024u + u2_off)).v[0];
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(2048u + eo_off)).v[0];
-        p0 = vtq_lut4_pack_f16(vtq_swar_idx4_k5_u2eo(lb0, lb1, lb2, lb3, eo3.x, eo2.x, u2v.x, p, k2sh, 12u), scale);
-        p1 = vtq_lut4_pack_f16(vtq_swar_idx4_k5_u2eo(lb0, lb1, lb2, lb3, eo3.y, eo2.y, u2v.y, p, k2sh, 8u),  scale);
-        p2 = vtq_lut4_pack_f16(vtq_swar_idx4_k5_u2eo(lb0, lb1, lb2, lb3, eo3.z, eo2.z, u2v.z, p, k2sh, 4u),  scale);
-        p3 = vtq_lut4_pack_f16(vtq_swar_idx4_k5_u2eo(lb0, lb1, lb2, lb3, eo3.w, eo2.w, u2v.w, p, k2sh, 0u),  scale);
-    } else if (fast_mode == kVtqFastK4U2) {
-        uint u2_off = (g << 6u) + ((r >> 3u) << 5u) + (odd << 4u);
-        uint k2sh = ((r >> 1u) & 3u) << 1u;
-        uvec4 eo2 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 u2v = PtrU32v4RO(st + uint64_t(1024u + u2_off)).v[0];
-        p0 = vtq_lut4_pack_f16(vtq_swar_idx4_k4_u2(lb0, lb1, lb2, lb3, eo2.x, u2v.x, p, k2sh, 12u), scale);
-        p1 = vtq_lut4_pack_f16(vtq_swar_idx4_k4_u2(lb0, lb1, lb2, lb3, eo2.y, u2v.y, p, k2sh, 8u),  scale);
-        p2 = vtq_lut4_pack_f16(vtq_swar_idx4_k4_u2(lb0, lb1, lb2, lb3, eo2.z, u2v.z, p, k2sh, 4u),  scale);
-        p3 = vtq_lut4_pack_f16(vtq_swar_idx4_k4_u2(lb0, lb1, lb2, lb3, eo2.w, u2v.w, p, k2sh, 0u),  scale);
-    } else if (fast_mode == kVtqFastK3Frac) {
-        uvec4 eo1 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uint lsb16 = vtq_lsb16_u32(st + 1024ul, frac_kind, g, r);
-        p0 = vtq_lut4_pack_f16(vtq_swar_idx4_k3(lb0, lb1, lb2, lb3, lsb16, eo1.x, p, 12u), scale);
-        p1 = vtq_lut4_pack_f16(vtq_swar_idx4_k3(lb0, lb1, lb2, lb3, lsb16, eo1.y, p, 8u),  scale);
-        p2 = vtq_lut4_pack_f16(vtq_swar_idx4_k3(lb0, lb1, lb2, lb3, lsb16, eo1.z, p, 4u),  scale);
-        p3 = vtq_lut4_pack_f16(vtq_swar_idx4_k3(lb0, lb1, lb2, lb3, lsb16, eo1.w, p, 0u),  scale);
-    } else if (fast_mode == kVtqFastK6U4) {
-        uint u4_off = (g << 7u) + ((r >> 2u) << 5u) + (odd << 4u);
-        uint k4sh = ((r >> 1u) & 1u) << 2u;
-        uvec4 eo4 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        uvec4 u4v = PtrU32v4RO(st + uint64_t(1024u + u4_off)).v[0];
-        p0 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 12u),
-                                  vtq_swar_u4_k6_u4(eo4.x, u4v.x, p, k4sh), scale);
-        p1 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 8u),
-                                  vtq_swar_u4_k6_u4(eo4.y, u4v.y, p, k4sh), scale);
-        p2 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 4u),
-                                  vtq_swar_u4_k6_u4(eo4.z, u4v.z, p, k4sh), scale);
-        p3 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 0u),
-                                  vtq_swar_u4_k6_u4(eo4.w, u4v.w, p, k4sh), scale);
-    } else if (fast_mode == kVtqFastK2Frac) {
-        uint lsb16 = vtq_lsb16_u32(st + 512ul, frac_kind, g, r);
-        p0 = vtq_lut4_pack_f16(vtq_swar_idx4_k2(lb0, lb1, lb2, lb3, lsb16, 12u), scale);
-        p1 = vtq_lut4_pack_f16(vtq_swar_idx4_k2(lb0, lb1, lb2, lb3, lsb16, 8u),  scale);
-        p2 = vtq_lut4_pack_f16(vtq_swar_idx4_k2(lb0, lb1, lb2, lb3, lsb16, 4u),  scale);
-        p3 = vtq_lut4_pack_f16(vtq_swar_idx4_k2(lb0, lb1, lb2, lb3, lsb16, 0u),  scale);
-    } else { /* kVtqFastK2Plain */
-        uvec4 eo0 = PtrU32v4RO(st + uint64_t(512u + eo_off)).v[0];
-        p0 = vtq_lut4_pack_f16(vtq_swar_idx4_k2_plain(lb0, lb1, lb2, lb3, eo0.x, p, 12u), scale);
-        p1 = vtq_lut4_pack_f16(vtq_swar_idx4_k2_plain(lb0, lb1, lb2, lb3, eo0.y, p, 8u),  scale);
-        p2 = vtq_lut4_pack_f16(vtq_swar_idx4_k2_plain(lb0, lb1, lb2, lb3, eo0.z, p, 4u),  scale);
-        p3 = vtq_lut4_pack_f16(vtq_swar_idx4_k2_plain(lb0, lb1, lb2, lb3, eo0.w, p, 0u),  scale);
+    if (k_bits <= 5u) {
+        uint u_shift = k_bits - 1u;
+        p0 = vtq_lut4_pack_f16((vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 12u) << u_shift) | u_pack.x, scale);
+        p1 = vtq_lut4_pack_f16((vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 8u)  << u_shift) | u_pack.y, scale);
+        p2 = vtq_lut4_pack_f16((vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 4u)  << u_shift) | u_pack.z, scale);
+        p3 = vtq_lut4_pack_f16((vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 0u)  << u_shift) | u_pack.w, scale);
+    } else {
+        p0 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 12u), u_pack.x, scale);
+        p1 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 8u),  u_pack.y, scale);
+        p2 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 4u),  u_pack.z, scale);
+        p3 = vtq_lut4_pack_f16_k6(vtq_swar_lb4_nl16(lb0, lb1, lb2, lb3, 0u),  u_pack.w, scale);
     }
     out0 = uvec4(p0.x, p0.y, p1.x, p1.y);
     out1 = uvec4(p2.x, p2.y, p3.x, p3.y);
 }
 
-/* Fast-path 16-weight SWAR F16 decode for ALL 20 nl==16 formats (16B-aligned full sub-block).
- * All 32 lanes in a warp must reach `subgroupShuffle` uniformly; `valid_band` is uniform per 16-lane half-warp. */
-void vtq_decode_sub16_fast_f16(uint64_t st, uint g, uint r, uint odd, uint p,
-                               uint cg_u32_off, uint eo_off, float usb_f,
-                               uint hdr_off, uint h_bits, uint fast_mode, uint frac_kind,
-                               uint lane_prev, bool valid_band, bool valid_row,
+/* General uniform-slice 16-weight F16 decode fallback (K-tails, unaligned, or nl != 16). */
+void vtq_decode_sub16_unif_f16(uint64_t cp, uint64_t st, uint g, uint r, uint col_base, uint x_cols,
+                               bool full_sub, uint k_bits, uint frac_kind, uint nl, uint h_bits,
+                               uint u_layout, uint st_bytes, uint hdr_off,
                                out uvec4 out0, out uvec4 out1) {
-    uint w_cur = 0u;
-    if (valid_band) {
-        uint w32 = PtrU32RO(st + uint64_t(cg_u32_off)).v[0];
-        w_cur = (w32 >> (odd << 4u)) & 0xFFFFu;
-    }
-    uint w_prev = subgroupShuffle(w_cur, lane_prev);
-    if (!valid_row) {
-        out0 = uvec4(0u);
-        out1 = uvec4(0u);
-        return;
-    }
-
-    uint lb0, lb1, lb2, lb3;
-    vtq_galois_swar16_nl16(((w_prev & 0x1FFu) << 16u) | w_cur, lb0, lb1, lb2, lb3);
-    uint g_idx = vtq_read_hdr_g_idx_u32(st, hdr_off, h_bits, g, r);
-    float scale = s_vtq_gain[g_idx] * usb_f;
-    vtq_decode_sub16_swar_f16(st, g, r, odd, p, eo_off, scale, fast_mode, frac_kind,
-                              lb0, lb1, lb2, lb3, out0, out1);
-}
-
-/* General uniform-slice 16-weight SWAR F16 decode (covers all u_layout, frac_kind, h_bits, nl, and K-tails). */
-void vtq_decode_sub16_unif_f16(uint64_t st, uint g, uint r, uint col_base, uint x_cols, bool full_sub,
-                               uint k_bits, uint frac_kind, uint nl, uint h_bits, uint u_layout,
-                               uint st_bytes, uint hdr_off, out uvec4 out0, out uvec4 out1) {
+    PtrU8RO cp_p = PtrU8RO(cp);
     PtrU8RO st_p = PtrU8RO(st);
     PtrU8RO cg = PtrU8RO(st + uint64_t(g << 5u));
     uint prev_r = (r + 15u) & 15u;
@@ -651,24 +546,15 @@ void vtq_decode_sub16_unif_f16(uint64_t st, uint g, uint r, uint col_base, uint 
         uint hw = uint(st_p.v[pos]) | (uint(st_p.v[pos + 1u]) << 8u);
         g_idx |= ((hw >> r) & 1u) << hb;
     }
-    float scale = s_vtq_gain[g_idx] * float(uint(st_p.v[st_bytes - 16u + r]));
+    float unit_mul =
+        uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)) *
+        uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_USB_UNIT));
+    float scale =
+        uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_GAIN_F32 + (g_idx << 2u))) *
+        (float(uint(st_p.v[st_bytes - 16u + r])) * unit_mul);
 
     out0 = uvec4(0u);
     out1 = uvec4(0u);
-    uint fm = (full_sub && ((uint(st) & 15u) == 0u))
-                  ? vtq_classify_fast_mode(k_bits, frac_kind, nl, h_bits, u_layout)
-                  : kVtqFastNone;
-    if (fm != kVtqFastNone) {
-        uint lb0, lb1, lb2, lb3;
-        vtq_galois_swar16_nl16(bits25, lb0, lb1, lb2, lb3);
-        uint odd = r & 1u;
-        uint p = r >> 1u;
-        uint eo_off = (g << 5u) + (odd << 4u);
-        vtq_decode_sub16_swar_f16(st, g, r, odd, p, eo_off, scale, fm, frac_kind,
-                                  lb0, lb1, lb2, lb3, out0, out1);
-        return;
-    }
-
     uint u_shift = k_bits - 1u;
     [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
         vec4 f4 = vec4(0.0f);
@@ -677,7 +563,8 @@ void vtq_decode_sub16_unif_f16(uint64_t st, uint g, uint r, uint col_base, uint 
             if (full_sub || col_base + j < x_cols) {
                 uint lb = vtq_galois_label((bits25 >> (15u - j)) & 0x3FFu, nl);
                 uint u = vtq_unpack_u(st, k_bits, frac_kind, u_layout, g, r, j);
-                f4[k] = float(s_vtq_lut[(lb << u_shift) | u]) * scale;
+                uint sb_u = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT + ((lb << u_shift) | u)]);
+                f4[k] = float(int(sb_u << 24u) >> 24) * scale;
             }
         }
         uint p01 = packHalf2x16(f4.xy);
@@ -687,7 +574,7 @@ void vtq_decode_sub16_unif_f16(uint64_t st, uint g, uint r, uint col_base, uint 
     }
 }
 
-/* Fallback per-row decode when the 64-row window spans multiple slices or unaligned slice start. */
+/* Fallback per-row decode when the tile window spans multiple slices or unaligned slice start. */
 void vtq_decode_sub16_mixed_f16(uint64_t w_data, uint64_t slices, uint num_slices, uint slice_cols,
                                 uint64_t codecs, uint row_idx, uint g, uint sb, uint nsb,
                                 uint col_base, uint x_cols, bool full_sub,
@@ -703,7 +590,6 @@ void vtq_decode_sub16_mixed_f16(uint64_t w_data, uint64_t slices, uint num_slice
             uint local_r = row_idx - r0;
             uint local_bg = local_r >> 4u;
             uint r_st = local_r & 15u;
-            uint prev_r = (r_st + 15u) & 15u;
             uint sl_fi = sl_p.v[base + 2u];
             uint sl_off = sl_p.v[base + 3u];
             uint64_t cp = codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
@@ -717,43 +603,11 @@ void vtq_decode_sub16_mixed_f16(uint64_t w_data, uint64_t slices, uint num_slice
                             (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
             uint hdr_off = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET]) |
                            (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET + 1u]) << 8u);
-            uint u_cnt = 1u << (k_bits - 1u);
-            float unit_mul =
-                uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)) *
-                uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_USB_UNIT));
-
             uint64_t st = w_data + uint64_t(sl_off) +
                           (uint64_t(local_bg) * uint64_t(nsb) + uint64_t(sb)) * uint64_t(st_bytes);
-            PtrU8RO st_p = PtrU8RO(st);
-            PtrU8RO cg = PtrU8RO(st + uint64_t(g << 5u));
-            uint w_prev = uint(cg.v[prev_r * 2u]) | (uint(cg.v[prev_r * 2u + 1u]) << 8u);
-            uint w_cur = uint(cg.v[r_st * 2u]) | (uint(cg.v[r_st * 2u + 1u]) << 8u);
-            uint bits25 = ((w_prev & 0x1FFu) << 16u) | w_cur;
-            uint g_idx = 0u;
-            for (uint hb = 0u; hb < h_bits; ++hb) {
-                uint pos = hdr_off + (g * h_bits + hb) * 2u;
-                uint hw = uint(st_p.v[pos]) | (uint(st_p.v[pos + 1u]) << 8u);
-                g_idx |= ((hw >> r_st) & 1u) << hb;
-            }
-            float scale =
-                uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_GAIN_F32 + (g_idx << 2u))) *
-                (float(uint(st_p.v[st_bytes - 16u + r_st])) * unit_mul);
-            [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
-                vec4 f4 = vec4(0.0f);
-                [[dont_unroll]] for (uint k = 0u; k < 4u; ++k) {
-                    uint j = (q << 2u) + k;
-                    if (full_sub || col_base + j < x_cols) {
-                        uint lb = vtq_galois_label((bits25 >> (15u - j)) & 0x3FFu, nl);
-                        uint u = vtq_unpack_u(st, k_bits, frac_kind, u_layout, g, r_st, j);
-                        uint sb_u = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT + lb * u_cnt + u]);
-                        f4[k] = float(int(sb_u << 24u) >> 24) * scale;
-                    }
-                }
-                uint p01 = packHalf2x16(f4.xy);
-                uint p23 = packHalf2x16(f4.zw);
-                if (q < 2u) { out0[q * 2u + 0u] = p01; out0[q * 2u + 1u] = p23; }
-                else        { out1[(q - 2u) * 2u + 0u] = p01; out1[(q - 2u) * 2u + 1u] = p23; }
-            }
+            vtq_decode_sub16_unif_f16(cp, st, g, r_st, col_base, x_cols, full_sub, k_bits,
+                                      frac_kind, nl, h_bits, u_layout, st_bytes, hdr_off,
+                                      out0, out1);
             return;
         }
     }

@@ -1566,6 +1566,8 @@ int main(int argc, char **argv) {
     if (!strcmp(filter, "all") || !strcmp(filter, "dense")) {
         printf("[2] Standalone vtq.trellis_16x256 (Dense VTQ, ~3.58 bpw: s8_32 + at2_16_16 + at2z_32_32)\n");
         bench_dense_vtq_case(vl_ctx, dev, trellis_id, cpu_ctx, cpu_dev, cpu_trellis_id, codecs,
+                             "dense_512x2048", 1U, 512U, 2048U, gpu, iters, &ceil);
+        bench_dense_vtq_case(vl_ctx, dev, trellis_id, cpu_ctx, cpu_dev, cpu_trellis_id, codecs,
                              "dense_2048x2048", 1U, 2048U, 2048U, gpu, iters, &ceil);
         bench_dense_vtq_case(vl_ctx, dev, trellis_id, cpu_ctx, cpu_dev, cpu_trellis_id, codecs,
                              "dense_qkv_8192x2048", 1U, 8192U, 2048U, gpu, iters, &ceil);

@@ -240,6 +240,14 @@ void velri_mb_set_custom_moe_linear(velri_model_builder *mb, velri_custom_moe_li
     mb->custom_moe_linear_user = user;
 }
 
+void velri_mb_set_weight_is_dense(velri_model_builder *mb, velri_weight_is_dense_fn fn, void *user) {
+    if (!mb) {
+        return;
+    }
+    mb->weight_is_dense_fn = fn;
+    mb->weight_is_dense_user = user;
+}
+
 bool velri_mb_try_custom_moe_linear(velri_model_builder *mb, const char *expert_prefix,
                                     const char *proj_name, uint32_t num_experts, velri_tensor x_f32,
                                     velri_tensor topk_ids, velri_tensor topk_weights_or_none,

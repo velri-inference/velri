@@ -144,6 +144,10 @@ typedef bool (*velri_custom_moe_linear_fn)(
     velri_tensor topk_weights_or_none, size_t out_dim, bool reduce_sum,
     void *user, velri_tensor *out_result);
 
+/* Optional format-provided predicate returning true when `logical_weight_name` is stored as a
+ * dense F32/F16/BF16 2D weight (not intercepted by `velri_custom_linear_fn`). */
+typedef bool (*velri_weight_is_dense_fn)(const char *logical_weight_name, void *user);
+
 /* ---- Model Builder Lifecycle, Scopes, Hooks & Named Storage ---- */
 
 velri_status velri_mb_create(velri_graph *graph, velri_manifest *manifest,
@@ -177,6 +181,7 @@ void velri_mb_set_custom_linear(velri_model_builder *mb, velri_custom_linear_fn 
 void velri_mb_set_custom_gather(velri_model_builder *mb, velri_custom_gather_fn fn, void *user);
 void velri_mb_set_custom_moe_linear(velri_model_builder *mb, velri_custom_moe_linear_fn fn,
                                     void *user);
+void velri_mb_set_weight_is_dense(velri_model_builder *mb, velri_weight_is_dense_fn fn, void *user);
 bool velri_mb_try_custom_moe_linear(velri_model_builder *mb, const char *expert_prefix,
                                     const char *proj_name, uint32_t num_experts, velri_tensor x_f32,
                                     velri_tensor topk_ids, velri_tensor topk_weights_or_none,

@@ -207,11 +207,14 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
     velri_tensor gate_s = velri_b_subview_3d_cols(gb, gate_up, 0U, spec->moe_intermediate_size);
     velri_tensor up_s = velri_b_subview_3d_cols(gb, gate_up, spec->moe_intermediate_size,
                                                 spec->moe_intermediate_size);
-    velri_tensor gate_c = velri_b_axis_op(velri_mb_compute(mb), gate_s, VELRI_TENSOR_NONE,
-                                          VELRI_AXIS_REPEAT_G, 0U, 1.0f);
-    gate_c = velri_b_activation_inplace(velri_mb_compute(mb), gate_c, spec->act);
+    const velri_gated_act_params moe_gp = {
+        .act_kind = spec->act,
+        .clamp_limit = 0.0f,
+        .inplace_gate = false,
+        .quantize_out = false,
+    };
     velri_tensor mid =
-        velri_b_axis_op(velri_mb_compute(mb), gate_c, up_s, VELRI_AXIS_BCAST_MUL, 0U, 1.0f);
+        velri_region_gated_act(velri_mb_compute(mb), gate_s, up_s, &moe_gp, nullptr, nullptr);
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }

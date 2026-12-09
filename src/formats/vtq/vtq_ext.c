@@ -388,18 +388,18 @@ static const velri_ext_spirv_shader k_vtq_trellis_shaders[4] = {
 
 static uint32_t vtq_trellis_choose_split_k(uint32_t rows, uint32_t orig_m, uint32_t padded_k,
                                            size_t max_scratch, uint32_t max_gz) {
-    if (rows == 0U || rows > 4U || max_scratch == 0U || max_gz < 2U) {
+    if (rows == 0U || rows > 4U || orig_m == 0U || max_scratch == 0U || max_gz < 2U) {
         return 1U;
     }
     const uint32_t n_bands = vtq_div_ceil_u32(orig_m, VTQ_TRELLIS_SUPER_ROWS);
     const uint32_t nsb = padded_k / VTQ_TRELLIS_TILE_COLS;
-    if (n_bands >= 280U || nsb < 4U) {
+    if (n_bands >= 600U || nsb < 4U) {
         return 1U;
     }
-    uint32_t target = vtq_div_ceil_u32(448U, n_bands);
+    uint32_t target = vtq_div_ceil_u32(896U, n_bands);
     uint32_t sk = 1U;
     while (sk < target && sk < 8U) sk <<= 1U;
-    uint32_t max_by_k = nsb / 2U;
+    uint32_t max_by_k = nsb;
     if (sk > max_by_k) {
         sk = 1U;
         while ((sk << 1U) <= max_by_k && sk < 8U) sk <<= 1U;
@@ -1208,15 +1208,37 @@ static velri_status vtq_trellis_moe_spirv_query(const velri_resolved_op *op,
     }
     const bool need_rot = (p.rot_kind != 0U) || ((p.flags & VTQ_MOE_FLAG_HAS_SUH) != 0U);
     uint64_t req = 0ULL;
-    if (need_rot && (caps->caps_mask & VELRI_EXT_SPIRV_CAP_SUBGROUP_32) != 0U &&
-        caps->max_scratch_bytes > 0U && r_cnt <= caps->max_wg_count[0] &&
-        t_max <= caps->max_wg_count[1]) {
-        uint64_t rot_bytes =
-            (uint64_t)t_max * (uint64_t)r_cnt * (uint64_t)p.padded_k * sizeof(float);
+    if ((caps->caps_mask & VELRI_EXT_SPIRV_CAP_SUBGROUP_32) != 0U && caps->max_scratch_bytes > 0U) {
         uint64_t cap = (uint64_t)caps->max_scratch_bytes;
-        uint64_t dreq = (rot_bytes <= cap) ? rot_bytes : cap;
-        uint64_t one_tok = (uint64_t)r_cnt * (uint64_t)p.padded_k * sizeof(float);
-        if (dreq >= one_tok) {
+        uint64_t rot_bytes = 0ULL;
+        uint64_t one_rot = 0ULL;
+        if (need_rot && r_cnt <= caps->max_wg_count[0] && t_max <= caps->max_wg_count[1] &&
+            (uint64_t)r_cnt * (uint64_t)p.padded_k <= UINT32_MAX) {
+            one_rot = (uint64_t)r_cnt * (uint64_t)p.padded_k * sizeof(float);
+            if (one_rot <= cap / (uint64_t)t_max) {
+                rot_bytes = vtq_align16_u64((uint64_t)t_max * one_rot);
+            } else {
+                rot_bytes = cap;
+            }
+        }
+        /* Small-T parallel-r decode partials for reduce_sum (active_t <= 4, r_cnt >= 2). */
+        uint64_t part_bytes = 0ULL;
+        uint64_t one_part = 0ULL;
+        if (reduce_sum && r_cnt >= 2U && r_cnt <= caps->max_wg_count[2] &&
+            p.orig_m <= UINT32_MAX - 3U) {
+            uint64_t p_stride = (uint64_t)((p.orig_m + 3U) & ~3U);
+            if ((uint64_t)r_cnt * p_stride <= UINT32_MAX) {
+                uint64_t pt = (t_max < 4U) ? (uint64_t)t_max : 4ULL;
+                one_part = vtq_align16_u64((uint64_t)r_cnt * p_stride * sizeof(float));
+                part_bytes = vtq_align16_u64(pt * (uint64_t)r_cnt * p_stride * sizeof(float));
+            }
+        }
+        uint64_t total_dec = (rot_bytes <= cap - (part_bytes <= cap ? part_bytes : cap))
+                                 ? (rot_bytes + part_bytes)
+                                 : cap;
+        uint64_t dreq = (total_dec <= cap) ? total_dec : cap;
+        uint64_t one_tok = need_rot ? one_rot : one_part;
+        if (one_tok > 0ULL && dreq >= one_tok && dreq > req) {
             req = dreq;
         }
     }
@@ -1385,40 +1407,94 @@ static velri_status vtq_trellis_moe_spirv_encode(
     }
 
     if ((ctx->caps.caps_mask & VELRI_EXT_SPIRV_CAP_SUBGROUP_32) != 0U) {
-        if (!need_rot) {
-            vtq_fill_spv_stage(&out_stages[0], 2U, n_bands, ctx->active_rows,
-                               reduce_sum ? 1U : r_count, &margs, sizeof(margs));
-            *out_num_stages = 1U;
-            *out_scratch_used_bytes = 0U;
-            return VELRI_OK;
-        }
-        uint64_t rot_elems =
-            (uint64_t)ctx->active_rows * (uint64_t)r_count * (uint64_t)p.padded_k;
-        uint64_t rot_bytes = rot_elems * sizeof(float);
-        if (ctx->allow_scratch && ctx->scratch_bda != 0ULL &&
-            (uint64_t)ctx->scratch_bytes >= rot_bytes && r_count <= ctx->caps.max_wg_count[0] &&
+        const bool stride_ok = (p.orig_m <= UINT32_MAX - 3U);
+        const uint32_t part_r_stride = stride_ok ? ((p.orig_m + 3U) & ~3U) : 0U;
+        const uint32_t n_red_x = vtq_div_ceil_u32(p.orig_m, 256U);
+        const bool want_par_red =
+            reduce_sum && stride_ok && ctx->active_rows > 0U && ctx->active_rows <= 4U &&
+            r_count >= 2U && r_count <= ctx->caps.max_wg_count[2] &&
+            n_red_x <= ctx->caps.max_wg_count[0] &&
             ctx->active_rows <= ctx->caps.max_wg_count[1] &&
-            (uint64_t)r_count * (uint64_t)p.padded_k <= UINT32_MAX) {
-            vtq_spv_moe_args rot_args = margs;
-            rot_args.y = ctx->scratch_bda;
-            rot_args.y_t_stride = r_count * p.padded_k;
-            rot_args.y_r_stride = p.padded_k;
-            uint32_t nsb = p.padded_k / VTQ_TRELLIS_TILE_COLS;
-            uint32_t rot_gz =
-                (p.rot_kind != 2U && nsb > 1U && nsb <= ctx->caps.max_wg_count[2]) ? nsb : 1U;
-            vtq_fill_spv_stage(&out_stages[0], 1U, r_count, ctx->active_rows, rot_gz, &rot_args,
-                               sizeof(rot_args));
+            ((uint64_t)r_count * (uint64_t)part_r_stride <= UINT32_MAX);
+        const uint64_t part_bytes =
+            want_par_red ? vtq_align16_u64((uint64_t)ctx->active_rows * (uint64_t)r_count *
+                                           (uint64_t)part_r_stride * sizeof(float))
+                         : 0ULL;
+        const bool rot_stride_ok = ((uint64_t)r_count * (uint64_t)p.padded_k <= UINT32_MAX);
+        uint64_t rot_bytes = 0ULL;
+        bool rot_fits = !need_rot;
+        if (need_rot && rot_stride_ok && ctx->allow_scratch && ctx->scratch_bda != 0ULL &&
+            r_count <= ctx->caps.max_wg_count[0] &&
+            ctx->active_rows <= ctx->caps.max_wg_count[1]) {
+            uint64_t row_bytes = (uint64_t)r_count * (uint64_t)p.padded_k * sizeof(float);
+            if (ctx->active_rows == 0U || row_bytes <= (uint64_t)ctx->scratch_bytes /
+                                                           (uint64_t)ctx->active_rows) {
+                uint64_t raw_rot = (uint64_t)ctx->active_rows * row_bytes;
+                if (raw_rot <= UINT64_MAX - 15ULL) {
+                    rot_bytes = vtq_align16_u64(raw_rot);
+                    rot_fits = (rot_bytes <= (uint64_t)ctx->scratch_bytes);
+                }
+            }
+        }
+        if (rot_fits) {
+            const bool use_par_red =
+                want_par_red && ctx->allow_scratch && ctx->scratch_bda != 0ULL &&
+                part_bytes <= (uint64_t)ctx->scratch_bytes - rot_bytes;
+            uint32_t stg = 0U;
+            if (need_rot) {
+                vtq_spv_moe_args rot_args = margs;
+                rot_args.y = ctx->scratch_bda;
+                rot_args.y_t_stride = r_count * p.padded_k;
+                rot_args.y_r_stride = p.padded_k;
+                uint32_t nsb = p.padded_k / VTQ_TRELLIS_TILE_COLS;
+                uint32_t rot_gz =
+                    (p.rot_kind != 2U && nsb > 1U && nsb <= ctx->caps.max_wg_count[2]) ? nsb : 1U;
+                vtq_fill_spv_stage(&out_stages[stg++], 1U, r_count, ctx->active_rows, rot_gz,
+                                   &rot_args, sizeof(rot_args));
+            }
 
             vtq_spv_moe_args dec_args = margs;
-            dec_args.x = ctx->scratch_bda;
-            dec_args.x_cols = p.padded_k;
-            dec_args.x_t_stride = r_count * p.padded_k;
-            dec_args.x_r_stride = p.padded_k;
-            dec_args.flags = (eff_flags | VTQ_MOE_FLAG_X_IS_3D) &
-                             ~(VTQ_MOE_FLAG_HAS_SUH | VTQ_MOE_FLAG_SUH_F16);
-            vtq_fill_spv_stage(&out_stages[1], 2U, n_bands, ctx->active_rows,
+            if (need_rot) {
+                dec_args.x = ctx->scratch_bda;
+                dec_args.x_cols = p.padded_k;
+                dec_args.x_t_stride = r_count * p.padded_k;
+                dec_args.x_r_stride = p.padded_k;
+                dec_args.flags = (eff_flags | VTQ_MOE_FLAG_X_IS_3D) &
+                                 ~(VTQ_MOE_FLAG_HAS_SUH | VTQ_MOE_FLAG_SUH_F16);
+            }
+            if (use_par_red) {
+                dec_args.y = ctx->scratch_bda + rot_bytes;
+                dec_args.y_t_stride = r_count * part_r_stride;
+                dec_args.y_r_stride = part_r_stride;
+                dec_args.flags &= ~VTQ_MOE_FLAG_REDUCE_SUM;
+                vtq_fill_spv_stage(&out_stages[stg++], 2U, n_bands, ctx->active_rows, r_count,
+                                   &dec_args, sizeof(dec_args));
+
+                vtq_spv_moe_reduce_args rargs = {
+                    .topk_ids = ctx->input_bda[1],
+                    .topk_weights = 0ULL,
+                    .y_part = ctx->scratch_bda + rot_bytes,
+                    .y = ctx->output_bda[0],
+                    .active_t = ctx->active_rows,
+                    .r_count = r_count,
+                    .orig_m = p.orig_m,
+                    .num_experts = p.num_experts,
+                    .idx_stride = margs.idx_stride,
+                    .wt_stride = margs.wt_stride,
+                    .part_r_stride = part_r_stride,
+                    .y_t_stride = margs.y_t_stride,
+                    .flags = 0U,
+                    .pad = 0U,
+                };
+                vtq_fill_spv_stage(&out_stages[stg++], 5U, n_red_x, ctx->active_rows, 1U, &rargs,
+                                   sizeof(rargs));
+                *out_num_stages = stg;
+                *out_scratch_used_bytes = (size_t)(rot_bytes + part_bytes);
+                return VELRI_OK;
+            }
+            vtq_fill_spv_stage(&out_stages[stg++], 2U, n_bands, ctx->active_rows,
                                reduce_sum ? 1U : r_count, &dec_args, sizeof(dec_args));
-            *out_num_stages = 2U;
+            *out_num_stages = stg;
             *out_scratch_used_bytes = (size_t)rot_bytes;
             return VELRI_OK;
         }

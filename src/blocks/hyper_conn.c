@@ -1,7 +1,7 @@
 #include "blocks/internal.h"
 
 /*
- * Composable Hyper-Connections Blocks (`Qwen4MoeTextGatedResidual` / `hc_count > 1`).
+ * Composable Hyper-Connections Blocks (multi-stream gated residual mixing, `hc_count > 1`).
  *
  * Strictly composed from pure `velri-lib` MatOps (`RMSNORM`, `LINEAR`, `ACTIVATION`,
  * `VEC_MUL`, `VEC_AXPBY`, `AXIS_OP`) with zero model- or backend-specific assumptions.
@@ -71,11 +71,48 @@ velri_tensor velri_block_hc_mix(velri_model_builder *mb, velri_tensor res_hc, co
 
     /* 1. Grouped zero-centered RMSNorm across `hc_count` streams: `[T, hc*D]`. */
     char norm_w_name[VELRI_MANIFEST_NAME_MAX];
-    if (!velri_blocks_format_name(mb, norm_w_name, mod_prefix, "hc_norm", ".weight")) {
+    char wd_name[VELRI_MANIFEST_NAME_MAX];
+    char wu_name[VELRI_MANIFEST_NAME_MAX];
+    char wi_name[VELRI_MANIFEST_NAME_MAX];
+    if (!velri_blocks_format_name(mb, norm_w_name, mod_prefix, "hc_norm", ".weight") ||
+        !velri_blocks_format_name(mb, wd_name, mod_prefix, "input_mix_weight_down", ".weight") ||
+        !velri_blocks_format_name(mb, wu_name, mod_prefix, "input_mix_weight_up", ".weight") ||
+        (spec->has_inject &&
+         !velri_blocks_format_name(mb, wi_name, mod_prefix, "block_inject_weight", ".weight"))) {
         goto cleanup;
     }
     const size_t dim_norm[1] = {hc_dim};
     velri_tensor norm_w = velri_mb_weight(mb, norm_w_name, VELRI_DTYPE_F32, 1U, dim_norm);
+
+    const bool can_fuse_stream_mix =
+        (spec->dtype == VELRI_DTYPE_F32 || spec->dtype == VELRI_DTYPE_F16 ||
+         spec->dtype == VELRI_DTYPE_BF16) &&
+        velri_blocks_weight_is_dense(mb, wd_name) &&
+        velri_blocks_weight_is_dense(mb, wu_name) &&
+        (!spec->has_inject || velri_blocks_weight_is_dense(mb, wi_name));
+    if (can_fuse_stream_mix) {
+        const size_t dim_wd[2] = {spec->hc_lowrank, hc_dim};
+        const size_t dim_wu[2] = {hc_dim, spec->hc_lowrank};
+        const size_t dim_wi[2] = {spec->hc_count, hc_dim};
+        velri_tensor w_down = velri_mb_weight(mb, wd_name, spec->dtype, 2U, dim_wd);
+        velri_tensor w_up = velri_mb_weight(mb, wu_name, spec->dtype, 2U, dim_wu);
+        velri_tensor w_inj = spec->has_inject
+                                 ? velri_mb_weight(mb, wi_name, spec->dtype, 2U, dim_wi)
+                                 : VELRI_TENSOR_NONE;
+        const velri_stream_mix_params sp = {
+            .num_streams = spec->hc_count,
+            .eps = spec->eps,
+            .unit_offset = true,
+            .down_scale = inv_hc,
+            .inject_in_scale = inv_hc,
+            .inject_out_scale = 2.0f,
+            .has_inject = spec->has_inject,
+        };
+        mixed = velri_region_stream_mix(velri_mb_compute(mb), res_hc, norm_w, w_down, w_up, w_inj,
+                                        &sp, spec->has_inject ? out_inject_or_null : nullptr);
+        goto cleanup;
+    }
+
     velri_tensor xn =
         velri_b_rmsnorm_grouped(velri_mb_compute(mb), res_hc, norm_w, spec->hc_count, spec->eps, true);
     if (velri_mb_status(mb) != VELRI_OK) {
@@ -144,10 +181,15 @@ velri_tensor velri_block_hc_combine(velri_model_builder *mb, velri_tensor res_hc
     if (velri_mb_status(mb) != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
-    velri_tensor out3 = velri_b_reshape_2d_to_3d(gb, block_out, 1U, block_out.dims[1]);
-    velri_tensor inj3 = velri_b_reshape_2d_to_3d(gb, inject, hc_count, 1U);
-    velri_tensor scaled3 = velri_b_axis_op(gb, out3, inj3, VELRI_AXIS_BCAST_MUL, 0U, 1.0f);
-    velri_tensor scaled2 = velri_b_reshape_3d_to_2d(gb, scaled3);
-    velri_tensor updated = velri_b_add_inplace(gb, res_hc, scaled2);
+    velri_tensor updated = VELRI_TENSOR_NONE;
+    if (res_hc.device_id == mb->cur_compute_dev) {
+        updated = velri_region_stream_combine(gb, res_hc, block_out, inject, hc_count);
+    } else {
+        velri_tensor out3 = velri_b_reshape_2d_to_3d(gb, block_out, 1U, block_out.dims[1]);
+        velri_tensor inj3 = velri_b_reshape_2d_to_3d(gb, inject, hc_count, 1U);
+        velri_tensor scaled3 = velri_b_axis_op(gb, out3, inj3, VELRI_AXIS_BCAST_MUL, 0U, 1.0f);
+        velri_tensor scaled2 = velri_b_reshape_3d_to_2d(gb, scaled3);
+        updated = velri_b_add_inplace(gb, res_hc, scaled2);
+    }
     return (velri_mb_status(mb) == VELRI_OK) ? updated : VELRI_TENSOR_NONE;
 }
