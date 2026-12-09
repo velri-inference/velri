@@ -235,7 +235,7 @@ void cli_ui_print_load_graph(const cli_load_timings *t, uint32_t concurrency, bo
         double ms;
     } rows[] = {
         {"Context init", t->ctx_ms},
-        {"Container (.vtq)", t->model_ms},
+        {"Container", t->model_ms},
         {"Tokenizer", t->tokenizer_ms},
         {"Plan & Pipelines", t->plan_ms},
         {"Weights -> Device", t->weights_ms},

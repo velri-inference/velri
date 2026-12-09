@@ -1,5 +1,5 @@
 # End-to-end acceptance test for the test-only `toy` container format.
-if(VELRI_LIB_BACKENDS AND "vtq" IN_LIST VELRI_DISCOVERED_FORMATS)
+if(VELRI_LIB_BACKENDS AND "exl3" IN_LIST VELRI_DISCOVERED_FORMATS)
     add_executable(test_toy_format "${VELRI_FORMAT_DIR}/test_toy.c")
     target_include_directories(test_toy_format PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"

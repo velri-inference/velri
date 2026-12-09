@@ -10,7 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <direct.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -70,7 +72,7 @@ static uint8_t *quantize_q8_row(const float *src, size_t rows, size_t cols, floa
     return buf;
 }
 
-/* ---- Minimal VTQ v2 Reference Writer ---- */
+/* ---- Minimal HuggingFace Safetensors (EXL3) Reference Directory Writer ---- */
 
 typedef struct {
     char name[128];
@@ -79,74 +81,94 @@ typedef struct {
     size_t dims[4];
     const void *data;
     size_t byte_size;
-} ref_vtq_tensor;
-
-static void write_u32_le(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8U) & 0xFFU);
-    p[2] = (uint8_t)((v >> 16U) & 0xFFU);
-    p[3] = (uint8_t)((v >> 24U) & 0xFFU);
-}
+} ref_st_tensor;
 
 static void write_u64_le(uint8_t *p, uint64_t v) {
     for (unsigned i = 0U; i < 8U; ++i) p[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
 }
 
-static void write_vtq_file(const char *path, const char *extra_footer, const ref_vtq_tensor *ts,
-                           size_t n) {
+static void write_small_text(const char *path, const char *txt) {
     FILE *f = fopen(path, "wb");
-    CHECK(f != nullptr, "open vtq ref");
-    uint8_t prefix[64] = {0};
-    CHECK(fwrite(prefix, 1U, 64U, f) == 64U, "prefix");
-    uint64_t *offs = (uint64_t *)calloc(n ? n : 1U, sizeof(uint64_t));
-    CHECK(offs != nullptr, "offs");
-    uint64_t rel = 0U;
-    uint8_t zeros[64] = {0};
-    for (size_t i = 0U; i < n; ++i) {
-        uint64_t al = (rel + 63ULL) & ~63ULL;
-        if (al > rel) {
-            CHECK(fwrite(zeros, 1U, (size_t)(al - rel), f) == (size_t)(al - rel), "pad");
-            rel = al;
-        }
-        offs[i] = rel;
-        CHECK(fwrite(ts[i].data, 1U, ts[i].byte_size, f) == ts[i].byte_size, "payload");
-        rel += ts[i].byte_size;
-    }
-    uint64_t al_end = (rel + 63ULL) & ~63ULL;
-    if (al_end > rel) {
-        CHECK(fwrite(zeros, 1U, (size_t)(al_end - rel), f) == (size_t)(al_end - rel), "pad end");
-        rel = al_end;
-    }
-    uint64_t hdr_off = 64ULL + rel;
+    CHECK(f != nullptr, "open ref text file");
+    size_t len = strlen(txt);
+    CHECK(fwrite(txt, 1U, len, f) == len, "write ref text file");
+    CHECK(fclose(f) == 0, "close ref text file");
+}
+
+static void write_hf_ref_dir(const char *dir_path, const char *config_json, const char *tok_json,
+                             const char *gen_cfg_json, const char *chat_tmpl,
+                             const ref_st_tensor *ts, size_t n) {
+#if defined(_WIN32)
+    (void)_mkdir(dir_path);
+#else
+    (void)mkdir(dir_path, 0755);
+#endif
+    char p[640];
+    snprintf(p, sizeof(p), "%s/config.json", dir_path);
+    write_small_text(p, config_json);
+    snprintf(p, sizeof(p), "%s/tokenizer.json", dir_path);
+    write_small_text(p, tok_json);
+    snprintf(p, sizeof(p), "%s/generation_config.json", dir_path);
+    write_small_text(p, gen_cfg_json);
+    snprintf(p, sizeof(p), "%s/chat_template.jinja", dir_path);
+    write_small_text(p, chat_tmpl);
 
     size_t cap = 65536U;
     char *json = (char *)malloc(cap);
     CHECK(json != nullptr, "json");
     size_t pos = 0U;
-    pos += (size_t)snprintf(json + pos, cap - pos, "{%s,\"tensors\":{", extra_footer);
+    json[pos++] = '{';
+    uint64_t rel = 0U;
     for (size_t i = 0U; i < n; ++i) {
+        rel = (rel + 15ULL) & ~15ULL;
+        uint64_t end = rel + (uint64_t)ts[i].byte_size;
         pos += (size_t)snprintf(json + pos, cap - pos, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
                                 i ? "," : "", ts[i].name, ts[i].dtype_str);
         for (uint32_t d = 0U; d < ts[i].rank; ++d) {
             pos += (size_t)snprintf(json + pos, cap - pos, "%s%zu", d ? "," : "", ts[i].dims[d]);
         }
-        pos += (size_t)snprintf(json + pos, cap - pos, "],\"offset\":%llu}",
-                                (unsigned long long)offs[i]);
+        pos += (size_t)snprintf(json + pos, cap - pos, "],\"data_offsets\":[%llu,%llu]}",
+                                (unsigned long long)rel, (unsigned long long)end);
+        rel = end;
     }
-    pos += (size_t)snprintf(json + pos, cap - pos, "}}");
-    CHECK(pos < cap, "footer fits");
-    CHECK(fwrite(json, 1U, pos, f) == pos, "footer");
+    json[pos++] = '}';
+    while (((8U + pos) & 15U) != 0U) json[pos++] = ' ';
+    CHECK(pos < cap, "st hdr fits");
 
-    memcpy(prefix, "VTQ\0", 4U);
-    write_u32_le(prefix + 4U, 2U);
-    write_u64_le(prefix + 8U, hdr_off);
-    write_u64_le(prefix + 16U, (uint64_t)pos);
-    write_u64_le(prefix + 24U, 64ULL);
-    CHECK(fseek(f, 0, SEEK_SET) == 0, "seek 0");
-    CHECK(fwrite(prefix, 1U, 64U, f) == 64U, "final prefix");
-    CHECK(fclose(f) == 0, "close vtq");
+    snprintf(p, sizeof(p), "%s/model.safetensors", dir_path);
+    FILE *f = fopen(p, "wb");
+    CHECK(f != nullptr, "open model.safetensors");
+    uint8_t hlen[8];
+    write_u64_le(hlen, (uint64_t)pos);
+    CHECK(fwrite(hlen, 1U, 8U, f) == 8U && fwrite(json, 1U, pos, f) == pos, "write st hdr");
+    uint64_t cur = 0U;
+    uint8_t zeros[16] = {0};
+    for (size_t i = 0U; i < n; ++i) {
+        uint64_t al = (cur + 15ULL) & ~15ULL;
+        if (al > cur) {
+            CHECK(fwrite(zeros, 1U, (size_t)(al - cur), f) == (size_t)(al - cur), "pad");
+            cur = al;
+        }
+        CHECK(fwrite(ts[i].data, 1U, ts[i].byte_size, f) == ts[i].byte_size, "payload");
+        cur += (uint64_t)ts[i].byte_size;
+    }
+    CHECK(fclose(f) == 0, "close model.safetensors");
     free(json);
-    free(offs);
+}
+
+static void remove_hf_ref_dir(const char *dir_path) {
+    char p[640];
+    static const char *const k_files[] = {"config.json", "tokenizer.json", "generation_config.json",
+                                          "chat_template.jinja", "model.safetensors"};
+    for (size_t i = 0U; i < sizeof(k_files) / sizeof(k_files[0]); ++i) {
+        snprintf(p, sizeof(p), "%s/%s", dir_path, k_files[i]);
+        remove(p);
+    }
+#if defined(_WIN32)
+    (void)_rmdir(dir_path);
+#else
+    (void)rmdir(dir_path);
+#endif
 }
 
 /* ---- Minimal Binary `.toy` Writer (Zero JSON) ---- */
@@ -313,8 +335,8 @@ static const velri_tok_merge_entry k_toy_merges[] = {
 static const int32_t k_toy_eos[2] = {19, 17};
 static const char k_toy_chat_tmpl[] = "<|user|>\n{{msg}}";
 
-static const char k_vtq_tok_json[] =
-    "\"tokenizer\":{"
+static const char k_ref_tok_json[] =
+    "{"
     "\"model\":{\"type\":\"BPE\","
     "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,\"hello\":7,"
     "\"\\u0120\":8,\"w\":9,\"r\":10,\"d\":11,\"wo\":12,\"wor\":13,\"worl\":14,\"world\":15,"
@@ -327,9 +349,8 @@ static const char k_vtq_tok_json[] =
     "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
     "{\"type\":\"Split\",\"pattern\":{\"Regex\":\"\\\\p{N}{1,3}\"}},"
     "{\"type\":\"ByteLevel\",\"add_prefix_space\":false}]},"
-    "\"decoder\":{\"type\":\"ByteLevel\"}},"
-    "\"generation_config\":{\"bos_token_id\":18,\"eos_token_id\":[19,17]},"
-    "\"chat_template\":\"<|user|>\\n{{msg}}\"";
+    "\"decoder\":{\"type\":\"ByteLevel\"}}";
+static const char k_ref_gen_cfg_json[] = "{\"bos_token_id\":18,\"eos_token_id\":[19,17]}";
 
 static velri_tokenizer_source make_toy_tok_source(void) {
     return (velri_tokenizer_source){
@@ -513,7 +534,7 @@ static void test_toy_llama_end_to_end(velri_ctx *ctx, const char *dir) {
     };
     ptr_bag bag = {0};
     toy_write_tensor toy_ts[64];
-    ref_vtq_tensor vtq_ts[64];
+    ref_st_tensor ref_ts[64];
     size_t nt = 0U;
 
     struct {
@@ -583,7 +604,7 @@ static void test_toy_llama_end_to_end(velri_ctx *ctx, const char *dir) {
         }
 
         toy_write_tensor *tt = &toy_ts[nt];
-        ref_vtq_tensor *vt = &vtq_ts[nt];
+        ref_st_tensor *vt = &ref_ts[nt];
         memset(tt, 0, sizeof(*tt));
         memset(vt, 0, sizeof(*vt));
         snprintf(tt->native_name, sizeof(tt->native_name), "%s", specs[i].toy_name);
@@ -591,7 +612,7 @@ static void test_toy_llama_end_to_end(velri_ctx *ctx, const char *dir) {
         tt->rank = vt->rank = specs[i].rank;
         tt->dims[0] = vt->dims[0] = specs[i].d0;
         tt->dims[1] = vt->dims[1] = specs[i].d1;
-        vt->dtype_str = "f32";
+        vt->dtype_str = "F32";
         vt->byte_size = elems * sizeof(float);
 
         if (specs[i].quant) {
@@ -628,24 +649,26 @@ static void test_toy_llama_end_to_end(velri_ctx *ctx, const char *dir) {
     hdr.flags = TOY_HDR_FLAG_TIE_EMBEDDINGS;
 
     velri_tokenizer_source tok_src = make_toy_tok_source();
-    char toy_path[512], vtq_path[512];
+    char toy_path[512], ref_dir[512];
     snprintf(toy_path, sizeof(toy_path), "%s/llama_synth.toy", dir);
-    snprintf(vtq_path, sizeof(vtq_path), "%s/llama_synth.vtq", dir);
+    snprintf(ref_dir, sizeof(ref_dir), "%s/llama_synth_hf", dir);
     write_toy_file(toy_path, &hdr, &tok_src, toy_ts, nt);
 
-    char vtq_footer[4096];
-    snprintf(vtq_footer, sizeof(vtq_footer),
-             "\"config\":{\"model_type\":\"llama\",\"vocab_size\":%d,"
+    char ref_cfg[2048];
+    snprintf(ref_cfg, sizeof(ref_cfg),
+             "{\"model_type\":\"llama\",\"vocab_size\":%d,"
              "\"max_position_embeddings\":%d,\"hidden_size\":%d,\"num_hidden_layers\":%d,"
              "\"num_attention_heads\":%d,\"num_key_value_heads\":%d,\"head_dim\":%d,"
              "\"intermediate_size\":%d,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
-             "\"rope_theta\":10000.0,\"tie_word_embeddings\":true},%s",
-             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF, k_vtq_tok_json);
-    write_vtq_file(vtq_path, vtq_footer, vtq_ts, nt);
+             "\"rope_theta\":10000.0,\"tie_word_embeddings\":true,"
+             "\"quantization_config\":{\"quant_method\":\"exl3\"}}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, KV_HEADS, HD, FF);
+    write_hf_ref_dir(ref_dir, ref_cfg, k_ref_tok_json, k_ref_gen_cfg_json, k_toy_chat_tmpl, ref_ts,
+                     nt);
 
-    velri_model *toy_m = nullptr, *vtq_m = nullptr;
+    velri_model *toy_m = nullptr, *ref_m = nullptr;
     CHECK_RC(velri_model_load_file(ctx, toy_path, &toy_m), "load toy llama");
-    CHECK_RC(velri_model_load_file(ctx, vtq_path, &vtq_m), "load vtq llama");
+    CHECK_RC(velri_model_load_file(ctx, ref_dir, &ref_m), "load ref llama");
 
     /* Confirm zero-JSON metadata contract on the opened toy reader. */
     const velri_format_vtable *toy_vt = velri_format_find("toy");
@@ -662,20 +685,20 @@ static void test_toy_llama_end_to_end(velri_ctx *ctx, const char *dir) {
 
     velri_model_desc td, vd;
     CHECK_RC(velri_model_get_desc(toy_m, &td), "toy desc");
-    CHECK_RC(velri_model_get_desc(vtq_m, &vd), "vtq desc");
+    CHECK_RC(velri_model_get_desc(ref_m, &vd), "ref desc");
     CHECK(td.arch == VELRI_ARCH_LLAMA && td.is_quantized && td.qk_norm && vd.qk_norm,
           "toy detects qk_norm via canonical detect_from_tensors and marks is_quantized");
 
     int32_t prompt[16];
     uint32_t prompt_len = 0U;
-    verify_tokenizers_identical(toy_m, vtq_m, toy_path, prompt, &prompt_len);
-    compare_models_on_all_devices(ctx, toy_m, vtq_m, prompt, prompt_len, VOCAB,
+    verify_tokenizers_identical(toy_m, ref_m, toy_path, prompt, &prompt_len);
+    compare_models_on_all_devices(ctx, toy_m, ref_m, prompt, prompt_len, VOCAB,
                                   "Llama (foreign names + typed meta/tok + Q8_ROW fallback)");
 
     CHECK_RC(velri_model_destroy(toy_m), "destroy toy llama");
-    CHECK_RC(velri_model_destroy(vtq_m), "destroy vtq llama");
+    CHECK_RC(velri_model_destroy(ref_m), "destroy ref llama");
     remove(toy_path);
-    remove(vtq_path);
+    remove_hf_ref_dir(ref_dir);
     bag_free(&bag);
 }
 
@@ -684,7 +707,7 @@ static void test_toy_gpt2_end_to_end(velri_ctx *ctx, const char *dir) {
     enum { VOCAB = 20, MAX_POS = 32, HIDDEN = 16, LAYERS = 2, HEADS = 2, FF = 64 };
     ptr_bag bag = {0};
     toy_write_tensor toy_ts[64];
-    ref_vtq_tensor vtq_ts[64];
+    ref_st_tensor ref_ts[64];
     size_t nt = 0U;
 
     struct {
@@ -764,7 +787,7 @@ static void test_toy_gpt2_end_to_end(velri_ctx *ctx, const char *dir) {
         }
 
         toy_write_tensor *tt = &toy_ts[nt];
-        ref_vtq_tensor *vt = &vtq_ts[nt];
+        ref_st_tensor *vt = &ref_ts[nt];
         memset(tt, 0, sizeof(*tt));
         memset(vt, 0, sizeof(*vt));
         snprintf(tt->native_name, sizeof(tt->native_name), "%s", specs[i].toy_name);
@@ -772,7 +795,7 @@ static void test_toy_gpt2_end_to_end(velri_ctx *ctx, const char *dir) {
         tt->rank = vt->rank = specs[i].rank;
         tt->dims[0] = vt->dims[0] = specs[i].d0;
         tt->dims[1] = vt->dims[1] = specs[i].d1;
-        vt->dtype_str = "f32";
+        vt->dtype_str = "F32";
         vt->byte_size = elems * sizeof(float);
 
         if (specs[i].quant) {
@@ -809,22 +832,24 @@ static void test_toy_gpt2_end_to_end(velri_ctx *ctx, const char *dir) {
                 TOY_HDR_FLAG_MLP_BIAS | TOY_HDR_FLAG_FUSED_QKV;
 
     velri_tokenizer_source tok_src = make_toy_tok_source();
-    char toy_path[512], vtq_path[512];
+    char toy_path[512], ref_dir[512];
     snprintf(toy_path, sizeof(toy_path), "%s/gpt2_synth.toy", dir);
-    snprintf(vtq_path, sizeof(vtq_path), "%s/gpt2_synth.vtq", dir);
+    snprintf(ref_dir, sizeof(ref_dir), "%s/gpt2_synth_hf", dir);
     write_toy_file(toy_path, &hdr, &tok_src, toy_ts, nt);
 
-    char vtq_footer[4096];
-    snprintf(vtq_footer, sizeof(vtq_footer),
-             "\"config\":{\"model_type\":\"gpt2\",\"vocab_size\":%d,\"n_positions\":%d,"
+    char ref_cfg[2048];
+    snprintf(ref_cfg, sizeof(ref_cfg),
+             "{\"model_type\":\"gpt2\",\"vocab_size\":%d,\"n_positions\":%d,"
              "\"n_embd\":%d,\"n_layer\":%d,\"n_head\":%d,\"n_inner\":%d,"
-             "\"layer_norm_epsilon\":1e-5},%s",
-             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, FF, k_vtq_tok_json);
-    write_vtq_file(vtq_path, vtq_footer, vtq_ts, nt);
+             "\"layer_norm_epsilon\":1e-5,"
+             "\"quantization_config\":{\"quant_method\":\"exl3\"}}",
+             VOCAB, MAX_POS, HIDDEN, LAYERS, HEADS, FF);
+    write_hf_ref_dir(ref_dir, ref_cfg, k_ref_tok_json, k_ref_gen_cfg_json, k_toy_chat_tmpl, ref_ts,
+                     nt);
 
-    velri_model *toy_m = nullptr, *vtq_m = nullptr;
+    velri_model *toy_m = nullptr, *ref_m = nullptr;
     CHECK_RC(velri_model_load_file(ctx, toy_path, &toy_m), "load toy gpt2");
-    CHECK_RC(velri_model_load_file(ctx, vtq_path, &vtq_m), "load vtq gpt2");
+    CHECK_RC(velri_model_load_file(ctx, ref_dir, &ref_m), "load ref gpt2");
 
     const velri_format_vtable *toy_vt = velri_format_find("toy");
     velri_format_reader *rd = nullptr;
@@ -839,14 +864,14 @@ static void test_toy_gpt2_end_to_end(velri_ctx *ctx, const char *dir) {
 
     int32_t prompt[16];
     uint32_t prompt_len = 0U;
-    verify_tokenizers_identical(toy_m, vtq_m, toy_path, prompt, &prompt_len);
-    compare_models_on_all_devices(ctx, toy_m, vtq_m, prompt, prompt_len, VOCAB,
+    verify_tokenizers_identical(toy_m, ref_m, toy_path, prompt, &prompt_len);
+    compare_models_on_all_devices(ctx, toy_m, ref_m, prompt, prompt_len, VOCAB,
                                   "GPT-2 (foreign names + typed meta/tok + Q8_ROW fallback)");
 
     CHECK_RC(velri_model_destroy(toy_m), "destroy toy gpt2");
-    CHECK_RC(velri_model_destroy(vtq_m), "destroy vtq gpt2");
+    CHECK_RC(velri_model_destroy(ref_m), "destroy ref gpt2");
     remove(toy_path);
-    remove(vtq_path);
+    remove_hf_ref_dir(ref_dir);
     bag_free(&bag);
 }
 

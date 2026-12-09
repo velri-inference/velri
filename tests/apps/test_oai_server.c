@@ -19,6 +19,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <direct.h>
 #include <process.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -26,6 +27,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -57,7 +59,8 @@ typedef int test_sock_t;
 static void test_close_sock(test_sock_t s) { close(s); }
 #endif
 
-static void make_temp_vtq_path(char *dst, size_t dst_cap, const char *tag) {
+static void write_temp_hf_tok_dir(char *dir_out, size_t dir_cap, const char *tag,
+                                  const char *tok_json, const char *chat_tmpl) {
     const char *tdir = nullptr;
 #if defined(_WIN32)
     tdir = getenv("TEMP");
@@ -73,9 +76,43 @@ static void make_temp_vtq_path(char *dst, size_t dst_cap, const char *tag) {
 #endif
     size_t tlen = strlen(tdir);
     bool has_sep = (tlen > 0U && (tdir[tlen - 1U] == '/' || tdir[tlen - 1U] == '\\'));
-    int n = has_sep ? snprintf(dst, dst_cap, "%svelri_test_oai_%s_%lu.vtq", tdir, tag, pid)
-                    : snprintf(dst, dst_cap, "%s%cvelri_test_oai_%s_%lu.vtq", tdir, sep, tag, pid);
-    CHECK(n > 0 && (size_t)n < dst_cap, "format temp vtq path");
+    int n = has_sep ? snprintf(dir_out, dir_cap, "%svelri_test_oai_%s_%lu", tdir, tag, pid)
+                    : snprintf(dir_out, dir_cap, "%s%cvelri_test_oai_%s_%lu", tdir, sep, tag, pid);
+    CHECK(n > 0 && (size_t)n < dir_cap, "format temp tok dir");
+#if defined(_WIN32)
+    (void)_mkdir(dir_out);
+#else
+    (void)mkdir(dir_out, 0755);
+#endif
+    char ptok[600], pcfg[600];
+    snprintf(ptok, sizeof(ptok), "%s%ctokenizer.json", dir_out, sep);
+    snprintf(pcfg, sizeof(pcfg), "%s%ctokenizer_config.json", dir_out, sep);
+    FILE *f = fopen(ptok, "wb");
+    CHECK(f != nullptr, "create tokenizer.json");
+    CHECK(fwrite(tok_json, 1U, strlen(tok_json), f) == strlen(tok_json), "write tokenizer.json");
+    fclose(f);
+    f = fopen(pcfg, "wb");
+    CHECK(f != nullptr, "create tokenizer_config.json");
+    CHECK(fprintf(f, "{\"chat_template\":\"%s\"}", chat_tmpl) > 0, "write tokenizer_config.json");
+    fclose(f);
+}
+
+static void remove_temp_hf_tok_dir(const char *dir) {
+#if defined(_WIN32)
+    char sep = '\\';
+#else
+    char sep = '/';
+#endif
+    char ptok[600], pcfg[600];
+    snprintf(ptok, sizeof(ptok), "%s%ctokenizer.json", dir, sep);
+    snprintf(pcfg, sizeof(pcfg), "%s%ctokenizer_config.json", dir, sep);
+    remove(ptok);
+    remove(pcfg);
+#if defined(_WIN32)
+    (void)_rmdir(dir);
+#else
+    (void)rmdir(dir);
+#endif
 }
 
 static bool test_file_json_sink(void *ctx, const char *data, size_t len) {
@@ -516,33 +553,21 @@ static void test_chat_templates(void) {
         oai_buf_free(&deep_tpl);
 
         /* 6. Auto mode must NOT silently fall back to a guessed family when Jinja fails. */
-        const char *vtq_footer =
-            "{\"tokenizer\":{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
-            "\"vocab\":{\"a\":0,\"<|im_start|>\":1,\"<|im_end|>\":2},\"merges\":[]}},"
-            "\"chat_template\":\"<|im_start|>{% for i in range(1000) %}"
-            "{% for j in range(1000) %}x{% endfor %}{% endfor %}\",\"tensors\":{}}";
-        char tmp_vtq[512];
-        make_temp_vtq_path(tmp_vtq, sizeof(tmp_vtq), "broken_tpl");
-        FILE *vf = fopen(tmp_vtq, "wb");
-        CHECK(vf != nullptr, "create temp vtq for broken jinja template test");
-        uint8_t hdr[64] = {0};
-        const uint64_t flen = (uint64_t)strlen(vtq_footer);
-        memcpy(hdr, "VTQ\0", 4U);
-        hdr[4] = 2U; /* version 2 LE */
-        uint64_t hdr_off = 64ULL;
-        uint64_t data_off = 64ULL;
-        memcpy(hdr + 8U, &hdr_off, 8U);
-        memcpy(hdr + 16U, &flen, 8U);
-        memcpy(hdr + 24U, &data_off, 8U);
-        CHECK(fwrite(hdr, 1U, 64U, vf) == 64U && fwrite(vtq_footer, 1U, (size_t)flen, vf) == flen,
-              "write temp vtq");
-        fclose(vf);
+        const char *broken_tok_json =
+            "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"a\":0,\"<|im_start|>\":1,\"<|im_end|>\":2},\"merges\":[]}}";
+        const char *broken_tpl =
+            "<|im_start|>{% for i in range(1000) %}"
+            "{% for j in range(1000) %}x{% endfor %}{% endfor %}";
+        char tmp_tok_dir[512];
+        write_temp_hf_tok_dir(tmp_tok_dir, sizeof(tmp_tok_dir), "broken_tpl", broken_tok_json,
+                              broken_tpl);
         velri_tokenizer *broken_tok = nullptr;
         char terr[128] = {0};
-        CHECK(velri_tokenizer_load_from_file(tmp_vtq, &broken_tok, terr, sizeof(terr)) ==
+        CHECK(velri_tokenizer_load_from_file(tmp_tok_dir, &broken_tok, terr, sizeof(terr)) ==
                   VELRI_RC_OK,
               "load tokenizer with failing jinja template");
-        remove(tmp_vtq);
+        remove_temp_hf_tok_dir(tmp_tok_dir);
         const char *btpl = velri_tokenizer_chat_template(broken_tok);
         CHECK(btpl != nullptr, "broken tokenizer carries embedded chat_template");
         oai_jinja_prog *bprog = oai_jinja_compile(btpl, strlen(btpl));
@@ -1373,37 +1398,25 @@ int main(void) {
 
         /* 13c. Compiled Jinja template cache + `disable_thinking` end-to-end + split CRLFCRLF scan. */
         {
-            const char *vtq_footer =
-                "{\"tokenizer\":{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+            const char *think_tok_json =
+                "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
                 "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,"
                 "\"hello\":7,\"\\u0120\":8,\"w\":9,\"r\":10,\"d\":11,\"a\":12,"
                 "\"<think>\":13,\"!\":14,\"<|endoftext|>\":15},"
                 "\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
                 "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true},"
                 "{\"id\":13,\"content\":\"<think>\",\"special\":true}],"
-                "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}},"
-                "\"chat_template\":\"{% for m in messages %}{{ m.content }}{% endfor %}"
-                "{% if enable_thinking %}<think>{% endif %}\",\"tensors\":{}}";
-            char tmp_vtq[512];
-            make_temp_vtq_path(tmp_vtq, sizeof(tmp_vtq), "think_tpl");
-            FILE *vf = fopen(tmp_vtq, "wb");
-            CHECK(vf != nullptr, "create temp vtq for thinking test");
-            uint8_t hdr[64] = {0};
-            const uint64_t flen = (uint64_t)strlen(vtq_footer);
-            memcpy(hdr, "VTQ\0", 4U);
-            hdr[4] = 2U;
-            uint64_t off64 = 64ULL;
-            memcpy(hdr + 8U, &off64, 8U);
-            memcpy(hdr + 16U, &flen, 8U);
-            memcpy(hdr + 24U, &off64, 8U);
-            CHECK(fwrite(hdr, 1U, 64U, vf) == 64U &&
-                      fwrite(vtq_footer, 1U, (size_t)flen, vf) == flen,
-                  "write temp think vtq");
-            fclose(vf);
+                "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}}";
+            const char *think_tpl =
+                "{% for m in messages %}{{ m.content }}{% endfor %}"
+                "{% if enable_thinking %}<think>{% endif %}";
+            char tmp_tok_dir[512];
+            write_temp_hf_tok_dir(tmp_tok_dir, sizeof(tmp_tok_dir), "think_tpl", think_tok_json,
+                                  think_tpl);
             velri_tokenizer *th_tok = nullptr;
-            CHECK_RC(velri_tokenizer_load_from_file(tmp_vtq, &th_tok, err, sizeof(err)),
+            CHECK_RC(velri_tokenizer_load_from_file(tmp_tok_dir, &th_tok, err, sizeof(err)),
                      "load think tok");
-            remove(tmp_vtq);
+            remove_temp_hf_tok_dir(tmp_tok_dir);
 
             const char *cb =
                 "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],"

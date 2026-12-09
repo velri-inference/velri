@@ -127,15 +127,15 @@ static int shape_item(char *dst, size_t size, const velri_submit_item *item) {
         const char *name = (op->ext_op && op->ext_op->name && op->ext_op->name[0])
                                ? op->ext_op->name
                                : "unknown";
-        if (strcmp(name, "vtq.moe_trellis_16x256") == 0 && op->num_inputs >= 2U &&
+        if (strcmp(name, "exl3.moe_linear") == 0 && op->num_inputs >= 2U &&
             op->inputs[1].rank >= 2U) {
-            return snprintf(dst, size, "custom:vtq.moe_trellis_16x256:%zux%zux%zux%zu",
+            return snprintf(dst, size, "custom:exl3.moe_linear:%zux%zux%zux%zu",
                             op->inputs[1].dims[0], op->inputs[1].dims[1], out_d, d);
         }
-        if (strcmp(name, "vtq.trellis_gather_16x256") == 0 && op->num_outputs > 0U &&
+        if (strcmp(name, "exl3.linear") == 0 && op->num_outputs > 0U &&
             op->outputs[0].rank >= 2U) {
-            return snprintf(dst, size, "custom:vtq.trellis_gather_16x256:%zux%zu",
-                            op->outputs[0].dims[0], op->outputs[0].dims[1]);
+            return snprintf(dst, size, "custom:exl3.linear:%zux%zux%zu",
+                            op->outputs[0].dims[0], out_d, d);
         }
         return snprintf(dst, size, "custom:%.48s:%zux%zu", name, out_d, d);
     }

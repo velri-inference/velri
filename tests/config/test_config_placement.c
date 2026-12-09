@@ -1136,14 +1136,16 @@ static void test_shipped_example_files(const velri_context *ctx, velri_device_id
 }
 
 static void test_format_registry(void) {
-    const velri_format_vtable *vtq = velri_format_find("vtq");
-    CHECK(vtq != nullptr && vtq->name != nullptr && strcmp(vtq->name, "vtq") == 0,
-          "built-in vtq format vtable");
-    const uint8_t magic_ok[4] = {'V', 'T', 'Q', '\0'};
+    const velri_format_vtable *exl3 = velri_format_find("exl3");
+    CHECK(exl3 != nullptr && exl3->name != nullptr && strcmp(exl3->name, "exl3") == 0,
+          "built-in exl3 format vtable");
+    const uint8_t magic_ok[24] = {16U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, '{', '"', 'a', '.',
+                                  't', 'r', 'e', 'l', 'l', 'i', 's', '"', ':', '{', '}', '}'};
     const uint8_t magic_no[4] = {'G', 'G', 'U', 'F'};
-    CHECK(velri_format_probe(magic_ok, sizeof(magic_ok)) == vtq, "probe matching VTQ magic");
+    CHECK(velri_format_probe(magic_ok, sizeof(magic_ok)) == exl3,
+          "probe matching safetensors/EXL3 magic");
     CHECK(velri_format_probe(magic_no, sizeof(magic_no)) == nullptr, "probe non-matching magic");
-    printf("  [PASS] static built-in format table (vtq vtable, probe)\n");
+    printf("  [PASS] static built-in format table (exl3 vtable, probe)\n");
 }
 
 static void test_prefill_chunk_precedence(bool has_vk) {
