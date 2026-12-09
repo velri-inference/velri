@@ -2,7 +2,7 @@
 #include "models/arch_registry.h"
 
 static const char *const k_qwen4_hf_types[] = {
-    "qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text", nullptr,
+    "qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text", "qwen4_exp", "qwen4_exp_text", nullptr,
 };
 
 static velri_rc parse_hf_config(const velri_hf_config *raw, velri_model_desc *d, char *err_buf,

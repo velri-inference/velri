@@ -47,6 +47,13 @@ velri_rc velri_format_probe_file(const char *path, const velri_format_vtable **o
     velri_sys_io_status ist =
         velri_sys_read_file_prefix(path, magic, sizeof(magic), &nread, io_err, sizeof(io_err));
     if (ist == VELRI_SYS_IO_ERR_IS_DIR) {
+        for (size_t i = 0U; k_format_table[i] != nullptr; ++i) {
+            const velri_format_vtable *vt = k_format_table[i]();
+            if (vt && vt->probe_dir && vt->probe_dir(path)) {
+                *out_vt = vt;
+                return VELRI_RC_OK;
+            }
+        }
         velri_set_errf(err_msg, err_cap, "'%s' is a directory; expected a model file", path);
         return VELRI_RC_ERR_INVALID;
     }

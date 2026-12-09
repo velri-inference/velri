@@ -376,3 +376,13 @@ void velri_sys_mmap_prefetch(const velri_sys_mmap *map, size_t offset, size_t by
     }
 #endif
 }
+
+bool velri_sys_mkdir(const char *path) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    if (mkdir(path, 0755) == 0) {
+        return true;
+    }
+    return errno == EEXIST;
+}
