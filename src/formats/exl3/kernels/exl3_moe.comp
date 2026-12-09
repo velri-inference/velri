@@ -35,7 +35,7 @@ layout(push_constant, scalar) uniform PC {
     uint64_t suh_stack_addr;
     uint64_t svh_stack_addr;
     uint64_t meta_addr;
-    uint64_t y_addr; /* `[active_t, r_count, out_dim]` (direct or scratch before reduce) */
+    uint64_t y_addr; /* `[active_t, r_count, out_dim]` or `[active_t, r_count, split_k, out_dim]` */
     uint active_t;
     uint r_count;
     uint num_experts;
@@ -47,6 +47,7 @@ layout(push_constant, scalar) uniform PC {
     uint wt_stride;
     uint y_t_stride;
     uint y_r_stride;
+    uint split_k;
     uint flags;
 } pc;
 
@@ -63,17 +64,20 @@ shared float s_y[128];
 void main() {
     uint nb = gl_WorkGroupID.x;
     uint t = gl_WorkGroupID.y;
-    uint r = gl_WorkGroupID.z;
+    uint r = gl_WorkGroupID.z / pc.split_k;
+    uint sk = gl_WorkGroupID.z % pc.split_k;
     uint tid = gl_LocalInvocationID.x;
     uint warp_id = tid >> 5u;
     uint lane = tid & 31u;
 
-    if (nb >= (pc.out_dim >> 7u) || t >= pc.active_t || r >= pc.r_count) return;
+    if (nb >= (pc.out_dim >> 7u) || t >= pc.active_t || r >= pc.r_count || sk >= pc.split_k) return;
 
     I32RoBuf idb = I32RoBuf(pc.topk_ids_addr);
     int eid_i = idb.v[t * pc.idx_stride + r];
     uint n0 = nb * 128u;
-    uint y_base = t * pc.y_t_stride + r * pc.y_r_stride + n0;
+    uint y_base = (pc.split_k == 1u)
+                      ? (t * pc.y_t_stride + r * pc.y_r_stride + n0)
+                      : (((t * pc.r_count + r) * pc.split_k + sk) * pc.out_dim + n0);
     F32RwBuf yb = F32RwBuf(pc.y_addr);
 
     if (eid_i < 0 || uint(eid_i) >= pc.num_experts) {
@@ -88,6 +92,8 @@ void main() {
     Exl3MoeExpertMeta em = metab.v[eid];
 
     uint k_blocks = pc.in_dim >> 7u;
+    uint kb_start = (k_blocks * sk) / pc.split_k;
+    uint kb_end = (k_blocks * (sk + 1u)) / pc.split_k;
     uint tiles_n = pc.out_dim >> 4u;
     uint tile_u32 = 4u * em.k2;
     uint tile_v4 = em.k2;
@@ -145,7 +151,7 @@ void main() {
     float y_c0 = 0.0;
     float y_c1 = 0.0;
 
-    for (uint kb = 0u; kb < k_blocks; ++kb) {
+    for (uint kb = kb_start; kb < kb_end; ++kb) {
         if (tid < 32u) {
             uint k0 = kb * 128u + tid * 4u;
             float v0 = xb.v[x_base + k0 + 0u] * exl3_f16_bits_to_f32(uint(suh.v[suh_base + k0 + 0u]));
@@ -371,27 +377,31 @@ void main() {
     }
     barrier();
 
-    if (tid < 32u) {
-        float v0 = s_y[tid * 4u + 0u];
-        float v1 = s_y[tid * 4u + 1u];
-        float v2 = s_y[tid * 4u + 2u];
-        float v3 = s_y[tid * 4u + 3u];
-        exl3_had128_warp(v0, v1, v2, v3, tid);
-        uint svh_off = eid * pc.out_dim + n0 + tid * 4u;
-        v0 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 0u]));
-        v1 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 1u]));
-        v2 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 2u]));
-        v3 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 3u]));
-        /* Apply topk_weights directly when NOT reducing (reduce stage applies them otherwise). */
-        if ((pc.flags & EXL3_FLAG_HAS_WEIGHTS) != 0u && (pc.flags & EXL3_FLAG_REDUCE_SUM) == 0u) {
-            F32RoBuf wb = F32RoBuf(pc.topk_w_addr);
-            float w = wb.v[t * pc.wt_stride + r];
-            v0 *= w; v1 *= w; v2 *= w; v3 *= w;
+    if (pc.split_k == 1u) {
+        if (tid < 32u) {
+            float v0 = s_y[tid * 4u + 0u];
+            float v1 = s_y[tid * 4u + 1u];
+            float v2 = s_y[tid * 4u + 2u];
+            float v3 = s_y[tid * 4u + 3u];
+            exl3_had128_warp(v0, v1, v2, v3, tid);
+            uint svh_off = eid * pc.out_dim + n0 + tid * 4u;
+            v0 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 0u]));
+            v1 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 1u]));
+            v2 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 2u]));
+            v3 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 3u]));
+            /* Apply topk_weights directly when NOT reducing (reduce stage applies them otherwise). */
+            if ((pc.flags & EXL3_FLAG_HAS_WEIGHTS) != 0u && (pc.flags & EXL3_FLAG_REDUCE_SUM) == 0u) {
+                F32RoBuf wb = F32RoBuf(pc.topk_w_addr);
+                float w = wb.v[t * pc.wt_stride + r];
+                v0 *= w; v1 *= w; v2 *= w; v3 *= w;
+            }
+            yb.v[y_base + tid * 4u + 0u] = v0;
+            yb.v[y_base + tid * 4u + 1u] = v1;
+            yb.v[y_base + tid * 4u + 2u] = v2;
+            yb.v[y_base + tid * 4u + 3u] = v3;
         }
-        yb.v[y_base + tid * 4u + 0u] = v0;
-        yb.v[y_base + tid * 4u + 1u] = v1;
-        yb.v[y_base + tid * 4u + 2u] = v2;
-        yb.v[y_base + tid * 4u + 3u] = v3;
+    } else if (tid < 128u) {
+        yb.v[y_base + tid] = s_y[tid];
     }
 }
 
@@ -425,6 +435,7 @@ layout(push_constant, scalar) uniform PC {
     uint wt_stride;
     uint y_t_stride;
     uint y_r_stride;
+    uint split_k;
     uint flags;
 } pc;
 
@@ -435,17 +446,20 @@ shared float s_y[128];
 void main() {
     uint nb = gl_WorkGroupID.x;
     uint t = gl_WorkGroupID.y;
-    uint r = gl_WorkGroupID.z;
+    uint r = gl_WorkGroupID.z / pc.split_k;
+    uint sk = gl_WorkGroupID.z % pc.split_k;
     uint tid = gl_LocalInvocationID.x;
     uint warp_id = tid >> 5u;
     uint lane = tid & 31u;
 
-    if (nb >= (pc.out_dim >> 7u) || t >= pc.active_t || r >= pc.r_count) return;
+    if (nb >= (pc.out_dim >> 7u) || t >= pc.active_t || r >= pc.r_count || sk >= pc.split_k) return;
 
     I32RoBuf idb = I32RoBuf(pc.topk_ids_addr);
     int eid_i = idb.v[t * pc.idx_stride + r];
     uint n0 = nb * 128u;
-    uint y_base = t * pc.y_t_stride + r * pc.y_r_stride + n0;
+    uint y_base = (pc.split_k == 1u)
+                      ? (t * pc.y_t_stride + r * pc.y_r_stride + n0)
+                      : (((t * pc.r_count + r) * pc.split_k + sk) * pc.out_dim + n0);
     F32RwBuf yb = F32RwBuf(pc.y_addr);
 
     if (eid_i < 0 || uint(eid_i) >= pc.num_experts) {
@@ -458,6 +472,8 @@ void main() {
     Exl3MoeExpertMeta em = metab.v[eid];
 
     uint k_blocks = pc.in_dim >> 7u;
+    uint kb_start = (k_blocks * sk) / pc.split_k;
+    uint kb_end = (k_blocks * (sk + 1u)) / pc.split_k;
     uint tiles_n = pc.out_dim >> 4u;
     uint tile_u32 = 4u * em.k2;
     uint tile_v4 = em.k2;
@@ -481,7 +497,7 @@ void main() {
     uint suh_base = eid * pc.in_dim;
 
     float y_c0 = 0.0, y_c1 = 0.0;
-    for (uint kb = 0u; kb < k_blocks; ++kb) {
+    for (uint kb = kb_start; kb < kb_end; ++kb) {
         if (tid < 32u) {
             uint k0 = kb * 128u + tid * 4u;
             float v0 = xb.v[x_base + k0 + 0u] * exl3_f16_bits_to_f32(uint(suh.v[suh_base + k0 + 0u]));
@@ -573,24 +589,28 @@ void main() {
     }
     barrier();
 
-    if (tid < 32u) {
-        float v0 = s_y[tid * 4u + 0u]; float v1 = s_y[tid * 4u + 1u];
-        float v2 = s_y[tid * 4u + 2u]; float v3 = s_y[tid * 4u + 3u];
-        exl3_had128_warp(v0, v1, v2, v3, tid);
-        uint svh_off = eid * pc.out_dim + n0 + tid * 4u;
-        v0 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 0u]));
-        v1 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 1u]));
-        v2 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 2u]));
-        v3 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 3u]));
-        if ((pc.flags & EXL3_FLAG_HAS_WEIGHTS) != 0u && (pc.flags & EXL3_FLAG_REDUCE_SUM) == 0u) {
-            F32RoBuf wb = F32RoBuf(pc.topk_w_addr);
-            float w = wb.v[t * pc.wt_stride + r];
-            v0 *= w; v1 *= w; v2 *= w; v3 *= w;
+    if (pc.split_k == 1u) {
+        if (tid < 32u) {
+            float v0 = s_y[tid * 4u + 0u]; float v1 = s_y[tid * 4u + 1u];
+            float v2 = s_y[tid * 4u + 2u]; float v3 = s_y[tid * 4u + 3u];
+            exl3_had128_warp(v0, v1, v2, v3, tid);
+            uint svh_off = eid * pc.out_dim + n0 + tid * 4u;
+            v0 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 0u]));
+            v1 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 1u]));
+            v2 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 2u]));
+            v3 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 3u]));
+            if ((pc.flags & EXL3_FLAG_HAS_WEIGHTS) != 0u && (pc.flags & EXL3_FLAG_REDUCE_SUM) == 0u) {
+                F32RoBuf wb = F32RoBuf(pc.topk_w_addr);
+                float w = wb.v[t * pc.wt_stride + r];
+                v0 *= w; v1 *= w; v2 *= w; v3 *= w;
+            }
+            yb.v[y_base + tid * 4u + 0u] = v0;
+            yb.v[y_base + tid * 4u + 1u] = v1;
+            yb.v[y_base + tid * 4u + 2u] = v2;
+            yb.v[y_base + tid * 4u + 3u] = v3;
         }
-        yb.v[y_base + tid * 4u + 0u] = v0;
-        yb.v[y_base + tid * 4u + 1u] = v1;
-        yb.v[y_base + tid * 4u + 2u] = v2;
-        yb.v[y_base + tid * 4u + 3u] = v3;
+    } else if (tid < 128u) {
+        yb.v[y_base + tid] = s_y[tid];
     }
 }
 
@@ -598,44 +618,118 @@ void main() {
 
 /* ============================================================================
  * 3. `exl3_moe_reduce_f32`:
- *    Reduces `[active_t, r_count, out_dim]` -> `[active_t, out_dim]` with optional topk_weights.
+ *    Reduces `[active_t, r_count, split_k, out_dim]` (applying `H_128 + svh` per expert
+ *    when `split_k > 1`) and optionally sums across `r_count` with `topk_weights`.
+ *    Grid: (out_dim / 128, active_t, reduce_sum ? 1 : r_count), local_size_x = 32.
  * ============================================================================ */
 #if defined(EXL3_ENTRY_exl3_moe_reduce_f32)
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant, scalar) uniform PC {
     uint64_t partials_addr;
+    uint64_t topk_ids_addr;
     uint64_t topk_w_addr;
+    uint64_t svh_stack_addr;
     uint64_t y_addr;
     uint active_t;
     uint r_count;
+    uint num_experts;
     uint out_dim;
+    uint idx_stride;
     uint wt_stride;
     uint y_t_stride;
+    uint y_r_stride;
+    uint split_k;
     uint flags;
 } pc;
 
 void main() {
-    uint col = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    uint nb = gl_WorkGroupID.x;
     uint t = gl_WorkGroupID.y;
-    if (col >= pc.out_dim || t >= pc.active_t) return;
+    uint z = gl_WorkGroupID.z;
+    uint lane = gl_LocalInvocationID.x;
+    if (nb >= (pc.out_dim >> 7u) || t >= pc.active_t) return;
 
+    uint col = nb * 128u + lane * 4u;
     F32RoBuf pb = F32RoBuf(pc.partials_addr);
-    bool has_w = (pc.flags & EXL3_FLAG_HAS_WEIGHTS) != 0u;
+    I32RoBuf idb = I32RoBuf(pc.topk_ids_addr);
     F32RoBuf wb = F32RoBuf(pc.topk_w_addr);
+    U16RoBuf svh = U16RoBuf(pc.svh_stack_addr);
+    F32RwBuf yb = F32RwBuf(pc.y_addr);
+    bool has_w = (pc.flags & EXL3_FLAG_HAS_WEIGHTS) != 0u;
+    bool red_sum = (pc.flags & EXL3_FLAG_REDUCE_SUM) != 0u;
 
-    float sum = 0.0;
-    for (uint r = 0u; r < pc.r_count; ++r) {
-        float val = pb.v[(t * pc.r_count + r) * pc.out_dim + col];
-        if (has_w) {
-            val *= wb.v[t * pc.wt_stride + r];
+    if (!red_sum) {
+        uint r = z;
+        if (r >= pc.r_count) return;
+        int eid_i = idb.v[t * pc.idx_stride + r];
+        uint y_off = t * pc.y_t_stride + r * pc.y_r_stride + col;
+        if (eid_i < 0 || uint(eid_i) >= pc.num_experts) {
+            yb.v[y_off + 0u] = 0.0; yb.v[y_off + 1u] = 0.0;
+            yb.v[y_off + 2u] = 0.0; yb.v[y_off + 3u] = 0.0;
+            return;
         }
-        sum += val;
+        uint eid = uint(eid_i);
+        float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+        for (uint sk = 0u; sk < pc.split_k; ++sk) {
+            uint off = ((t * pc.r_count + r) * pc.split_k + sk) * pc.out_dim + col;
+            v0 += pb.v[off + 0u]; v1 += pb.v[off + 1u];
+            v2 += pb.v[off + 2u]; v3 += pb.v[off + 3u];
+        }
+        exl3_had128_warp(v0, v1, v2, v3, lane);
+        uint svh_off = eid * pc.out_dim + col;
+        v0 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 0u]));
+        v1 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 1u]));
+        v2 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 2u]));
+        v3 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 3u]));
+        if (has_w) {
+            float w = wb.v[t * pc.wt_stride + r];
+            v0 *= w; v1 *= w; v2 *= w; v3 *= w;
+        }
+        yb.v[y_off + 0u] = v0; yb.v[y_off + 1u] = v1;
+        yb.v[y_off + 2u] = v2; yb.v[y_off + 3u] = v3;
+        return;
     }
 
-    F32RwBuf yb = F32RwBuf(pc.y_addr);
-    yb.v[t * pc.y_t_stride + col] = sum;
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    for (uint r = 0u; r < pc.r_count; ++r) {
+        if (pc.split_k == 1u) {
+            uint off = (t * pc.r_count + r) * pc.out_dim + col;
+            float v0 = pb.v[off + 0u], v1 = pb.v[off + 1u];
+            float v2 = pb.v[off + 2u], v3 = pb.v[off + 3u];
+            if (has_w) {
+                float w = wb.v[t * pc.wt_stride + r];
+                v0 *= w; v1 *= w; v2 *= w; v3 *= w;
+            }
+            s0 += v0; s1 += v1; s2 += v2; s3 += v3;
+        } else {
+            int eid_i = idb.v[t * pc.idx_stride + r];
+            if (eid_i < 0 || uint(eid_i) >= pc.num_experts) continue;
+            uint eid = uint(eid_i);
+            float v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+            for (uint sk = 0u; sk < pc.split_k; ++sk) {
+                uint off = ((t * pc.r_count + r) * pc.split_k + sk) * pc.out_dim + col;
+                v0 += pb.v[off + 0u]; v1 += pb.v[off + 1u];
+                v2 += pb.v[off + 2u]; v3 += pb.v[off + 3u];
+            }
+            exl3_had128_warp(v0, v1, v2, v3, lane);
+            uint svh_off = eid * pc.out_dim + col;
+            v0 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 0u]));
+            v1 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 1u]));
+            v2 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 2u]));
+            v3 *= exl3_f16_bits_to_f32(uint(svh.v[svh_off + 3u]));
+            if (has_w) {
+                float w = wb.v[t * pc.wt_stride + r];
+                v0 *= w; v1 *= w; v2 *= w; v3 *= w;
+            }
+            s0 += v0; s1 += v1; s2 += v2; s3 += v3;
+        }
+    }
+
+    uint y_off = t * pc.y_t_stride + col;
+    yb.v[y_off + 0u] = s0; yb.v[y_off + 1u] = s1;
+    yb.v[y_off + 2u] = s2; yb.v[y_off + 3u] = s3;
 }
 
 #endif

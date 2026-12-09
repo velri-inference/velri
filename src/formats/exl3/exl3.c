@@ -53,6 +53,8 @@ static void exl3_close(velri_format_reader *rd) {
     }
     free(rd->moe_groups);
 
+    exl3_free_ngram_sidecar(rd);
+
     free(rd->exposed);
     free(rd->exposed_hash);
     free(rd->root_path);
@@ -472,7 +474,13 @@ const velri_format_vtable *velri_format_exl3_vtable(void) {
         .read_metadata = exl3_read_metadata,
         .attach_builder = velri_exl3_attach_builder,
         .materialize_weight = exl3_materialize_weight,
+        .read_u64_buffer = exl3_read_u64_buffer_impl,
         .release_host_pages = exl3_release_host_pages,
+        .disk_open = exl3_disk_open_impl,
+        .disk_query_table = exl3_disk_query_table_impl,
+        .disk_prepare_table = exl3_disk_prepare_table_impl,
+        .disk_read_rows = exl3_disk_read_rows_impl,
+        .disk_close = exl3_disk_close_impl,
     };
     return &k_vt;
 }

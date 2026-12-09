@@ -147,6 +147,32 @@ struct velri_format_reader {
     exl3_moe_group *moe_groups;
     uint32_t num_moe_groups;
 
+    /* Optional out-of-line `exl3_ngram_trellis` file (`ngram_embedding.safetensors`),
+     * opened strictly via positional `pread` (0 B full-table RAM/VRAM). */
+    bool has_ngram;
+    struct {
+        char *file_path;
+        char table_name[VELRI_FORMAT_TENSOR_NAME_MAX];
+        char mult_name[VELRI_FORMAT_TENSOR_NAME_MAX];
+        char offs_name[VELRI_FORMAT_TENSOR_NAME_MAX];
+        char vsz_name[VELRI_FORMAT_TENSOR_NAME_MAX];
+        uint32_t k_bits;
+        uint32_t row_dim;
+        uint32_t words_per_row;
+        uint64_t total_rows;
+        uint64_t shard_rows;
+        uint32_t num_shards;
+        uint64_t *shard_offsets;
+        uint64_t *shard_row_counts;
+        uint32_t num_heads;
+        float *head_bias_f32;
+        uint64_t *head_offsets;
+        uint64_t *head_vocab_sizes;
+        uint32_t num_layer_mults;
+        uint64_t *layer_multipliers;
+        uint64_t file_size;
+    } ngram;
+
     /* Dense/exposed tensors visible via `tensor_count()` / `tensor_at()` / `find_tensor()`. */
     exl3_exposed_tensor *exposed;
     uint32_t num_exposed;
@@ -242,6 +268,23 @@ void velri_exl3_cpu_moe_dispatch(uint32_t host_isa_mask, const float *x, const i
 velri_rc velri_exl3_attach_builder(const velri_format_reader *reader, velri_context *vl_ctx,
                                    velri_model_builder *mb, const velri_format_attach_opts *opts,
                                    velri_format_builder_ctx *bctx);
+
+/* ---- Disk Random-Access Row Streaming & `exl3_ngram_trellis` (`exl3_disk.c`) ---- */
+velri_rc exl3_load_ngram_sidecar(velri_format_reader *rd, const char *dir_path, char *err_msg,
+                                 size_t err_cap);
+void exl3_free_ngram_sidecar(velri_format_reader *rd);
+velri_rc exl3_read_u64_buffer_impl(const velri_format_reader *rd, const char *canonical_name,
+                                   const uint64_t **out_data, size_t *out_len);
+void *exl3_disk_open_impl(const velri_format_reader *rd, uint32_t io_threads, char *err_msg,
+                          size_t err_cap);
+velri_rc exl3_disk_query_table_impl(const velri_format_reader *rd, const char *canonical_name,
+                                    velri_format_disk_table_info *out_info);
+velri_rc exl3_disk_prepare_table_impl(void *disk_ctx, const char *canonical_name,
+                                      void **out_table_handle,
+                                      velri_format_disk_table_info *out_info);
+velri_rc exl3_disk_read_rows_impl(void *disk_ctx, void *table_handle, const int32_t *row_ids,
+                                  size_t num_rows, float *out_f32, size_t row_dim);
+void exl3_disk_close_impl(void *disk_ctx);
 
 /* ---- Public VTable (`exl3.c`) ---- */
 const velri_format_vtable *velri_format_exl3_vtable(void);

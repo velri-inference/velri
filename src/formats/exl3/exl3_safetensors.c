@@ -1142,6 +1142,12 @@ velri_rc exl3_load_container(velri_format_reader *rd, const char *path, char *er
     if (rc != VELRI_RC_OK) {
         return rc;
     }
+    if (rd->is_dir) {
+        rc = exl3_load_ngram_sidecar(rd, path, err_msg, err_cap);
+        if (rc != VELRI_RC_OK) {
+            return rc;
+        }
+    }
 
     rd->meta.has_quantized_weights = (rd->num_linears > 0U);
     return VELRI_RC_OK;
