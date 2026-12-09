@@ -387,7 +387,7 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     fail_rc = prepare_manifest_disk_bindings(prog, &prog->decode_manifest,
                                              &sess->decode_disk_offsets, &sess->decode_disk_handles,
                                              &dec_disk_floats);
-    if (fail_rc == VELRI_RC_OK && prog->has_distinct_prefill && prog->prefill_plan) {
+    if (fail_rc == VELRI_RC_OK && prog->prefill_plan) {
         fail_rc = prepare_manifest_disk_bindings(prog, &prog->prefill_manifest,
                                                  &sess->prefill_disk_offsets,
                                                  &sess->prefill_disk_handles, &pre_disk_floats);
@@ -420,7 +420,7 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
     size_t max_disk_ids = 0U;
     fail_rc = prepare_manifest_ple_bindings(&prog->decode_manifest, &sess->decode_ple_offsets,
                                             &dec_ple_elems, &max_disk_ids);
-    if (fail_rc == VELRI_RC_OK && prog->has_distinct_prefill && prog->prefill_plan) {
+    if (fail_rc == VELRI_RC_OK && prog->prefill_plan) {
         fail_rc = prepare_manifest_ple_bindings(&prog->prefill_manifest, &sess->prefill_ple_offsets,
                                                 &pre_ple_elems, &max_disk_ids);
     }
@@ -479,7 +479,7 @@ velri_rc velri_session_create(velri_program *prog, const velri_session_options *
         goto fail;
     }
 
-    if (prog->has_distinct_prefill && prog->prefill_plan) {
+    if (prog->prefill_plan) {
         st = velri_slot_create_ex(prog->prefill_plan, sess->decode_slot, VELRI_SLOT_NO_CAPTURE,
                                   &sess->prefill_slot);
         if (st == VELRI_OK) {
@@ -556,8 +556,7 @@ velri_rc velri_session_step(velri_session *sess, const int32_t *token_ids, uint3
         goto done;
     }
 
-    bool use_prefill =
-        (sess->prog->has_distinct_prefill && num_tokens > 1U && sess->prefill_slot != nullptr);
+    bool use_prefill = (num_tokens > 1U && sess->prefill_slot != nullptr);
     velri_slot *active_slot = use_prefill ? sess->prefill_slot : sess->decode_slot;
     const velri_manifest *active_manifest =
         use_prefill ? &sess->prog->prefill_manifest : &sess->prog->decode_manifest;

@@ -264,6 +264,22 @@ static velri_status program_query_weight_consumers(velri_model_builder *mb, bool
     return VELRI_OK;
 }
 
+static bool program_weight_is_dense(const char *logical_weight_name, void *user) {
+    const velri_model *m = (const velri_model *)user;
+    if (!m || !logical_weight_name || !m->format_vt || !m->format_reader ||
+        !m->format_vt->find_tensor) {
+        return false;
+    }
+    velri_format_tensor_desc td;
+    if (m->format_vt->find_tensor(m->format_reader, logical_weight_name, &td, nullptr) !=
+        VELRI_RC_OK) {
+        return false;
+    }
+    return td.rank == 2U &&
+           (td.raw_dtype == VELRI_FMT_DTYPE_F32 || td.raw_dtype == VELRI_FMT_DTYPE_F16 ||
+            td.raw_dtype == VELRI_FMT_DTYPE_BF16);
+}
+
 static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uint32_t max_seq_len,
                                        uint32_t kv_cache_capacity, bool full_seq_logits,
                                        bool latent_kv, velri_manifest *out_manifest,
@@ -316,6 +332,10 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
                                  &fmt_consumers.tied_force_fallback);
             }
         }
+    }
+    if (prog->model->format_vt && prog->model->format_reader &&
+        prog->model->format_vt->find_tensor) {
+        velri_mb_set_weight_is_dense(b, program_weight_is_dense, (void *)prog->model);
     }
     if (prog->model->format_vt && prog->model->format_reader &&
         prog->model->format_vt->attach_builder) {
@@ -440,8 +460,11 @@ static velri_rc compile_program_plan(velri_program *prog, velri_graph *g, const 
 }
 
 static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool allow_host_fb) {
-    /* Build the chunk-sized graph once. If every requested compute device is also the decode
-     * device, this same graph serves both phases. A single-token context only uses decode. */
+    /* Build the chunk-sized graph once. Whenever `max_ctx > 1` and either placement uses distinct
+     * prefill compute OR `prefill_chunk_size > 1`, also compile a dedicated `max_t = 1` decode
+     * plan sharing weights and session state so backends can lower `T = 1` decode-only fused
+     * regions (`RMS_QKV`, `RMS_GATED_GEMV`, `STREAM_MIX`, `RECURRENT_GATE`, `LINEAR_RESIDUAL`)
+     * with tight decode scratch. */
     bool can_prefill = prog->max_ctx > 1U;
     bool distinct_compute = false;
     bool prefill_xfer_host_weight = false;
@@ -453,7 +476,9 @@ static velri_rc prepare_program_plans(velri_program *prog, bool latent_kv, bool 
         return rc;
     }
     prog->has_distinct_prefill = can_prefill && distinct_compute;
-    if (prog->has_distinct_prefill) {
+    const bool split_decode_prefill =
+        can_prefill && (distinct_compute || prog->prefill_chunk_size > 1U);
+    if (split_decode_prefill) {
         prog->prefill_manifest = prog->decode_manifest;
         velri_manifest_init(&prog->decode_manifest);
         velri_graph *decode_graph = nullptr;
@@ -1753,7 +1778,7 @@ static velri_rc compute_program_memory_report(velri_program *prog) {
         out->devices[d] = velri_device_memory_from_plan(&dec_rep.devices[d]);
     }
 
-    if (prog->has_distinct_prefill && prog->prefill_plan) {
+    if (prog->prefill_plan) {
         velri_memory_report pre_rep;
         st = velri_plan_memory_report(prog->prefill_plan, &pre_rep);
         if (st != VELRI_OK) {
@@ -2043,7 +2068,7 @@ static velri_rc prepare_program_disk_tables(velri_program *prog) {
     const velri_manifest_disk_input *unique[32];
     uint32_t num_unique = 0U;
     velri_rc rc = collect_unique_disk_inputs(&prog->decode_manifest, unique, &num_unique, 32U);
-    if (rc == VELRI_RC_OK && prog->has_distinct_prefill) {
+    if (rc == VELRI_RC_OK && prog->prefill_plan) {
         rc = collect_unique_disk_inputs(&prog->prefill_manifest, unique, &num_unique, 32U);
     }
     if (rc != VELRI_RC_OK) {
@@ -2479,16 +2504,17 @@ size_t velri_program_inspect(const velri_program *prog, char *out_buf, size_t ou
     uint32_t dec_elided = 0U;
     (void)velri_plan_barrier_stats(prog->decode_plan, &dec_ops, &dec_elided);
     const char *arch_name = prog->model->arch_ops->name;
-    if (prog->has_distinct_prefill && prog->prefill_plan) {
+    if (prog->prefill_plan) {
         uint32_t pre_ops = 0U;
         uint32_t pre_elided = 0U;
         (void)velri_plan_barrier_stats(prog->prefill_plan, &pre_ops, &pre_elided);
         velri_text_appendf(&text,
-                        "Program: arch=%s | max_ctx=%u | prefill_chunk=%u | mode=dual-plan "
+                        "Program: arch=%s | max_ctx=%u | prefill_chunk=%u | mode=%s "
                         "(shared weights+state) | decode_ops=%u (elided_barriers=%u) | "
                         "prefill_ops=%u (elided_barriers=%u)\n",
-                        arch_name, prog->max_ctx, prog->prefill_chunk_size, dec_ops, dec_elided,
-                        pre_ops, pre_elided);
+                        arch_name, prog->max_ctx, prog->prefill_chunk_size,
+                        prog->has_distinct_prefill ? "dual-plan" : "split-decode/prefill", dec_ops,
+                        dec_elided, pre_ops, pre_elided);
     } else {
         velri_text_appendf(&text,
                         "Program: arch=%s | max_ctx=%u | prefill_chunk=%u | mode=unified | "

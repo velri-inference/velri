@@ -53,41 +53,61 @@ velri_tensor velri_block_gdn(velri_model_builder *mb, velri_tensor x, const char
     }
     const size_t d_model = x.dims[1];
 
-    /* 1. Input projections (qkv, z, b, a). */
+    /* 1. Input projections (qkv, z) + recurrent gates (beta, g). */
     velri_tensor qkv =
         velri_block_linear(mb, x, mod_prefix, "in_proj_qkv", spec->dtype, conv_dim, false);
     velri_tensor z =
         velri_block_linear(mb, x, mod_prefix, "in_proj_z", spec->dtype, val_dim, false);
-    velri_tensor b =
-        velri_block_linear(mb, x, mod_prefix, "in_proj_b", spec->dtype, spec->n_v_heads, false);
-    velri_tensor a =
-        velri_block_linear(mb, x, mod_prefix, "in_proj_a", spec->dtype, spec->n_v_heads, false);
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }
 
-    /* 2. Beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias). */
-    velri_tensor beta = velri_b_activation_inplace(velri_mb_compute(mb), b, VELRI_ACT_SIGMOID);
-
     char dt_name[VELRI_MANIFEST_NAME_MAX];
     char alog_name[VELRI_MANIFEST_NAME_MAX];
+    char wb_name[VELRI_MANIFEST_NAME_MAX];
+    char wa_name[VELRI_MANIFEST_NAME_MAX];
     if (!velri_blocks_format_name(mb, dt_name, mod_prefix, "dt_bias", nullptr) ||
-        !velri_blocks_format_name(mb, alog_name, mod_prefix, "A_log", nullptr)) {
+        !velri_blocks_format_name(mb, alog_name, mod_prefix, "A_log", nullptr) ||
+        !velri_blocks_format_name(mb, wb_name, mod_prefix, "in_proj_b", ".weight") ||
+        !velri_blocks_format_name(mb, wa_name, mod_prefix, "in_proj_a", ".weight")) {
         goto cleanup;
     }
     const size_t dim_hv3[3] = {1U, 1U, spec->n_v_heads};
     velri_tensor dt_bias = velri_mb_weight(mb, dt_name, VELRI_DTYPE_F32, 3U, dim_hv3);
     velri_tensor a_log = velri_mb_weight(mb, alog_name, VELRI_DTYPE_F32, 3U, dim_hv3);
 
-    velri_tensor a3 = velri_b_reshape_2d_to_3d(velri_mb_graph(mb), a, 1U, spec->n_v_heads);
-    velri_tensor a_biased =
-        velri_b_axis_op(velri_mb_compute(mb), a3, dt_bias, VELRI_AXIS_BCAST_ADD, 0U, 1.0f);
-    velri_tensor a_sp =
-        velri_b_activation_inplace(velri_mb_compute(mb), a_biased, VELRI_ACT_SOFTPLUS);
-    velri_tensor exp_a = velri_b_activation(velri_mb_compute(mb), a_log, VELRI_ACT_EXP);
-    velri_tensor g3 =
-        velri_b_axis_op(velri_mb_compute(mb), a_sp, exp_a, VELRI_AXIS_BCAST_MUL, 0U, -1.0f);
-    velri_tensor g = velri_b_reshape_3d_to_2d(velri_mb_graph(mb), g3);
+    velri_tensor beta = VELRI_TENSOR_NONE;
+    velri_tensor g = VELRI_TENSOR_NONE;
+    const bool can_fuse_rec_gate =
+        (spec->dtype == VELRI_DTYPE_F32 || spec->dtype == VELRI_DTYPE_F16 ||
+         spec->dtype == VELRI_DTYPE_BF16) &&
+        velri_blocks_weight_is_dense(mb, wb_name) &&
+        velri_blocks_weight_is_dense(mb, wa_name);
+    if (can_fuse_rec_gate) {
+        const size_t dim_wg[2] = {spec->n_v_heads, d_model};
+        velri_tensor w_b = velri_mb_weight(mb, wb_name, spec->dtype, 2U, dim_wg);
+        velri_tensor w_a = velri_mb_weight(mb, wa_name, spec->dtype, 2U, dim_wg);
+        (void)velri_region_recurrent_gate(velri_mb_compute(mb), x, w_b, w_a, dt_bias, a_log, &beta,
+                                          &g);
+    } else {
+        velri_tensor b =
+            velri_block_linear(mb, x, mod_prefix, "in_proj_b", spec->dtype, spec->n_v_heads, false);
+        velri_tensor a =
+            velri_block_linear(mb, x, mod_prefix, "in_proj_a", spec->dtype, spec->n_v_heads, false);
+        if (velri_mb_status(mb) != VELRI_OK) {
+            goto cleanup;
+        }
+        beta = velri_b_activation_inplace(velri_mb_compute(mb), b, VELRI_ACT_SIGMOID);
+        velri_tensor a3 = velri_b_reshape_2d_to_3d(velri_mb_graph(mb), a, 1U, spec->n_v_heads);
+        velri_tensor a_biased =
+            velri_b_axis_op(velri_mb_compute(mb), a3, dt_bias, VELRI_AXIS_BCAST_ADD, 0U, 1.0f);
+        velri_tensor a_sp =
+            velri_b_activation_inplace(velri_mb_compute(mb), a_biased, VELRI_ACT_SOFTPLUS);
+        velri_tensor exp_a = velri_b_activation(velri_mb_compute(mb), a_log, VELRI_ACT_EXP);
+        velri_tensor g3 =
+            velri_b_axis_op(velri_mb_compute(mb), a_sp, exp_a, VELRI_AXIS_BCAST_MUL, 0U, -1.0f);
+        g = velri_b_reshape_3d_to_2d(velri_mb_graph(mb), g3);
+    }
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }
@@ -111,9 +131,18 @@ velri_tensor velri_block_gdn(velri_model_builder *mb, velri_tensor x, const char
         const size_t dim_cs[2] = {conv_dim, (size_t)(spec->conv_kernel_size - 1U)};
         conv_state = velri_mb_state(mb, cs_name, VELRI_DTYPE_F32, 2U, dim_cs);
     }
-    velri_tensor qkv_conv = velri_b_conv1d(velri_mb_compute(mb), qkv, conv_w, conv_state,
-                                           spec->conv_kernel_size, 1U);
-    qkv_conv = velri_b_activation_inplace(velri_mb_compute(mb), qkv_conv, VELRI_ACT_SILU);
+    velri_builder *conv_gb = velri_mb_compute(mb);
+    if (velri_mb_status(mb) != VELRI_OK) {
+        goto cleanup;
+    }
+    velri_tensor qkv_conv = VELRI_TENSOR_NONE;
+    if (!conv_state.valid || conv_state.device_id == mb->cur_compute_dev) {
+        qkv_conv = velri_region_conv1d_act(conv_gb, qkv, conv_w, conv_state,
+                                           spec->conv_kernel_size, 1U, VELRI_ACT_SILU);
+    } else {
+        qkv_conv = velri_b_conv1d(conv_gb, qkv, conv_w, conv_state, spec->conv_kernel_size, 1U);
+        qkv_conv = velri_b_activation_inplace(conv_gb, qkv_conv, VELRI_ACT_SILU);
+    }
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }
@@ -146,14 +175,15 @@ velri_tensor velri_block_gdn(velri_model_builder *mb, velri_tensor x, const char
     const size_t dim_nw[1] = {spec->head_dim_v};
     velri_tensor norm_w = velri_mb_weight(mb, norm_w_name, VELRI_DTYPE_F32, 1U, dim_nw);
 
-    velri_tensor core3 =
-        velri_b_reshape_2d_to_3d(velri_mb_graph(mb), core_out, spec->n_v_heads, spec->head_dim_v);
-    core3 = velri_b_rmsnorm_inplace(velri_mb_compute(mb), core3, norm_w, spec->norm_eps, false);
-    velri_tensor core2 = velri_b_reshape_3d_to_2d(velri_mb_graph(mb), core3);
-
-    velri_tensor z_gate =
-        velri_b_activation_inplace(velri_mb_compute(mb), z, spec->output_gate_act);
-    velri_tensor gated = velri_b_mul_inplace(velri_mb_compute(mb), core2, z_gate);
+    const velri_gated_rmsnorm_params gr_params = {
+        .num_groups = spec->n_v_heads,
+        .eps = spec->norm_eps,
+        .unit_offset = false,
+        .act_kind = spec->output_gate_act,
+        .inplace_x = true,
+    };
+    velri_tensor gated =
+        velri_region_gated_rmsnorm(velri_mb_compute(mb), core_out, z, norm_w, &gr_params);
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }

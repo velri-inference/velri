@@ -42,6 +42,8 @@ struct velri_model_builder {
     void *custom_gather_user;
     velri_custom_moe_linear_fn custom_moe_linear_fn;
     void *custom_moe_linear_user;
+    velri_weight_is_dense_fn weight_is_dense_fn;
+    void *weight_is_dense_user;
 
     /* Deferred in-place residual add (`pending_res += pending_delta` on `pending_dev`),
      * consumed by the immediately following RMSNorm into `VELRI_REGION_ADD_RMSNORM` or
@@ -213,6 +215,20 @@ static inline velri_tensor velri_blocks_weight_scale(velri_model_builder *mb, co
         return VELRI_TENSOR_NONE;
     }
     return velri_mb_weight(mb, scale_name, VELRI_DTYPE_F32, 1U, weight.dims);
+}
+
+static inline bool velri_blocks_weight_is_dense(const velri_model_builder *mb,
+                                                const char *logical_weight_name) {
+    if (!mb || !logical_weight_name) {
+        return false;
+    }
+    if (!mb->custom_linear_fn) {
+        return true;
+    }
+    if (!mb->weight_is_dense_fn) {
+        return false;
+    }
+    return mb->weight_is_dense_fn(logical_weight_name, mb->weight_is_dense_user);
 }
 
 /* Central activation/output dtype promotion contract for Linear projections. */
