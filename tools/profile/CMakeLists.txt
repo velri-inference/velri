@@ -12,11 +12,11 @@ target_link_options(profile_session PRIVATE
     "LINKER:--wrap=velri_session_step"
     "LINKER:--wrap=velri_sampler_sample"
 )
-if("cpu" IN_LIST VELRI_BACKENDS)
+if("cpu" IN_LIST VELRI_LIB_BACKENDS)
     target_compile_definitions(profile_session PRIVATE TRACE_CPU=1)
     target_link_options(profile_session PRIVATE "LINKER:--wrap=velri_backend_cpu_vtable")
 endif()
-if("vulkan" IN_LIST VELRI_BACKENDS)
+if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
     target_sources(profile_session PRIVATE session_trace_vk.c)
     target_compile_definitions(profile_session PRIVATE TRACE_VULKAN=1)
     target_include_directories(profile_session PRIVATE
@@ -29,9 +29,9 @@ if("vulkan" IN_LIST VELRI_BACKENDS)
         "${VELRI_VULKAN_INCLUDE_DIR}"
     )
     target_link_options(profile_session PRIVATE
-        "LINKER:--wrap=velri_vk_try_fuse_items"
+        "LINKER:--wrap=velri_backend_vulkan_vtable"
+        "LINKER:--wrap=velri_vk_record_encoded_dispatches"
         "LINKER:--wrap=velri_vk_record_readback"
-        "LINKER:--wrap=velri_vk_capture_graph"
-        "LINKER:--wrap=velri_vk_record_stage"
     )
 endif()
+velri_strict_target(profile_session)

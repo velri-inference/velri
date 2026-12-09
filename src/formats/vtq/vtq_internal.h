@@ -49,10 +49,10 @@ typedef enum {
 } vtq_trellis_u_layout;
 
 typedef enum {
-    VTQ_TRELLIS_CB_S8_32 = 0,
-    VTQ_TRELLIS_CB_U8 = 1,
-    VTQ_TRELLIS_CB_AT2_16_16 = 2,
-    VTQ_TRELLIS_CB_AT2Z_32_32 = 3
+    VTQ_TRELLIS_CB_S8_32 = VTQ_TRELLIS_CB_S8_32_VAL,
+    VTQ_TRELLIS_CB_U8 = VTQ_TRELLIS_CB_U8_VAL,
+    VTQ_TRELLIS_CB_AT2_16_16 = VTQ_TRELLIS_CB_AT2_16_16_VAL,
+    VTQ_TRELLIS_CB_AT2Z_32_32 = VTQ_TRELLIS_CB_AT2Z_32_32_VAL
 } vtq_trellis_cb_kind;
 
 enum {
@@ -73,7 +73,8 @@ typedef struct {
     uint8_t u_layout;
     uint16_t st_bytes;
     uint16_t hdr_offset;
-    uint16_t reserved0;
+    uint8_t qmax;
+    uint8_t reserved0;
     float tab_unit;
     float gain_unit;
     float usb_unit;
@@ -90,9 +91,11 @@ static_assert(offsetof(vtq_trellis_codec_entry, k_bits) == VTQ_TRELLIS_CODEC_OFF
 static_assert(offsetof(vtq_trellis_codec_entry, frac_kind) == VTQ_TRELLIS_CODEC_OFF_FRAC_KIND, "frac_kind");
 static_assert(offsetof(vtq_trellis_codec_entry, nl) == VTQ_TRELLIS_CODEC_OFF_NL, "nl");
 static_assert(offsetof(vtq_trellis_codec_entry, h_bits) == VTQ_TRELLIS_CODEC_OFF_H_BITS, "h_bits");
+static_assert(offsetof(vtq_trellis_codec_entry, cb_kind) == VTQ_TRELLIS_CODEC_OFF_CB_KIND, "cb_kind");
 static_assert(offsetof(vtq_trellis_codec_entry, u_layout) == VTQ_TRELLIS_CODEC_OFF_U_LAYOUT, "u_layout");
 static_assert(offsetof(vtq_trellis_codec_entry, st_bytes) == VTQ_TRELLIS_CODEC_OFF_ST_BYTES, "st_bytes");
 static_assert(offsetof(vtq_trellis_codec_entry, hdr_offset) == VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET, "hdr_offset");
+static_assert(offsetof(vtq_trellis_codec_entry, qmax) == VTQ_TRELLIS_CODEC_OFF_QMAX, "qmax");
 static_assert(offsetof(vtq_trellis_codec_entry, tab_unit) == VTQ_TRELLIS_CODEC_OFF_TAB_UNIT, "tab_unit");
 static_assert(offsetof(vtq_trellis_codec_entry, usb_unit) == VTQ_TRELLIS_CODEC_OFF_USB_UNIT, "usb_unit");
 static_assert(offsetof(vtq_trellis_codec_entry, gain_u8) == VTQ_TRELLIS_CODEC_OFF_GAIN_U8, "gain_u8");
@@ -247,11 +250,33 @@ static inline bool vtq_trellis_codec_valid(const vtq_trellis_codec_entry *c) {
     }
     if (c->k_bits < 2U || c->k_bits > 6U || c->frac_kind > VTQ_TRELLIS_FRAC_D4_EQ ||
         (c->nl != 4U && c->nl != 8U && c->nl != 16U) || c->h_bits < 1U || c->h_bits > 3U ||
-        c->cb_kind > VTQ_TRELLIS_CB_AT2Z_32_32 || c->u_layout > VTQ_TRELLIS_U_GENERAL_EO_LSB) {
+        c->cb_kind > VTQ_TRELLIS_CB_AT2Z_32_32 || c->u_layout > VTQ_TRELLIS_U_GENERAL_EO_LSB ||
+        c->qmax > 127U) {
         return false;
     }
     uint32_t u_cnt = 1U << (c->k_bits - 1U);
     if ((uint32_t)c->nl * u_cnt > 512U) {
+        return false;
+    }
+    switch (c->cb_kind) {
+    case VTQ_TRELLIS_CB_S8_32:
+        if (c->k_bits != 2U || c->nl != 16U) return false;
+        break;
+    case VTQ_TRELLIS_CB_U8: {
+        uint32_t m_mag = (uint32_t)c->nl << (c->k_bits - 2U);
+        if (m_mag > 32U) return false;
+        for (uint32_t i = 0U; i < m_mag; ++i) {
+            if (c->hw_ta[i] > 127U) return false;
+        }
+        break;
+    }
+    case VTQ_TRELLIS_CB_AT2_16_16:
+        if (c->k_bits != 4U || c->nl != 16U) return false;
+        break;
+    case VTQ_TRELLIS_CB_AT2Z_32_32:
+        if ((c->k_bits != 5U && c->k_bits != 6U) || c->nl != 16U) return false;
+        break;
+    default:
         return false;
     }
     uint32_t lsb_bytes = vtq_trellis_lsb_bytes(c->frac_kind);
@@ -402,12 +427,14 @@ struct velri_format_reader {
     uint32_t cap_int_buffers;
 };
 
-/* Shared GF(2)-linear Galois-1024 + Gosset LUTs (52 KiB total, 16 KiB active in L1d). */
+/* Shared GF(2)-linear Galois-1024 + Gosset/D4 LUTs (~53 KiB total, active subset in L1d). */
 typedef struct {
     alignas(64) uint8_t lh9[3][512][16];
     alignas(64) uint8_t l0[3][256][16];
     alignas(64) uint8_t l1[3][256][16];
     alignas(64) uint8_t ham_lut[256][16];
+    alignas(64) uint8_t d4_eq_lut[16][16];
+    alignas(64) uint8_t d4_pos_lut[4][16][16];
 } vtq_trellis_luts;
 
 #include "util/errf.h"
@@ -560,6 +587,8 @@ void vtq_trellis_dequant_host_f32(const uint8_t *w_data, const void *d_row, bool
 const velri_format_vtable *velri_format_vtq_vtable(void);
 void velri_vtq_release_host_pages(const velri_format_reader *reader, const void *data,
                                   size_t bytes);
+void velri_vtq_prefetch_host_pages(const velri_format_reader *reader, const void *data,
+                                   size_t bytes);
 
 /* vtq_ext.c */
 velri_status velri_vtq_register_ext_ops(velri_context *vl_ctx, velri_ext_op_id *out_trellis_id);
@@ -572,6 +601,11 @@ velri_rc velri_vtq_attach_builder(const velri_format_reader *reader, velri_conte
 velri_rc velri_vtq_materialize_weight(const velri_format_reader *reader, const char *name,
                                       velri_dtype dst_dtype, uint32_t rank, const size_t *dims,
                                       void *dst, size_t dst_bytes);
+bool velri_vtq_split_moe_base(const char *name, size_t suffix_len,
+                              char expert_prefix[VELRI_MANIFEST_NAME_MAX],
+                              char proj_name[VELRI_MANIFEST_NAME_MAX]);
+uint32_t velri_vtq_count_moe_experts(const velri_format_reader *reader, const char *expert_prefix,
+                                     const char *proj_name);
 
 /* vtq_disk.c */
 void *velri_vtq_disk_open(const velri_format_reader *reader, uint32_t io_threads, char *err_msg,
@@ -588,6 +622,7 @@ void velri_vtq_disk_close(void *disk_ctx);
 #if __has_include(<velri_lib/backend_vulkan_ext.h>)
 #include <velri_lib/backend_vulkan_ext.h>
 const velri_ext_spirv_provider_v1 *velri_vtq_trellis_spirv_provider(void);
+const velri_ext_spirv_provider_v1 *velri_vtq_moe_spirv_provider(void);
 #endif
 
 #endif /* VELRI_FORMATS_VTQ_INTERNAL_H */

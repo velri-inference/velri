@@ -121,7 +121,8 @@ typedef struct {
     alignas(8) uint8_t storage[64];
 } velri_format_builder_ctx;
 
-/* Chunk callback invoked sequentially by `velri_format_vtable.stream_tensor`. */
+/* Chunk callback invoked with disjoint `[dst_offset, dst_offset + bytes)` slices covering
+ * `[0, total_bytes)` (in sequential or disk-offset order) by `velri_format_vtable.stream_tensor`. */
 typedef velri_rc (*velri_format_chunk_fn)(void *ctx, size_t dst_offset, const void *data,
                                           size_t bytes);
 
@@ -207,6 +208,11 @@ typedef struct velri_format_vtable {
     velri_rc (*stream_tensor)(void *stream, const char *name, velri_format_chunk_fn cb,
                               void *cb_ctx);
     void (*stream_end)(void *stream);
+    /* Optional container disk-order hint for streamed virtual/synthesized tensors not directly
+     * enumerated in `tensor_at()`. Returns `VELRI_RC_OK` with earliest `(shard_index, byte_offset)`
+     * so weight binding sorts streamed payloads strictly in ascending container order. */
+    velri_rc (*stream_order_key)(const velri_format_reader *reader, const char *name,
+                                 uint32_t *out_shard, uint64_t *out_offset);
     /* Optional random-access row reader for `store: "disk"` tables (`0 B` full-table RAM/VRAM). */
     void *(*disk_open)(const velri_format_reader *reader, uint32_t io_threads, char *err_msg,
                        size_t err_cap);

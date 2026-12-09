@@ -354,3 +354,9 @@ void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes
     (void)offset;
     (void)bytes;
 }
+
+void velri_sys_mmap_prefetch(const velri_sys_mmap *map, size_t offset, size_t bytes) {
+    (void)map;
+    (void)offset;
+    (void)bytes;
+}

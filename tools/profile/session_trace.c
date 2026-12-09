@@ -57,34 +57,110 @@ static int shape_item(char *dst, size_t size, const velri_submit_item *item) {
         }
     }
     const velri_resolved_op *op = item->op;
+    if (!op) return snprintf(dst, size, "null-op:0");
     const velri_tensor_view *x = &op->inputs[0];
-    size_t d = x->dims[x->rank - 1U];
+    const size_t d = (op->num_inputs > 0U && x->rank > 0U) ? x->dims[x->rank - 1U] : 0U;
+    const size_t out_d = (op->num_outputs > 0U && op->outputs[0].rank > 0U)
+                             ? op->outputs[0].dims[op->outputs[0].rank - 1U]
+                             : 0U;
     switch (op->kind) {
     case VELRI_OP_LINEAR:
-        return snprintf(dst, size, "%s:%zux%zu", op->inputs[1].dtype == VELRI_DTYPE_I8
-                        ? "W8A8" : "linear", op->inputs[1].dims[0], op->inputs[1].dims[1]);
+        if (op->num_inputs > 1U && op->inputs[1].rank >= 2U) {
+            return snprintf(dst, size, "%s:%zux%zu",
+                            op->inputs[1].dtype == VELRI_DTYPE_I8 ? "W8A8" : "linear",
+                            op->inputs[1].dims[0], op->inputs[1].dims[1]);
+        }
+        return snprintf(dst, size, "linear:%zux%zu", out_d, d);
+    case VELRI_OP_BATCHED_MATMUL:
+        return snprintf(dst, size, "bmm:%ux%ux%ux%u", op->raw.attr.batched_matmul.n_heads,
+                        op->raw.attr.batched_matmul.n_groups, op->raw.attr.batched_matmul.out_dim,
+                        op->raw.attr.batched_matmul.in_dim);
+    case VELRI_OP_RMSNORM:
+        return snprintf(dst, size, "rms:%zu", d);
+    case VELRI_OP_LAYERNORM:
+        return snprintf(dst, size, "ln:%zu", d);
     case VELRI_OP_ROPE:
-        return snprintf(dst, size, "rope:%zux%zux%zu", x->dims[1], d, op->raw.attr.rope.rotary_dim);
-    case VELRI_OP_QUANTIZE_ROW: return snprintf(dst, size, "quant:%zu", d);
-    case VELRI_OP_RMSNORM: return snprintf(dst, size, "rms:%zu", d);
-    case VELRI_OP_ACTIVATION: return snprintf(dst, size, "act:%zu", d);
-    case VELRI_OP_GATHER: return snprintf(dst, size, "gather:%zu", d);
-    case VELRI_OP_SLICE_READ: return snprintf(dst, size, "slice-read:%zu", d);
-    case VELRI_OP_SLICE_WRITE: return snprintf(dst, size, "slice-write:%zu", d);
-    case VELRI_OP_VEC_AXPBY: return snprintf(dst, size, "residual:%zu", d);
-    case VELRI_OP_VEC_MUL: return snprintf(dst, size, "mul:%zu", d);
-    default: return snprintf(dst, size, "op-%d:%zu", (int)op->kind, d);
+        return snprintf(dst, size, "rope:%zux%zux%zu", x->rank >= 2U ? x->dims[1] : 1U, d,
+                        op->raw.attr.rope.rotary_dim);
+    case VELRI_OP_ACTIVATION:
+        return snprintf(dst, size, "act:%zu", d);
+    case VELRI_OP_SOFTMAX:
+        if (x->rank == 3U) {
+            return snprintf(dst, size, "softmax:%zux%zu", x->dims[1], x->dims[2]);
+        }
+        return snprintf(dst, size, "softmax:%zu", d);
+    case VELRI_OP_MASK:
+        if (x->rank == 3U) {
+            return snprintf(dst, size, "mask:%zux%zu", x->dims[1], x->dims[2]);
+        }
+        return snprintf(dst, size, "mask:%zu", d);
+    case VELRI_OP_VEC_AXPBY:
+        return snprintf(dst, size, "residual:%zu", d);
+    case VELRI_OP_VEC_MUL:
+        return snprintf(dst, size, "mul:%zu", d);
+    case VELRI_OP_FWHT:
+        return snprintf(dst, size, "fwht:%zux%zux%zu", out_d, d, op->raw.attr.fwht.block_size);
+    case VELRI_OP_QUANTIZE_ROW:
+        return snprintf(dst, size, "quant:%zu", d);
+    case VELRI_OP_GATHER:
+        return snprintf(dst, size, "gather:%zu", d);
+    case VELRI_OP_SLICE_READ:
+        return snprintf(dst, size, "slice-read:%zu", d);
+    case VELRI_OP_SLICE_WRITE:
+        return snprintf(dst, size, "slice-write:%zu", d);
+    case VELRI_OP_CONV1D:
+        return snprintf(dst, size, "conv1d:%zux%u", d, op->raw.attr.conv1d.kernel_size);
+    case VELRI_OP_DELTA_RULE:
+        return snprintf(dst, size, "delta_rule:%ux%ux%u", op->raw.attr.delta_rule.n_v_heads,
+                        op->raw.attr.delta_rule.head_dim_k, op->raw.attr.delta_rule.head_dim_v);
+    case VELRI_OP_TOPK:
+        return snprintf(dst, size, "topk:%zux%u", d, op->raw.attr.topk.k);
+    case VELRI_OP_INDEXED_LINEAR:
+        if (op->num_inputs >= 3U && op->inputs[1].rank >= 3U && op->inputs[2].rank >= 2U) {
+            return snprintf(dst, size, "idx_linear:%zux%zux%zux%zu", op->inputs[2].dims[1],
+                            op->inputs[1].dims[0], op->inputs[1].dims[1], op->inputs[1].dims[2]);
+        }
+        return snprintf(dst, size, "idx_linear:%zux%zu", out_d, d);
+    case VELRI_OP_AXIS_OP:
+        return snprintf(dst, size, "axis_op:%zux%zu", x->rank == 3U ? x->dims[1] : 1U, d);
+    case VELRI_OP_CUSTOM: {
+        const char *name = (op->ext_op && op->ext_op->name && op->ext_op->name[0])
+                               ? op->ext_op->name
+                               : "unknown";
+        if (strcmp(name, "vtq.moe_trellis_16x256") == 0 && op->num_inputs >= 2U &&
+            op->inputs[1].rank >= 2U) {
+            return snprintf(dst, size, "custom:vtq.moe_trellis_16x256:%zux%zux%zux%zu",
+                            op->inputs[1].dims[0], op->inputs[1].dims[1], out_d, d);
+        }
+        if (strcmp(name, "vtq.trellis_gather_16x256") == 0 && op->num_outputs > 0U &&
+            op->outputs[0].rank >= 2U) {
+            return snprintf(dst, size, "custom:vtq.trellis_gather_16x256:%zux%zu",
+                            op->outputs[0].dims[0], op->outputs[0].dims[1]);
+        }
+        return snprintf(dst, size, "custom:%.48s:%zux%zu", name, out_d, d);
+    }
+    default:
+        return snprintf(dst, size, "op-%d:%zu", (int)op->kind, d);
     }
 }
 
 void trace_shape(char *out, size_t size, const velri_submit_item *items, uint32_t count) {
+    if (!out || size == 0U) return;
     size_t offset = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        if (i) out[offset++] = '+';
+        if (i) {
+            if (offset + 2U >= size) break;
+            out[offset++] = '+';
+        }
         int n = shape_item(out + offset, size - offset, &items[i]);
-        if (n < 0 || (size_t)n + 1 >= size - offset) trace_fail("shape descriptor too large");
+        if (n < 0) trace_fail("formatting shape descriptor");
+        if ((size_t)n >= size - offset) {
+            out[size - 1U] = '\0';
+            return;
+        }
         offset += (size_t)n;
     }
+    out[offset] = '\0';
 }
 
 void trace_sample(int pipe, const char *description, double ns, uint32_t gx, uint32_t gy) {
@@ -201,7 +277,7 @@ velri_rc __wrap_velri_session_step(velri_session *session, const int32_t *ids, u
         char description[256];
         if (sampler_ns) {
             snprintf(description, sizeof(description), "sampler:%u", sampler_vocab);
-            trace_sample(-4, description, sampler_ns, 0, 0);
+            trace_sample(-5, description, (double)sampler_ns, 0, 0);
         }
 #ifdef TRACE_CPU
         for (size_t i = 0; i < length; ++i) {

@@ -211,6 +211,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
             return VELRI_RC_ERR_INVALID;
         }
         out->cb_kind = VTQ_TRELLIS_CB_S8_32;
+        out->qmax = 127U;
         for (uint32_t i = 0U; i < 32U; ++i) {
             int32_t v = hw->tab_s8[i];
             if (v < -128 || v > 127) {
@@ -231,6 +232,7 @@ static velri_rc build_codec_entry(uint32_t fmt_code, const vtq_hw_cb_parsed *hw,
         velri_set_errf(err_msg, err_cap, "vtq: hw_codebook.qmax=%d exceeds 127", hw->qmax);
         return VELRI_RC_ERR_UNSUPPORTED;
     }
+    out->qmax = (uint8_t)hw->qmax;
 
     const uint32_t m_mag = nl * (u_cnt / 2U);
     uint8_t canon[256];
@@ -948,6 +950,21 @@ bool velri_vtq_query_trellis_moe(const velri_format_reader *reader, const char *
         return false;
     }
     const bool has_pfx = (expert_prefix && expert_prefix[0] != '\0');
+    /* Prefetch all experts' `.vtq.slices` pages asynchronously up front so the validation loop
+     * below does not stall on `num_experts` sequential QD=1 cold NVMe page faults. */
+    for (uint32_t e = 0U; e < num_experts; ++e) {
+        char sname[VELRI_MANIFEST_NAME_MAX];
+        int sn = has_pfx ? snprintf(sname, sizeof(sname), "%s.%u.%s.vtq.slices", expert_prefix, e,
+                                    proj_name)
+                         : snprintf(sname, sizeof(sname), "%u.%s.vtq.slices", e, proj_name);
+        if (sn > 0 && (size_t)sn < sizeof(sname)) {
+            velri_format_tensor_desc sl_td;
+            const void *sl_ptr = nullptr;
+            if (velri_vtq_find_tensor(reader, sname, &sl_td, &sl_ptr) == VELRI_RC_OK && sl_ptr) {
+                velri_vtq_prefetch_host_pages(reader, sl_ptr, sl_td.byte_size);
+            }
+        }
+    }
     vtq_trellis_weight_info q0;
     char wname[VELRI_MANIFEST_NAME_MAX];
     int n = has_pfx ? snprintf(wname, sizeof(wname), "%s.0.%s.weight", expert_prefix, proj_name)

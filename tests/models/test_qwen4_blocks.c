@@ -377,7 +377,8 @@ static bool find_gpu_backend(const velri_ctx *ctx, char out_backend[32]) {
 
 static void run_synthetic_parity(velri_ctx *ctx, const char *label, const velri_model_desc *desc,
                                  const float *golden_all, const char *placement_json,
-                                 bool check_safety, float *out_last_logits) {
+                                 bool check_safety, uint64_t min_decode_replays,
+                                 float *out_last_logits) {
     w_bank bank = {0};
     populate_qwen4_weights(desc, &bank);
 
@@ -423,6 +424,10 @@ static void run_synthetic_parity(velri_ctx *ctx, const char *label, const velri_
         CHECK_RC(velri_session_step(sess, &k_tokens[t], 1U, nullptr, nullptr, &res), ctx,
                  "decode token");
         CHECK(res.last_step_allocs == 0U, "0 B hot-path allocs on decode");
+        if (min_decode_replays > 0U) {
+            CHECK(res.last_step_graph_replays >= min_decode_replays,
+                  "Vulkan Qwen4 decode must replay persistent captured graph every token");
+        }
         float dt = max_abs_diff(res.logits, golden_all + (size_t)t * k_vocab, k_vocab);
         if (dt > max_tok_pt) max_tok_pt = dt;
         if (t + 1U == k_num_tokens) {
@@ -854,8 +859,20 @@ static void run_vtq_model_a_test(velri_ctx *ctx, const char *path, bool trellis_
         CHECK(res.last_step_allocs == 0U, "0 B allocs on GPU disk PLE+embed");
         float diff_cpu_gpu = max_abs_diff(res.logits, logits_disk_cpu, k_vocab);
         CHECK(diff_cpu_gpu <= 5e-4f, "VTQ CPU vs Vulkan <= 5e-4");
-        printf("  [PASS] VTQ %s (Vulkan + disk PLE/embed): cpu_vs_gpu=%.2e (0 B allocs)\n",
-               trellis_experts ? "Trellis-MoE+aux_int8" : "BF16+aux_int8", diff_cpu_gpu);
+        /* Verify persistent captured graph replay on token-by-token decode (incl. Trellis MoE!). */
+        CHECK_RC(velri_session_reset(s_gpu), ctx, "reset gpu disk before decode");
+        for (uint32_t t = 0U; t < k_num_tokens; ++t) {
+            CHECK_RC(velri_session_step(s_gpu, &k_tokens[t], 1U, nullptr, nullptr, &res), ctx,
+                     "gpu disk decode token");
+            CHECK(res.last_step_allocs == 0U, "0 B allocs on GPU disk decode");
+            CHECK(res.last_step_graph_replays >= 1U,
+                  "VTQ Vulkan decode replays persistent captured graph");
+        }
+        float diff_gpu_dec = max_abs_diff(res.logits, logits_disk_cpu, k_vocab);
+        CHECK(diff_gpu_dec <= 5e-4f, "VTQ Vulkan captured decode vs CPU <= 5e-4");
+        printf("  [PASS] VTQ %s (Vulkan + disk PLE/embed): cpu_vs_gpu=%.2e, cap_dec=%.2e (0 B allocs, captured)\n",
+               trellis_experts ? "Trellis-MoE+aux_int8" : "BF16+aux_int8", diff_cpu_gpu,
+               diff_gpu_dec);
         CHECK_RC(velri_session_destroy(s_gpu), ctx, "destroy gpu sess");
         CHECK_RC(velri_program_destroy(p_gpu), ctx, "destroy gpu prog");
 
@@ -1096,26 +1113,40 @@ int main(void) {
     velri_model_desc desc_a = make_model_a_desc();
     float cpu_a[k_vocab], gpu_a[k_vocab];
     run_synthetic_parity(ctx, "Model A (MoE+PLE+HC+GDN+QSA) CPU", &desc_a,
-                         k_golden_model_a_logits, cpu_json, true, cpu_a);
+                         k_golden_model_a_logits, cpu_json, true, 0U, cpu_a);
     if (gpu) {
         run_synthetic_parity(ctx, "Model A (MoE+PLE+HC+GDN+QSA) Vulkan", &desc_a,
-                             k_golden_model_a_logits, gpu_json, false, gpu_a);
+                             k_golden_model_a_logits, gpu_json, false, 1U, gpu_a);
         float d_ag = max_abs_diff(cpu_a, gpu_a, k_vocab);
         CHECK(d_ag <= 5e-4f, "Model A CPU vs Vulkan <= 5e-4");
-        printf("  [PASS] Model A CPU vs Vulkan max abs diff: %.2e\n", d_ag);
+        printf("  [PASS] Model A CPU vs Vulkan max abs diff: %.2e (captured)\n", d_ag);
+
+        /* Hybrid 3/4 GPU + layer-3 routed-experts on CPU (mirrors 37/40 GPU Qwen4-35B split!) */
+        char hybrid_json[256];
+        snprintf(hybrid_json, sizeof(hybrid_json),
+                 "{\"model\":{\"store\":\"vram:0\",\"compute\":\"%s:0\","
+                 "\"hidden-layers\":{\"3\":{\"moe\":{\"routed-experts\":"
+                 "{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}}}}}",
+                 gpu_backend);
+        float hyb_a[k_vocab];
+        run_synthetic_parity(ctx, "Model A Hybrid (3/4 GPU + L3 CPU MoE)", &desc_a,
+                             k_golden_model_a_logits, hybrid_json, false, 2U, hyb_a);
+        float d_ah = max_abs_diff(cpu_a, hyb_a, k_vocab);
+        CHECK(d_ah <= 5e-4f, "Model A Hybrid vs CPU <= 5e-4");
+        printf("  [PASS] Model A Hybrid vs CPU max abs diff: %.2e (>=2 captured segments)\n", d_ah);
     }
 
     /* 2. Model B (Dense Qwen4 without PLE & without MoE, Qwen4-27B topology) */
     velri_model_desc desc_b = make_model_b_desc();
     float cpu_b[k_vocab], gpu_b[k_vocab];
     run_synthetic_parity(ctx, "Model B (Dense Qwen4, no PLE/MoE) CPU", &desc_b,
-                         k_golden_model_b_logits, cpu_json, true, cpu_b);
+                         k_golden_model_b_logits, cpu_json, true, 0U, cpu_b);
     if (gpu) {
         run_synthetic_parity(ctx, "Model B (Dense Qwen4, no PLE/MoE) Vulkan", &desc_b,
-                             k_golden_model_b_logits, gpu_json, false, gpu_b);
+                             k_golden_model_b_logits, gpu_json, false, 1U, gpu_b);
         float d_bg = max_abs_diff(cpu_b, gpu_b, k_vocab);
         CHECK(d_bg <= 5e-4f, "Model B CPU vs Vulkan <= 5e-4");
-        printf("  [PASS] Model B CPU vs Vulkan max abs diff: %.2e\n", d_bg);
+        printf("  [PASS] Model B CPU vs Vulkan max abs diff: %.2e (captured)\n", d_bg);
     }
 
     /* 3. Model A `.vtq` v2 Containers (BF16+aux_int8 & Trellis-MoE+aux_int8 on disk & RAM/VRAM) */

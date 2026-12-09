@@ -344,3 +344,35 @@ void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes
     }
 #endif
 }
+
+void velri_sys_mmap_prefetch(const velri_sys_mmap *map, size_t offset, size_t bytes) {
+    if (!map || !map->base || map->size == 0U || bytes == 0U || offset >= map->size) {
+        return;
+    }
+    size_t ps = velri_sys_page_size();
+    if (ps == 0U || (ps & (ps - 1U)) != 0U) {
+        return;
+    }
+    size_t clamped_bytes = bytes;
+    if (clamped_bytes > map->size - offset) {
+        clamped_bytes = map->size - offset;
+    }
+    size_t mask = ps - 1U;
+    size_t start = offset & ~mask;
+    size_t end_raw = offset + clamped_bytes;
+    size_t end = (end_raw <= SIZE_MAX - mask) ? ((end_raw + mask) & ~mask) : map->size;
+    if (end > map->size) {
+        end = map->size;
+    }
+    if (end <= start) {
+        return;
+    }
+#if defined(MADV_WILLNEED)
+    (void)madvise((void *)(map->base + start), end - start, MADV_WILLNEED);
+#elif defined(POSIX_FADV_WILLNEED)
+    if (map->fd >= 0 && (uint64_t)start <= (uint64_t)INT64_MAX &&
+        (uint64_t)(end - start) <= (uint64_t)INT64_MAX) {
+        (void)posix_fadvise(map->fd, (off_t)start, (off_t)(end - start), POSIX_FADV_WILLNEED);
+    }
+#endif
+}
