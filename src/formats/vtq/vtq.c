@@ -1417,6 +1417,25 @@ void velri_vtq_release_host_pages(const velri_format_reader *reader, const void 
     }
 }
 
+void velri_vtq_prefetch_host_pages(const velri_format_reader *reader, const void *data,
+                                   size_t bytes) {
+    if (!reader || !reader->shards || !data || bytes == 0U) {
+        return;
+    }
+    uintptr_t p = (uintptr_t)data;
+    for (uint32_t s = 0U; s < reader->num_shards; ++s) {
+        const vtq_shard *sh = &reader->shards[s];
+        if (!sh->map || !sh->base || bytes > sh->file_size) {
+            continue;
+        }
+        uintptr_t b = (uintptr_t)sh->base;
+        if (p >= b && (size_t)(p - b) <= sh->file_size - bytes) {
+            velri_sys_mmap_prefetch(sh->map, (size_t)(p - b), bytes);
+            return;
+        }
+    }
+}
+
 /* ---- Multi-Worker Eager-Prefetch Direct-I/O Sequential Weight Streamer ---- */
 
 enum {
@@ -1912,16 +1931,8 @@ static void *vtq_stream_begin(const velri_format_reader *reader, uint32_t io_thr
     return st;
 }
 
-static velri_rc vtq_stream_tensor(void *stream_raw, const char *name, velri_format_chunk_fn cb,
-                                  void *cb_ctx) {
-    vtq_stream *st = (vtq_stream *)stream_raw;
-    if (!st || !name || name[0] == '\0' || !cb || !st->reader->hash_buckets) {
-        return VELRI_RC_ERR_INVALID;
-    }
-
-    const vtq_tensor_entry *ent = vtq_find_tensor_entry(st->reader, name);
-    if (!ent) return VELRI_RC_ERR_NOT_FOUND;
-
+static velri_rc vtq_stream_entry(vtq_stream *st, const vtq_tensor_entry *ent, size_t dst_base,
+                                 velri_format_chunk_fn cb, void *cb_ctx) {
     const uint32_t shard_idx = ent->shard_idx;
     const uint64_t tensor_off = ent->desc.byte_offset;
     const size_t total_bytes = ent->desc.byte_size;
@@ -1949,13 +1960,167 @@ static velri_rc vtq_stream_tensor(void *stream_raw, const char *name, velri_form
             return VELRI_RC_ERR_IO;
         }
 
-        rc = cb(cb_ctx, done, blk_buf + in_blk, take);
+        rc = cb(cb_ctx, dst_base + done, blk_buf + in_blk, take);
         vtq_stream_release_block(st, sidx);
         if (rc != VELRI_RC_OK) {
             return rc;
         }
         done += take;
     }
+    return VELRI_RC_OK;
+}
+
+typedef struct {
+    const vtq_tensor_entry *ent;
+    size_t dst_off;
+    size_t pad;
+} vtq_moe_stream_chunk;
+
+static int vtq_cmp_moe_stream_chunks(const void *pa, const void *pb) {
+    const vtq_moe_stream_chunk *a = (const vtq_moe_stream_chunk *)pa;
+    const vtq_moe_stream_chunk *b = (const vtq_moe_stream_chunk *)pb;
+    if (a->ent->shard_idx != b->ent->shard_idx) {
+        return (a->ent->shard_idx < b->ent->shard_idx) ? -1 : 1;
+    }
+    if (a->ent->desc.byte_offset != b->ent->desc.byte_offset) {
+        return (a->ent->desc.byte_offset < b->ent->desc.byte_offset) ? -1 : 1;
+    }
+    return (a->dst_off < b->dst_off) ? -1 : ((a->dst_off > b->dst_off) ? 1 : 0);
+}
+
+static velri_rc vtq_stream_moe_data(vtq_stream *st, const char *name, velri_format_chunk_fn cb,
+                                    void *cb_ctx) {
+    char pfx[VELRI_MANIFEST_NAME_MAX];
+    char prj[VELRI_MANIFEST_NAME_MAX];
+    if (!velri_vtq_split_moe_base(name, 13U /* ".vtq_moe.data" */, pfx, prj)) {
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+    uint32_t num_experts = velri_vtq_count_moe_experts(st->reader, pfx, prj);
+    if (num_experts == 0U) {
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+
+    vtq_moe_stream_chunk stack_chunks[512];
+    vtq_moe_stream_chunk *chunks = stack_chunks;
+    if (num_experts > 512U) {
+        chunks = (vtq_moe_stream_chunk *)malloc((size_t)num_experts * sizeof(*chunks));
+        if (!chunks) {
+            return VELRI_RC_ERR_NOMEM;
+        }
+    }
+
+    const bool has_pfx = (pfx[0] != '\0');
+    size_t cursor = 0U;
+    velri_rc rc = VELRI_RC_OK;
+    for (uint32_t e = 0U; e < num_experts; ++e) {
+        char dname[VELRI_MANIFEST_NAME_MAX];
+        int n = has_pfx ? snprintf(dname, sizeof(dname), "%s.%u.%s.vtq.data", pfx, e, prj)
+                        : snprintf(dname, sizeof(dname), "%u.%s.vtq.data", e, prj);
+        if (n <= 0 || (size_t)n >= sizeof(dname)) {
+            rc = VELRI_RC_ERR_OVERFLOW;
+            goto out;
+        }
+        const vtq_tensor_entry *ent = vtq_find_tensor_entry(st->reader, dname);
+        if (!ent) {
+            rc = VELRI_RC_ERR_NOT_FOUND;
+            goto out;
+        }
+        size_t byte_size = ent->desc.byte_size;
+        size_t pad = (16U - (byte_size & 15U)) & 15U;
+        if (byte_size > SIZE_MAX - cursor || pad > SIZE_MAX - (cursor + byte_size)) {
+            rc = VELRI_RC_ERR_OVERFLOW;
+            goto out;
+        }
+        chunks[e] = (vtq_moe_stream_chunk){.ent = ent, .dst_off = cursor, .pad = pad};
+        cursor += byte_size + pad;
+    }
+
+    /* Stream experts in strictly ascending container (shard, byte_offset) order while writing
+     * each expert directly to its exact `dst_off` so the O_DIRECT ring never thrashes on
+     * out-of-order quantized expert layouts. */
+    qsort(chunks, (size_t)num_experts, sizeof(*chunks), vtq_cmp_moe_stream_chunks);
+
+    static const uint8_t k_zero16[16] = {0};
+    for (uint32_t i = 0U; i < num_experts; ++i) {
+        rc = vtq_stream_entry(st, chunks[i].ent, chunks[i].dst_off, cb, cb_ctx);
+        if (rc != VELRI_RC_OK) {
+            goto out;
+        }
+        if (chunks[i].pad > 0U) {
+            rc = cb(cb_ctx, chunks[i].dst_off + chunks[i].ent->desc.byte_size, k_zero16,
+                    chunks[i].pad);
+            if (rc != VELRI_RC_OK) {
+                goto out;
+            }
+        }
+    }
+
+out:
+    if (chunks != stack_chunks) {
+        free(chunks);
+    }
+    return rc;
+}
+
+static velri_rc vtq_stream_tensor(void *stream_raw, const char *name, velri_format_chunk_fn cb,
+                                  void *cb_ctx) {
+    vtq_stream *st = (vtq_stream *)stream_raw;
+    if (!st || !name || name[0] == '\0' || !cb || !st->reader->hash_buckets) {
+        return VELRI_RC_ERR_INVALID;
+    }
+
+    const vtq_tensor_entry *ent = vtq_find_tensor_entry(st->reader, name);
+    if (ent) {
+        return vtq_stream_entry(st, ent, 0U, cb, cb_ctx);
+    }
+    if (velri_vtq_has_suffix(name, ".vtq_moe.data")) {
+        return vtq_stream_moe_data(st, name, cb, cb_ctx);
+    }
+    return VELRI_RC_ERR_NOT_FOUND;
+}
+
+static velri_rc vtq_stream_order_key(const velri_format_reader *reader, const char *name,
+                                     uint32_t *out_shard, uint64_t *out_offset) {
+    if (!reader || !name || name[0] == '\0' || !out_shard || !out_offset || !reader->hash_buckets) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    const vtq_tensor_entry *ent = vtq_find_tensor_entry(reader, name);
+    if (ent) {
+        *out_shard = ent->shard_idx;
+        *out_offset = ent->desc.byte_offset;
+        return VELRI_RC_OK;
+    }
+    if (!velri_vtq_has_suffix(name, ".vtq_moe.data")) {
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+    char pfx[VELRI_MANIFEST_NAME_MAX];
+    char prj[VELRI_MANIFEST_NAME_MAX];
+    if (!velri_vtq_split_moe_base(name, 13U /* ".vtq_moe.data" */, pfx, prj)) {
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+    const bool has_pfx = (pfx[0] != '\0');
+    bool found = false;
+    uint32_t min_shard = 0U;
+    uint64_t min_off = 0ULL;
+    for (uint32_t e = 0U; e < UINT32_MAX; ++e) {
+        char dname[VELRI_MANIFEST_NAME_MAX];
+        int n = has_pfx ? snprintf(dname, sizeof(dname), "%s.%u.%s.vtq.data", pfx, e, prj)
+                        : snprintf(dname, sizeof(dname), "%u.%s.vtq.data", e, prj);
+        if (n <= 0 || (size_t)n >= sizeof(dname)) break;
+        const vtq_tensor_entry *e_ent = vtq_find_tensor_entry(reader, dname);
+        if (!e_ent) break;
+        if (!found || e_ent->shard_idx < min_shard ||
+            (e_ent->shard_idx == min_shard && e_ent->desc.byte_offset < min_off)) {
+            min_shard = e_ent->shard_idx;
+            min_off = e_ent->desc.byte_offset;
+            found = true;
+        }
+    }
+    if (!found) {
+        return VELRI_RC_ERR_NOT_FOUND;
+    }
+    *out_shard = min_shard;
+    *out_offset = min_off;
     return VELRI_RC_OK;
 }
 
@@ -1979,6 +2144,7 @@ const velri_format_vtable *velri_format_vtq_vtable(void) {
         .stream_begin = vtq_stream_begin,
         .stream_tensor = vtq_stream_tensor,
         .stream_end = vtq_stream_end,
+        .stream_order_key = vtq_stream_order_key,
         .disk_open = velri_vtq_disk_open,
         .disk_query_table = velri_vtq_disk_query_table,
         .disk_prepare_table = velri_vtq_disk_prepare_table,

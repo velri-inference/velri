@@ -97,4 +97,8 @@ size_t velri_sys_mmap_size(const velri_sys_mmap *map);
  * Virtual addresses remain valid: subsequent reads transparently fault pages back from disk. */
 void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes);
 
+/* Advise the OS to asynchronously read-ahead the file-backed pages covering
+ * `[offset, offset + bytes)` (aligned outward to full page boundaries). Safe no-op if unsupported. */
+void velri_sys_mmap_prefetch(const velri_sys_mmap *map, size_t offset, size_t bytes);
+
 #endif /* VELRI_ENGINE_PLATFORM_OS_H */

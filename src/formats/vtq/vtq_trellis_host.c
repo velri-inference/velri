@@ -79,6 +79,18 @@ const vtq_trellis_luts *vtq_trellis_get_luts(void) {
                 g_vtq_luts.ham_lut[hb][8U + j] = (uint8_t)((cw1 >> (7U - j)) & 1U);
             }
         }
+        for (uint32_t nib = 0U; nib < 16U; ++nib) {
+            for (uint32_t q = 0U; q < 4U; ++q) {
+                uint8_t bit = (uint8_t)((nib >> q) & 1U);
+                g_vtq_luts.d4_eq_lut[nib][q * 4U + 0U] = bit;
+                g_vtq_luts.d4_eq_lut[nib][q * 4U + 1U] = bit;
+                g_vtq_luts.d4_eq_lut[nib][q * 4U + 2U] = bit;
+                g_vtq_luts.d4_eq_lut[nib][q * 4U + 3U] = bit;
+                for (uint32_t pos = 0U; pos < 4U; ++pos) {
+                    g_vtq_luts.d4_pos_lut[pos][nib][q * 4U + pos] = bit;
+                }
+            }
+        }
         atomic_store_explicit(&g_vtq_luts_state, 2U, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_vtq_luts_state, memory_order_acquire) != 2U) {

@@ -106,15 +106,63 @@ Removed all remaining Slang artifacts (`velri-lib/cmake/slang_common.cmake`, `ve
 
 ---
 
-### Stage 11 — Advanced Architectures
-MoE first (new atomic MatOps such as `TOPK`, expert-indexed linear, weighted combine; MoE block in the engine plus a region emitter in the library), then `GatedDeltaNet` (`SIGMOID`/`SOFTPLUS`/`EXP`, depthwise `CONV1D`, `CUMSUM`, triangular solve, GDN region, batch-engine state). Later: sparse attention (`QSA`), `Hyper-Connections`, `PLE`, low-bit quantization with `velri-quantize`.
+### Stage 11 *(Completed, December 2026)* — Qwen4, 20 Pure MatOps, `store: "disk"` & 4-Level Modular Layers
+- **20 pure MatOps + `VELRI_OP_CUSTOM`:** added `CONV1D`, `DELTA_RULE`, `TOPK`, `INDEXED_LINEAR`, `AXIS_OP`, grouped `RMSNORM`, sparse `SDPA`/`MASK`, `SIGMOID`/`SOFTPLUS`/`SIGNED_SQRT`/`EXP` across CPU (multi-ISA C23), Vulkan (GLSL 460), and `minimal_matops` conformance.
+- **Zero-copy NVMe `store: "disk"`:** 64-bit `pread` streaming (`src/formats/vtq/vtq_disk.c`) for multi-gigabyte tables (`ple/table` 20 GiB, `input-layer`) with `0 B` RAM/VRAM allocation and `0 B` hot-path allocs.
+- **VTQ v2 packed routed MoE (`vtq.moe_trellis_16x256`) & sibling `tiktoken.model` auto-loading.**
+- **4-level model architecture:** pure MatOps → reusable `src/blocks/` (`hyper_conn`, `gdn`, `ple`, `mlp`, `attention`/QSA) → reusable `src/models/layers/` (`gdn_layer.c`, `qsa_layer.c`) → 113-line declarative `src/models/arch/qwen4.c` supporting both `qwen4_moe` (`Qwen4-35B-A3B`) and dense `qwen4` (`Qwen4-27B`).
 
-**Acceptance:** each mechanism and full model match independent reference implementations; shared blocks remain free of family-name branches.
+**Verified:** PyTorch parity `<= 7e-7` vs official `modeling_qwen4_moe.py` (CPU & Vulkan), `disk` vs `ram:0` = `0.00`, live `Qwen4-35B-A3B-VTQ` (`3.50 bpw`, `36 GiB`) on RTX 5070 Ti + 9950X including 2,248-token Needle-in-a-Haystack (`> indexer_budget=2048`), `check_architecture.py` (0 violations), Clang Release (`23/23`), Lego matrix, GCC Debug ASan/UBSan/LSan (`23/23`, 0 leaks).
+
+---
+
+### Stage 12 *(Completed, December 2026)* — Qwen4 & VTQ MoE Roofline Optimization
+- **Hardware profiler & VTQ/GDN benchmark (`profile_session`, `tools/profile/summarize.py`, `tools/bench_vtq.c`):** per-op Vulkan GPU timestamps + CPU timings with honest STREAM/GEMM/CoopMat ceiling calibration and standalone dense/MoE VTQ + `DELTA_RULE` benchmarks.
+- **Unified VTQ v2 dequantization across all 22 format codes (`src/formats/vtq/`):**
+  - **Vulkan:** unified `uvec4` bit-parallel SWAR Galois decode (`linear_sg32_f32` + `moe_decode_sg32_f32`) and `CoopMat F16` prefill (`0 B` dequant scratch) across all `nl=16` formats (`k=2..6`, `VTQ_150..600`, including `VTQ_300` which makes up `88.5%` of live Qwen4 MoE), hoisted MoE rotation, and grouped-expert `CoopMat F16` MoE prefill (`0 B` dequant scratch).
+  - **CPU:** multi-ISA pure-C23 (`base`/`avx2`/`avx512`, zero `<immintrin.h>`) 4-row `vpshufb` LUT decode covering `VTQ_300`, `VTQ_350`, `VTQ_450`, and `VTQ_150`.
+- **Full Vulkan launch-graph capture & GDN/BF16 kernels (`velri-lib/src/backend/vulkan/`):** captured `SLICE_WRITE`, `BMM_SEQ_NT`, `TOPK`, `vtq.moe_*`, and `DELTA_RULE` inside the launch graph; spill-free `DELTA_RULE` decode (`85.3%` STREAM) & chunkwise WY prefill (`544.9k tok/s`); Split-K `F32xBF16W` GEMV.
+- **Sequential `O_DIRECT` `.vtq_moe.data` streaming + async metadata prefetch (`src/formats/vtq/`, `src/runtime/program.c`, `src/platform/`):** container-offset-sorted `O_DIRECT` streaming directly into Vulkan/host weight buffers with `0 B` RAM staging buffers + batched `MADV_WILLNEED` prefetch for scattered per-expert `.vtq.slices`/`.vtq_moe.meta`.
+
+**Verified (RTX 5070 Ti + Ryzen 9 9950X 15t):**
+- **Live `Qwen4-35B-A3B-VTQ` (`3.50 bpw`, `37/40` GPU, `ple/embed: disk`):** decode **`49.70 tok/s`** (`20.12 ms/tok`, peak `50.22 tok/s` — **4.7×** vs Stage 11's `10.5 tok/s` / **2.72×** vs unoptimized `-O3` baseline `18.3 tok/s`), prefill (`p512`) **`1,062.51 tok/s`** (`481.88 ms`, `6.05 TFLOPS` — **39.9×** vs Stage 11's `26.7 tok/s` / **15.6×** vs `-O3` baseline `68.1 tok/s`), cold load **`6.95 s`** (`2.24 GB/s`, `1.61 GiB` peak RSS — **4.8×** vs Stage 11's `33.3 s`, matching the host NVMe `O_DIRECT` ceiling), bit-exact trajectory hashes (`914e1964559d2af4`, `ad3ff3c29548282d`).
+- **`bench_vtq`:** Vulkan dense `qkv` `266.3 GB/s` / `35.85 TFLOPS`, `lm_head` `342.4 GB/s`, MoE `VTQ_300` `gate_up` decode `0.0321 ms` (`209.2 GB/s`) / prefill `1.494 ms` (`11.50 TFLOPS`), `DELTA_RULE` decode `0.0063 ms` (`675.5 GB/s`, **85.3% STREAM**) / prefill `0.940 ms` (**544.9k tok/s**); CPU 15t dense up to `42.56 GB/s` / `2.75 TFLOPS`, MoE `VTQ_300` `gate_up` decode `0.167 ms` (`40.11 GB/s`, `60.0%` STREAM, `diff = 0.00`), `DELTA_RULE` prefill `2.07 ms` (`247.4k tok/s`).
+- **Quality gates:** all 22 VTQ format codes CPU-vs-GPU parity (`test_vtq_quant`), `check_architecture.py` (0 violations) + `test_check_architecture.py`, Clang 21 Release `-Werror` (`23/23` `ctest`), Lego matrix (`""`/`"cpu"`/`"vulkan"`/`"cpu;vulkan"`), GCC 15 Debug ASan/UBSan/LSan `-Werror` (`23/23` `ctest`, 0 errors, 0 leaks).
+
+---
+
+### Stage 13 — Next Model Families (`Qwen3.5`, `Gemma 4`, …)
+Expand declarative architecture blueprints (`src/models/arch/`) built strictly from shared `src/blocks/` and `src/models/layers/` (zero family-name branches in shared blocks): **`Qwen3.5`**, **`Gemma 4`**, and related hybrid/MoE/sliding-window families, verified against official PyTorch references on CPU and Vulkan.
+
+---
+
+### Stage 14 — Multimodal Input (Image & Audio)
+Native C23 + GLSL 460 multimodal encoders built on `velri-lib` MatOps:
+- **Image / Vision:** `ViT` patch embedding (3D/5D conv weights already supported via `VELRI_FORMAT_MAX_RANK = 8`), vision transformer blocks, and multimodal projectors into the decoder embedding stream.
+- **Audio:** mel-spectrogram frontend and `Conformer` / audio encoder pipeline.
+- End-to-end multimodal inputs through the public C API (`include/velri/velri.h`), CLI, and OpenAI-compatible server (`apps/oai/`).
+
+---
+
+### Stage 15 — Speculative Decoding (`MTP`)
+Multi-Token Prediction (`MTP`) speculative decoding reusing the native `mtp.*` checkpoint weights (e.g. Qwen4 MTP heads): lightweight draft steps, single-pass batched verification, exact lossless greedy/sampling acceptance, and KV/recurrent-state (`GDN`/conv) rollback on rejected draft tokens.
+
+---
+
+### Stage 16 — Full Continuous Request Batching & Optional 3-Tier Caching (`VRAM → RAM → Disk`)
+- **Full multi-request batching:** extend `velri_batch_engine` and `apps/oai/` continuous batching across all hybrid, MoE, sparse-attention (`QSA`), and recurrent-state (`GDN`/conv) architectures with adaptive backpressure queue policies and concurrent multi-slot decode/prefill scheduling.
+- **Optional 3-tier KV & prefix cache (`vram → ram → disk`):** configurable hierarchical cache with async eviction/promotion across VRAM, host RAM, and NVMe disk for long-context prefix reuse across requests and server restarts, maintaining strict memory budgets and zero hot-path allocations.
+
+---
+
+### Stage 17 — Ollama-Style Auto-Tuned CLI & UX
+Ergonomic zero-config user experience (`velri run <model>`, `velri serve <model>`):
+- Automatic hardware probing (free VRAM, host RAM, NVMe bandwidth, CPU physical cores/ISA) and automatic placement & parameter selection (`store`/`compute`/`kv-cache`/`ple/table: disk`/`prefill-chunk-size`/`threads`/layer split) so models run near hardware ceilings out of the box without hand-writing JSON configs.
+- Full declarative JSON config remains supported as an explicit override for power users and reproducible deployments.
 
 ---
 
 ### Later (unordered)
 - **Portability:** AArch64/RISC-V builds and QEMU tests, Windows (Clang + native worker pool), Android NDK, guard-page contract tests for CPU kernels.
 - **Vulkan breadth:** measurements across GPU vendors and Android; clean Vulkan validation and synchronization layers.
-- **Hybrid execution:** disk-backed tables (PLE), transfer p50/p99 latencies, peak-memory verification across `vram`/`ram`/`disk` placements.
-- **Serving:** speculative decoding (`MTP`), multimodal encoders (`ViT`, `Conformer`), adaptive backpressure queue policies. *(Paged-KV continuous batching, O(1) LRU prefix reuse, and client-disconnect cancellation are already implemented in `velri_batch_engine` and `apps/oai/`.)*
+- **Future backends:** optional self-contained CUDA C++ (`velri-lib/src/backend/cuda/`) or Metal Lego bricks if needed.

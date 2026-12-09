@@ -302,26 +302,111 @@ static void measure_builtin_ceilings(bool gpu, bool f16_matmul, unsigned workers
     velri_context_destroy(vl_ctx);
 }
 
+static char *read_file_all(const char *path, size_t *out_len) {
+    *out_len = 0U;
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    size_t cap = 4096U, len = 0U;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        fclose(f);
+        return nullptr;
+    }
+    for (;;) {
+        if (len + 4096U >= cap) {
+            if (cap > 32U * 1024U * 1024U) {
+                free(buf);
+                fclose(f);
+                return nullptr;
+            }
+            cap *= 2U;
+            char *nb = (char *)realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                fclose(f);
+                return nullptr;
+            }
+            buf = nb;
+        }
+        size_t got = fread(buf + len, 1U, cap - len - 1U, f);
+        len += got;
+        if (got == 0U) {
+            if (ferror(f)) {
+                free(buf);
+                fclose(f);
+                return nullptr;
+            }
+            break;
+        }
+    }
+    fclose(f);
+    buf[len] = '\0';
+    *out_len = len;
+    return buf;
+}
+
+static bool file_exists_readable(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+static void resolve_model_path_rel(const char *config_path, const char *raw_model_path,
+                                   char *out, size_t out_cap) {
+    if (!raw_model_path || !raw_model_path[0]) {
+        if (out_cap > 0U) out[0] = '\0';
+        return;
+    }
+    if (raw_model_path[0] == '/' || raw_model_path[0] == '\\' ||
+        (raw_model_path[0] != '\0' && raw_model_path[1] == ':') ||
+        file_exists_readable(raw_model_path)) {
+        snprintf(out, out_cap, "%s", raw_model_path);
+        return;
+    }
+    const char *last_sep = nullptr;
+    for (const char *p = config_path; p && *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') last_sep = p;
+    }
+    if (last_sep) {
+        size_t dir_len = (size_t)(last_sep - config_path);
+        char cand[1024];
+        snprintf(cand, sizeof(cand), "%.*s/%s", (int)dir_len, config_path, raw_model_path);
+        if (file_exists_readable(cand)) {
+            snprintf(out, out_cap, "%s", cand);
+            return;
+        }
+    }
+    snprintf(out, out_cap, "%s", raw_model_path);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2 || (strcmp(argv[1], "cpu") && strcmp(argv[1], "vulkan"))) {
+    if (argc < 2 ||
+        (strcmp(argv[1], "cpu") && strcmp(argv[1], "vulkan") && strcmp(argv[1], "--config"))) {
         fprintf(stderr,
-                "usage: %s cpu|vulkan [cpu-workers] [--weights MODEL.vtq] [--isa auto|base|avx2|avx512]"
-                " [--warmups N] [--runs N] [--logits FILE] [--dtype f32|f16|bf16|w8a8] [--large]"
-                " [--prompt T] [--decode D] [--ctx C] [--roofline] [--f16-matmul]"
+                "usage: %s [cpu|vulkan [cpu-workers]] [--config FILE.json] [--weights MODEL.vtq]"
+                " [--isa auto|base|avx2|avx512] [--warmups N] [--runs N] [--logits FILE]"
+                " [--dtype f32|f16|bf16|w8a8] [--large] [--prompt T] [--decode D] [--ctx C]"
+                " [--chunk N] [--roofline] [--f16-matmul]"
                 " [--stream-ceiling GBPS] [--gemm-ceiling TFLOPS]\n",
                 argv[0]);
         return 2;
     }
-    bool gpu = strcmp(argv[1], "vulkan") == 0;
+    bool explicit_backend = (!strcmp(argv[1], "cpu") || !strcmp(argv[1], "vulkan"));
+    bool gpu = explicit_backend ? (strcmp(argv[1], "vulkan") == 0) : true;
     unsigned workers = 0U, warmups = 2U, runs = 3U;
     unsigned prompt_len = DEFAULT_PROMPT, decode_len = DEFAULT_DECODE, ctx_len = 0U;
-    bool has_prompt = false, has_ctx = false, large = false, roofline = false, f16_matmul = false;
+    unsigned chunk_override = 0U;
+    bool has_prompt = false, has_ctx = false, has_chunk = false, has_isa = false;
+    bool large = false, roofline = false, f16_matmul = false;
     double stream_ceiling_override = 0.0, gemm_ceiling_override = 0.0;
     velri_type synth_dtype = VELRI_TYPE_F32;
 
-    int i = 2;
-    if (i < argc && argv[i][0] != '-') workers = parse_number(argv[i++], 1U, 256U);
-    const char *weights = nullptr, *logits_path = nullptr, *isa = "auto";
+    int i = explicit_backend ? 2 : 1;
+    if (explicit_backend && i < argc && argv[i][0] != '-') {
+        workers = parse_number(argv[i++], 1U, 256U);
+    }
+    const char *config_path = nullptr, *weights = nullptr, *logits_path = nullptr, *isa = "auto";
     while (i < argc) {
         const char *key = argv[i++];
         if (!strcmp(key, "--large")) {
@@ -338,14 +423,16 @@ int main(int argc, char **argv) {
         }
         CHECK(i < argc, "missing option value");
         const char *value = argv[i++];
-        if (!strcmp(key, "--weights")) weights = value;
+        if (!strcmp(key, "--config")) config_path = value;
+        else if (!strcmp(key, "--weights")) weights = value;
         else if (!strcmp(key, "--logits")) logits_path = value;
-        else if (!strcmp(key, "--isa")) isa = value;
+        else if (!strcmp(key, "--isa")) { isa = value; has_isa = true; }
         else if (!strcmp(key, "--runs")) runs = parse_number(value, 1U, 10000U);
         else if (!strcmp(key, "--warmups")) warmups = parse_number(value, 0U, 10000U);
-        else if (!strcmp(key, "--prompt")) { prompt_len = parse_number(value, 1U, 8192U); has_prompt = true; }
+        else if (!strcmp(key, "--prompt")) { prompt_len = parse_number(value, 1U, 32768U); has_prompt = true; }
         else if (!strcmp(key, "--decode")) decode_len = parse_number(value, 1U, 8192U);
-        else if (!strcmp(key, "--ctx")) { ctx_len = parse_number(value, 1U, 8192U); has_ctx = true; }
+        else if (!strcmp(key, "--ctx")) { ctx_len = parse_number(value, 1U, 32768U); has_ctx = true; }
+        else if (!strcmp(key, "--chunk")) { chunk_override = parse_number(value, 1U, 8192U); has_chunk = true; }
         else if (!strcmp(key, "--stream-ceiling")) stream_ceiling_override = parse_positive_double(value);
         else if (!strcmp(key, "--gemm-ceiling")) gemm_ceiling_override = parse_positive_double(value);
         else if (!strcmp(key, "--dtype")) {
@@ -365,30 +452,66 @@ int main(int argc, char **argv) {
     CHECK(!strcmp(isa, "auto") || !strcmp(isa, "base") || !strcmp(isa, "avx2") || !strcmp(isa, "avx512"),
           "unknown CPU ISA");
 
-    velri_ctx *ctx;
-    char config[256], error[256], workers_buf[32];
-    if (gpu && f16_matmul) {
-        snprintf(config, sizeof(config),
-                 "{\"backends\":{\"cpu\":{\"variant\":\"%s\"},\"vulkan\":{\"prefill-matmul-bits\":16}}}",
-                 isa);
-    } else {
-        snprintf(config, sizeof(config), "{\"backends\":{\"cpu\":{\"variant\":\"%s\"}}}", isa);
-    }
+    velri_ctx *ctx = nullptr;
+    velri_config *vcfg = nullptr;
+    char resolved_model_path[1024] = {0};
+    char error[512] = {0};
+    char workers_buf[32];
     const char *cpu_only[] = {"cpu"};
-    velri_backend_opt bopts[1];
+    velri_backend_opt bopts[3];
     uint32_t num_bopts = 0U;
     if (workers > 0U) {
         snprintf(workers_buf, sizeof(workers_buf), "%u", workers);
         bopts[num_bopts++] = (velri_backend_opt){"cpu", "threads", workers_buf};
     }
-    velri_ctx_options options = {
-        .backends = gpu ? nullptr : cpu_only,
-        .num_backends = gpu ? 0U : 1U,
-        .backend_options = num_bopts ? bopts : nullptr,
-        .num_backend_options = num_bopts,
-    };
-    velri_rc rc = velri_ctx_create_from_json(&options, config, strlen(config), &ctx, error, sizeof(error));
-    CHECK_RC(rc, error);
+
+    if (config_path) {
+        size_t cfg_len = 0U;
+        char *cfg_json = read_file_all(config_path, &cfg_len);
+        CHECK(cfg_json != nullptr && cfg_len > 0U, "failed reading --config JSON file");
+        velri_rc prc = velri_config_parse(cfg_json, cfg_len, &vcfg, error, sizeof(error));
+        free(cfg_json);
+        CHECK_RC(prc, error[0] ? error : "velri_config_parse");
+        velri_server_config srv_cfg;
+        memset(&srv_cfg, 0, sizeof(srv_cfg));
+        CHECK_RC(velri_config_get_server(vcfg, &srv_cfg), "velri_config_get_server");
+        if (!weights && srv_cfg.model_path[0] != '\0') {
+            resolve_model_path_rel(config_path, srv_cfg.model_path, resolved_model_path,
+                                   sizeof(resolved_model_path));
+            weights = resolved_model_path;
+        }
+        if (has_isa) {
+            bopts[num_bopts++] = (velri_backend_opt){"cpu", "variant", isa};
+        }
+        if (f16_matmul) {
+            bopts[num_bopts++] = (velri_backend_opt){"vulkan", "prefill-matmul-bits", "16"};
+        }
+        velri_ctx_options options = {
+            .backends = (explicit_backend && !gpu) ? cpu_only : nullptr,
+            .num_backends = (explicit_backend && !gpu) ? 1U : 0U,
+            .backend_options = num_bopts ? bopts : nullptr,
+            .num_backend_options = num_bopts,
+        };
+        velri_rc rc = velri_ctx_create_from_config(&options, vcfg, &ctx, error, sizeof(error));
+        CHECK_RC(rc, error[0] ? error : "velri_ctx_create_from_config");
+    } else {
+        char config[256];
+        if (gpu && f16_matmul) {
+            snprintf(config, sizeof(config),
+                     "{\"backends\":{\"cpu\":{\"variant\":\"%s\"},\"vulkan\":{\"prefill-matmul-bits\":16}}}",
+                     isa);
+        } else {
+            snprintf(config, sizeof(config), "{\"backends\":{\"cpu\":{\"variant\":\"%s\"}}}", isa);
+        }
+        velri_ctx_options options = {
+            .backends = gpu ? nullptr : cpu_only,
+            .num_backends = gpu ? 0U : 1U,
+            .backend_options = num_bopts ? bopts : nullptr,
+            .num_backend_options = num_bopts,
+        };
+        velri_rc rc = velri_ctx_create_from_json(&options, config, strlen(config), &ctx, error, sizeof(error));
+        CHECK_RC(rc, error);
+    }
 
     velri_model_desc desc = {
         .arch = VELRI_ARCH_LLAMA, .vocab_size = 8192U, .max_position_embeddings = 9216U,
@@ -412,29 +535,59 @@ int main(int argc, char **argv) {
     }
     CHECK(desc.max_position_embeddings >= init_ctx + decode_len, "checkpoint context too short");
 
-    const char *placement = gpu ? "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}"
-                                : "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
-    uint32_t req_max_ctx = (weights || large || has_prompt || has_ctx)
-                               ? (init_ctx + decode_len)
-                               : desc.max_position_embeddings;
     uint32_t req_chunk = 512U;
-    if (weights) {
-        req_chunk = prompt_len <= 512U ? prompt_len : 512U;
-    } else if (has_prompt || large) {
-        req_chunk = prompt_len <= 512U ? prompt_len : 512U;
+    velri_program_options opts;
+    memset(&opts, 0, sizeof(opts));
+    if (vcfg) {
+        opts.config = vcfg;
+        opts.max_ctx = has_ctx ? (init_ctx + decode_len) : 0U;
+        opts.prefill_chunk_size = has_chunk ? chunk_override : 0U;
+    } else {
+        const char *placement = gpu ? "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"}}"
+                                    : "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
+        uint32_t req_max_ctx = (weights || large || has_prompt || has_ctx)
+                                   ? (init_ctx + decode_len)
+                                   : desc.max_position_embeddings;
+        if (has_chunk) {
+            req_chunk = chunk_override;
+        } else if (weights || has_prompt || large) {
+            req_chunk = prompt_len <= 512U ? prompt_len : 512U;
+        }
+        opts.max_ctx = req_max_ctx;
+        opts.prefill_chunk_size = req_chunk;
+        opts.placement_json = placement;
+        opts.placement_json_len = strlen(placement);
     }
-    velri_program_options opts = {
-        .max_ctx = req_max_ctx,
-        .prefill_chunk_size = req_chunk,
-        .placement_json = placement,
-        .placement_json_len = strlen(placement),
-    };
     velri_program *program;
-    rc = velri_program_prepare(ctx, model, &opts, &program);
+    velri_rc rc = velri_program_prepare(ctx, model, &opts, &program);
+    if (vcfg) {
+        velri_config_destroy(vcfg);
+        vcfg = nullptr;
+    }
     CHECK_RC(rc, velri_ctx_last_error(ctx));
 
     velri_program_mem_report mem_report = {0};
     CHECK_RC(velri_program_memory_report(program, &mem_report), "program memory report");
+    CHECK(mem_report.max_ctx >= init_ctx + decode_len, "program max_ctx shorter than prompt+decode");
+    req_chunk = mem_report.prefill_chunk_size;
+
+    /* Record per-device host/GPU classification before context teardown for roofline summary. */
+    bool dev_is_host[VELRI_PROGRAM_MAX_DEVICES] = {false};
+    bool any_gpu_active = false;
+    for (uint32_t d = 0U; d < mem_report.num_devices; ++d) {
+        velri_device_info dinfo;
+        memset(&dinfo, 0, sizeof(dinfo));
+        if (velri_ctx_device_info(ctx, mem_report.devices[d].device_id, &dinfo) == VELRI_RC_OK) {
+            dev_is_host[d] = dinfo.is_host_memory;
+            if (!dinfo.is_host_memory &&
+                (mem_report.devices[d].weight_bytes > 0U || mem_report.devices[d].state_bytes > 0U)) {
+                any_gpu_active = true;
+            }
+        }
+    }
+    if (config_path && !explicit_backend) {
+        gpu = any_gpu_active;
+    }
 
     velri_session *session;
     CHECK_RC(velri_session_create(program, nullptr, &session), "create session");
@@ -505,9 +658,12 @@ int main(int argc, char **argv) {
     CHECK_RC(velri_ctx_destroy(ctx), "destroy context");
 
     if (roofline) {
-        size_t weight_bytes = 0U, kv_bytes = 0U, scratch_bytes = 0U;
+        size_t weight_bytes = 0U, gpu_weight_bytes = 0U, cpu_weight_bytes = 0U;
+        size_t kv_bytes = 0U, scratch_bytes = 0U;
         for (uint32_t d = 0U; d < mem_report.num_devices; ++d) {
             weight_bytes += mem_report.devices[d].weight_bytes;
+            if (dev_is_host[d]) cpu_weight_bytes += mem_report.devices[d].weight_bytes;
+            else gpu_weight_bytes += mem_report.devices[d].weight_bytes;
             kv_bytes += mem_report.devices[d].state_bytes;
             scratch_bytes += mem_report.devices[d].scratch_packed_bytes;
         }
@@ -534,42 +690,252 @@ int main(int argc, char **argv) {
         const double mlp_mats = (desc.arch == VELRI_ARCH_GPT2) ? 2.0 : 3.0;
         const double T = (double)prompt_len;
 
-        /* Strictly useful prefill FLOPs: linear projections + causal/sliding SDPA + final-token LM head. */
-        const double linear_flops_per_layer =
-            2.0 * T * (q_dim * D + 2.0 * kv_dim * D + D * q_dim + mlp_mats * I * D);
-        double total_attn_flops = 0.0;
+        double prefill_flops = 0.0;
         double total_kv_cap_elems = 0.0;
         double total_kv_read_elems = 0.0;
-        for (uint32_t l = 0U; l < desc.num_hidden_layers; ++l) {
-            bool is_global = (desc.sliding_window_pattern > 0U) &&
-                             (((l + 1U) % desc.sliding_window_pattern) == 0U);
-            uint32_t sw = is_global ? 0U : desc.sliding_window;
-            double pairs = 0.0;
-            if (sw == 0U || sw >= prompt_len) {
-                pairs = 0.5 * T * (T + 1.0);
+        double gdn_state_bytes_total = 0.0;
+        double gdn_state_rw_bytes = 0.0;
+        size_t active_weight_bytes = 0U;
+
+        if (desc.arch == VELRI_ARCH_QWEN4) {
+            const double hc = (desc.hc_count > 1U) ? (double)desc.hc_count : 1.0;
+            const double hc_lr = (double)desc.hc_lowrank;
+            const double hc_dim = hc * D;
+            const double gdn_hk = (double)desc.linear_num_key_heads;
+            const double gdn_hv = (double)desc.linear_num_value_heads;
+            const double gdn_dk = (double)desc.linear_key_head_dim;
+            const double gdn_dv = (double)desc.linear_value_head_dim;
+            const double gdn_kdim = gdn_hk * gdn_dk;
+            const double gdn_vdim = gdn_hv * gdn_dv;
+            const double gdn_cdim = 2.0 * gdn_kdim + gdn_vdim;
+            const double conv_k = (double)(desc.linear_conv_kernel_dim ? desc.linear_conv_kernel_dim : 4U);
+            const double q_proj_out = desc.attn_gated_q ? (2.0 * q_dim) : q_dim;
+            const double idx_q = (double)desc.indexer_n_heads * (double)desc.indexer_head_dim;
+            const double idx_kv = (double)desc.indexer_kv_heads * (double)desc.indexer_head_dim;
+            const bool has_idx = (desc.indexer_budget > 0U);
+            const bool has_moe = (desc.num_experts > 0U);
+            const double n_exp = (double)desc.num_experts;
+            const double top_k = (double)desc.num_experts_per_tok;
+            const double moe_i = (double)desc.moe_intermediate_size;
+            const double sh_i = (double)desc.shared_expert_intermediate_size;
+
+            double dense_elems = 0.0;
+            double moe_elems = 0.0;
+            double active_moe_elems = 0.0;
+
+            for (uint32_t l = 0U; l < desc.num_hidden_layers; ++l) {
+                const bool is_linear = (desc.layer_types[l] == (uint8_t)VELRI_LAYER_LINEAR_ATTN);
+                const double T_mlp = (l + 1U == desc.num_hidden_layers) ? 1.0 : T;
+
+                /* Hyper-Connections: 2 HC blocks/layer (pre-token-mixer + pre-channel-mixer). */
+                if (hc > 1.0) {
+                    const double hc_one_elems = 2.0 * hc_lr * hc_dim + hc * hc_dim;
+                    dense_elems += 2.0 * hc_one_elems;
+                    prefill_flops += 2.0 * T * hc_one_elems + 2.0 * T_mlp * hc_one_elems;
+                }
+
+                if (is_linear) {
+                    const double gdn_lin_elems =
+                        (gdn_cdim + gdn_vdim + 2.0 * gdn_hv) * D + D * gdn_vdim;
+                    dense_elems += gdn_lin_elems;
+                    prefill_flops += 2.0 * T * gdn_lin_elems + 6.0 * T * gdn_hv * gdn_dk * gdn_dv;
+                    const double layer_state_b =
+                        (gdn_hv * gdn_dk * gdn_dv + gdn_cdim * (conv_k > 1.0 ? (conv_k - 1.0) : 0.0)) *
+                        (double)sizeof(float);
+                    gdn_state_bytes_total += layer_state_b;
+                    gdn_state_rw_bytes += 2.0 * layer_state_b;
+                } else {
+                    double qsa_lin_elems = (q_proj_out + 2.0 * kv_dim) * D + D * q_dim;
+                    if (has_idx) {
+                        qsa_lin_elems += (idx_q + idx_kv) * D;
+                    }
+                    dense_elems += qsa_lin_elems;
+                    prefill_flops += 2.0 * T * qsa_lin_elems;
+
+                    uint32_t eff_w = has_idx ? desc.indexer_budget : desc.sliding_window;
+                    double pairs = 0.0;
+                    if (eff_w == 0U || eff_w >= prompt_len) {
+                        pairs = 0.5 * T * (T + 1.0);
+                    } else {
+                        double w = (double)eff_w;
+                        pairs = 0.5 * w * (w + 1.0) + (T - w) * w;
+                    }
+                    prefill_flops += 4.0 * nh * hd * pairs;
+
+                    uint32_t cap = mem_report.max_ctx;
+                    if (desc.sliding_window > 0U && desc.sliding_window < mem_report.max_ctx) {
+                        uint32_t ring_cap = desc.sliding_window + req_chunk - 1U;
+                        if (ring_cap < cap) cap = ring_cap;
+                    }
+                    total_kv_cap_elems += 2.0 * (double)cap * nkvh * hd;
+
+                    double sum_ctx = 0.0;
+                    for (unsigned j = 0U; j < decode_len; ++j) {
+                        uint32_t c = init_ctx + j + 1U;
+                        if (eff_w > 0U && c > eff_w) c = eff_w;
+                        sum_ctx += (double)c;
+                    }
+                    double avg_c = (decode_len > 0U) ? (sum_ctx / (double)decode_len) : 0.0;
+                    total_kv_read_elems += 2.0 * avg_c * nkvh * hd;
+                }
+
+                /* Channel mixer: routed MoE + shared expert or dense MLP. */
+                if (has_moe) {
+                    const double router_e = n_exp * D;
+                    const double shared_e = 3.0 * sh_i * D + (desc.has_shared_expert_gate ? D : 0.0);
+                    const double routed_all_e = n_exp * 3.0 * moe_i * D;
+                    const double routed_act_e = top_k * 3.0 * moe_i * D;
+                    dense_elems += router_e + shared_e;
+                    moe_elems += routed_all_e;
+                    active_moe_elems += routed_act_e;
+                    prefill_flops += 2.0 * T_mlp * (router_e + shared_e + routed_act_e);
+                } else {
+                    const double mlp_e = 3.0 * I * D;
+                    dense_elems += mlp_e;
+                    prefill_flops += 2.0 * T_mlp * mlp_e;
+                }
+            }
+
+            /* PLE per-layer projections (key_proj + value_proj). */
+            if (desc.ple_num_layers > 0U && desc.ple_embed_dim > 0U) {
+                const double ple_proj_e = (double)desc.ple_num_layers * (hc_dim + D) * (double)desc.ple_embed_dim;
+                dense_elems += ple_proj_e;
+                prefill_flops += 2.0 * T * ple_proj_e;
+            }
+            /* Final HC mixer + LM head (last token only). */
+            if (hc > 1.0) {
+                const double final_hc_e = 2.0 * hc_lr * hc_dim;
+                dense_elems += final_hc_e;
+                prefill_flops += 2.0 * final_hc_e;
+            }
+            dense_elems += V * D;
+            prefill_flops += 2.0 * V * D;
+
+            const double active_elems = dense_elems + active_moe_elems;
+            const double ple_table_elems =
+                (desc.ple_num_layers > 0U && desc.ple_embed_dim > 0U &&
+                 desc.ngram_vocab_size_base > 0U)
+                    ? ((double)desc.ple_num_layers * (double)desc.ngram_vocab_size_base *
+                       (double)desc.ple_embed_dim)
+                    : 0.0;
+            const double ple_row_elems =
+                (desc.ple_num_layers > 0U && desc.ple_embed_dim > 0U)
+                    ? ((double)desc.ple_num_layers * (double)desc.ple_embed_dim)
+                    : 0.0;
+            if (!desc.is_quantized) {
+                const double w_elem_b =
+                    (desc.weight_type == VELRI_TYPE_W8A8)
+                        ? 1.0
+                        : ((desc.weight_type == VELRI_TYPE_F16 || desc.weight_type == VELRI_TYPE_BF16)
+                               ? 2.0
+                               : 4.0);
+                active_weight_bytes = (size_t)(active_elems * w_elem_b +
+                                               ple_row_elems * (double)sizeof(float));
             } else {
-                double w = (double)sw;
-                pairs = 0.5 * w * (w + 1.0) + (T - w) * w;
+                const double embed_elems = desc.tie_word_embeddings ? 0.0 : (V * D);
+                const double resident_ple_elems = (mem_report.disk_bytes == 0U) ? ple_table_elems : 0.0;
+                const double resident_elems = dense_elems + moe_elems + embed_elems + resident_ple_elems;
+                const double frac = (resident_elems > 0.0)
+                                        ? ((active_elems + ple_row_elems) / resident_elems)
+                                        : 1.0;
+                active_weight_bytes = (size_t)((double)weight_bytes * frac);
             }
-            total_attn_flops += 4.0 * nh * hd * pairs;
+        } else {
+            /* Strictly useful prefill FLOPs: linear projections + causal/sliding SDPA + final-token LM head. */
+            const double linear_flops_per_layer =
+                2.0 * T * (q_dim * D + 2.0 * kv_dim * D + D * q_dim + mlp_mats * I * D);
+            double total_attn_flops = 0.0;
+            for (uint32_t l = 0U; l < desc.num_hidden_layers; ++l) {
+                bool is_global = (desc.sliding_window_pattern > 0U) &&
+                                 (((l + 1U) % desc.sliding_window_pattern) == 0U);
+                uint32_t sw = is_global ? 0U : desc.sliding_window;
+                double pairs = 0.0;
+                if (sw == 0U || sw >= prompt_len) {
+                    pairs = 0.5 * T * (T + 1.0);
+                } else {
+                    double w = (double)sw;
+                    pairs = 0.5 * w * (w + 1.0) + (T - w) * w;
+                }
+                total_attn_flops += 4.0 * nh * hd * pairs;
 
-            uint32_t cap = mem_report.max_ctx;
-            if (sw > 0U && sw < mem_report.max_ctx) {
-                uint32_t ring_cap = sw + req_chunk - 1U;
-                if (ring_cap < cap) cap = ring_cap;
-            }
-            total_kv_cap_elems += 2.0 * (double)cap * nkvh * hd;
+                uint32_t cap = mem_report.max_ctx;
+                if (sw > 0U && sw < mem_report.max_ctx) {
+                    uint32_t ring_cap = sw + req_chunk - 1U;
+                    if (ring_cap < cap) cap = ring_cap;
+                }
+                total_kv_cap_elems += 2.0 * (double)cap * nkvh * hd;
 
-            double sum_ctx = 0.0;
-            for (unsigned j = 0U; j < decode_len; ++j) {
-                uint32_t c = init_ctx + j + 1U;
-                if (sw > 0U && c > sw) c = sw;
-                sum_ctx += (double)c;
+                double sum_ctx = 0.0;
+                for (unsigned j = 0U; j < decode_len; ++j) {
+                    uint32_t c = init_ctx + j + 1U;
+                    if (sw > 0U && c > sw) c = sw;
+                    sum_ctx += (double)c;
+                }
+                double avg_c = (decode_len > 0U) ? (sum_ctx / (double)decode_len) : 0.0;
+                total_kv_read_elems += 2.0 * avg_c * nkvh * hd;
             }
-            double avg_c = (decode_len > 0U) ? (sum_ctx / (double)decode_len) : 0.0;
-            total_kv_read_elems += 2.0 * avg_c * nkvh * hd;
+            prefill_flops = L * linear_flops_per_layer + total_attn_flops + 2.0 * V * D;
+
+            /* Honest logical decode bytes read per token (excluding untied full embeddings, RoPE tables,
+             * and any backend-private weight panel padding). */
+            if (!desc.is_quantized) {
+                const bool is_gpt2 = (desc.arch == VELRI_ARCH_GPT2);
+                const bool is_w8 = (desc.weight_type == VELRI_TYPE_W8A8);
+                const size_t w_elem_b =
+                    is_w8 ? 1U
+                          : ((desc.weight_type == VELRI_TYPE_F16 || desc.weight_type == VELRI_TYPE_BF16)
+                                 ? 2U
+                                 : 4U);
+                const size_t embed_elem_b = (is_w8) ? 4U : w_elem_b;
+                const size_t qd = (size_t)desc.num_attention_heads * (size_t)hd;
+                const size_t kvd = (size_t)nkvh * (size_t)hd;
+                const size_t hs = (size_t)desc.hidden_size;
+                const size_t isz = (size_t)desc.intermediate_size;
+                const size_t vs = (size_t)desc.vocab_size;
+                const size_t n_mlp = is_gpt2 ? 2U : 3U;
+
+                size_t per_layer = (qd * hs + 2U * kvd * hs + hs * qd + n_mlp * isz * hs) * w_elem_b;
+                if (is_w8) {
+                    size_t out_ch = qd + 2U * kvd + hs + (is_gpt2 ? (isz + hs) : (2U * isz + hs));
+                    per_layer += out_ch * sizeof(float);
+                }
+                if (is_gpt2) {
+                    per_layer += (qd + 2U * kvd + hs + isz + hs + 4U * hs) * sizeof(float);
+                } else {
+                    if (desc.qkv_bias) per_layer += (qd + 2U * kvd) * sizeof(float);
+                    if (desc.o_bias) per_layer += hs * sizeof(float);
+                    if (desc.mlp_bias) per_layer += (2U * isz + hs) * sizeof(float);
+                    per_layer += (desc.post_layer_norms ? 4U : 2U) * hs * sizeof(float);
+                    if (desc.qk_norm) per_layer += 2U * (size_t)hd * sizeof(float);
+                }
+                size_t lm_elem_b = (desc.tie_word_embeddings && is_w8) ? 4U : w_elem_b;
+                size_t lm_bytes = vs * hs * lm_elem_b +
+                                  ((!desc.tie_word_embeddings && is_w8) ? (vs * sizeof(float)) : 0U);
+                size_t final_norm_bytes = (is_gpt2 ? 2U : 1U) * hs * sizeof(float);
+                size_t embed_row_bytes = desc.tie_word_embeddings ? 0U : (hs * embed_elem_b);
+                active_weight_bytes = (size_t)desc.num_hidden_layers * per_layer + lm_bytes +
+                                      final_norm_bytes + embed_row_bytes;
+            } else {
+                size_t excl = 0U;
+                if (!desc.tie_word_embeddings) {
+                    size_t embed_elem_b =
+                        (desc.weight_type == VELRI_TYPE_F16 || desc.weight_type == VELRI_TYPE_BF16)
+                            ? 2U
+                            : 4U;
+                    size_t full_embed = (size_t)desc.vocab_size * (size_t)desc.hidden_size * embed_elem_b;
+                    size_t one_row = (size_t)desc.hidden_size * embed_elem_b;
+                    if (full_embed > one_row) excl += (full_embed - one_row);
+                }
+                if (desc.arch != VELRI_ARCH_GPT2) {
+                    size_t rot_dim = desc.rotary_dim ? (size_t)desc.rotary_dim : (size_t)hd;
+                    size_t n_tables = (desc.rope_local_theta > 0.0f) ? 2U : 1U;
+                    if (mem_report.max_ctx > 1U) {
+                        excl += n_tables * (size_t)(mem_report.max_ctx - 1U) * rot_dim * sizeof(float);
+                    }
+                }
+                active_weight_bytes = (weight_bytes > excl) ? (weight_bytes - excl) : weight_bytes;
+            }
         }
-        const double prefill_flops = L * linear_flops_per_layer + total_attn_flops + 2.0 * V * D;
 
         const double prefill_ms = total_prefill_ms / (double)runs;
         const double prefill_s = prefill_ms * 1e-3;
@@ -578,90 +944,38 @@ int main(int argc, char **argv) {
         const double prefill_pct_gemm =
             (gemm_tflops > 0.0) ? (100.0 * prefill_tflops / gemm_tflops) : 0.0;
 
-        /* Honest logical decode bytes read per token (excluding untied full embeddings, RoPE tables,
-         * and any backend-private weight panel padding). */
-        size_t active_weight_bytes = 0U;
-        if (!desc.is_quantized) {
-            const bool is_gpt2 = (desc.arch == VELRI_ARCH_GPT2);
-            const bool is_w8 = (desc.weight_type == VELRI_TYPE_W8A8);
-            const size_t w_elem_b =
-                is_w8 ? 1U
-                      : ((desc.weight_type == VELRI_TYPE_F16 || desc.weight_type == VELRI_TYPE_BF16)
-                             ? 2U
-                             : 4U);
-            const size_t embed_elem_b = (is_w8) ? 4U : w_elem_b;
-            const size_t qd = (size_t)desc.num_attention_heads * (size_t)hd;
-            const size_t kvd = (size_t)nkvh * (size_t)hd;
-            const size_t hs = (size_t)desc.hidden_size;
-            const size_t isz = (size_t)desc.intermediate_size;
-            const size_t vs = (size_t)desc.vocab_size;
-            const size_t n_mlp = is_gpt2 ? 2U : 3U;
-
-            size_t per_layer = (qd * hs + 2U * kvd * hs + hs * qd + n_mlp * isz * hs) * w_elem_b;
-            if (is_w8) {
-                size_t out_ch = qd + 2U * kvd + hs + (is_gpt2 ? (isz + hs) : (2U * isz + hs));
-                per_layer += out_ch * sizeof(float);
-            }
-            if (is_gpt2) {
-                /* QKV bias + O bias + MLP biases + 2 LayerNorms (weight + bias). */
-                per_layer += (qd + 2U * kvd + hs + isz + hs + 4U * hs) * sizeof(float);
-            } else {
-                if (desc.qkv_bias) per_layer += (qd + 2U * kvd) * sizeof(float);
-                if (desc.o_bias) per_layer += hs * sizeof(float);
-                if (desc.mlp_bias) per_layer += (2U * isz + hs) * sizeof(float);
-                per_layer += (desc.post_layer_norms ? 4U : 2U) * hs * sizeof(float);
-                if (desc.qk_norm) per_layer += 2U * (size_t)hd * sizeof(float);
-            }
-            /* LM head (always read) + final norm + 1 embedding row (if untied, else already counted). */
-            size_t lm_elem_b = (desc.tie_word_embeddings && is_w8) ? 4U : w_elem_b;
-            size_t lm_bytes = vs * hs * lm_elem_b +
-                              ((!desc.tie_word_embeddings && is_w8) ? (vs * sizeof(float)) : 0U);
-            size_t final_norm_bytes = (is_gpt2 ? 2U : 1U) * hs * sizeof(float);
-            size_t embed_row_bytes = desc.tie_word_embeddings ? 0U : (hs * embed_elem_b);
-            active_weight_bytes = (size_t)desc.num_hidden_layers * per_layer + lm_bytes +
-                                  final_norm_bytes + embed_row_bytes;
-        } else {
-            size_t excl = 0U;
-            if (!desc.tie_word_embeddings) {
-                size_t embed_elem_b =
-                    (desc.weight_type == VELRI_TYPE_F16 || desc.weight_type == VELRI_TYPE_BF16)
-                        ? 2U
-                        : 4U;
-                size_t full_embed = (size_t)desc.vocab_size * (size_t)desc.hidden_size * embed_elem_b;
-                size_t one_row = (size_t)desc.hidden_size * embed_elem_b;
-                if (full_embed > one_row) excl += (full_embed - one_row);
-            }
-            if (desc.arch != VELRI_ARCH_GPT2) {
-                size_t rot_dim = desc.rotary_dim ? (size_t)desc.rotary_dim : (size_t)hd;
-                size_t n_tables = (desc.rope_local_theta > 0.0f) ? 2U : 1U;
-                if (mem_report.max_ctx > 1U) {
-                    excl += n_tables * (size_t)(mem_report.max_ctx - 1U) * rot_dim * sizeof(float);
-                }
-            }
-            active_weight_bytes = (weight_bytes > excl) ? (weight_bytes - excl) : weight_bytes;
-        }
-
+        const double kv_only_bytes =
+            ((double)kv_bytes > gdn_state_bytes_total) ? ((double)kv_bytes - gdn_state_bytes_total) : 0.0;
         const double kv_elem_b =
-            (total_kv_cap_elems > 0.0 && (double)kv_bytes >= total_kv_cap_elems * 3.5) ? 4.0 : 2.0;
+            (total_kv_cap_elems > 0.0 && kv_only_bytes >= total_kv_cap_elems * 3.5) ? 4.0 : 2.0;
         const double kv_read_bytes = total_kv_read_elems * kv_elem_b;
 
         const double decode_ms_tok = total_ms / (double)(runs * decode_len);
         const double decode_s_tok = decode_ms_tok * 1e-3;
         const double decode_tok_s = (decode_s_tok > 0.0) ? (1.0 / decode_s_tok) : 0.0;
+        const double decode_total_bytes =
+            (double)active_weight_bytes + gdn_state_rw_bytes + kv_read_bytes;
         const double decode_eff_gbps =
-            (decode_s_tok > 0.0)
-                ? (((double)active_weight_bytes + kv_read_bytes) / decode_s_tok / 1e9)
-                : 0.0;
+            (decode_s_tok > 0.0) ? (decode_total_bytes / decode_s_tok / 1e9) : 0.0;
         const double decode_pct_stream =
             (stream_gbps > 0.0) ? (100.0 * decode_eff_gbps / stream_gbps) : 0.0;
 
         printf("\n=== Roofline Summary ===\n");
-        printf("backend=%s dtype=%s prompt=%u ctx=%u decode=%u\n",
-               gpu ? "vulkan" : "cpu", weight_type_name(&desc), prompt_len, init_ctx, decode_len);
-        printf("weight_bytes=%zu kv_bytes=%zu scratch_bytes=%zu\n",
-               weight_bytes, kv_bytes, scratch_bytes);
-        printf("decode_active_weight_bytes=%zu decode_kv_read_bytes=%.0f\n",
-               active_weight_bytes, kv_read_bytes);
+        printf("backend=%s dtype=%s prompt=%u ctx=%u chunk=%u decode=%u\n",
+               gpu ? "vulkan" : "cpu", weight_type_name(&desc), prompt_len, init_ctx, req_chunk,
+               decode_len);
+        printf("weight_bytes=%zu gpu_weight_bytes=%zu cpu_weight_bytes=%zu disk_bytes=%zu "
+               "kv_bytes=%zu scratch_bytes=%zu\n",
+               weight_bytes, gpu_weight_bytes, cpu_weight_bytes, mem_report.disk_bytes,
+               kv_bytes, scratch_bytes);
+        if (gdn_state_rw_bytes > 0.0) {
+            printf("decode_active_weight_bytes=%zu decode_gdn_state_rw_bytes=%.0f "
+                   "decode_kv_read_bytes=%.0f\n",
+                   active_weight_bytes, gdn_state_rw_bytes, kv_read_bytes);
+        } else {
+            printf("decode_active_weight_bytes=%zu decode_kv_read_bytes=%.0f\n",
+                   active_weight_bytes, kv_read_bytes);
+        }
         printf("stream_ceiling_gbps=%.2f (%s) gemm_ceiling_tflops=%.3f (%s)\n",
                stream_gbps, stream_ceiling_override > 0.0 ? "override" : "measured",
                gemm_tflops, gemm_ceiling_override > 0.0 ? "override" : "measured");

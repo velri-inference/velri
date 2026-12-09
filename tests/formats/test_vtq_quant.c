@@ -340,10 +340,10 @@ static vtq_trellis_codec_entry make_synth_codec(uint8_t k_bits, uint8_t frac, ui
     c.frac_kind = frac;
     c.nl = nl;
     c.h_bits = h_bits;
-    c.cb_kind = VTQ_TRELLIS_CB_U8;
     c.u_layout = u_layout;
     c.st_bytes = st_bytes;
     c.hdr_offset = (uint16_t)(st_bytes - 16U - (uint32_t)h_bits * 32U);
+    c.qmax = 127U;
     c.tab_unit = 1.0f / 64.0f;
     c.gain_unit = 1.0f / 64.0f;
     c.usb_unit = 1.0f / 128.0f;
@@ -352,9 +352,72 @@ static vtq_trellis_codec_entry make_synth_codec(uint8_t k_bits, uint8_t frac, ui
         c.gain_u8[g] = (uint8_t)(24U + g * 19U);
         c.gain_f32[g] = (float)c.gain_u8[g] * c.gain_unit;
     }
-    uint32_t u_cnt = 1U << (k_bits - 1U);
-    for (uint32_t i = 0U; i < (uint32_t)nl * u_cnt; ++i) {
-        c.signed_lut[i] = (int8_t)((int32_t)(rng_u32(seed) % 255U) - 127);
+    const uint32_t u_cnt = 1U << (k_bits - 1U);
+    const uint32_t m_mag = (uint32_t)nl * (u_cnt / 2U);
+    if (k_bits == 2U && frac != VTQ_TRELLIS_FRAC_PLAIN && nl == 16U) {
+        c.cb_kind = VTQ_TRELLIS_CB_S8_32;
+        for (uint32_t i = 0U; i < 32U; ++i) {
+            c.hw_ta[i] = (uint8_t)(int8_t)((int32_t)(rng_u32(seed) % 255U) - 127);
+        }
+        for (uint32_t lb = 0U; lb < 16U; ++lb) {
+            for (uint32_t u = 0U; u < 2U; ++u) {
+                c.signed_lut[lb * 2U + u] = (int8_t)c.hw_ta[(u << 4U) | lb];
+            }
+        }
+    } else {
+        uint8_t canon[256];
+        memset(canon, 0, sizeof(canon));
+        if (m_mag <= 32U) {
+            c.cb_kind = VTQ_TRELLIS_CB_U8;
+            for (uint32_t i = 0U; i < m_mag; ++i) {
+                uint8_t v = (uint8_t)(rng_u32(seed) % 128U);
+                c.hw_ta[i] = v;
+                canon[i] = v;
+            }
+        } else if (k_bits == 4U && nl == 16U) {
+            c.cb_kind = VTQ_TRELLIS_CB_AT2_16_16;
+            for (uint32_t i = 0U; i < 16U; ++i) {
+                c.hw_ta[i] = (uint8_t)(rng_u32(seed) % 80U);
+                c.hw_tb[i] = (uint8_t)(rng_u32(seed) % 80U);
+            }
+            for (uint32_t um = 0U; um < 4U; ++um) {
+                for (uint32_t lb = 0U; lb < 16U; ++lb) {
+                    uint32_t ia = um | ((lb & 3U) << 2U);
+                    uint32_t ib = um | ((lb >> 2U) << 2U);
+                    uint32_t sum = (uint32_t)c.hw_ta[ia] + (uint32_t)c.hw_tb[ib];
+                    if (sum > c.qmax) sum = c.qmax;
+                    canon[(um * 16U) | lb] = (uint8_t)sum;
+                }
+            }
+        } else {
+            c.cb_kind = VTQ_TRELLIS_CB_AT2Z_32_32;
+            for (uint32_t i = 0U; i < 32U; ++i) {
+                c.hw_ta[i] = (uint8_t)(rng_u32(seed) % 80U);
+                c.hw_tb[i] = (uint8_t)(rng_u32(seed) % 80U);
+            }
+            uint32_t u_mag_cnt = 1U << (k_bits - 2U);
+            for (uint32_t um = 0U; um < u_mag_cnt; ++um) {
+                for (uint32_t lb = 0U; lb < 16U; ++lb) {
+                    uint32_t ia = (k_bits == 5U) ? (um | ((lb & 3U) << 3U))
+                                                 : (um | ((lb & 1U) << 4U));
+                    uint32_t ib = (k_bits == 5U) ? (um | ((lb >> 2U) << 3U))
+                                                 : ((um >> 2U) | ((lb >> 1U) << 2U));
+                    uint32_t sum = (uint32_t)c.hw_ta[ia] + (uint32_t)c.hw_tb[ib];
+                    if (sum > c.qmax) sum = c.qmax;
+                    canon[(um * 16U) | lb] = (uint8_t)sum;
+                }
+            }
+        }
+        const uint32_t u_mag_mask = (1U << (k_bits - 2U)) - 1U;
+        for (uint32_t lb = 0U; lb < (uint32_t)nl; ++lb) {
+            for (uint32_t u = 0U; u < u_cnt; ++u) {
+                uint32_t neg = (u >> (k_bits - 2U)) & 1U;
+                uint32_t u_mag = u & u_mag_mask;
+                uint32_t idx = ((u_mag * (uint32_t)nl) | lb) ^ (neg ? (m_mag - 1U) : 0U);
+                int32_t mag = (int32_t)canon[idx];
+                c.signed_lut[lb * u_cnt + u] = (int8_t)(neg ? -mag : mag);
+            }
+        }
     }
     CHECK(vtq_trellis_codec_valid(&c), "synth codec valid");
     return c;
@@ -697,6 +760,179 @@ static void test_trellis_cpu_vs_gpu_all_layouts(velri_context *ctx, velri_ext_op
         }
     }
 
+    /* T=1, padded_k=1024, x_cols=1024 Split-K + fast_mode 1/2/3 + qmax<127 (ta+tb>255) parity. */
+    {
+        const uint32_t sk_orig_m = 64U;
+        const uint32_t sk_padded_m = 64U;
+        const uint32_t sk_padded_k = 1024U;
+        const uint32_t sk_x_cols = 1024U;
+        const uint32_t sk_nbg = sk_padded_m / VTQ_TRELLIS_SUPER_ROWS;
+        const uint32_t sk_nsb = sk_padded_k / VTQ_TRELLIS_TILE_COLS;
+
+        vtq_trellis_codec_entry sk_codecs[3];
+        /* fast_mode 1: k=4, GOSSET84, nl=16, h=2, AT2_16_16, qmax=90, ta+tb > 255. */
+        sk_codecs[0] = make_synth_codec(4U, VTQ_TRELLIS_FRAC_GOSSET84, 16U, 2U,
+                                        VTQ_TRELLIS_U_GENERAL_EO_LSB, 1872U, &seed);
+        sk_codecs[0].qmax = 90U;
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            sk_codecs[0].hw_ta[i] = (uint8_t)(130U + (rng_u32(&seed) % 120U));
+            sk_codecs[0].hw_tb[i] = (uint8_t)(130U + (rng_u32(&seed) % 120U));
+        }
+        {
+            uint8_t canon[64];
+            for (uint32_t um = 0U; um < 4U; ++um) {
+                for (uint32_t lb = 0U; lb < 16U; ++lb) {
+                    uint32_t ia = um | ((lb & 3U) << 2U);
+                    uint32_t ib = um | ((lb >> 2U) << 2U);
+                    uint32_t sum = (uint32_t)sk_codecs[0].hw_ta[ia] + (uint32_t)sk_codecs[0].hw_tb[ib];
+                    if (sum > sk_codecs[0].qmax) sum = sk_codecs[0].qmax;
+                    canon[(um * 16U) | lb] = (uint8_t)sum;
+                }
+            }
+            for (uint32_t lb = 0U; lb < 16U; ++lb) {
+                for (uint32_t u = 0U; u < 8U; ++u) {
+                    uint32_t neg = (u >> 2U) & 1U;
+                    uint32_t idx = (((u & 3U) * 16U) | lb) ^ (neg ? 63U : 0U);
+                    int32_t mag = (int32_t)canon[idx];
+                    sk_codecs[0].signed_lut[lb * 8U + u] = (int8_t)(neg ? -mag : mag);
+                }
+            }
+            CHECK(vtq_trellis_codec_valid(&sk_codecs[0]), "sk codec 0 (qmax=90, ta+tb>255) valid");
+        }
+
+        /* fast_mode 2: k=5, GOSSET84, nl=16, h=2, AT2Z_32_32, qmax=90, ta+tb > 255. */
+        sk_codecs[1] = make_synth_codec(5U, VTQ_TRELLIS_FRAC_GOSSET84, 16U, 2U,
+                                        VTQ_TRELLIS_U_GENERAL_EO_LSB, 2384U, &seed);
+        sk_codecs[1].qmax = 90U;
+        for (uint32_t i = 0U; i < 32U; ++i) {
+            sk_codecs[1].hw_ta[i] = (uint8_t)(135U + (rng_u32(&seed) % 115U));
+            sk_codecs[1].hw_tb[i] = (uint8_t)(135U + (rng_u32(&seed) % 115U));
+        }
+        {
+            uint8_t canon[128];
+            for (uint32_t um = 0U; um < 8U; ++um) {
+                for (uint32_t lb = 0U; lb < 16U; ++lb) {
+                    uint32_t ia = um | ((lb & 3U) << 3U);
+                    uint32_t ib = um | ((lb >> 2U) << 3U);
+                    uint32_t sum = (uint32_t)sk_codecs[1].hw_ta[ia] + (uint32_t)sk_codecs[1].hw_tb[ib];
+                    if (sum > sk_codecs[1].qmax) sum = sk_codecs[1].qmax;
+                    canon[(um * 16U) | lb] = (uint8_t)sum;
+                }
+            }
+            for (uint32_t lb = 0U; lb < 16U; ++lb) {
+                for (uint32_t u = 0U; u < 16U; ++u) {
+                    uint32_t neg = (u >> 3U) & 1U;
+                    uint32_t idx = (((u & 7U) * 16U) | lb) ^ (neg ? 127U : 0U);
+                    int32_t mag = (int32_t)canon[idx];
+                    sk_codecs[1].signed_lut[lb * 16U + u] = (int8_t)(neg ? -mag : mag);
+                }
+            }
+            CHECK(vtq_trellis_codec_valid(&sk_codecs[1]), "sk codec 1 (qmax=90, ta+tb>255) valid");
+        }
+
+        /* fast_mode 3: k=2, GOSSET84, nl=16, h=1, S8_32. */
+        sk_codecs[2] = make_synth_codec(2U, VTQ_TRELLIS_FRAC_GOSSET84, 16U, 1U,
+                                        VTQ_TRELLIS_U_LSB_ONLY, 816U, &seed);
+
+        /* Verify stricter vtq_trellis_codec_valid() rejects mismatched cb_kind invariants. */
+        {
+            vtq_trellis_codec_entry bad = sk_codecs[0];
+            bad.cb_kind = VTQ_TRELLIS_CB_S8_32; /* k_bits=4 != 2 */
+            CHECK(!vtq_trellis_codec_valid(&bad), "reject CB_S8_32 with k_bits=4");
+            bad = sk_codecs[0];
+            bad.cb_kind = VTQ_TRELLIS_CB_U8; /* m_mag = 16 * 4 = 64 > 32 */
+            CHECK(!vtq_trellis_codec_valid(&bad), "reject CB_U8 with m_mag > 32");
+            bad = make_synth_codec(3U, VTQ_TRELLIS_FRAC_PLAIN, 8U, 1U,
+                                   VTQ_TRELLIS_U_GENERAL_EO_LSB, 1584U, &seed);
+            bad.hw_ta[3] = 128U; /* > 127 for CB_U8 */
+            CHECK(!vtq_trellis_codec_valid(&bad), "reject CB_U8 with hw_ta > 127");
+            bad = sk_codecs[0];
+            bad.nl = 8U; /* AT2_16_16 requires nl=16 */
+            CHECK(!vtq_trellis_codec_valid(&bad), "reject AT2_16_16 with nl != 16");
+            bad = sk_codecs[1];
+            bad.nl = 8U; /* AT2Z_32_32 requires nl=16 */
+            CHECK(!vtq_trellis_codec_valid(&bad), "reject AT2Z_32_32 with nl != 16");
+        }
+
+        float sk_dr_f32[64];
+        uint16_t sk_dr_f16[64];
+        float sk_bias[64];
+        for (uint32_t r = 0U; r < sk_orig_m; ++r) {
+            sk_dr_f32[r] = rng_f32(&seed, 0.25f, 1.75f);
+            sk_dr_f16[r] = f32_to_f16(sk_dr_f32[r]);
+            sk_bias[r] = rng_f32(&seed, -0.5f, 0.5f);
+        }
+        float sk_hx[1024];
+        for (uint32_t k = 0U; k < sk_x_cols; ++k) sk_hx[k] = rng_f32(&seed, -1.0f, 1.0f);
+
+        for (int ci = 0; ci < 3; ++ci) {
+            const vtq_trellis_codec_entry *c = &sk_codecs[ci];
+            size_t sk_wbytes = (size_t)sk_nbg * sk_nsb * c->st_bytes;
+            uint8_t *sk_w = (uint8_t *)malloc(sk_wbytes);
+            CHECK(sk_w != nullptr, "malloc sk w");
+            for (size_t i = 0U; i < sk_wbytes; ++i) sk_w[i] = (uint8_t)(rng_u32(&seed) & 0xFFU);
+            int32_t sk_sl[7] = {0, (int32_t)sk_padded_m, 0, 0, -1, (int32_t)sk_orig_m, (int32_t)sk_x_cols};
+
+            for (int f16_i = 0; f16_i < 2; ++f16_i) {
+                bool f16_mode = (f16_i != 0);
+                const void *dr = f16_mode ? (const void *)sk_dr_f16 : (const void *)sk_dr_f32;
+                float y_base[64], y_ref[64], y_cur[64];
+
+                run_trellis_linear_on_dev(isa_ctx[0], isa_tid[0], 0U, 1U, sk_orig_m, sk_padded_m,
+                                          sk_x_cols, sk_padded_k, sk_hx, sk_w, sk_wbytes, sk_bias,
+                                          dr, f16_mode, sk_sl, 1U, 7U, c, 1U, y_base);
+                run_trellis_linear_on_dev(ctx, trellis_id, 0U, 1U, sk_orig_m, sk_padded_m,
+                                          sk_x_cols, sk_padded_k, sk_hx, sk_w, sk_wbytes, sk_bias,
+                                          dr, f16_mode, sk_sl, 1U, 7U, c, 1U, y_ref);
+                float max_auto_err = 0.0f;
+                for (uint32_t r = 0U; r < sk_orig_m; ++r) {
+                    float e = fabsf(y_base[r] - y_ref[r]);
+                    if (e > max_auto_err) max_auto_err = e;
+                }
+                if (max_auto_err > 1e-4f) {
+                    fprintf(stderr, "Split-K T=1 base vs auto mismatch (ci=%d f16=%d): err=%g\n",
+                            ci, f16_i, max_auto_err);
+                    exit(1);
+                }
+                for (int vi = 1; vi < 3; ++vi) {
+                    if (!isa_ctx[vi]) continue;
+                    run_trellis_linear_on_dev(isa_ctx[vi], isa_tid[vi], 0U, 1U, sk_orig_m,
+                                              sk_padded_m, sk_x_cols, sk_padded_k, sk_hx, sk_w,
+                                              sk_wbytes, sk_bias, dr, f16_mode, sk_sl, 1U, 7U, c,
+                                              1U, y_cur);
+                    float max_simd_err = 0.0f;
+                    for (uint32_t r = 0U; r < sk_orig_m; ++r) {
+                        float e = fabsf(y_base[r] - y_cur[r]);
+                        if (e > max_simd_err) max_simd_err = e;
+                    }
+                    if (max_simd_err > 1e-4f) {
+                        fprintf(stderr, "Split-K T=1 base vs %s mismatch (ci=%d f16=%d): err=%g\n",
+                                isa_names[vi], ci, f16_i, max_simd_err);
+                        exit(1);
+                    }
+                }
+                for (uint32_t d = 1U; d < ndev; ++d) {
+                    run_trellis_linear_on_dev(ctx, trellis_id, d, 1U, sk_orig_m, sk_padded_m,
+                                              sk_x_cols, sk_padded_k, sk_hx, sk_w, sk_wbytes,
+                                              sk_bias, dr, f16_mode, sk_sl, 1U, 7U, c, 1U, y_cur);
+                    float max_gpu_err = 0.0f;
+                    for (uint32_t r = 0U; r < sk_orig_m; ++r) {
+                        CHECK(isfinite(y_cur[r]), "Split-K T=1 GPU output finite");
+                        float e = fabsf(y_ref[r] - y_cur[r]);
+                        if (e > max_gpu_err) max_gpu_err = e;
+                    }
+                    if (max_gpu_err > 1e-4f) {
+                        fprintf(stderr,
+                                "Split-K T=1 fast_mode CPU vs dev%u mismatch (ci=%d f16=%d): err=%g\n",
+                                d, ci, f16_i, max_gpu_err);
+                        exit(1);
+                    }
+                }
+            }
+            free(sk_w);
+        }
+    }
+
     char isa_summary[64] = "base";
     for (int vi = 1; vi < 3; ++vi) {
         if (isa_ctx[vi]) {
@@ -716,8 +952,8 @@ static void test_vtq_spirv_provider_zero_scratch(void) {
     if (!prov) {
         return;
     }
-    CHECK(prov->num_shaders == 2U && prov->query != nullptr && prov->encode != nullptr,
-          "VTQ SPIR-V provider exports 2 shaders + query/encode");
+    CHECK(prov->num_shaders == 4U && prov->query != nullptr && prov->encode != nullptr,
+          "VTQ SPIR-V provider exports 4 shaders + query/encode");
 
     velri_resolved_op op;
     memset(&op, 0, sizeof(op));
@@ -3578,6 +3814,646 @@ static void test_vtq_packed_moe_edge_and_negative(void) {
            ndev);
 }
 
+static void test_vtq_packed_moe_prefill_coopmat(void) {
+    char vpath[256];
+    snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_moe_prefill_%ld.vtq",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+
+    enum { E = 8, R = 4, MAX_T = 64 };
+    uint64_t seed = 0x1230C00F99887766ULL;
+    qtest_tensor_list list = {0};
+
+    /* 3 projections covering:
+     *  - fwht_proj:   rot=BLOCK_FWHT-256, suh=F16, orig_m=70 (non-64 tail!), K=512
+     *  - idct_proj:   rot=INNER_DCT (q=3), suh=F32, orig_m=128, K=768
+     *  - norot_proj:  rot=NONE, no suh (skips Stage 1!), orig_m=70, K=256 */
+    for (uint32_t e = 0U; e < E; ++e) {
+        char base[128];
+        snprintf(base, sizeof(base), "model.layers.0.mlp.experts.%u.fwht_proj", e);
+        qtest_add_trellis_weight(&list, base, 70U, 512U, 512U, 256, true, true, 0U, 1072U, &seed);
+        snprintf(base, sizeof(base), "model.layers.0.mlp.experts.%u.idct_proj", e);
+        qtest_add_trellis_weight_ex(&list, base, 128U, 768U, 768U, -1, 2, false, 0U, 1072U, &seed);
+        snprintf(base, sizeof(base), "model.layers.0.mlp.experts.%u.norot_proj", e);
+        qtest_add_trellis_weight_ex(&list, base, 70U, 256U, 256U, 0, 0, true, 0U, 1072U, &seed);
+    }
+
+    const char *extra =
+        "\"quantization\":{\"quant_method\":\"vtq\",\"formats\":["
+        "{\"fmt_code\":20,\"gain_u8\":[40,88],"
+        "\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,\"tab_div\":64,"
+        "\"tab_u8\":[8,14,20,26,32,38,44,50,56,62,68,74,80,86,92,98]}}]}";
+    qtest_write_vtq(vpath, extra, &list);
+
+    const velri_format_vtable *vt = velri_format_find("vtq");
+    velri_format_reader *rd = nullptr;
+    char err[256] = {0};
+    CHECK_RC(vt->open(vpath, &rd, err, sizeof(err)), "open moe prefill vtq");
+
+    velri_context *vl_ctx = nullptr;
+    CHECK_OK(velri_context_create(nullptr, &vl_ctx), "create vl_ctx for moe prefill");
+    const uint32_t ndev = velri_context_device_count(vl_ctx);
+
+    typedef struct {
+        const char *proj_name;
+        uint32_t out_m;
+        uint32_t k_dim;
+        bool x_is_3d;
+        bool reduce_sum;
+        bool has_weights;
+        bool skewed;
+    } moe_pf_case;
+    const moe_pf_case cases[] = {
+        {"fwht_proj", 70U, 512U, false, false, true, false},
+        {"fwht_proj", 70U, 512U, true, true, true, true},
+        {"idct_proj", 128U, 768U, true, true, true, false},
+        {"norot_proj", 70U, 256U, false, false, false, true},
+        {"norot_proj", 70U, 256U, true, true, true, false},
+    };
+    const uint32_t active_ts[2] = {32U, 64U};
+
+    float max_cpu_diff = 0.0f;
+    float max_gpu_diff = 0.0f;
+    for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const size_t x_elems =
+            (size_t)MAX_T * (cases[ci].x_is_3d ? (size_t)R : 1U) * (size_t)cases[ci].k_dim;
+        float *x_host = (float *)malloc(x_elems * sizeof(float));
+        int32_t ids_host[MAX_T * R];
+        float wt_host[MAX_T * R];
+        CHECK(x_host != nullptr, "alloc moe pf x");
+        for (size_t i = 0U; i < x_elems; ++i) x_host[i] = rng_f32(&seed, -0.5f, 0.5f);
+
+        for (uint32_t t = 0U; t < MAX_T; ++t) {
+            for (uint32_t r = 0U; r < R; ++r) {
+                if (t == 5U) {
+                    /* All-masked token row: must output exact 0.0f! */
+                    ids_host[t * R + r] = -1;
+                    wt_host[t * R + r] = 0.25f;
+                } else if (t == 17U && r == 2U) {
+                    /* OOB expert ID (>= E): must be skipped / zeroed! */
+                    ids_host[t * R + r] = (int32_t)E + 3;
+                    wt_host[t * R + r] = 0.25f;
+                } else if (t == 23U && r == 1U) {
+                    /* Explicit zero weight: must be skipped / zeroed! */
+                    ids_host[t * R + r] = (int32_t)(t % E);
+                    wt_host[t * R + r] = 0.0f;
+                } else if (cases[ci].skewed && r < 2U) {
+                    /* Force > 64 tokens into expert 0 & 1 (multi-tile split!). */
+                    ids_host[t * R + r] = (int32_t)r;
+                    wt_host[t * R + r] = 0.35f;
+                } else {
+                    ids_host[t * R + r] = (int32_t)((t * 3U + r * 5U + (uint32_t)ci) % E);
+                    wt_host[t * R + r] = 0.15f + 0.1f * (float)r;
+                }
+            }
+        }
+
+        for (size_t ti = 0U; ti < 2U; ++ti) {
+            const uint32_t act_t = active_ts[ti];
+            const size_t y_elems = (size_t)act_t *
+                                   (cases[ci].reduce_sum ? 1U : (size_t)R) *
+                                   (size_t)cases[ci].out_m;
+            float *y_ref = (float *)calloc(y_elems, sizeof(float));
+            float *y_got = (float *)calloc(y_elems, sizeof(float));
+            CHECK(y_ref && y_got, "alloc moe pf y");
+
+            qtest_run_moe_case(vt, rd, vl_ctx, 0U, ~UINT64_C(0), "model.layers.0.mlp.experts",
+                               cases[ci].proj_name, E, MAX_T, act_t, R, cases[ci].out_m,
+                               cases[ci].k_dim, cases[ci].x_is_3d, cases[ci].reduce_sum,
+                               cases[ci].has_weights, x_host, ids_host, wt_host, y_ref, false);
+
+            for (uint32_t d = 0U; d < ndev; ++d) {
+                velri_device_caps dcaps;
+                CHECK_OK(velri_context_device_caps(vl_ctx, d, &dcaps), "moe pf caps");
+                const bool is_gpu = !dcaps.is_host_memory;
+                const float tol = is_gpu ? 5e-2f : 1e-4f;
+
+                qtest_run_moe_case(vt, rd, vl_ctx, d, 0ULL, "model.layers.0.mlp.experts",
+                                   cases[ci].proj_name, E, MAX_T, act_t, R, cases[ci].out_m,
+                                   cases[ci].k_dim, cases[ci].x_is_3d, cases[ci].reduce_sum,
+                                   cases[ci].has_weights, x_host, ids_host, wt_host, y_got, true);
+
+                float max_diff = 0.0f;
+                for (size_t i = 0U; i < y_elems; ++i) {
+                    float diff = fabsf(y_got[i] - y_ref[i]);
+                    if (diff > max_diff) max_diff = diff;
+                }
+                if (is_gpu) {
+                    if (max_diff > max_gpu_diff) max_gpu_diff = max_diff;
+                } else {
+                    if (max_diff > max_cpu_diff) max_cpu_diff = max_diff;
+                }
+                if (max_diff > tol) {
+                    fprintf(stderr, "MOE PF MISMATCH proj=%s T=%u dev=%u max_diff=%.6e tol=%.2e\n",
+                            cases[ci].proj_name, act_t, d, max_diff, tol);
+                }
+                CHECK(max_diff <= tol, "grouped MoE prefill matches CPU reference");
+
+                /* Verify all-masked token row 5 produced exact 0.0f. */
+                if (cases[ci].reduce_sum) {
+                    for (uint32_t m = 0U; m < cases[ci].out_m; ++m) {
+                        CHECK(y_got[5U * cases[ci].out_m + m] == 0.0f,
+                              "moe pf reduce_sum all-masked row == 0.0f");
+                    }
+                } else {
+                    for (uint32_t r = 0U; r < R; ++r) {
+                        for (uint32_t m = 0U; m < cases[ci].out_m; ++m) {
+                            CHECK(y_got[(5U * R + r) * cases[ci].out_m + m] == 0.0f,
+                                  "moe pf non-reduce zero-bucket row == 0.0f");
+                        }
+                    }
+                    if (cases[ci].has_weights) {
+                        for (uint32_t m = 0U; m < cases[ci].out_m; ++m) {
+                            CHECK(y_got[(23U * R + 1U) * cases[ci].out_m + m] == 0.0f,
+                                  "moe pf non-reduce wt==0 zero-bucket == 0.0f");
+                        }
+                    }
+                }
+            }
+            free(y_ref);
+            free(y_got);
+        }
+        free(x_host);
+    }
+
+    velri_context_destroy(vl_ctx);
+    vt->close(rd);
+    for (uint32_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+    remove(vpath);
+
+#if __has_include(<velri_lib/backend_vulkan_ext.h>)
+    /* Direct SPIR-V provider encode check: verify F32 y_part vs F16 y_part & stage counts! */
+    {
+        const velri_ext_spirv_provider_v1 *sp = velri_vtq_moe_spirv_provider();
+        if (sp) {
+            CHECK(sp->num_shaders == 6U, "moe spv provider exposes 6 shaders");
+
+            velri_resolved_op rop;
+            memset(&rop, 0, sizeof(rop));
+            rop.raw.kind = VELRI_OP_CUSTOM;
+            rop.raw.num_inputs = 6U;
+            rop.raw.num_outputs = 1U;
+            for (uint32_t i = 0U; i < 6U; ++i) rop.input_present[i] = true;
+            rop.inputs[0].rank = 3U;
+            rop.inputs[0].dims[0] = 512U;
+            rop.inputs[0].dims[1] = 8U;
+            rop.inputs[0].dims[2] = 512U;
+            rop.inputs[0].strides[0] = 8U * 512U;
+            rop.inputs[0].strides[1] = 512U;
+            rop.inputs[1].rank = 2U;
+            rop.inputs[1].dims[0] = 512U;
+            rop.inputs[1].dims[1] = 8U;
+            rop.inputs[1].strides[0] = 8U;
+            rop.inputs[2] = rop.inputs[1];
+            rop.outputs[0].rank = 2U;
+            rop.outputs[0].dims[0] = 512U;
+            rop.outputs[0].dims[1] = 2048U;
+            rop.outputs[0].strides[0] = 2048U;
+
+            vtq_trellis_moe_params mp = {
+                .num_experts = 256U,
+                .orig_m = 2048U,
+                .padded_m = 2048U,
+                .padded_k = 512U,
+                .rot_kind = VTQ_ROT_BLOCK_FWHT,
+                .rot_block_size = 256U,
+                .flags = VTQ_MOE_FLAG_D_ROW_F16 | VTQ_MOE_FLAG_HAS_SUH | VTQ_MOE_FLAG_SUH_F16 |
+                         VTQ_MOE_FLAG_REDUCE_SUM,
+                .pad = 0U,
+            };
+            rop.raw.attr.custom.params_size = (uint32_t)sizeof(mp);
+            memcpy(rop.raw.attr.custom.params, &mp, sizeof(mp));
+
+            velri_ext_spirv_caps caps = {
+                .caps_mask = VELRI_EXT_SPIRV_CAP_FP16_INT8 | VELRI_EXT_SPIRV_CAP_SUBGROUP_32 |
+                             VELRI_EXT_SPIRV_CAP_COOPMAT_F16,
+                .max_push_const_bytes = 128U,
+                .max_wg_count = {65535U, 65535U, 65535U},
+                .max_scratch_bytes = 32U * 1024U * 1024U,
+            };
+            size_t req_scratch = 0U;
+            uint32_t bmask = 0U;
+            CHECK_OK(sp->query(&rop, &caps, &req_scratch, &bmask, nullptr), "moe pf spv query");
+            CHECK(req_scratch > 0U && req_scratch <= caps.max_scratch_bytes,
+                  "moe pf spv query fits within 32 MiB shared scratch");
+
+            velri_ext_spirv_encode_ctx ectx;
+            memset(&ectx, 0, sizeof(ectx));
+            ectx.op = &rop;
+            ectx.caps = caps;
+            ectx.active_rows = 512U;
+            ectx.allow_scratch = true;
+            ectx.scratch_bda = 0x100000ULL;
+            ectx.scratch_bytes = 32U * 1024U * 1024U; /* 20.03 MiB F16 y_part fits; 36 MiB F32 does not */
+            velri_ext_spirv_stage stgs[VELRI_EXT_SPIRV_MAX_STAGES];
+            uint32_t nstg = 0U;
+            size_t sused = 0U;
+            CHECK_OK(sp->encode(&ectx, stgs, &nstg, &sused), "moe pf spv encode F16 y_part");
+            CHECK(nstg == 4U && stgs[0].shader_index == 3U && stgs[1].shader_index == 1U &&
+                      stgs[2].shader_index == 4U && stgs[3].shader_index == 5U,
+                  "moe pf 4-stage pipeline (bucket -> rot_f16 -> coopmat -> reduce)");
+            CHECK(sused <= 32U * 1024U * 1024U, "moe pf F16 y_part fits in 32 MiB");
+
+            /* With T=64 (much smaller): F32 y_part fits inside 32 MiB! */
+            ectx.active_rows = 64U;
+            CHECK_OK(sp->encode(&ectx, stgs, &nstg, &sused), "moe pf spv encode F32 y_part");
+            CHECK(nstg == 4U && sused > 64U * 8U * 2048U * 4U, "moe pf T=64 selects F32 y_part");
+        }
+    }
+#endif
+
+    printf("  [PASS] Grouped-Expert CoopMat F16 MoE Prefill parity across %u device(s) "
+           "(T=32/64, uniform+skewed, invalid/OOB/wt==0, reduce_sum=0/1, NONE/FWHT/DCT, "
+           "F32/F16 y_part, cpu_diff=%.2e gpu_diff=%.2e)\n",
+           ndev, max_cpu_diff, max_gpu_diff);
+}
+
+/* ---- Test 12.5: All 22 VTQ Format Codes Unified SWAR Parity (Linear + MoE, Decode + Prefill) ---- */
+
+static void test_vtq_all_22_formats_swar_parity(velri_context *ctx, velri_ext_op_id trellis_id,
+                                                velri_ext_op_id moe_id) {
+    static const struct {
+        uint16_t code;
+        uint8_t k_bits, frac, nl, h_bits, u_layout;
+        uint16_t st_bytes;
+    } k_all22[22] = {
+        {15U, 2U, VTQ_TRELLIS_FRAC_GOSSET84, 16U, 1U, VTQ_TRELLIS_U_LSB_ONLY,       816U},
+        {17U, 2U, VTQ_TRELLIS_FRAC_D4,       16U, 1U, VTQ_TRELLIS_U_LSB_ONLY,       944U},
+        {20U, 2U, VTQ_TRELLIS_FRAC_PLAIN,    16U, 1U, VTQ_TRELLIS_U_EO1,           1072U},
+        {22U, 3U, VTQ_TRELLIS_FRAC_D4_EQ,    16U, 1U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1200U},
+        {25U, 3U, VTQ_TRELLIS_FRAC_GOSSET84, 16U, 1U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1328U},
+        {24U, 3U, VTQ_TRELLIS_FRAC_GOSSET84, 16U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1360U},
+        {26U, 3U, VTQ_TRELLIS_FRAC_D4,       16U, 1U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1456U},
+        {27U, 3U, VTQ_TRELLIS_FRAC_D4,       16U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1488U},
+        {30U, 3U, VTQ_TRELLIS_FRAC_PLAIN,     8U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1616U},
+        {31U, 3U, VTQ_TRELLIS_FRAC_PLAIN,    16U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1616U},
+        {32U, 4U, VTQ_TRELLIS_FRAC_D4_EQ,    16U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1744U},
+        {35U, 4U, VTQ_TRELLIS_FRAC_GOSSET84, 16U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 1872U},
+        {37U, 4U, VTQ_TRELLIS_FRAC_D4,       16U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 2000U},
+        {40U, 4U, VTQ_TRELLIS_FRAC_PLAIN,    16U, 3U, VTQ_TRELLIS_U_EO_U2,         2160U},
+        {42U, 5U, VTQ_TRELLIS_FRAC_D4_EQ,    16U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 2256U},
+        {45U, 5U, VTQ_TRELLIS_FRAC_GOSSET84, 16U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 2384U},
+        {47U, 5U, VTQ_TRELLIS_FRAC_D4,       16U, 2U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 2512U},
+        {50U, 5U, VTQ_TRELLIS_FRAC_PLAIN,     4U, 3U, VTQ_TRELLIS_U_EO_U2_EO,      2672U},
+        {51U, 5U, VTQ_TRELLIS_FRAC_PLAIN,    16U, 3U, VTQ_TRELLIS_U_EO_U2_EO,      2672U},
+        {55U, 6U, VTQ_TRELLIS_FRAC_GOSSET84, 16U, 3U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 2928U},
+        {57U, 6U, VTQ_TRELLIS_FRAC_D4,       16U, 3U, VTQ_TRELLIS_U_GENERAL_EO_LSB, 3056U},
+        {60U, 6U, VTQ_TRELLIS_FRAC_PLAIN,    16U, 3U, VTQ_TRELLIS_U_EO_U4,         3184U},
+    };
+
+    const uint32_t ndev = velri_context_device_count(ctx);
+    uint64_t seed = 0x22F04A7512345678ULL;
+    vtq_trellis_codec_entry codecs[22];
+    for (uint32_t i = 0U; i < 22U; ++i) {
+        codecs[i] = make_synth_codec(k_all22[i].k_bits, k_all22[i].frac, k_all22[i].nl,
+                                     k_all22[i].h_bits, k_all22[i].u_layout, k_all22[i].st_bytes,
+                                     &seed);
+        CHECK(vtq_trellis_codec_valid(&codecs[i]), "all-22 codec valid");
+    }
+
+    /* 1. Dense linear (T=1 sg32 full-K + Split-K, T=32 CoopMat F16 full-K, orig_m=70 non-16 tail)
+     *    across ALL 22 format codes (100% of unified SWAR fast_modes + nl=4/8 fallback) and
+     *    CPU base vs avx512 vs GPU. */
+    const uint32_t orig_m = 70U;
+    const uint32_t padded_m = 80U;
+    const uint32_t padded_k = 512U;
+    const uint32_t nbg = padded_m / VTQ_TRELLIS_SUPER_ROWS;
+    const uint32_t nsb = padded_k / VTQ_TRELLIS_TILE_COLS;
+
+    float *hx32 = (float *)malloc(32U * padded_k * sizeof(float));
+    uint16_t drow_f16[80];
+    float bias[70];
+    CHECK(hx32 != nullptr, "alloc all22 hx");
+    for (uint32_t i = 0U; i < 32U * padded_k; ++i) hx32[i] = rng_f32(&seed, -0.5f, 0.5f);
+    for (uint32_t r = 0U; r < padded_m; ++r) drow_f16[r] = f32_to_f16(rng_f32(&seed, 0.01f, 0.04f));
+    for (uint32_t r = 0U; r < orig_m; ++r) bias[r] = rng_f32(&seed, -0.25f, 0.25f);
+
+    /* Base CPU reference context so AVX-512 VTQ_300 fast_fmt31 is verified against base too. */
+    const char *only_cpu[1] = {"cpu"};
+    velri_backend_option bopt = {.backend_name = "cpu", .key = "variant", .value = "base"};
+    velri_context_config bcfg = {
+        .options = &bopt, .num_options = 1U, .enabled_backends = only_cpu, .num_enabled_backends = 1U,
+    };
+    velri_context *base_ctx = nullptr;
+    velri_ext_op_id base_tid = VELRI_EXT_OP_INVALID_ID;
+    CHECK_OK(velri_context_create(&bcfg, &base_ctx), "all22 base ctx");
+    CHECK_OK(velri_vtq_register_ext_ops(base_ctx, &base_tid), "all22 base ext op");
+
+    float max_lin_dec_diff = 0.0f;
+    float max_lin_pf_diff = 0.0f;
+    for (uint32_t fi = 0U; fi < 22U; ++fi) {
+        size_t wbytes = (size_t)nbg * (size_t)nsb * (size_t)codecs[fi].st_bytes;
+        uint8_t *wbuf = (uint8_t *)malloc(wbytes);
+        CHECK(wbuf != nullptr, "alloc all22 w");
+        for (size_t j = 0U; j < wbytes; ++j) wbuf[j] = (uint8_t)(rng_u32(&seed) & 0xFFU);
+        int32_t sl[5] = {0, (int32_t)padded_m, (int32_t)fi, 0, -1};
+
+        const uint32_t rows_list[2] = {1U, 32U};
+        for (int ri = 0; ri < 2; ++ri) {
+            uint32_t rows = rows_list[ri];
+            float *y_base = (float *)calloc((size_t)rows * orig_m, sizeof(float));
+            float *y_cur = (float *)calloc((size_t)rows * orig_m, sizeof(float));
+            CHECK(y_base && y_cur, "alloc all22 y");
+
+            run_trellis_linear_on_dev(base_ctx, base_tid, 0U, rows, orig_m, padded_m, padded_k,
+                                      padded_k, hx32, wbuf, wbytes, bias, drow_f16, true, sl, 1U,
+                                      5U, codecs, 22U, y_base);
+
+            for (uint32_t d = 0U; d < ndev; ++d) {
+                run_trellis_linear_on_dev(ctx, trellis_id, d, rows, orig_m, padded_m, padded_k,
+                                          padded_k, hx32, wbuf, wbytes, bias, drow_f16, true, sl,
+                                          1U, 5U, codecs, 22U, y_cur);
+                velri_device_caps dcaps;
+                CHECK_OK(velri_context_device_caps(ctx, d, &dcaps), "all22 dcaps");
+                float tol = (!dcaps.is_host_memory && rows >= 16U) ? 3e-2f : 2e-4f;
+                float md = 0.0f;
+                for (size_t k = 0U; k < (size_t)rows * orig_m; ++k) {
+                    CHECK(isfinite(y_cur[k]), "all22 linear finite");
+                    float e = fabsf(y_cur[k] - y_base[k]);
+                    if (e > md) md = e;
+                }
+                if (md > tol) {
+                    fprintf(stderr, "ALL22 LINEAR MISMATCH fmt=%u rows=%u dev=%u diff=%.4e tol=%.2e\n",
+                            (unsigned)k_all22[fi].code, rows, d, md, tol);
+                    exit(1);
+                }
+                if (rows == 1U) {
+                    if (md > max_lin_dec_diff) max_lin_dec_diff = md;
+                } else {
+                    if (md > max_lin_pf_diff) max_lin_pf_diff = md;
+                }
+            }
+            free(y_base);
+            free(y_cur);
+        }
+        free(wbuf);
+    }
+    velri_context_destroy(base_ctx);
+
+    /* 2. Packed Routed MoE (`E = 22`, one expert per format code!) across T=1 (`moe_decode_sg32`)
+     *    AND T=32 (`moe_prefill_coopmat_f16`), verifying every format on CPU & Vulkan GPU! */
+    enum { E22 = 22, R22 = 4, M22 = 64, K22 = 512 };
+    const uint32_t m_nbg = M22 / VTQ_TRELLIS_SUPER_ROWS;
+    const uint32_t m_nsb = K22 / VTQ_TRELLIS_TILE_COLS;
+    size_t exp_offs[E22];
+    size_t exp_sizes[E22];
+    size_t tot_data = 0U;
+    for (uint32_t e = 0U; e < E22; ++e) {
+        exp_offs[e] = tot_data;
+        exp_sizes[e] = (size_t)m_nbg * (size_t)m_nsb * (size_t)codecs[e].st_bytes;
+        tot_data += (exp_sizes[e] + 15U) & ~(size_t)15U;
+    }
+    const uint32_t descs_off = 64U;
+    const uint32_t slices_off = (descs_off + E22 * 32U + 15U) & ~15U;
+    const uint32_t drow_off = (slices_off + E22 * 5U * 4U + 15U) & ~15U;
+    const uint32_t meta_bytes = (drow_off + E22 * M22 * 2U + 15U) & ~15U;
+    uint8_t *m_data = (uint8_t *)calloc(1U, tot_data);
+    uint8_t *m_meta = (uint8_t *)calloc(1U, meta_bytes);
+    CHECK(m_data && m_meta, "alloc all22 moe");
+    for (size_t j = 0U; j < tot_data; ++j) m_data[j] = (uint8_t)(rng_u32(&seed) & 0xFFU);
+
+    vtq_moe_meta_header mhdr = {
+        .magic = VTQ_MOE_META_MAGIC_VAL, .num_experts = E22, .padded_m = M22, .padded_k = K22,
+        .total_slices = E22, .slice_cols = 5U, .rot_kind = (uint32_t)VTQ_ROT_NONE,
+        .rot_block_size = 0U, .flags = VTQ_MOE_FLAG_D_ROW_F16, .descs_byte_off = descs_off,
+        .slices_byte_off = slices_off, .d_row_byte_off = drow_off, .suh_byte_off = 0U,
+        .total_meta_bytes = meta_bytes, .total_data_bytes = (uint64_t)tot_data,
+    };
+    memcpy(m_meta, &mhdr, sizeof(mhdr));
+    uint16_t *dr_dst = (uint16_t *)(m_meta + drow_off);
+    for (uint32_t e = 0U; e < E22; ++e) {
+        vtq_moe_expert_desc ed = {
+            .data_byte_off = (uint64_t)exp_offs[e], .data_bytes = (uint32_t)exp_sizes[e],
+            .slice_off = e, .num_slices = 1U, .d_row_off = e * M22, .suh_off = 0U, .pad = 0U,
+        };
+        memcpy(m_meta + descs_off + (size_t)e * sizeof(ed), &ed, sizeof(ed));
+        int32_t esl[5] = {0, M22, (int32_t)e, 0, 0};
+        memcpy(m_meta + slices_off + (size_t)e * sizeof(esl), esl, sizeof(esl));
+        for (uint32_t r = 0U; r < M22; ++r) {
+            dr_dst[e * M22 + r] = f32_to_f16(rng_f32(&seed, 0.01f, 0.04f));
+        }
+    }
+
+    float max_moe_dec_diff = 0.0f;
+    float max_moe_pf_diff = 0.0f;
+    /* Sweep all 22 experts via T=1 (6 rounds of 4 experts) and T=32 (all 22 experts in one batch). */
+    for (uint32_t pass = 0U; pass < 7U; ++pass) {
+        const uint32_t rows = (pass < 6U) ? 1U : 32U;
+        int32_t ids[32 * R22];
+        float wts[32 * R22];
+        for (uint32_t t = 0U; t < rows; ++t) {
+            for (uint32_t r = 0U; r < R22; ++r) {
+                ids[t * R22 + r] = (pass < 6U) ? (int32_t)((pass * R22 + r) % E22)
+                                               : (int32_t)((t * R22 + r) % E22);
+                wts[t * R22 + r] = 0.25f;
+            }
+        }
+        float *y_cpu = (float *)calloc((size_t)rows * M22, sizeof(float));
+        float *y_dev = (float *)calloc((size_t)rows * M22, sizeof(float));
+        CHECK(y_cpu && y_dev, "alloc all22 moe y");
+
+        for (uint32_t d = 0U; d < ndev; ++d) {
+            velri_graph *g = nullptr;
+            CHECK_OK(velri_graph_create(&g), "all22 moe g");
+            velri_storage_id sx, sids, swt, sdata, smeta, scb, sy;
+            velri_view_id vx, vids, vwt, vdata, vmeta, vcb, vy;
+            add_store_view_2d(g, d, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows, K22, &sx, &vx);
+            add_store_view_2d(g, d, VELRI_STORAGE_INPUT, VELRI_DTYPE_I32, rows, R22, &sids, &vids);
+            add_store_view_2d(g, d, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows, R22, &swt, &vwt);
+            add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, tot_data, &sdata, &vdata);
+            add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, meta_bytes, &smeta, &vmeta);
+            add_store_view_1d(g, d, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_U8, sizeof(codecs), &scb, &vcb);
+            add_store_view_2d(g, d, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows, M22, &sy, &vy);
+
+            velri_op_desc op;
+            memset(&op, 0, sizeof(op));
+            op.kind = VELRI_OP_CUSTOM;
+            op.dynamic_seq = true;
+            op.num_inputs = 6U;
+            op.num_outputs = 1U;
+            op.inputs[0] = vx; op.inputs[1] = vids; op.inputs[2] = vwt;
+            op.inputs[3] = vdata; op.inputs[4] = vmeta; op.inputs[5] = vcb;
+            op.outputs[0] = vy;
+            vtq_trellis_moe_params mp = {
+                .num_experts = E22, .orig_m = M22, .padded_m = M22, .padded_k = K22,
+                .rot_kind = (uint32_t)VTQ_ROT_NONE, .rot_block_size = 0U,
+                .flags = VTQ_MOE_FLAG_D_ROW_F16 | VTQ_MOE_FLAG_REDUCE_SUM, .pad = 0U,
+            };
+            op.attr.custom.ext_op_id = moe_id;
+            op.attr.custom.params_size = (uint32_t)sizeof(mp);
+            memcpy(op.attr.custom.params, &mp, sizeof(mp));
+            CHECK_OK(velri_graph_add_op(g, &op, d, nullptr), "all22 moe add op");
+
+            velri_plan *plan = nullptr;
+            CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "all22 moe plan");
+            CHECK_OK(velri_plan_bind_weight_host(plan, scb, codecs, sizeof(codecs)), "all22 cb");
+            CHECK_OK(velri_plan_bind_weight_host(plan, smeta, m_meta, meta_bytes), "all22 meta");
+            CHECK_OK(velri_plan_bind_weight_host(plan, sdata, m_data, tot_data), "all22 data");
+
+            velri_slot *slot = nullptr;
+            CHECK_OK(velri_slot_create(plan, &slot), "all22 moe slot");
+            float *ydst = (d == 0U) ? y_cpu : y_dev;
+            CHECK_OK(velri_slot_bind_host(slot, sx, hx32, (size_t)rows * K22 * sizeof(float)), "x");
+            CHECK_OK(velri_slot_bind_host(slot, sids, ids, (size_t)rows * R22 * sizeof(int32_t)), "i");
+            CHECK_OK(velri_slot_bind_host(slot, swt, wts, (size_t)rows * R22 * sizeof(float)), "w");
+            CHECK_OK(velri_slot_bind_host(slot, sy, ydst, (size_t)rows * M22 * sizeof(float)), "y");
+            CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "all22 moe run");
+
+            if (d > 0U) {
+                float tol = (rows >= 16U) ? 3e-2f : 2e-4f;
+                float md = 0.0f;
+                for (size_t k = 0U; k < (size_t)rows * M22; ++k) {
+                    CHECK(isfinite(y_dev[k]), "all22 moe finite");
+                    float e = fabsf(y_dev[k] - y_cpu[k]);
+                    if (e > md) md = e;
+                }
+                if (md > tol) {
+                    fprintf(stderr, "ALL22 MOE MISMATCH pass=%u rows=%u dev=%u diff=%.4e tol=%.2e\n",
+                            pass, rows, d, md, tol);
+                    exit(1);
+                }
+                if (rows == 1U) {
+                    if (md > max_moe_dec_diff) max_moe_dec_diff = md;
+                } else {
+                    if (md > max_moe_pf_diff) max_moe_pf_diff = md;
+                }
+            }
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+        }
+        free(y_cpu);
+        free(y_dev);
+    }
+
+    free(m_data);
+    free(m_meta);
+    free(hx32);
+    printf("  [PASS] All 22 VTQ formats unified SWAR parity (Linear T=1 diff=%.2e, T=32 diff=%.2e; "
+           "MoE T=1 diff=%.2e, T=32 diff=%.2e)\n",
+           max_lin_dec_diff, max_lin_pf_diff, max_moe_dec_diff, max_moe_pf_diff);
+}
+
+typedef struct {
+    uint8_t *dst;
+    size_t cap;
+    size_t written;
+} moe_stream_test_ctx;
+
+static velri_rc moe_stream_test_cb(void *raw, size_t off, const void *data, size_t bytes) {
+    moe_stream_test_ctx *c = (moe_stream_test_ctx *)raw;
+    CHECK(off <= c->cap && bytes <= c->cap - off, "moe stream chunk bounds");
+    if (bytes > 0U) {
+        memcpy(c->dst + off, data, bytes);
+        c->written += bytes;
+    }
+    return VELRI_RC_OK;
+}
+
+static void test_vtq_moe_stream_parity(void) {
+    char vpath[256];
+    snprintf(vpath, sizeof(vpath), "/tmp/velri_vtq_moe_stream_%ld.vtq",
+#if !defined(_WIN32)
+             (long)getpid()
+#else
+             1L
+#endif
+    );
+
+    /* Write 6 experts with out-of-order disk offsets and >= 5 MiB total payload to exercise
+     * O_DIRECT sequential streaming + stream_order_key + non-16B-aligned expert zero padding. */
+    uint64_t seed = 0x57EA110012345678ULL;
+    qtest_tensor_list list = {0};
+    const uint32_t perm[6] = {3U, 0U, 5U, 2U, 4U, 1U};
+    const size_t raw_sizes[6] = {900001U, 900003U, 900007U, 900015U, 900016U, 900005U};
+    size_t expected_total = 0U;
+    for (uint32_t i = 0U; i < 6U; ++i) {
+        expected_total += (raw_sizes[i] + 15U) & ~(size_t)15U;
+    }
+    for (uint32_t pi = 0U; pi < 6U; ++pi) {
+        uint32_t e = perm[pi];
+        char name[128];
+        snprintf(name, sizeof(name), "model.layers.0.mlp.experts.%u.down_proj.vtq.data", e);
+        size_t nb = raw_sizes[e];
+        uint8_t *buf = (uint8_t *)malloc(nb);
+        CHECK(buf != nullptr, "alloc stream expert");
+        for (size_t j = 0U; j < nb; ++j) buf[j] = (uint8_t)(rng_u32(&seed) & 0xFFU);
+        size_t shape[1] = {nb};
+        qtest_push_tensor(&list, name, "u8", 1U, shape, buf, nb);
+    }
+    const char *extra =
+        "\"quantization\":{\"quant_method\":\"vtq\",\"formats\":["
+        "{\"fmt_code\":31,\"gain_u8\":[24,48,72,96],"
+        "\"hw_codebook\":{\"type\":\"u8\",\"qmax\":127,\"tab_div\":64,"
+        "\"tab_u8\":[4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,"
+        "68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,127]}}]}";
+    qtest_write_vtq(vpath, extra, &list);
+
+    const velri_format_vtable *vt = velri_format_find("vtq");
+    velri_format_reader *rd = nullptr;
+    char err[256] = {0};
+    CHECK_RC(vt->open(vpath, &rd, err, sizeof(err)), "open moe stream vtq");
+
+    /* Verify stream_order_key returns minimum disk offset (expert 3, written first!). */
+    const char *moe_name = "model.layers.0.mlp.experts.down_proj.vtq_moe.data";
+    uint32_t sk_shard = 99U;
+    uint64_t sk_off = 999999ULL;
+    CHECK(vt->stream_order_key != nullptr, "vtq exposes stream_order_key");
+    CHECK_RC(vt->stream_order_key(rd, moe_name, &sk_shard, &sk_off), "stream_order_key moe");
+    velri_format_tensor_desc e3_td;
+    CHECK_RC(vt->find_tensor(rd, "model.layers.0.mlp.experts.3.down_proj.vtq.data", &e3_td, nullptr),
+             "find e3");
+    CHECK(sk_shard == e3_td.shard_index && sk_off == e3_td.byte_offset,
+          "stream_order_key returns earliest expert offset");
+
+    /* Build exact expected buffer manually (matching vtq_materialize_moe_data). */
+    uint8_t *ref_buf = (uint8_t *)calloc(1U, expected_total);
+    CHECK(ref_buf != nullptr, "alloc ref_buf");
+    size_t cur = 0U;
+    for (uint32_t e = 0U; e < 6U; ++e) {
+        char dname[128];
+        snprintf(dname, sizeof(dname), "model.layers.0.mlp.experts.%u.down_proj.vtq.data", e);
+        velri_format_tensor_desc td;
+        const void *p = nullptr;
+        CHECK_RC(vt->find_tensor(rd, dname, &td, &p), "find expert for ref");
+        memcpy(ref_buf + cur, p, td.byte_size);
+        cur += (td.byte_size + 15U) & ~(size_t)15U;
+    }
+    CHECK(cur == expected_total, "ref total matches");
+
+    /* Stream via O_DIRECT when supported by /tmp filesystem (graceful skip on tmpfs). */
+    void *stream = vt->stream_begin(rd, 2U);
+    if (stream) {
+        uint8_t *got_buf = (uint8_t *)malloc(expected_total);
+        CHECK(got_buf != nullptr, "alloc got_buf");
+        memset(got_buf, 0xA5, expected_total); /* sentinel to verify 16B zero-padding! */
+        moe_stream_test_ctx sctx = {.dst = got_buf, .cap = expected_total, .written = 0U};
+        CHECK_RC(vt->stream_tensor(stream, moe_name, moe_stream_test_cb, &sctx),
+                 "stream .vtq_moe.data");
+        CHECK(sctx.written == expected_total, "stream wrote exact byte count");
+        CHECK(memcmp(got_buf, ref_buf, expected_total) == 0,
+              "streamed .vtq_moe.data byte-for-byte identical to materialize_moe_data");
+        free(got_buf);
+        vt->stream_end(stream);
+        printf("  [PASS] O_DIRECT .vtq_moe.data sequential streaming + stream_order_key "
+               "(6 out-of-order experts, non-16B pad, %zu B byte-exact)\n",
+               expected_total);
+    } else {
+        printf("  [PASS] .vtq_moe.data stream_order_key verified (O_DIRECT unavailable on /tmp)\n");
+    }
+
+    free(ref_buf);
+    vt->close(rd);
+    for (uint32_t i = 0U; i < list.count; ++i) free(list.items[i].data);
+    free(list.items);
+    remove(vpath);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--verify-vtq") == 0) {
         verify_vtq_file_against_ref(argv[2], argv[3]);
@@ -3591,8 +4467,10 @@ int main(int argc, char **argv) {
     CHECK_OK(velri_context_create(nullptr, &ctx), "context_create");
     velri_ext_op_id trellis_id = VELRI_EXT_OP_INVALID_ID;
     velri_ext_op_id gather_id = VELRI_EXT_OP_INVALID_ID;
+    velri_ext_op_id moe_id = VELRI_EXT_OP_INVALID_ID;
     CHECK_OK(velri_vtq_register_ext_ops(ctx, &trellis_id), "register vtq ext ops");
     CHECK_OK(velri_vtq_register_gather_ext_op(ctx, &gather_id), "register vtq gather ext op");
+    CHECK_OK(velri_vtq_register_moe_ext_op(ctx, &moe_id), "register vtq moe ext op");
     uint32_t ndev = velri_context_device_count(ctx);
     printf("Testing VTQ plugin + pure FWHT quantization kernels on %u device(s)...\n", ndev);
 
@@ -3612,6 +4490,7 @@ int main(int argc, char **argv) {
     }
 
     test_trellis_cpu_vs_gpu_all_layouts(ctx, trellis_id);
+    test_vtq_all_22_formats_swar_parity(ctx, trellis_id, moe_id);
 #if __has_include(<velri_lib/backend_vulkan_ext.h>)
     test_vtq_spirv_provider_zero_scratch();
 #endif
@@ -3624,6 +4503,8 @@ int main(int argc, char **argv) {
     test_vtq_v2_canonical_int_buffers_and_rope_params();
     test_vtq_packed_moe_parity();
     test_vtq_packed_moe_edge_and_negative();
-    printf("ALL Stage 1+2+3+F4+11.2+11.3 VTQ plugin, quantization, MoE & fallback tests PASSED!\n");
+    test_vtq_packed_moe_prefill_coopmat();
+    test_vtq_moe_stream_parity();
+    printf("ALL Stage 1+2+3+F4+11.2+11.3+12.5 VTQ plugin, quantization, MoE & streaming tests PASSED!\n");
     return 0;
 }

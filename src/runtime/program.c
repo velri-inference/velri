@@ -890,6 +890,26 @@ static velri_status program_weight_stream_cb(void *raw_ctx, size_t total_bytes,
 }
 
 typedef struct {
+    uint8_t *dst;
+    size_t dst_bytes;
+    size_t written;
+} program_host_stream_ctx;
+
+static velri_rc program_host_stream_chunk_cb(void *raw_ctx, size_t dst_offset, const void *data,
+                                             size_t bytes) {
+    program_host_stream_ctx *hc = (program_host_stream_ctx *)raw_ctx;
+    if (dst_offset > hc->dst_bytes || bytes > hc->dst_bytes - dst_offset ||
+        bytes > hc->dst_bytes - hc->written) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (bytes > 0U) {
+        memcpy(hc->dst + dst_offset, data, bytes);
+        hc->written += bytes;
+    }
+    return VELRI_RC_OK;
+}
+
+typedef struct {
     const int8_t *src_i8;
     const float *scales;
     size_t rows;
@@ -1168,14 +1188,27 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
             } else if (has_auto_rope) {
                 total_weight_bytes += auto_rope_est;
             }
+            uint32_t fshard = 0U;
+            uint64_t foff = 0ULL;
+            bool has_disk_order = false;
+            if (mw && mw->from_container) {
+                fshard = mw->file_shard;
+                foff = mw->file_offset;
+                has_disk_order = true;
+            } else if (!mw && prog->model->format_vt && prog->model->format_reader &&
+                       prog->model->format_vt->stream_order_key &&
+                       prog->model->format_vt->stream_order_key(prog->model->format_reader, lookup,
+                                                                &fshard, &foff) == VELRI_RC_OK) {
+                has_disk_order = true;
+            }
             order[i] = (weight_bind_item){
                 .manifest_idx = i,
-                .file_shard = (mw && mw->from_container) ? mw->file_shard : 0U,
-                .file_offset = (mw && mw->from_container) ? mw->file_offset : 0ULL,
-                .from_container = (mw && mw->from_container),
+                .file_shard = fshard,
+                .file_offset = foff,
+                .from_container = has_disk_order,
                 .host_direct_cand = host_direct_cand,
             };
-            if (!is_host && mw && mw->from_container) {
+            if (!is_host && has_disk_order) {
                 any_offhost_container = true;
             }
         }
@@ -1460,6 +1493,49 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                 rc = VELRI_RC_ERR_OVERFLOW;
                 goto out;
             }
+            if (!is_host && fmt_stream && prog->model->format_vt->stream_tensor) {
+                uint64_t saved_done = bytes_done;
+                program_weight_stream_ctx sctx = {
+                    .fmt_vt = prog->model->format_vt,
+                    .fmt_stream = fmt_stream,
+                    .lookup = lookup,
+                    .conv = WCONV_NONE,
+                    .tmp_conv = &tmp_conv,
+                    .tmp_conv_cap = &tmp_conv_cap,
+                    .write_status = VELRI_OK,
+                    .stream_rc = VELRI_RC_OK,
+                    .progress_cb = progress_cb,
+                    .progress_ctx = progress_ctx,
+                    .bytes_done = &bytes_done,
+                    .bytes_total = total_weight_bytes,
+                    .tensors_done = tensors_done,
+                    .tensors_total = m->num_weights,
+                };
+                velri_status sst = velri_plan_bind_weight_stream(
+                    prog->decode_plan, e->storage_id, target_bytes, program_weight_stream_cb,
+                    &sctx);
+                if (sst == VELRI_OK) {
+                    tensors_done++;
+                    if (progress_cb) {
+                        progress_cb(progress_ctx, VELRI_PREPARE_STAGE_WEIGHTS, bytes_done,
+                                    total_weight_bytes, tensors_done, m->num_weights);
+                    }
+                    continue;
+                }
+                bytes_done = saved_done;
+                if (sctx.stream_rc == VELRI_RC_ERR_IO) {
+                    prog->model->format_vt->stream_end(fmt_stream);
+                    fmt_stream = nullptr;
+                } else if (sst != VELRI_ERR_UNSUPPORTED) {
+                    velri_rc err_rc = (sctx.stream_rc != VELRI_RC_OK) ? sctx.stream_rc
+                                                                      : velri_rt_rc_from_vl(sst);
+                    velri_rt_ctx_set_error(prog->ctx,
+                                           "program_prepare: failed streaming weight '%s' (%zu B): %s",
+                                           lookup, target_bytes, velri_rc_str(err_rc));
+                    rc = err_rc;
+                    goto out;
+                }
+            }
             void *dst_buf = nullptr;
             if (!is_host) {
                 if (!ensure_tmp_conv(&tmp_conv, &tmp_conv_cap, target_bytes)) {
@@ -1480,9 +1556,35 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                     goto out;
                 }
             }
-            velri_rc mrc = prog->model->format_vt->materialize_weight(
-                prog->model->format_reader, lookup, e->dtype, e->rank, e->dims, dst_buf,
-                target_bytes);
+            bool host_streamed = false;
+            if (is_host && fmt_stream && prog->model->format_vt->stream_tensor) {
+                program_host_stream_ctx hc = {
+                    .dst = (uint8_t *)dst_buf,
+                    .dst_bytes = target_bytes,
+                    .written = 0U,
+                };
+                velri_rc src = prog->model->format_vt->stream_tensor(
+                    fmt_stream, lookup, program_host_stream_chunk_cb, &hc);
+                if (src == VELRI_RC_OK && hc.written == target_bytes) {
+                    host_streamed = true;
+                } else if (src == VELRI_RC_ERR_IO) {
+                    prog->model->format_vt->stream_end(fmt_stream);
+                    fmt_stream = nullptr;
+                } else if (src != VELRI_RC_ERR_NOT_FOUND) {
+                    velri_os_aligned_free(dst_buf);
+                    velri_rc err_rc = (src == VELRI_RC_OK) ? VELRI_RC_ERR_INVALID : src;
+                    velri_rt_ctx_set_error(prog->ctx,
+                                           "program_prepare: failed streaming host weight '%s' (%s)",
+                                           lookup, velri_rc_str(err_rc));
+                    rc = err_rc;
+                    goto out;
+                }
+            }
+            velri_rc mrc = host_streamed
+                               ? VELRI_RC_OK
+                               : prog->model->format_vt->materialize_weight(
+                                     prog->model->format_reader, lookup, e->dtype, e->rank, e->dims,
+                                     dst_buf, target_bytes);
             if (mrc != VELRI_RC_OK) {
                 if (is_host) {
                     velri_os_aligned_free(dst_buf);

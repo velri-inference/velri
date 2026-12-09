@@ -13,181 +13,56 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#elif defined(VTQ_ENTRY_vtq_trellis_linear_sg32_f32)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 
 /*
- * Standalone SPIR-V 1.6 `.vtq` Trellis 16x256 Decode, Zero-Scratch CoopMat Prefill, and Gather Kernels.
- * Zero includes from `velri-lib` internals; registered externally via `velri_ext_op_desc`.
+ * Standalone SPIR-V 1.6 `.vtq` Trellis 16x256 Decode, Split-K Reduce, Zero-Scratch CoopMat Prefill,
+ * and Gather Kernels. Zero includes from `velri-lib` internals; registered via `velri_ext_op_desc`.
  *
  * Capability & shared-memory discipline:
- *   - `vtq_trellis_linear_f32`:          256T, 96 B PC,  ~7.3 KiB shared, NO Float16/Subgroup/CoopMat.
- *   - `vtq_trellis_prefill_coopmat_f16`: 256T, 96 B PC, ~31.1 KiB shared (0 B VRAM scratch), CoopMat F16.
- *   - `vtq_trellis_gather_f32`:           16T, 80 B PC,    0 B shared, NO Float16/Subgroup/CoopMat.
+ *   - `vtq_trellis_linear_f32`:          256T, 96 B PC,  ~3.2 KiB shared, NO Float16/Subgroup/CoopMat.
+ *   - `vtq_trellis_linear_sg32_f32`:     256T, 96 B PC,  ~2.6 KiB shared, Wave32 SWAR Galois + LUT.
+ *   - `vtq_trellis_splitk_reduce_f32`:   256T, 56 B PC,     0 B shared, NO Float16/Subgroup/CoopMat.
+ *   - `vtq_trellis_prefill_coopmat_f16`: 256T, 96 B PC, ~22.0 KiB shared (0 B VRAM scratch), CoopMat F16.
+ *   - `vtq_trellis_gather_f32`:           16T, 80 B PC,     0 B shared, NO Float16/Subgroup/CoopMat.
  */
 
-#include "vtq_trellis_constants.h"
-
 #if !defined(VTQ_ENTRY_vtq_trellis_linear_f32) &&                                                  \
+    !defined(VTQ_ENTRY_vtq_trellis_linear_sg32_f32) &&                                             \
+    !defined(VTQ_ENTRY_vtq_trellis_splitk_reduce_f32) &&                                           \
     !defined(VTQ_ENTRY_vtq_trellis_prefill_coopmat_f16) &&                                         \
     !defined(VTQ_ENTRY_vtq_trellis_gather_f32)
-#error "Expected one of VTQ_ENTRY_vtq_trellis_{linear_f32,prefill_coopmat_f16,gather_f32}"
+#error "Expected one of VTQ_ENTRY_vtq_trellis_{linear_f32,linear_sg32_f32,splitk_reduce_f32,prefill_coopmat_f16,gather_f32}"
 #endif
 
-const uint kVtqSuperRows = VTQ_TRELLIS_SUPER_ROWS_VAL;
-const uint kVtqTileCols = VTQ_TRELLIS_TILE_COLS_VAL;
-const uint kVtqCodecStride = VTQ_TRELLIS_CODEC_STRIDE_VAL;
-
-const uint kVtqFracPlain = VTQ_TRELLIS_FRAC_PLAIN_VAL;
-const uint kVtqFracGosset84 = VTQ_TRELLIS_FRAC_GOSSET84_VAL;
-const uint kVtqFracD4 = VTQ_TRELLIS_FRAC_D4_VAL;
-const uint kVtqFracD4Eq = VTQ_TRELLIS_FRAC_D4_EQ_VAL;
-
-const uint kVtqULsbOnly = VTQ_TRELLIS_U_LSB_ONLY_VAL;
-const uint kVtqUEo1 = VTQ_TRELLIS_U_EO1_VAL;
-const uint kVtqUEoU2 = VTQ_TRELLIS_U_EO_U2_VAL;
-const uint kVtqUEoU2Eo = VTQ_TRELLIS_U_EO_U2_EO_VAL;
-const uint kVtqUEoU4 = VTQ_TRELLIS_U_EO_U4_VAL;
-const uint kVtqUGeneralEoLsb = VTQ_TRELLIS_U_GENERAL_EO_LSB_VAL;
-
-layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer PtrU8RO { uint8_t v[]; };
-layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PtrU32RO { uint v[]; };
-layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PtrI32RO { int v[]; };
-layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PtrF32RO { float v[]; };
-layout(buffer_reference, scalar, buffer_reference_align = 4) buffer PtrF32 { float v[]; };
+#if defined(VTQ_ENTRY_vtq_trellis_prefill_coopmat_f16) || defined(VTQ_ENTRY_vtq_trellis_linear_sg32_f32)
+#define VTQ_NEED_VEC4_BDA 1
+#endif
+#if !defined(VTQ_ENTRY_vtq_trellis_splitk_reduce_f32)
+#define VTQ_NEED_GENERIC_UNPACK 1
+#endif
 #if defined(VTQ_ENTRY_vtq_trellis_prefill_coopmat_f16)
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer PtrF32v4RO { vec4 v[]; };
-layout(buffer_reference, scalar, buffer_reference_align = 16) buffer PtrF32v4 { vec4 v[]; };
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer PtrU32v4RO { uvec4 v[]; };
+#define VTQ_NEED_SWAR_DECODE_F16 1
+#elif defined(VTQ_ENTRY_vtq_trellis_linear_sg32_f32)
+#define VTQ_NEED_SWAR_DOT_F32 1
 #endif
-
-uint vtq_ham_cw8(uint nib) {
-    uint cw = ((nib & 1u) != 0u) ? 0xFFu : 0u;
-    if ((nib & 2u) != 0u) cw ^= 0xF0u;
-    if ((nib & 4u) != 0u) cw ^= 0xCCu;
-    if ((nib & 8u) != 0u) cw ^= 0xAAu;
-    return cw;
-}
-
-uint vtq_read_u32_le(uint64_t p, uint off) {
-    PtrU8RO b = PtrU8RO(p + uint64_t(off));
-    return uint(b.v[0]) | (uint(b.v[1]) << 8u) |
-           (uint(b.v[2]) << 16u) | (uint(b.v[3]) << 24u);
-}
+#include "vtq_trellis_common.glsl"
 
 float vtq_read_d_row(uint64_t d_row, uint row_idx, bool is_f16) {
-    if (is_f16) {
-        PtrU8RO b = PtrU8RO(d_row + uint64_t(row_idx) * 2ul);
-        uint bits = uint(b.v[0]) | (uint(b.v[1]) << 8u);
-        return unpackHalf2x16(bits).x;
-    }
-    PtrU8RO b = PtrU8RO(d_row + uint64_t(row_idx) * 4ul);
-    uint bits = uint(b.v[0]) | (uint(b.v[1]) << 8u) |
-                (uint(b.v[2]) << 16u) | (uint(b.v[3]) << 24u);
-    return uintBitsToFloat(bits);
+    return vtq_read_f16_or_f32(d_row, row_idx, is_f16);
 }
 
-uint vtq_parity10(uint x) {
-    x ^= x >> 8u;
-    x ^= x >> 4u;
-    x ^= x >> 2u;
-    x ^= x >> 1u;
-    return x & 1u;
-}
-
-uint vtq_galois_label(uint st, uint nl) {
-    uint lb = (st & 1u) | (vtq_parity10(st & 0x2CEu) << 1u);
-    if (nl == 16u) {
-        lb |= (vtq_parity10(st & 0x050u) << 2u) | (vtq_parity10(st & 0x3B6u) << 3u);
-    } else if (nl == 8u) {
-        lb |= (vtq_parity10(st & 0x39Cu) << 2u);
-    }
-    return lb;
-}
-
-uint vtq_unpack_eo(uint64_t plane, uint g, uint r, uint j) {
-    uint odd = r & 1u;
-    uint p = r >> 1u;
-    return (uint(PtrU8RO(plane).v[(g << 5u) + (odd << 4u) + j]) >> p) & 1u;
-}
-
-uint vtq_unpack_u2(uint64_t plane, uint g, uint r, uint j) {
-    uint hp = r >> 3u;
-    uint odd = r & 1u;
-    uint k2 = (r >> 1u) & 3u;
-    return (uint(PtrU8RO(plane).v[(g << 6u) + (hp << 5u) + (odd << 4u) + j]) >> (k2 << 1u)) & 3u;
-}
-
-uint vtq_unpack_u4(uint64_t plane, uint g, uint r, uint j) {
-    uint qp = r >> 2u;
-    uint odd = r & 1u;
-    uint k4 = (r >> 1u) & 1u;
-    return (uint(PtrU8RO(plane).v[(g << 7u) + (qp << 5u) + (odd << 4u) + j]) >> (k4 << 2u)) & 15u;
-}
-
-uint vtq_unpack_lsb(uint64_t plane, uint frac_kind, uint g, uint r, uint j) {
-    if (frac_kind == kVtqFracPlain) {
-        return vtq_unpack_eo(plane, g, r, j);
-    }
-    PtrU8RO p = PtrU8RO(plane);
-    if (frac_kind == kVtqFracGosset84) {
-        uint hb = uint(p.v[(g << 4u) + r]);
-        uint nib = (j < 8u) ? (hb & 0x0Fu) : (hb >> 4u);
-        uint cw = vtq_ham_cw8(nib);
-        return (cw >> (7u - (j & 7u))) & 1u;
-    }
-    uint byte_idx = (g << 3u) + (r >> 1u);
-    uint bit_idx = ((r & 1u) << 2u) | (j >> 2u);
-    if (frac_kind == kVtqFracD4) {
-        uint t = j & 3u;
-        if (t < 3u) {
-            return (uint(p.v[128u * t + byte_idx]) >> bit_idx) & 1u;
-        }
-        uint xored = uint(p.v[byte_idx]) ^ uint(p.v[128u + byte_idx]) ^ uint(p.v[256u + byte_idx]);
-        return (xored >> bit_idx) & 1u;
-    }
-    return (uint(p.v[byte_idx]) >> bit_idx) & 1u;
-}
-
-uint vtq_unpack_u(uint64_t st, uint k_bits, uint frac_kind, uint u_layout,
-                  uint g, uint r, uint j) {
-    if (u_layout == kVtqULsbOnly) {
-        return vtq_unpack_lsb(st + 512ul, frac_kind, g, r, j);
-    }
-    if (u_layout == kVtqUEo1) {
-        return vtq_unpack_eo(st + 512ul, g, r, j);
-    }
-    if (u_layout == kVtqUEoU2) {
-        return (vtq_unpack_eo(st + 512ul, g, r, j) << 2u) | vtq_unpack_u2(st + 1024ul, g, r, j);
-    }
-    if (u_layout == kVtqUEoU2Eo) {
-        return (vtq_unpack_eo(st + 512ul, g, r, j) << 3u) |
-               (vtq_unpack_eo(st + 2048ul, g, r, j) << 2u) | vtq_unpack_u2(st + 1024ul, g, r, j);
-    }
-    if (u_layout == kVtqUEoU4) {
-        return (vtq_unpack_eo(st + 512ul, g, r, j) << 4u) | vtq_unpack_u4(st + 1024ul, g, r, j);
-    }
-    uint u = vtq_unpack_eo(st + 512ul, g, r, j) << (k_bits - 2u);
-    uint off = 1024u;
-    for (int bit = int(k_bits) - 3; bit >= 1; --bit) {
-        u |= vtq_unpack_eo(st + uint64_t(off), g, r, j) << uint(bit);
-        off += 512u;
-    }
-    u |= vtq_unpack_lsb(st + uint64_t(off), frac_kind, g, r, j);
-    return u;
-}
-
-#if defined(VTQ_ENTRY_vtq_trellis_linear_f32) || defined(VTQ_ENTRY_vtq_trellis_prefill_coopmat_f16)
+#if defined(VTQ_ENTRY_vtq_trellis_linear_f32)
 void vtq_wg_barrier() {
     memoryBarrierShared();
     barrier();
 }
 
-#if defined(VTQ_ENTRY_vtq_trellis_linear_f32)
 shared float s_vtq_red[16][17];
-shared uint s_vtq_galois[1024];
-#else
-shared uint s_vtq_galois_p[512]; /* 2 x 16-bit entries per uint -> 2 KiB */
-#endif
 shared float s_vtq_lut[512];
 shared uint s_vtq_meta[10];
 shared float s_vtq_gain[8];
@@ -253,23 +128,10 @@ void vtq_load_band_smem(uint tid, uint band_r0, uint band_span, uint orig_m, uin
                 s_vtq_lut[idx] = float(int(sb_u << 24u) >> 24);
             }
         }
-#if defined(VTQ_ENTRY_vtq_trellis_linear_f32)
-        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-            uint st_idx = tid + k * 256u;
-            s_vtq_galois[st_idx] = vtq_galois_label(st_idx, nl) * u_cnt;
-        }
-#else
-        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
-            uint pair_idx = tid + k * 256u;
-            uint lo = vtq_galois_label(pair_idx * 2u, nl) * u_cnt;
-            uint hi = vtq_galois_label(pair_idx * 2u + 1u, nl) * u_cnt;
-            s_vtq_galois_p[pair_idx] = lo | (hi << 16u);
-        }
-#endif
     }
     vtq_wg_barrier();
 }
-#endif /* VTQ_ENTRY_vtq_trellis_linear_f32 || VTQ_ENTRY_vtq_trellis_prefill_coopmat_f16 */
+#endif /* VTQ_ENTRY_vtq_trellis_linear_f32 */
 
 /* ============================================================================
  * 1. vtq_trellis_linear_f32 (256T, 96 B PC, ~7.3 KiB shared)
@@ -332,9 +194,11 @@ void main() {
             uint sl_off = s_vtq_meta[3];
             uint k_bits = s_vtq_meta[4];
             uint frac_kind = s_vtq_meta[5];
+            uint nl = s_vtq_meta[6];
             uint h_bits = s_vtq_meta[7];
             uint u_layout = s_vtq_meta[8];
             uint st_bytes = s_vtq_meta[9];
+            uint u_cnt = 1u << (k_bits - 1u);
             uint hdr_off = st_bytes - 16u - (h_bits << 5u);
             float unit_mul = s_vtq_unit;
             uint prev_r = (r + 15u) & 15u;
@@ -351,7 +215,7 @@ void main() {
                 PtrU8RO cg = PtrU8RO(st + uint64_t(g << 5u));
                 uint w_prev = uint(cg.v[prev_r * 2u]) | (uint(cg.v[prev_r * 2u + 1u]) << 8u);
                 uint w_cur = uint(cg.v[r * 2u]) | (uint(cg.v[r * 2u + 1u]) << 8u);
-                uint state = w_prev & 0x1FFu;
+                uint bits25 = ((w_prev & 0x1FFu) << 16u) | w_cur;
 
                 uint g_idx = 0u;
                 for (uint hb = 0u; hb < h_bits; ++hb) {
@@ -368,10 +232,9 @@ void main() {
                         vec4 wv = vec4(0.0f);
                         [[unroll]] for (uint k = 0u; k < 4u; ++k) {
                             uint j = (q4 << 2u) + k;
-                            uint bit = (w_cur >> (15u - j)) & 1u;
-                            state = ((state << 1u) | bit) & 0x3FFu;
+                            uint s = (bits25 >> (15u - j)) & 0x3FFu;
                             uint u = vtq_unpack_u(st, k_bits, frac_kind, u_layout, g, r, j);
-                            wv[k] = s_vtq_lut[s_vtq_galois[state] + u];
+                            wv[k] = s_vtq_lut[vtq_galois_label(s, nl) * u_cnt + u];
                         }
                         d0 += dot(wv, vtq_load_f32x4(xr0, c0));
                         if (n_tok > 1u) d1 += dot(wv, vtq_load_f32x4(xr1, c0));
@@ -380,12 +243,11 @@ void main() {
                     }
                 } else {
                     for (uint j = 0u; j < 16u; ++j) {
-                        uint bit = (w_cur >> (15u - j)) & 1u;
-                        state = ((state << 1u) | bit) & 0x3FFu;
                         uint col = col_base + j;
                         if (col < a.x_cols) {
+                            uint s = (bits25 >> (15u - j)) & 0x3FFu;
                             uint u = vtq_unpack_u(st, k_bits, frac_kind, u_layout, g, r, j);
-                            float wv = s_vtq_lut[s_vtq_galois[state] + u];
+                            float wv = s_vtq_lut[vtq_galois_label(s, nl) * u_cnt + u];
                             d0 = fma(wv, xr0.v[col], d0);
                             if (n_tok > 1u) d1 = fma(wv, xr1.v[col], d1);
                             if (n_tok > 2u) d2 = fma(wv, xr2.v[col], d2);
@@ -510,19 +372,284 @@ void main() {
 }
 
 /* ============================================================================
- * 2. vtq_trellis_prefill_coopmat_f16 (256T, 96 B PC, ~31.1 KiB shared, 0 B scratch)
- *    Single-stage tile-level dequantization into shared memory + CoopMat F16 GEMM.
- *    Tile: BM=256 tokens (2 x 128 sub-chunks sharing decoded s_W) x BN=64 output rows
- *    (4 Trellis bands), BK=64 (4 groups/step).
- *    Every thread decodes ONE 16-element sub-block per BK=64 step (zero band loop),
- *    and 8 warps (4 M x 2 N) execute up to 32 CoopMat 16x16x16 MMAs per decoded s_W.
+ * 1b. vtq_trellis_linear_sg32_f32 (256T, 96 B PC, ~2.6 KiB shared, Wave32, T=1)
+ *     Bit-parallel SWAR Galois-1024 + unified SWAR 4-weight index builder
+ *     covering ALL 20 nl==16 VTQ formats (k=2..6, PLAIN/GOSSET84/D4/D4_EQ,
+ *     h=1..3, uvec4 coalesced loads), direct `s_vtq_lut[512]`, and Split-K.
+ * ============================================================================ */
+#elif defined(VTQ_ENTRY_vtq_trellis_linear_sg32_f32)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform VtqTrellisLinearArgs {
+    uint64_t x;
+    uint64_t w_data;
+    uint64_t bias;
+    uint64_t d_row;
+    uint64_t slices;
+    uint64_t codecs;
+    uint64_t y;
+    uint rows;
+    uint orig_m;
+    uint padded_m;
+    uint x_cols;
+    uint padded_k;
+    uint x_stride;
+    uint y_stride;
+    uint num_slices;
+    uint slice_cols;
+    uint flags; /* bit 0: has_bias, bit 1: d_row_is_f16, bits 8..15: split_k */
+} a;
+
+shared float s_red[8][16];
+
+void vtq_wg_barrier() {
+    memoryBarrierShared();
+    barrier();
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5u;
+    uint lane = gl_SubgroupInvocationID;
+    uint half_w = lane >> 4u;
+    uint g = tid >> 4u; /* 0..15 */
+    uint r = tid & 15u; /* 0..15 */
+    uint lane_prev = (lane & 16u) | ((r + 15u) & 15u);
+
+    uint band_r0 = gl_WorkGroupID.x * kVtqSuperRows;
+    uint split_k = (a.flags >> 8u) & 0xFFu;
+    uint sk_id = gl_WorkGroupID.z;
+
+    /* Uniform L1-broadcast slice lookup (eliminates barrier #1). */
+    uint band_r1 = min(a.orig_m, band_r0 + kVtqSuperRows);
+    uint unif = 0u;
+    uint sl_r0 = 0u, sl_fi = 0u, sl_off = 0u;
+    PtrU32RO sl_p = PtrU32RO(a.slices);
+    for (uint s = 0u; s < a.num_slices; ++s) {
+        uint base = s * a.slice_cols;
+        uint r0 = sl_p.v[base + 0u];
+        uint r1 = sl_p.v[base + 1u];
+        if (band_r0 >= r0 && band_r1 <= r1 && ((band_r0 - r0) & 15u) == 0u) {
+            unif = 1u;
+            sl_r0 = r0;
+            sl_fi = sl_p.v[base + 2u];
+            sl_off = sl_p.v[base + 3u];
+            break;
+        }
+    }
+
+    uint nsb = a.padded_k >> 8u;
+    uint sb_start = (split_k >= 2u) ? ((sk_id * nsb) / split_k) : 0u;
+    uint sb_end = (split_k >= 2u) ? (((sk_id + 1u) * nsb) / split_k) : nsb;
+
+    float acc = 0.0f;
+
+    uint fast_mode = kVtqFastNone;
+    uint k_bits = 0u, frac_kind = 0u, h_bits = 0u, st_bytes = 0u, nl = 0u;
+    uint64_t cp = 0ul;
+    if (unif != 0u && a.x_cols == a.padded_k && ((uint(a.x) & 15u) == 0u)) {
+        cp = a.codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
+        PtrU8RO cp_p = PtrU8RO(cp);
+        k_bits = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_K_BITS]);
+        frac_kind = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_FRAC_KIND]);
+        nl = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_NL]);
+        h_bits = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_H_BITS]);
+        uint u_layout = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
+        st_bytes = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
+                   (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
+        if ((((uint(a.w_data) | sl_off | st_bytes) & 15u) == 0u)) {
+            fast_mode = vtq_classify_fast_mode(k_bits, frac_kind, nl, h_bits, u_layout);
+        }
+    }
+
+    if (fast_mode != kVtqFastNone) {
+        float unit_mul =
+            uintBitsToFloat(PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)).v[0]) *
+            uintBitsToFloat(PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_USB_UNIT)).v[0]);
+        if (tid < 8u) {
+            s_vtq_gain[tid] =
+                uintBitsToFloat(PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_GAIN_F32)).v[tid]) *
+                unit_mul;
+        }
+        uint lut_len = nl << (k_bits - 1u);
+        if ((tid << 2u) < lut_len) {
+            uint w4 = PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT)).v[tid];
+            uint base_i = tid << 2u;
+            s_vtq_lut[base_i + 0u] = float(int(w4 << 24u) >> 24);
+            s_vtq_lut[base_i + 1u] = float(int(w4 << 16u) >> 24);
+            s_vtq_lut[base_i + 2u] = float(int(w4 << 8u) >> 24);
+            s_vtq_lut[base_i + 3u] = float(int(w4) >> 24);
+        }
+        vtq_wg_barrier();
+
+        uint local_bg = (band_r0 - sl_r0) >> 4u;
+        uint hdr_off = st_bytes - 16u - (h_bits << 5u);
+        uint64_t bg_addr = a.w_data + uint64_t(sl_off) +
+                           uint64_t(local_bg) * uint64_t(nsb) * uint64_t(st_bytes);
+        uint odd = r & 1u;
+        uint p = r >> 1u;
+        uint cg_u32_off = (g << 5u) + ((r & 14u) << 1u);
+        uint eo_off = (g << 5u) + (odd << 4u);
+        uint usb_off = st_bytes - 16u + r;
+
+        for (uint sb = sb_start; sb < sb_end; ++sb) {
+            uint64_t st = bg_addr + uint64_t(sb) * uint64_t(st_bytes);
+            uint w32 = PtrU32RO(st + uint64_t(cg_u32_off)).v[0];
+            uint usb_u = uint(PtrU8RO(st).v[usb_off]);
+            uint g_idx = vtq_read_hdr_g_idx_u32(st, hdr_off, h_bits, g, r);
+            float scale = s_vtq_gain[g_idx] * float(usb_u);
+            PtrF32v4RO xp = PtrF32v4RO(a.x + uint64_t((sb << 8u) + (g << 4u)) * 4ul);
+
+            uint w_cur = (w32 >> (odd << 4u)) & 0xFFFFu;
+            uint w_prev = subgroupShuffle(w_cur, lane_prev);
+            uint lb0, lb1, lb2, lb3;
+            vtq_galois_swar16_nl16(((w_prev & 0x1FFu) << 16u) | w_cur, lb0, lb1, lb2, lb3);
+
+            float d0 = vtq_swar_dot16_f32(st, g, r, odd, p, eo_off, fast_mode, frac_kind,
+                                          lb0, lb1, lb2, lb3, xp);
+            acc = fma(d0, scale, acc);
+        }
+    } else {
+        PtrF32RO xr0 = PtrF32RO(a.x);
+        uint row_idx = band_r0 + r;
+        if (row_idx < a.orig_m) {
+            PtrU32RO sl_p = PtrU32RO(a.slices);
+            for (uint s = 0u; s < a.num_slices; ++s) {
+                uint base = s * a.slice_cols;
+                uint r0 = sl_p.v[base + 0u];
+                uint r1 = sl_p.v[base + 1u];
+                if (row_idx < r0 || row_idx >= r1) continue;
+                uint local_r = row_idx - r0;
+                uint local_bg = local_r >> 4u;
+                uint r_st = local_r & 15u;
+                uint prev_r_st = (r_st + 15u) & 15u;
+                uint sl_fi = sl_p.v[base + 2u];
+                uint sl_off_l = sl_p.v[base + 3u];
+                uint64_t cp = a.codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
+                PtrU8RO cp_p = PtrU8RO(cp);
+                uint kb = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_K_BITS]);
+                uint fk = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_FRAC_KIND]);
+                uint nl_l = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_NL]);
+                uint hb_cnt = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_H_BITS]);
+                uint ul = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
+                uint stb = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
+                           (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
+                uint ho = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET]) |
+                          (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET + 1u]) << 8u);
+                uint u_cnt = 1u << (kb - 1u);
+                float unit_mul =
+                    uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)) *
+                    uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_USB_UNIT));
+                uint64_t bg_byte_off =
+                    uint64_t(sl_off_l) + uint64_t(local_bg) * uint64_t(nsb) * uint64_t(stb);
+                for (uint sb = sb_start; sb < sb_end; ++sb) {
+                    uint col_base = (sb << 8u) + (g << 4u);
+                    if (col_base >= a.x_cols) continue;
+                    uint64_t st = a.w_data + bg_byte_off + uint64_t(sb) * uint64_t(stb);
+                    PtrU8RO st_p = PtrU8RO(st);
+                    PtrU8RO cg = PtrU8RO(st + uint64_t(g << 5u));
+                    uint w_prev = uint(cg.v[prev_r_st * 2u]) | (uint(cg.v[prev_r_st * 2u + 1u]) << 8u);
+                    uint w_cur = uint(cg.v[r_st * 2u]) | (uint(cg.v[r_st * 2u + 1u]) << 8u);
+                    uint bits25 = ((w_prev & 0x1FFu) << 16u) | w_cur;
+                    uint g_idx = 0u;
+                    for (uint hb = 0u; hb < hb_cnt; ++hb) {
+                        uint pos = ho + (g * hb_cnt + hb) * 2u;
+                        uint hw = uint(st_p.v[pos]) | (uint(st_p.v[pos + 1u]) << 8u);
+                        g_idx |= ((hw >> r_st) & 1u) << hb;
+                    }
+                    float scale =
+                        uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_GAIN_F32 + (g_idx << 2u))) *
+                        (float(uint(st_p.v[stb - 16u + r_st])) * unit_mul);
+                    float d0 = 0.0f;
+                    [[dont_unroll]] for (uint j = 0u; j < 16u; ++j) {
+                        uint col = col_base + j;
+                        if (col < a.x_cols) {
+                            uint sv_idx = (bits25 >> (15u - j)) & 0x3FFu;
+                            uint lb = vtq_galois_label(sv_idx, nl_l);
+                            uint u = vtq_unpack_u(st, kb, fk, ul, g, r_st, j);
+                            uint sb_u = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT + lb * u_cnt + u]);
+                            d0 = fma(float(int(sb_u << 24u) >> 24), xr0.v[col], d0);
+                        }
+                    }
+                    acc = fma(d0, scale, acc);
+                }
+                break;
+            }
+        }
+    }
+
+    float v = acc + subgroupShuffleXor(acc, 16u);
+    if (half_w == 0u) {
+        s_red[warp][r] = v;
+    }
+    vtq_wg_barrier();
+    if (tid < kVtqSuperRows) {
+        uint out_row = band_r0 + tid;
+        if (out_row < a.orig_m) {
+            float sum = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]) +
+                        (s_red[4][tid] + s_red[5][tid]) + (s_red[6][tid] + s_red[7][tid]);
+            if (split_k >= 2u) {
+                uint64_t p_idx = uint64_t(sk_id) * uint64_t(a.orig_m) + uint64_t(out_row);
+                PtrF32(a.y + p_idx * 4ul).v[0] = sum;
+            } else {
+                float dr_val = vtq_read_d_row(a.d_row, out_row, (a.flags & 2u) != 0u);
+                float bias_val = ((a.flags & 1u) != 0u) ? PtrF32RO(a.bias).v[out_row] : 0.0f;
+                PtrF32(a.y + uint64_t(out_row) * 4ul).v[0] = fma(sum, dr_val, bias_val);
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * 1c. vtq_trellis_splitk_reduce_f32 (256T, 56 B PC, 0 B shared)
+ * ============================================================================ */
+#elif defined(VTQ_ENTRY_vtq_trellis_splitk_reduce_f32)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform VtqTrellisSplitKReduceArgs {
+    uint64_t partials;
+    uint64_t bias;
+    uint64_t d_row;
+    uint64_t y;
+    uint rows;
+    uint orig_m;
+    uint y_stride;
+    uint split_k;
+    uint flags; /* bit 0: has_bias, bit 1: d_row_is_f16 */
+    uint pad;
+} r;
+
+void main() {
+    uint m = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (m >= r.orig_m || t >= r.rows) return;
+
+    uint64_t sk_stride = uint64_t(r.rows) * uint64_t(r.orig_m);
+    uint64_t base_off = uint64_t(t) * uint64_t(r.orig_m) + uint64_t(m);
+    float sum = 0.0f;
+    for (uint s = 0u; s < r.split_k; ++s) {
+        sum += PtrF32RO(r.partials + (uint64_t(s) * sk_stride + base_off) * 4ul).v[0];
+    }
+    float dr_val = vtq_read_d_row(r.d_row, m, (r.flags & 2u) != 0u);
+    float bias_val = ((r.flags & 1u) != 0u) ? PtrF32RO(r.bias).v[m] : 0.0f;
+    uint64_t y_addr = r.y + (uint64_t(t) * uint64_t(r.y_stride) + uint64_t(m)) * 4ul;
+    PtrF32(y_addr).v[0] = fma(sum, dr_val, bias_val);
+}
+
+/* ============================================================================
+ * 2. vtq_trellis_prefill_coopmat_f16 (128T, 96 B PC, ~17.5 KiB shared, 0 B scratch)
+ *    Single-stage tile-level SWAR Galois dequantization into shared memory + CoopMat F16 GEMM.
+ *    Tile: BM=128 tokens x BN=64 output rows (4 Trellis bands), BK=32 (2 groups/step).
+ *    4 warps (2 M x 2 N), 4x2=8 accumulators/warp (1.33 MMA/ldmatrix), 17.5 KiB SMEM -> max WGs/SM!
  * ============================================================================ */
 #elif defined(VTQ_ENTRY_vtq_trellis_prefill_coopmat_f16)
 
-const uint kPrefillBM = VTQ_TRELLIS_PREFILL_BM_VAL; /* 256 */
-const uint kPrefillBN = VTQ_TRELLIS_PREFILL_BN_VAL; /* 64  */
-const uint kPrefillBK = 64u;                        /* 4 Trellis groups x 16 cols */
-const uint kStrideU4  = 9u;                         /* 64 F16 (8 uvec4) + 1 uvec4 pad */
+const uint kPrefillBM = VTQ_TRELLIS_PREFILL_BM_VAL; /* 128 */
+const uint kPrefillBN = VTQ_TRELLIS_PREFILL_BN_VAL; /* 128 */
+const uint kPrefillBK = 32u;                        /* 2 Trellis groups x 16 cols */
+const uint kStrideU4  = 5u;                         /* 32 F16 (4 uvec4) + 1 uvec4 pad */
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -546,24 +673,9 @@ layout(push_constant, scalar) uniform VtqTrellisLinearArgs {
     uint flags; /* bit 0: has_bias, bit 1: d_row_is_f16 */
 } a;
 
-/* s_W: 64 x 64 F16 (9 KiB), s_X: 128 x 64 F16 (18 KiB, reused in epilogue for 8*64=512 uvec4). */
-shared uvec4 s_W[VTQ_TRELLIS_PREFILL_BN_VAL * 9u];
-shared uvec4 s_X[128u * 9u];
-
-void vtq_subgroup_smem_barrier() {
-    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
-                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-}
-
-uint vtq_galois_lookup(uint st) {
-    uint w = s_vtq_galois_p[st >> 1u];
-    return ((st & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu);
-}
-
-uvec4 vtq_pack_f16x8(vec4 lo, vec4 hi) {
-    return uvec4(packHalf2x16(lo.xy), packHalf2x16(lo.zw),
-                 packHalf2x16(hi.xy), packHalf2x16(hi.zw));
-}
+/* Single-buffered s_W: 128 x 32 F16 (10 KiB), s_X: 128 x 32 F16 (10 KiB) -> ~22 KiB total (4 WGs/SM!). */
+shared uvec4 s_W[VTQ_TRELLIS_PREFILL_BN_VAL * 5u];
+shared uvec4 s_X[VTQ_TRELLIS_PREFILL_BM_VAL * 5u];
 
 uvec4 vtq_load_x8_safe(uint gr, uint k_col) {
     if (k_col >= a.x_cols) return uvec4(0u);
@@ -580,237 +692,22 @@ uvec4 vtq_load_x8_safe(uint gr, uint k_col) {
                  packHalf2x16(vec2(fv[6], fv[7])));
 }
 
-/* Decode 16 weights for (g, r) on the uniform-slice fast path into 2 uvec4 (16 F16s). */
-void vtq_decode_sub16_unif(uint64_t st, uint g, uint r, uint col_base, bool full_sub,
-                           uint k_bits, uint frac_kind, uint h_bits, uint u_layout,
-                           uint st_bytes, uint hdr_off, float unit_mul,
-                           out uvec4 out0, out uvec4 out1) {
-    PtrU8RO st_p = PtrU8RO(st);
-    PtrU8RO cg = PtrU8RO(st + uint64_t(g << 5u));
-    uint prev_r = (r + 15u) & 15u;
-    uint w_prev = uint(cg.v[prev_r * 2u]) | (uint(cg.v[prev_r * 2u + 1u]) << 8u);
-    uint w_cur = uint(cg.v[r * 2u]) | (uint(cg.v[r * 2u + 1u]) << 8u);
-    uint state = w_prev & 0x1FFu;
-
-    uint g_idx = 0u;
-    for (uint hb = 0u; hb < h_bits; ++hb) {
-        uint pos = hdr_off + (g * h_bits + hb) * 2u;
-        uint hw = uint(st_p.v[pos]) | (uint(st_p.v[pos + 1u]) << 8u);
-        g_idx |= ((hw >> r) & 1u) << hb;
-    }
-    float scale = s_vtq_gain[g_idx] * (float(uint(st_p.v[st_bytes - 16u + r])) * unit_mul);
-
-    out0 = uvec4(0u);
-    out1 = uvec4(0u);
-    bool st_a16 = (uint(st) & 15u) == 0u;
-    if (st_a16 && u_layout == kVtqUEo1) {
-        uint odd = r & 1u;
-        uint p = r >> 1u;
-        uvec4 eo0 = PtrU32v4RO(st + 512ul + uint64_t((g << 5u) + (odd << 4u))).v[0];
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint word = eo0[q];
-            vec4 f4 = vec4(0.0f);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint j = (q << 2u) + k;
-                uint bit = (w_cur >> (15u - j)) & 1u;
-                state = ((state << 1u) | bit) & 0x3FFu;
-                if (full_sub || col_base + j < a.x_cols) {
-                    uint u = (word >> ((k << 3u) + p)) & 1u;
-                    f4[k] = s_vtq_lut[vtq_galois_lookup(state) + u] * scale;
-                }
-            }
-            uint p01 = packHalf2x16(f4.xy);
-            uint p23 = packHalf2x16(f4.zw);
-            if (q < 2u) { out0[q * 2u + 0u] = p01; out0[q * 2u + 1u] = p23; }
-            else        { out1[(q - 2u) * 2u + 0u] = p01; out1[(q - 2u) * 2u + 1u] = p23; }
-        }
-    } else if (st_a16 && u_layout == kVtqUEoU2) {
-        uint odd = r & 1u;
-        uint p = r >> 1u;
-        uint hp = r >> 3u;
-        uint k2s = ((r >> 1u) & 3u) << 1u;
-        uvec4 eo0 = PtrU32v4RO(st + 512ul + uint64_t((g << 5u) + (odd << 4u))).v[0];
-        uvec4 u2v = PtrU32v4RO(st + 1024ul + uint64_t((g << 6u) + (hp << 5u) + (odd << 4u))).v[0];
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint w_eo = eo0[q];
-            uint w_u2 = u2v[q];
-            vec4 f4 = vec4(0.0f);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint j = (q << 2u) + k;
-                uint bit = (w_cur >> (15u - j)) & 1u;
-                state = ((state << 1u) | bit) & 0x3FFu;
-                if (full_sub || col_base + j < a.x_cols) {
-                    uint bsh = k << 3u;
-                    uint u = (((w_eo >> (bsh + p)) & 1u) << 2u) | ((w_u2 >> (bsh + k2s)) & 3u);
-                    f4[k] = s_vtq_lut[vtq_galois_lookup(state) + u] * scale;
-                }
-            }
-            uint p01 = packHalf2x16(f4.xy);
-            uint p23 = packHalf2x16(f4.zw);
-            if (q < 2u) { out0[q * 2u + 0u] = p01; out0[q * 2u + 1u] = p23; }
-            else        { out1[(q - 2u) * 2u + 0u] = p01; out1[(q - 2u) * 2u + 1u] = p23; }
-        }
-    } else if (st_a16 && u_layout == kVtqUEoU2Eo) {
-        uint odd = r & 1u;
-        uint p = r >> 1u;
-        uint hp = r >> 3u;
-        uint k2s = ((r >> 1u) & 3u) << 1u;
-        uvec4 eo0 = PtrU32v4RO(st + 512ul + uint64_t((g << 5u) + (odd << 4u))).v[0];
-        uvec4 u2v = PtrU32v4RO(st + 1024ul + uint64_t((g << 6u) + (hp << 5u) + (odd << 4u))).v[0];
-        uvec4 eo1 = PtrU32v4RO(st + 2048ul + uint64_t((g << 5u) + (odd << 4u))).v[0];
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint w_e0 = eo0[q];
-            uint w_u2 = u2v[q];
-            uint w_e1 = eo1[q];
-            vec4 f4 = vec4(0.0f);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint j = (q << 2u) + k;
-                uint bit = (w_cur >> (15u - j)) & 1u;
-                state = ((state << 1u) | bit) & 0x3FFu;
-                if (full_sub || col_base + j < a.x_cols) {
-                    uint bsh = k << 3u;
-                    uint u = (((w_e0 >> (bsh + p)) & 1u) << 3u) |
-                             (((w_e1 >> (bsh + p)) & 1u) << 2u) |
-                             ((w_u2 >> (bsh + k2s)) & 3u);
-                    f4[k] = s_vtq_lut[vtq_galois_lookup(state) + u] * scale;
-                }
-            }
-            uint p01 = packHalf2x16(f4.xy);
-            uint p23 = packHalf2x16(f4.zw);
-            if (q < 2u) { out0[q * 2u + 0u] = p01; out0[q * 2u + 1u] = p23; }
-            else        { out1[(q - 2u) * 2u + 0u] = p01; out1[(q - 2u) * 2u + 1u] = p23; }
-        }
-    } else if (st_a16 && u_layout == kVtqUEoU4) {
-        uint odd = r & 1u;
-        uint p = r >> 1u;
-        uint qp = r >> 2u;
-        uint k4s = ((r >> 1u) & 1u) << 2u;
-        uvec4 eo0 = PtrU32v4RO(st + 512ul + uint64_t((g << 5u) + (odd << 4u))).v[0];
-        uvec4 u4v = PtrU32v4RO(st + 1024ul + uint64_t((g << 7u) + (qp << 5u) + (odd << 4u))).v[0];
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            uint w_eo = eo0[q];
-            uint w_u4 = u4v[q];
-            vec4 f4 = vec4(0.0f);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint j = (q << 2u) + k;
-                uint bit = (w_cur >> (15u - j)) & 1u;
-                state = ((state << 1u) | bit) & 0x3FFu;
-                if (full_sub || col_base + j < a.x_cols) {
-                    uint bsh = k << 3u;
-                    uint u = (((w_eo >> (bsh + p)) & 1u) << 4u) | ((w_u4 >> (bsh + k4s)) & 15u);
-                    f4[k] = s_vtq_lut[vtq_galois_lookup(state) + u] * scale;
-                }
-            }
-            uint p01 = packHalf2x16(f4.xy);
-            uint p23 = packHalf2x16(f4.zw);
-            if (q < 2u) { out0[q * 2u + 0u] = p01; out0[q * 2u + 1u] = p23; }
-            else        { out1[(q - 2u) * 2u + 0u] = p01; out1[(q - 2u) * 2u + 1u] = p23; }
-        }
-    } else {
-        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-            vec4 f4 = vec4(0.0f);
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                uint j = (q << 2u) + k;
-                uint bit = (w_cur >> (15u - j)) & 1u;
-                state = ((state << 1u) | bit) & 0x3FFu;
-                if (full_sub || col_base + j < a.x_cols) {
-                    uint u = vtq_unpack_u(st, k_bits, frac_kind, u_layout, g, r, j);
-                    f4[k] = s_vtq_lut[vtq_galois_lookup(state) + u] * scale;
-                }
-            }
-            uint p01 = packHalf2x16(f4.xy);
-            uint p23 = packHalf2x16(f4.zw);
-            if (q < 2u) { out0[q * 2u + 0u] = p01; out0[q * 2u + 1u] = p23; }
-            else        { out1[(q - 2u) * 2u + 0u] = p01; out1[(q - 2u) * 2u + 1u] = p23; }
-        }
-    }
+uvec4 vtq_load_x8_fast(uint64_t x_ptr, uint k_tile_col) {
+    uint64_t addr = x_ptr + uint64_t(k_tile_col) * 4ul;
+    return vtq_pack_f16x8(PtrF32v4RO(addr).v[0], PtrF32v4RO(addr + 16ul).v[0]);
 }
 
-/* Fallback per-row decode when the 64-row window spans multiple slices or unaligned slice start. */
-void vtq_decode_sub16_mixed(uint row_idx, uint g, uint sb, uint nsb, uint col_base, bool full_sub,
-                            out uvec4 out0, out uvec4 out1) {
-    out0 = uvec4(0u);
-    out1 = uvec4(0u);
-    PtrU32RO sl_p = PtrU32RO(a.slices);
-    for (uint s = 0u; s < a.num_slices; ++s) {
-        uint base = s * a.slice_cols;
-        uint r0 = sl_p.v[base + 0u];
-        uint r1 = sl_p.v[base + 1u];
-        if (row_idx >= r0 && row_idx < r1) {
-            uint local_r = row_idx - r0;
-            uint local_bg = local_r >> 4u;
-            uint r_st = local_r & 15u;
-            uint prev_r = (r_st + 15u) & 15u;
-            uint sl_fi = sl_p.v[base + 2u];
-            uint sl_off = sl_p.v[base + 3u];
-            uint64_t cp = a.codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
-            PtrU8RO cp_p = PtrU8RO(cp);
-            uint k_bits = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_K_BITS]);
-            uint frac_kind = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_FRAC_KIND]);
-            uint nl = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_NL]);
-            uint h_bits = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_H_BITS]);
-            uint u_layout = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
-            uint st_bytes = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
-                            (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
-            uint hdr_off = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET]) |
-                           (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_HDR_OFFSET + 1u]) << 8u);
-            uint u_cnt = 1u << (k_bits - 1u);
-            float unit_mul =
-                uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)) *
-                uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_USB_UNIT));
-
-            uint64_t st = a.w_data + uint64_t(sl_off) +
-                          (uint64_t(local_bg) * uint64_t(nsb) + uint64_t(sb)) * uint64_t(st_bytes);
-            PtrU8RO st_p = PtrU8RO(st);
-            PtrU8RO cg = PtrU8RO(st + uint64_t(g << 5u));
-            uint w_prev = uint(cg.v[prev_r * 2u]) | (uint(cg.v[prev_r * 2u + 1u]) << 8u);
-            uint w_cur = uint(cg.v[r_st * 2u]) | (uint(cg.v[r_st * 2u + 1u]) << 8u);
-            uint state = w_prev & 0x1FFu;
-            uint g_idx = 0u;
-            for (uint hb = 0u; hb < h_bits; ++hb) {
-                uint pos = hdr_off + (g * h_bits + hb) * 2u;
-                uint hw = uint(st_p.v[pos]) | (uint(st_p.v[pos + 1u]) << 8u);
-                g_idx |= ((hw >> r_st) & 1u) << hb;
-            }
-            float scale =
-                uintBitsToFloat(vtq_read_u32_le(cp, VTQ_TRELLIS_CODEC_OFF_GAIN_F32 + (g_idx << 2u))) *
-                (float(uint(st_p.v[st_bytes - 16u + r_st])) * unit_mul);
-            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
-                vec4 f4 = vec4(0.0f);
-                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                    uint j = (q << 2u) + k;
-                    uint bit = (w_cur >> (15u - j)) & 1u;
-                    state = ((state << 1u) | bit) & 0x3FFu;
-                    if (full_sub || col_base + j < a.x_cols) {
-                        uint lb = vtq_galois_label(state, nl);
-                        uint u = vtq_unpack_u(st, k_bits, frac_kind, u_layout, g, r_st, j);
-                        uint sb_u = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT + lb * u_cnt + u]);
-                        f4[k] = float(int(sb_u << 24u) >> 24) * scale;
-                    }
-                }
-                uint p01 = packHalf2x16(f4.xy);
-                uint p23 = packHalf2x16(f4.zw);
-                if (q < 2u) { out0[q * 2u + 0u] = p01; out0[q * 2u + 1u] = p23; }
-                else        { out1[(q - 2u) * 2u + 0u] = p01; out1[(q - 2u) * 2u + 1u] = p23; }
-            }
-            return;
-        }
-    }
-}
-
-void vtq_load_x_chunk128(uint t_sub, uint sub_rows, uint sub_rows_pad16, bool has_m1,
-                         uint k_col, bool full_k64, bool x_aligned16, uint lr, uint lu) {
-    uint n_x_passes = has_m1 ? 4u : 2u;
-    for (uint v = 0u; v < n_x_passes; ++v) {
-        uint row_local = lr + v * 32u;
+void vtq_load_x_chunk128_k32(uint t_sub, uint sub_rows, uint sub_rows_pad16,
+                             uint k_col, bool full_k32, bool x_aligned16, uint lr, uint lu) {
+    [[unroll]] for (uint v = 0u; v < 2u; ++v) {
+        uint row_local = lr + v * 64u;
         if (row_local < sub_rows) {
             uint gr = t_sub + row_local;
-            if (full_k64 && x_aligned16) {
+            if (full_k32 && x_aligned16) {
                 uint64_t addr =
                     a.x + (uint64_t(gr) * uint64_t(a.x_stride) + uint64_t(k_col)) * 4ul;
-                vec4 lo = PtrF32v4RO(addr).v[0];
-                vec4 hi = PtrF32v4RO(addr + 16ul).v[0];
-                s_X[row_local * kStrideU4 + lu] = vtq_pack_f16x8(lo, hi);
+                s_X[row_local * kStrideU4 + lu] =
+                    vtq_pack_f16x8(PtrF32v4RO(addr).v[0], PtrF32v4RO(addr + 16ul).v[0]);
             } else {
                 s_X[row_local * kStrideU4 + lu] = vtq_load_x8_safe(gr, k_col);
             }
@@ -820,42 +717,42 @@ void vtq_load_x_chunk128(uint t_sub, uint sub_rows, uint sub_rows_pad16, bool ha
     }
 }
 
-void vtq_mma_chunk128(
-    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a00,
-    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a01,
-    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a10,
-    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a11,
-    uint wr, uint wc, bool active_m0, bool active_m1) {
-    if (!active_m0) return;
-    uint a0_off = (wr * 16u) * kStrideU4;
-    uint a1_off = (64u + wr * 16u) * kStrideU4;
-    uint b0_off = (wc * 32u) * kStrideU4;
-    uint b1_off = (wc * 32u + 16u) * kStrideU4;
-    [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
-        uint k_u4 = kk * 2u;
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0, mB1;
-        coopMatLoad(mB0, s_W, b0_off + k_u4, kStrideU4, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(mB1, s_W, b1_off + k_u4, kStrideU4, gl_CooperativeMatrixLayoutColumnMajor);
+void vtq_mma_4x2_full(
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4][2],
+    uint a_base, uint b0_off, uint b1_off, uint k_u4) {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0, mB1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA[4];
+    coopMatLoad(mB0, s_W, b0_off + k_u4, kStrideU4, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(mB1, s_W, b1_off + k_u4, kStrideU4, gl_CooperativeMatrixLayoutColumnMajor);
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        coopMatLoad(mA[i], s_X, a_base + i * (16u * kStrideU4) + k_u4, kStrideU4,
+                    gl_CooperativeMatrixLayoutRowMajor);
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        acc[i][0] = coopMatMulAdd(mA[i], mB0, acc[i][0]);
+        acc[i][1] = coopMatMulAdd(mA[i], mB1, acc[i][1]);
+    }
+}
 
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA0;
-        coopMatLoad(mA0, s_X, a0_off + k_u4, kStrideU4, gl_CooperativeMatrixLayoutRowMajor);
-        a00 = coopMatMulAdd(mA0, mB0, a00);
-        a01 = coopMatMulAdd(mA0, mB1, a01);
-
-        if (active_m1) {
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA1;
-            coopMatLoad(mA1, s_X, a1_off + k_u4, kStrideU4, gl_CooperativeMatrixLayoutRowMajor);
-            a10 = coopMatMulAdd(mA1, mB0, a10);
-            a11 = coopMatMulAdd(mA1, mB1, a11);
+void vtq_mma_4x2(
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4][2],
+    uint a_base, uint b0_off, uint b1_off, uint k_u4, uint sub_rows, uint wr) {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0, mB1;
+    coopMatLoad(mB0, s_W, b0_off + k_u4, kStrideU4, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(mB1, s_W, b1_off + k_u4, kStrideU4, gl_CooperativeMatrixLayoutColumnMajor);
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        if (wr * 64u + i * 16u < sub_rows) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopMatLoad(mA, s_X, a_base + i * (16u * kStrideU4) + k_u4, kStrideU4,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            acc[i][0] = coopMatMulAdd(mA, mB0, acc[i][0]);
+            acc[i][1] = coopMatMulAdd(mA, mB1, acc[i][1]);
         }
     }
 }
 
-void vtq_epilogue_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> tile,
-                       uint ep_base, uint tr, uint tc, uint wc, uint j, uint lane, bool y_aligned4) {
+void vtq_write_ep_tile(uint ep_base, uint tr, uint tc, uint wc, uint j, uint lane, bool y_aligned4) {
     if (tr >= a.rows || tc >= a.orig_m) return;
-    coopMatStore(tile, s_X, ep_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-    vtq_subgroup_smem_barrier();
     [[unroll]] for (uint k = 0u; k < 2u; ++k) {
         uint idx = lane + k * 32u;
         uint lr_ep = idx >> 2u;
@@ -864,11 +761,9 @@ void vtq_epilogue_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccu
         uint gc = tc + lc4;
         if (gr < a.rows) {
             vec4 fv = uintBitsToFloat(s_X[ep_base + idx]);
-            uint b_off = wc * 32u + j * 16u + lc4;
-            vec4 dr_v = vec4(s_vtq_lut[b_off + 0u], s_vtq_lut[b_off + 1u],
-                             s_vtq_lut[b_off + 2u], s_vtq_lut[b_off + 3u]);
-            vec4 bi_v = vec4(s_vtq_lut[64u + b_off + 0u], s_vtq_lut[64u + b_off + 1u],
-                             s_vtq_lut[64u + b_off + 2u], s_vtq_lut[64u + b_off + 3u]);
+            uint b_u4 = (wc * 32u + j * 16u + lc4) >> 2u;
+            vec4 dr_v = uintBitsToFloat(s_W[b_u4]);
+            vec4 bi_v = uintBitsToFloat(s_W[32u + b_u4]);
             vec4 outv = fma(fv, dr_v, bi_v);
             uint64_t yr = a.y + uint64_t(gr) * uint64_t(a.y_stride) * 4ul;
             if (y_aligned4 && gc + 4u <= a.orig_m) {
@@ -882,169 +777,217 @@ void vtq_epilogue_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccu
             }
         }
     }
-    vtq_subgroup_smem_barrier();
 }
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint warp = tid >> 5u;
     uint lane = tid & 31u;
-    uint wr = warp >> 1u; /* 0..3 (4 M-warps covering 64 rows per pass, 128 per sub-chunk) */
-    uint wc = warp & 1u;  /* 0..1 (2 N-warps covering 32 cols each, 64 total) */
+    uint wr = warp >> 2u; /* 0..1 (2 M-warps covering 64 rows each, 128 total) */
+    uint wc = warp & 3u;  /* 0..3 (4 N-warps covering 32 cols each, 128 total) */
 
     uint band_r0 = gl_WorkGroupID.x * kPrefillBN;
     uint t0 = gl_WorkGroupID.y * kPrefillBM;
     if (band_r0 >= a.orig_m || t0 >= a.rows) return;
 
-    vtq_load_band_smem(tid, band_r0, kPrefillBN, a.orig_m, a.slices, a.num_slices, a.slice_cols,
-                       a.codecs);
+    uint band_r1 = min(a.orig_m, band_r0 + kPrefillBN);
+    bool unif = false;
+    uint sl_r0 = 0u, sl_fi = 0u, sl_off = 0u;
+    PtrU32RO sl_p = PtrU32RO(a.slices);
+    for (uint s = 0u; s < a.num_slices; ++s) {
+        uint base = s * a.slice_cols;
+        uint r0 = sl_p.v[base + 0u];
+        uint r1 = sl_p.v[base + 1u];
+        if (band_r0 >= r0 && band_r1 <= r1 && ((band_r0 - r0) & 15u) == 0u) {
+            unif = true;
+            sl_r0 = r0;
+            sl_fi = sl_p.v[base + 2u];
+            sl_off = sl_p.v[base + 3u];
+            break;
+        }
+    }
 
-    /* 2 sub-chunks of 128 tokens x 2 M-halves x 2 N-tiles = 8 accumulators/warp (64 FP32 regs). */
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0_a00 =
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0_a01 =
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0_a10 =
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0_a11 =
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s1_a00 =
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s1_a01 =
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s1_a10 =
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s1_a11 =
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+    uint k_bits = 0u, frac_kind = 0u, nl = 0u, h_bits = 0u, u_layout = 0u, st_bytes = 0u, hdr_off = 0u;
+    uint fast_mode = 0u;
+    uint local_bg0 = 0u;
+    if (unif) {
+        uint64_t cp = a.codecs + uint64_t(sl_fi) * uint64_t(kVtqCodecStride);
+        PtrU8RO cp_p = PtrU8RO(cp);
+        k_bits = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_K_BITS]);
+        frac_kind = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_FRAC_KIND]);
+        nl = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_NL]);
+        h_bits = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_H_BITS]);
+        u_layout = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_U_LAYOUT]);
+        st_bytes = uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES]) |
+                   (uint(cp_p.v[VTQ_TRELLIS_CODEC_OFF_ST_BYTES + 1u]) << 8u);
+        hdr_off = st_bytes - 16u - (h_bits << 5u);
+        local_bg0 = (band_r0 - sl_r0) >> 4u;
 
-    uint sub0_rows = min(128u, a.rows - t0);
-    uint sub0_pad16 = (sub0_rows + 15u) & ~15u;
-    bool s0_has_m1 = (sub0_rows > 64u);
-    bool s0_act_m0 = (wr * 16u < sub0_rows);
-    bool s0_act_m1 = (64u + wr * 16u < sub0_rows);
+        float unit_mul =
+            uintBitsToFloat(PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_TAB_UNIT)).v[0]) *
+            uintBitsToFloat(PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_USB_UNIT)).v[0]);
+        if (tid < 8u) {
+            s_vtq_gain[tid] =
+                uintBitsToFloat(PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_GAIN_F32)).v[tid]) *
+                unit_mul;
+        }
+        uint lut_len = nl << (k_bits - 1u);
+        if ((tid << 2u) < lut_len) {
+            uint w4 = PtrU32RO(cp + uint64_t(VTQ_TRELLIS_CODEC_OFF_SIGNED_LUT)).v[tid];
+            uint base_i = tid << 2u;
+            s_vtq_lut[base_i + 0u] = float(int(w4 << 24u) >> 24);
+            s_vtq_lut[base_i + 1u] = float(int(w4 << 16u) >> 24);
+            s_vtq_lut[base_i + 2u] = float(int(w4 << 8u) >> 24);
+            s_vtq_lut[base_i + 3u] = float(int(w4) >> 24);
+        }
+        vtq_cm_wg_barrier();
 
-    bool has_sub1 = (a.rows - t0 > 128u);
-    uint sub1_rows = has_sub1 ? min(128u, a.rows - (t0 + 128u)) : 0u;
-    uint sub1_pad16 = (sub1_rows + 15u) & ~15u;
-    bool s1_has_m1 = (sub1_rows > 64u);
-    bool s1_act_m0 = (wr * 16u < sub1_rows);
-    bool s1_act_m1 = (64u + wr * 16u < sub1_rows);
+        if ((((uint(a.w_data) | sl_off | st_bytes) & 15u) == 0u)) {
+            fast_mode = vtq_classify_fast_mode(k_bits, frac_kind, nl, h_bits, u_layout);
+        }
+    }
 
-    /* Thread mapping for W decode: 4 groups (g_loc=0..3) x 64 output rows (w_row=0..63). */
-    uint g_loc = tid >> 6u;
-    uint w_row = tid & 63u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4][2];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+        }
+    }
+
+    uint sub_rows = min(128u, a.rows - t0);
+    uint sub_pad16 = (sub_rows + 15u) & ~15u;
+
+    /* Thread mapping for W decode: ALL 256 threads decode 128 rows x 2 groups (16 weights/thread). */
+    uint g_loc = tid >> 7u;
+    uint w_row = tid & 127u;
     uint nb_w = w_row >> 4u;
     uint r_w = w_row & 15u;
     uint w_row_global = band_r0 + w_row;
     uint s_w_dst = w_row * kStrideU4 + (g_loc << 1u);
+    uint lane_prev = (lane & 16u) | ((r_w + 15u) & 15u);
+    bool w_valid_band = (band_r0 + (nb_w << 4u) < a.orig_m);
+    bool w_valid_row = (w_row_global < a.orig_m);
 
-    /* Thread mapping for X load: 32 rows/pass (lr=0..31) x 8 uvec4/row (lu=0..7 = 64 F16). */
-    uint lr = tid >> 3u;
-    uint lu = tid & 7u;
+    /* Thread mapping for X load: 64 rows/pass (lr=0..63) x 4 uvec4/row (lu=0..3 = 32 F16). */
+    uint lr = tid >> 2u;
+    uint lu = tid & 3u;
+    uint s_x_dst0 = lr * kStrideU4 + lu;
     bool x_aligned16 = ((uint(a.x) & 15u) == 0u) && ((a.x_stride & 3u) == 0u);
 
-    bool unif = (s_vtq_meta[0] != 0u);
-    uint sl_r0 = 0u;
-    uint sl_off = 0u;
-    uint k_bits = 0u;
-    uint frac_kind = 0u;
-    uint h_bits = 0u;
-    uint u_layout = 0u;
-    uint st_bytes = 0u;
-    uint hdr_off = 0u;
-    float unit_mul = 0.0f;
-    uint local_bg0 = 0u;
-    if (unif) {
-        sl_r0 = s_vtq_meta[1];
-        sl_off = s_vtq_meta[3];
-        k_bits = s_vtq_meta[4];
-        frac_kind = s_vtq_meta[5];
-        h_bits = s_vtq_meta[7];
-        u_layout = s_vtq_meta[8];
-        st_bytes = s_vtq_meta[9];
-        hdr_off = st_bytes - 16u - (h_bits << 5u);
-        unit_mul = s_vtq_unit;
-        local_bg0 = (band_r0 - sl_r0) >> 4u;
-    }
+    uint a_base = (wr * 64u) * kStrideU4;
+    uint b0_off = (wc * 32u) * kStrideU4;
+    uint b1_off = (wc * 32u + 16u) * kStrideU4;
 
     uint nsb = a.padded_k >> 8u;
-    uint num_k64 = (a.x_cols + kPrefillBK - 1u) >> 6u;
-    uint max_k64 = nsb << 2u;
-    if (num_k64 > max_k64) num_k64 = max_k64;
+    uint num_k32 = (a.x_cols + kPrefillBK - 1u) >> 5u;
+    uint max_k32 = nsb << 3u;
+    if (num_k32 > max_k32) num_k32 = max_k32;
 
     uint64_t unif_bg_base =
         unif ? (a.w_data + uint64_t(sl_off) +
                 uint64_t(local_bg0 + nb_w) * uint64_t(nsb) * uint64_t(st_bytes))
              : 0ul;
 
-    for (uint k64 = 0u; k64 < num_k64; ++k64) {
-        uint sb = k64 >> 2u;
-        uint g = ((k64 & 3u) << 2u) + g_loc;
-        uint k_tile_col = k64 << 6u;
-        uint col_base = k_tile_col + (g_loc << 4u);
-        bool full_sub = (col_base + 16u <= a.x_cols);
-        bool full_k64 = (k_tile_col + kPrefillBK <= a.x_cols);
-        uint k_col = k_tile_col + (lu << 3u);
+    if (fast_mode != 0u && x_aligned16 && a.x_cols == a.padded_k && num_k32 > 0u) {
+        uint odd = r_w & 1u;
+        uint p = r_w >> 1u;
+        uint usb_off = st_bytes - 16u + r_w;
 
-        /* 1. Decode 64 x 64 Trellis block directly into s_W (1 sub-block/thread, 0 B VRAM scratch). */
-        uvec4 w0 = uvec4(0u);
-        uvec4 w1 = uvec4(0u);
-        if (w_row_global < a.orig_m && col_base < a.x_cols) {
-            if (unif) {
-                uint64_t st = unif_bg_base + uint64_t(sb) * uint64_t(st_bytes);
-                vtq_decode_sub16_unif(st, g, r_w, col_base, full_sub, k_bits, frac_kind, h_bits,
-                                      u_layout, st_bytes, hdr_off, unit_mul, w0, w1);
-            } else {
-                vtq_decode_sub16_mixed(w_row_global, g, sb, nsb, col_base, full_sub, w0, w1);
+        uint64_t xp0 = a.x + (uint64_t(min(t0 + lr,       a.rows - 1u)) * uint64_t(a.x_stride) + uint64_t(lu << 3u)) * 4ul;
+        uint64_t xp1 = a.x + (uint64_t(min(t0 + lr + 64u, a.rows - 1u)) * uint64_t(a.x_stride) + uint64_t(lu << 3u)) * 4ul;
+
+        for (uint sb = 0u; sb < nsb; ++sb) {
+            uint64_t st = unif_bg_base + uint64_t(sb) * uint64_t(st_bytes);
+            float usb_f = w_valid_row ? float(uint(PtrU8RO(st).v[usb_off])) : 0.0f;
+            for (uint ks = 0u; ks < 8u; ++ks) {
+                uint g = (ks << 1u) + g_loc;
+                uvec4 w0, w1;
+                vtq_decode_sub16_fast_f16(st, g, r_w, odd, p, (g << 5u) + ((r_w & 14u) << 1u),
+                                          (g << 5u) + (odd << 4u), usb_f, hdr_off, h_bits,
+                                          fast_mode, frac_kind, lane_prev, w_valid_band,
+                                          w_valid_row, w0, w1);
+                s_W[s_w_dst + 0u] = w0;
+                s_W[s_w_dst + 1u] = w1;
+                uint k_tile_col = (sb << 8u) + (ks << 5u);
+                s_X[s_x_dst0 + 0u * (64u * kStrideU4)] = vtq_load_x8_fast(xp0, k_tile_col);
+                s_X[s_x_dst0 + 1u * (64u * kStrideU4)] = vtq_load_x8_fast(xp1, k_tile_col);
+                vtq_cm_wg_barrier();
+                vtq_mma_4x2_full(acc, a_base, b0_off, b1_off, 0u);
+                vtq_mma_4x2_full(acc, a_base, b0_off, b1_off, 2u);
+                vtq_cm_wg_barrier();
             }
         }
-        s_W[s_w_dst + 0u] = w0;
-        s_W[s_w_dst + 1u] = w1;
-
-        /* 2. Sub-chunk 0 (tokens t0 .. t0+127): load s_X and run CoopMat MMA. */
-        vtq_load_x_chunk128(t0, sub0_rows, sub0_pad16, s0_has_m1, k_col, full_k64, x_aligned16, lr,
-                            lu);
-        vtq_wg_barrier();
-        vtq_mma_chunk128(s0_a00, s0_a01, s0_a10, s0_a11, wr, wc, s0_act_m0, s0_act_m1);
-
-        /* 3. Sub-chunk 1 (tokens t0+128 .. t0+255): reuse hot s_W with 0 extra Trellis decode! */
-        if (has_sub1) {
-            vtq_wg_barrier();
-            vtq_load_x_chunk128(t0 + 128u, sub1_rows, sub1_pad16, s1_has_m1, k_col, full_k64,
-                                x_aligned16, lr, lu);
-            vtq_wg_barrier();
-            vtq_mma_chunk128(s1_a00, s1_a01, s1_a10, s1_a11, wr, wc, s1_act_m0, s1_act_m1);
+    } else {
+        for (uint k32 = 0u; k32 < num_k32; ++k32) {
+            uint k_tile_col = k32 << 5u;
+            uint sb = k32 >> 3u;
+            uint g = ((k32 & 7u) << 1u) + g_loc;
+            uint col_base = k_tile_col + (g_loc << 4u);
+            bool full_sub = (col_base + 16u <= a.x_cols);
+            uvec4 w0 = uvec4(0u);
+            uvec4 w1 = uvec4(0u);
+            if (w_valid_row && col_base < a.x_cols) {
+                if (unif) {
+                    uint64_t st = unif_bg_base + uint64_t(sb) * uint64_t(st_bytes);
+                    vtq_decode_sub16_unif_f16(st, g, r_w, col_base, a.x_cols, full_sub, k_bits,
+                                              frac_kind, nl, h_bits, u_layout, st_bytes, hdr_off,
+                                              w0, w1);
+                } else {
+                    vtq_decode_sub16_mixed_f16(a.w_data, a.slices, a.num_slices, a.slice_cols,
+                                               a.codecs, w_row_global, g, sb, nsb, col_base,
+                                               a.x_cols, full_sub, w0, w1);
+                }
+            }
+            s_W[s_w_dst + 0u] = w0;
+            s_W[s_w_dst + 1u] = w1;
+            bool full_k32 = (k_tile_col + kPrefillBK <= a.x_cols);
+            uint k_col = k_tile_col + (lu << 3u);
+            vtq_load_x_chunk128_k32(t0, sub_rows, sub_pad16, k_col, full_k32, x_aligned16, lr, lu);
+            vtq_cm_wg_barrier();
+            vtq_mma_4x2(acc, a_base, b0_off, b1_off, 0u, sub_rows, wr);
+            vtq_mma_4x2(acc, a_base, b0_off, b1_off, 2u, sub_rows, wr);
+            vtq_cm_wg_barrier();
         }
-        vtq_wg_barrier();
     }
 
-    /* 4. Epilogue: reuse s_vtq_lut[0..127] for d_row/bias and s_X for per-warp 16x16 F32 staging. */
-    if (tid < kPrefillBN) {
-        uint out_row = band_r0 + tid;
-        float dr = 0.0f;
-        float bi = 0.0f;
-        if (out_row < a.orig_m) {
-            dr = vtq_read_d_row(a.d_row, out_row, (a.flags & 2u) != 0u);
-            if ((a.flags & 1u) != 0u) bi = PtrF32RO(a.bias).v[out_row];
+    /* Epilogue: reuse s_W[0..63] for F32 d_row/bias and s_X for per-warp F32 staging. */
+    vtq_cm_wg_barrier();
+    if (tid < 32u) {
+        uint r4 = band_r0 + (tid << 2u);
+        vec4 dr_v = vec4(0.0f);
+        vec4 bi_v = vec4(0.0f);
+        bool dr_f16 = (a.flags & 2u) != 0u;
+        bool has_bi = (a.flags & 1u) != 0u;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            if (r4 + i < a.orig_m) {
+                dr_v[i] = vtq_read_d_row(a.d_row, r4 + i, dr_f16);
+                if (has_bi) bi_v[i] = PtrF32RO(a.bias).v[r4 + i];
+            }
         }
-        s_vtq_lut[tid] = dr;
-        s_vtq_lut[64u + tid] = bi;
+        s_W[tid] = floatBitsToUint(dr_v);
+        s_W[32u + tid] = floatBitsToUint(bi_v);
     }
-    vtq_wg_barrier();
+    vtq_cm_wg_barrier();
 
     bool y_aligned4 = ((uint(a.y) & 15u) == 0u) && ((a.y_stride & 3u) == 0u);
     uint ep_base = warp * 64u;
     uint tc0 = band_r0 + wc * 32u;
     uint tc1 = tc0 + 16u;
-    vtq_epilogue_tile(s0_a00, ep_base, t0 + wr * 16u,       tc0, wc, 0u, lane, y_aligned4);
-    vtq_epilogue_tile(s0_a01, ep_base, t0 + wr * 16u,       tc1, wc, 1u, lane, y_aligned4);
-    vtq_epilogue_tile(s0_a10, ep_base, t0 + 64u + wr * 16u, tc0, wc, 0u, lane, y_aligned4);
-    vtq_epilogue_tile(s0_a11, ep_base, t0 + 64u + wr * 16u, tc1, wc, 1u, lane, y_aligned4);
-    if (has_sub1) {
-        vtq_epilogue_tile(s1_a00, ep_base, t0 + 128u + wr * 16u, tc0, wc, 0u, lane, y_aligned4);
-        vtq_epilogue_tile(s1_a01, ep_base, t0 + 128u + wr * 16u, tc1, wc, 1u, lane, y_aligned4);
-        vtq_epilogue_tile(s1_a10, ep_base, t0 + 192u + wr * 16u, tc0, wc, 0u, lane, y_aligned4);
-        vtq_epilogue_tile(s1_a11, ep_base, t0 + 192u + wr * 16u, tc1, wc, 1u, lane, y_aligned4);
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint tr = t0 + wr * 64u + i * 16u;
+        if (tr >= a.rows) continue;
+        if (tc0 < a.orig_m) {
+            coopMatStore(acc[i][0], s_X, ep_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            vtq_cm_subgroup_smem_barrier();
+            vtq_write_ep_tile(ep_base, tr, tc0, wc, 0u, lane, y_aligned4);
+            vtq_cm_subgroup_smem_barrier();
+        }
+        if (tc1 < a.orig_m) {
+            coopMatStore(acc[i][1], s_X, ep_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            vtq_cm_subgroup_smem_barrier();
+            vtq_write_ep_tile(ep_base, tr, tc1, wc, 1u, lane, y_aligned4);
+            vtq_cm_subgroup_smem_barrier();
+        }
     }
 }
 
