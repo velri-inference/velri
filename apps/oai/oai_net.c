@@ -357,7 +357,7 @@ void oai_wakeup_signal(oai_wakeup *w) {
 #if defined(_WIN32)
     (void)send((SOCKET)w->wfd, &b, 1, 0);
 #else
-    (void)write((int)w->wfd, &b, 1U);
+    if (write((int)w->wfd, &b, 1U) < 0) {}
 #endif
 }
 

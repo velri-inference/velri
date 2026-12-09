@@ -1462,12 +1462,16 @@ static velri_status vtq_trellis_moe_spirv_encode(
                 dec_args.flags = (eff_flags | VTQ_MOE_FLAG_X_IS_3D) &
                                  ~(VTQ_MOE_FLAG_HAS_SUH | VTQ_MOE_FLAG_SUH_F16);
             }
+            const uint32_t dec_nsb = p.padded_k / VTQ_TRELLIS_TILE_COLS;
+            const uint32_t dec_wpb =
+                (dec_nsb >= 8U) ? 8U : ((dec_nsb >= 4U) ? 4U : ((dec_nsb >= 2U) ? 2U : 1U));
+            const uint32_t dec_n_wg_x = vtq_div_ceil_u32(n_bands, 8U / dec_wpb);
             if (use_par_red) {
                 dec_args.y = ctx->scratch_bda + rot_bytes;
                 dec_args.y_t_stride = r_count * part_r_stride;
                 dec_args.y_r_stride = part_r_stride;
                 dec_args.flags &= ~VTQ_MOE_FLAG_REDUCE_SUM;
-                vtq_fill_spv_stage(&out_stages[stg++], 2U, n_bands, ctx->active_rows, r_count,
+                vtq_fill_spv_stage(&out_stages[stg++], 2U, dec_n_wg_x, ctx->active_rows, r_count,
                                    &dec_args, sizeof(dec_args));
 
                 vtq_spv_moe_reduce_args rargs = {
@@ -1492,7 +1496,7 @@ static velri_status vtq_trellis_moe_spirv_encode(
                 *out_scratch_used_bytes = (size_t)(rot_bytes + part_bytes);
                 return VELRI_OK;
             }
-            vtq_fill_spv_stage(&out_stages[stg++], 2U, n_bands, ctx->active_rows,
+            vtq_fill_spv_stage(&out_stages[stg++], 2U, dec_n_wg_x, ctx->active_rows,
                                reduce_sum ? 1U : r_count, &dec_args, sizeof(dec_args));
             *out_num_stages = stg;
             *out_scratch_used_bytes = (size_t)rot_bytes;
