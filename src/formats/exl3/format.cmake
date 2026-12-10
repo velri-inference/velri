@@ -14,18 +14,21 @@ if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
     set(_exl3_const "${VELRI_FORMAT_DIR}/exl3_constants.h")
 
     set(_exl3_lin_entries
-        exl3_had128_quant_i8
         exl3_gemv_mul1_k4_wide
+        exl3_gemv_mul1_k35_wide
+        exl3_gemv_mul1_k3_wide
         exl3_gemv_mul1_i8
         exl3_gemv_fp_f32
         exl3_splitk_reduce_had128
-        exl3_had128_f32
-        exl3_reconstruct_f16
+        exl3_had128_f16
+        exl3_gemm_coopmat_f16
     )
     set(_exl3_moe_entries
         exl3_moe_mul1_i8
         exl3_moe_fp_f32
         exl3_moe_reduce_f32
+        exl3_moe_prefill_group
+        exl3_moe_prefill_coopmat_f16
     )
     set(_exl3_all_entries ${_exl3_lin_entries} ${_exl3_moe_entries})
     set(_exl3_spvs "")

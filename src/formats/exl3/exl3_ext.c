@@ -270,33 +270,20 @@ static void exl3_host_moe_exec(const velri_ext_host_exec_ctx *ctx, size_t worker
 typedef struct {
     uint64_t x_addr;
     uint64_t suh_addr;
-    uint64_t x1_splat_addr;
-    uint64_t x2_splat_addr;
-    uint64_t row_meta_addr;
-    uint64_t kb_sums_addr;
-    uint32_t rows;
-    uint32_t in_dim;
-    uint32_t x_stride;
-    uint32_t pad;
-} exl3_spv_had128_quant_args;
-
-typedef struct {
-    uint64_t x1_splat_addr;
-    uint64_t x2_splat_addr;
-    uint64_t row_meta_addr;
-    uint64_t kb_sums_addr;
     uint64_t trellis_addr;
     uint64_t svh_addr;
     uint64_t bias_addr;
     uint64_t y_addr;
+    uint64_t partials_addr;
+    uint64_t counters_addr;
     uint32_t rows;
     uint32_t in_dim;
     uint32_t out_dim;
+    uint32_t x_stride;
     uint32_t y_stride;
     uint32_t k2;
     uint32_t split_k;
     uint32_t flags;
-    uint32_t pad;
 } exl3_spv_gemv_mul1_args;
 
 typedef struct {
@@ -332,26 +319,29 @@ typedef struct {
 } exl3_spv_splitk_reduce_args;
 
 typedef struct {
-    uint64_t in_addr;
-    uint64_t scale_addr;
-    uint64_t bias_addr;
-    uint64_t out_addr;
+    uint64_t x_addr;
+    uint64_t suh_addr;
+    uint64_t out_f16_addr;
     uint32_t rows;
-    uint32_t dim;
-    uint32_t in_stride;
-    uint32_t out_stride;
-    uint32_t mode;
-    uint32_t flags;
-} exl3_spv_had128_args;
+    uint32_t in_dim;
+    uint32_t x_stride;
+    uint32_t pad;
+} exl3_spv_had128_f16_args;
 
 typedef struct {
+    uint64_t xh_f16_addr;
     uint64_t trellis_addr;
-    uint64_t out_f16_addr;
+    uint64_t svh_addr;
+    uint64_t bias_addr;
+    uint64_t y_addr;
+    uint32_t rows;
     uint32_t in_dim;
     uint32_t out_dim;
+    uint32_t y_stride;
     uint32_t k2;
     uint32_t cb;
-} exl3_spv_reconstruct_args;
+    uint32_t flags;
+} exl3_spv_gemm_coopmat_args;
 
 typedef struct {
     uint64_t x_addr;
@@ -359,11 +349,12 @@ typedef struct {
     uint64_t topk_w_addr;
     uint64_t trellis_stack_addr;
     uint64_t suh_stack_addr;
-    uint64_t svh_stack_addr;
     uint64_t meta_addr;
     uint64_t y_addr;
+    uint64_t partials_addr;
+    uint64_t counters_addr;
     uint32_t active_t;
-    uint32_t r_count;
+    uint32_t r_sk_packed;
     uint32_t num_experts;
     uint32_t in_dim;
     uint32_t out_dim;
@@ -373,7 +364,6 @@ typedef struct {
     uint32_t wt_stride;
     uint32_t y_t_stride;
     uint32_t y_r_stride;
-    uint32_t split_k;
     uint32_t flags;
 } exl3_spv_moe_args;
 
@@ -395,6 +385,44 @@ typedef struct {
     uint32_t flags;
 } exl3_spv_moe_reduce_args;
 
+typedef struct {
+    uint64_t topk_ids_addr;
+    uint64_t offsets_addr;
+    uint64_t sorted_pairs_addr;
+    uint64_t y_or_part_addr;
+    uint32_t active_t;
+    uint32_t r_count;
+    uint32_t num_experts;
+    uint32_t out_dim;
+    uint32_t idx_stride;
+    uint32_t y_t_stride;
+    uint32_t y_r_stride;
+    uint32_t flags;
+} exl3_spv_moe_group_args;
+
+typedef struct {
+    uint64_t x_addr;
+    uint64_t topk_w_addr;
+    uint64_t trellis_stack_addr;
+    uint64_t suh_stack_addr;
+    uint64_t meta_addr;
+    uint64_t offsets_addr;
+    uint64_t sorted_pairs_addr;
+    uint64_t y_or_part_addr;
+    uint32_t active_t;
+    uint32_t r_count;
+    uint32_t num_experts;
+    uint32_t in_dim;
+    uint32_t out_dim;
+    uint32_t x_t_stride;
+    uint32_t x_r_stride;
+    uint32_t wt_stride;
+    uint32_t y_t_stride;
+    uint32_t y_r_stride;
+    uint32_t flags;
+    uint32_t pad;
+} exl3_spv_moe_prefill_args;
+
 static inline size_t exl3_align256(size_t n) {
     return (n + 255U) & ~(size_t)255U;
 }
@@ -409,13 +437,16 @@ static uint32_t exl3_choose_split_k(uint32_t rows, uint32_t in_dim, uint32_t out
     if (k_blocks < 4U) {
         return 1U;
     }
+    /* At 128 cols/WG (4 warps), target >= 560 WGs (~32 warps/SM on 70-SM GPUs) to
+     * saturate DRAM latency and eliminate partial-wave tail effects. */
     uint32_t sk = 1U;
     const uint32_t base_wgs = n_blocks * rows;
-    if (base_wgs < 448U) {
-        uint32_t want = (448U + base_wgs - 1U) / base_wgs;
+    if (base_wgs < 560U) {
+        uint32_t want = (560U + base_wgs - 1U) / base_wgs;
         if (want > 16U) want = 16U;
-        if (want > k_blocks / 2U) want = k_blocks / 2U;
-        /* Pick power-of-two <= want for clean work distribution. */
+        uint32_t max_k_sk = k_blocks / 2U;
+        if (max_k_sk < 1U) max_k_sk = 1U;
+        if (want > max_k_sk) want = max_k_sk;
         uint32_t p2 = 1U;
         while (p2 * 2U <= want) {
             p2 <<= 1U;
@@ -433,29 +464,37 @@ static uint32_t exl3_choose_split_k(uint32_t rows, uint32_t in_dim, uint32_t out
 }
 
 enum {
-    EXL3_LIN_SH_HAD_QUANT = 0,
-    EXL3_LIN_SH_GEMV_MUL1_K4W = 1,
-    EXL3_LIN_SH_GEMV_MUL1 = 2,
-    EXL3_LIN_SH_GEMV_FP = 3,
-    EXL3_LIN_SH_SPLITK_RED = 4,
-    EXL3_LIN_SH_HAD128 = 5,
-    EXL3_LIN_SH_RECON_F16 = 6,
-    EXL3_LIN_SH_COUNT = 7
+    EXL3_LIN_SH_GEMV_MUL1_K4W = 0,
+    EXL3_LIN_SH_GEMV_MUL1_K35W = 1,
+    EXL3_LIN_SH_GEMV_MUL1_K3W = 2,
+    EXL3_LIN_SH_GEMV_MUL1 = 3,
+    EXL3_LIN_SH_GEMV_FP = 4,
+    EXL3_LIN_SH_SPLITK_RED = 5,
+    EXL3_LIN_SH_HAD128_F16 = 6,
+    EXL3_LIN_SH_GEMM_COOPMAT = 7,
+    EXL3_LIN_SH_COUNT = 8
 };
 
 static const velri_ext_spirv_shader k_exl3_linear_shaders[EXL3_LIN_SH_COUNT] = {
-    [EXL3_LIN_SH_HAD_QUANT] =
-        {
-            .entry_name = "main",
-            .spirv_words = spv_exl3_had128_quant_i8,
-            .spirv_bytes = sizeof(spv_exl3_had128_quant_i8),
-            .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32,
-        },
     [EXL3_LIN_SH_GEMV_MUL1_K4W] =
         {
             .entry_name = "main",
             .spirv_words = spv_exl3_gemv_mul1_k4_wide,
             .spirv_bytes = sizeof(spv_exl3_gemv_mul1_k4_wide),
+            .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32 | VELRI_EXT_SPIRV_CAP_INT_DOT,
+        },
+    [EXL3_LIN_SH_GEMV_MUL1_K35W] =
+        {
+            .entry_name = "main",
+            .spirv_words = spv_exl3_gemv_mul1_k35_wide,
+            .spirv_bytes = sizeof(spv_exl3_gemv_mul1_k35_wide),
+            .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32 | VELRI_EXT_SPIRV_CAP_INT_DOT,
+        },
+    [EXL3_LIN_SH_GEMV_MUL1_K3W] =
+        {
+            .entry_name = "main",
+            .spirv_words = spv_exl3_gemv_mul1_k3_wide,
+            .spirv_bytes = sizeof(spv_exl3_gemv_mul1_k3_wide),
             .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32 | VELRI_EXT_SPIRV_CAP_INT_DOT,
         },
     [EXL3_LIN_SH_GEMV_MUL1] =
@@ -479,33 +518,25 @@ static const velri_ext_spirv_shader k_exl3_linear_shaders[EXL3_LIN_SH_COUNT] = {
             .spirv_bytes = sizeof(spv_exl3_splitk_reduce_had128),
             .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32,
         },
-    [EXL3_LIN_SH_HAD128] =
+    [EXL3_LIN_SH_HAD128_F16] =
         {
             .entry_name = "main",
-            .spirv_words = spv_exl3_had128_f32,
-            .spirv_bytes = sizeof(spv_exl3_had128_f32),
+            .spirv_words = spv_exl3_had128_f16,
+            .spirv_bytes = sizeof(spv_exl3_had128_f16),
             .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32,
         },
-    [EXL3_LIN_SH_RECON_F16] =
+    [EXL3_LIN_SH_GEMM_COOPMAT] =
         {
             .entry_name = "main",
-            .spirv_words = spv_exl3_reconstruct_f16,
-            .spirv_bytes = sizeof(spv_exl3_reconstruct_f16),
-            .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32,
+            .spirv_words = spv_exl3_gemm_coopmat_f16,
+            .spirv_bytes = sizeof(spv_exl3_gemm_coopmat_f16),
+            .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32 | VELRI_EXT_SPIRV_CAP_COOPMAT_F16 |
+                        VELRI_EXT_SPIRV_CAP_FP16_INT8 | VELRI_EXT_SPIRV_CAP_INT_DOT,
         },
 };
 
-static size_t exl3_mul1_quant_scratch_bytes(uint32_t rows, uint32_t in_dim) {
-    size_t splat_b = exl3_align256((size_t)rows * (size_t)in_dim * sizeof(uint32_t));
-    size_t rmeta_b = exl3_align256((size_t)rows * 16U);
-    size_t kbsum_b = exl3_align256((size_t)rows * (size_t)(in_dim / 128U) * 8U);
-    return splat_b * 2U + rmeta_b + kbsum_b;
-}
-
-static size_t exl3_coopmat_prefill_scratch_bytes(uint32_t rows, uint32_t in_dim, uint32_t out_dim) {
-    size_t xh_b = exl3_align256((size_t)rows * (size_t)in_dim * sizeof(float));
-    size_t w_b = exl3_align256((size_t)out_dim * (size_t)in_dim * sizeof(uint16_t));
-    return xh_b + w_b;
+static size_t exl3_coopmat_prefill_scratch_bytes(uint32_t rows, uint32_t in_dim) {
+    return exl3_align256((size_t)rows * (size_t)in_dim * sizeof(uint16_t));
 }
 
 static velri_status exl3_spv_linear_query(const velri_resolved_op *op,
@@ -524,38 +555,29 @@ static velri_status exl3_spv_linear_query(const velri_resolved_op *op,
     size_t need = 0U;
     uint32_t builtins = 0U;
 
-    /* Scratch for `mul1` INT8 decode + split-K partials. */
-    if (p.cb == EXL3_CB_MUL1 && (caps->caps_mask & VELRI_EXT_SPIRV_CAP_INT_DOT) != 0U) {
-        size_t q_b = exl3_mul1_quant_scratch_bytes(max_rows, p.in_dim);
-        if (q_b <= caps->max_scratch_bytes) {
-            uint32_t cols_wg = (p.k2 == 8U) ? 256U : 128U;
-            uint32_t sk =
-                exl3_choose_split_k(1U, p.in_dim, p.out_dim, cols_wg, caps->max_scratch_bytes - q_b);
-            size_t part_b =
-                (sk > 1U) ? exl3_align256((size_t)sk * (size_t)p.out_dim * sizeof(float)) : 0U;
-            size_t total = q_b + part_b;
-            if (total <= caps->max_scratch_bytes && total > need) {
-                need = total;
-            }
-        }
-    } else {
-        uint32_t sk = exl3_choose_split_k(1U, p.in_dim, p.out_dim, 128U, caps->max_scratch_bytes);
+    /* Scratch for decode split-K partials only (inline H_128 + quant needs 0 global scratch!).
+     * Check across `rows = 1..min(max_rows, 15)` because multi-row decode below the CoopMat
+     * threshold (`rows < 16`) can require larger split-K partials than `rows == 1`. */
+    const uint32_t cols_wg = 128U;
+    const uint32_t max_dec_rows = (max_rows < 15U) ? max_rows : 15U;
+    for (uint32_t r = 1U; r <= max_dec_rows; ++r) {
+        uint32_t sk = exl3_choose_split_k(r, p.in_dim, p.out_dim, cols_wg, caps->max_scratch_bytes);
         if (sk > 1U) {
-            size_t part_b = exl3_align256((size_t)sk * (size_t)p.out_dim * sizeof(float));
+            size_t part_b =
+                exl3_align256((size_t)sk * (size_t)r * (size_t)p.out_dim * sizeof(float));
             if (part_b <= caps->max_scratch_bytes && part_b > need) {
                 need = part_b;
             }
         }
     }
 
-    /* Scratch for Reconstruct-F16 + Built-in CoopMat GEMM prefill when `max_rows >= 16`. */
-    if (max_rows >= 16U && (caps->caps_mask & VELRI_EXT_SPIRV_CAP_COOPMAT_F16) != 0U) {
-        size_t cm_b = exl3_coopmat_prefill_scratch_bytes(max_rows, p.in_dim, p.out_dim);
-        if (cm_b <= caps->max_scratch_bytes) {
-            builtins |= VELRI_EXT_SPIRV_BUILTIN_BIT_GEMM_F32X_F16W;
-            if (cm_b > need) {
-                need = cm_b;
-            }
+    /* Scratch for fused in-kernel EXL3 Dequant + CoopMat F16 GEMM (ONLY xh_f16; 0 B W_f16!). */
+    const uint32_t cm_req = VELRI_EXT_SPIRV_CAP_COOPMAT_F16 | VELRI_EXT_SPIRV_CAP_FP16_INT8 |
+                            VELRI_EXT_SPIRV_CAP_INT_DOT;
+    if (max_rows >= 16U && (caps->caps_mask & cm_req) == cm_req) {
+        size_t cm_b = exl3_coopmat_prefill_scratch_bytes(max_rows, p.in_dim);
+        if (cm_b <= caps->max_scratch_bytes && cm_b > need) {
+            need = cm_b;
         }
     }
 
@@ -582,191 +604,133 @@ static velri_status exl3_spv_linear_encode(const velri_ext_spirv_encode_ctx *ctx
     const bool has_bias = (p.flags & EXL3_FLAG_HAS_BIAS) != 0U;
     const uint64_t bias_bda = has_bias ? ctx->input_bda[4] : 0ULL;
 
-    /* Path A: Prefill (`rows >= 16`) via Reconstruct-F16 + Built-in CoopMat F16 GEMM. */
-    if (rows >= 16U && ctx->allow_scratch &&
-        (ctx->caps.caps_mask & VELRI_EXT_SPIRV_CAP_COOPMAT_F16) != 0U) {
-        const size_t xh_b = exl3_align256((size_t)rows * (size_t)p.in_dim * sizeof(float));
-        const size_t w_b = exl3_align256((size_t)p.out_dim * (size_t)p.in_dim * sizeof(uint16_t));
-        if (xh_b + w_b <= ctx->scratch_bytes) {
+    /* Path A: Prefill (`rows >= 16`) via Fused In-Kernel EXL3 Dequant + CoopMat F16 GEMM
+     *         (2 stages total: `exl3_had128_f16` + `exl3_gemm_coopmat_f16`, 0 B W_f16 scratch!). */
+    const uint32_t cm_req = VELRI_EXT_SPIRV_CAP_COOPMAT_F16 | VELRI_EXT_SPIRV_CAP_FP16_INT8 |
+                            VELRI_EXT_SPIRV_CAP_INT_DOT;
+    if (rows >= 16U && ctx->allow_scratch && (ctx->caps.caps_mask & cm_req) == cm_req) {
+        const size_t xh_b = exl3_coopmat_prefill_scratch_bytes(rows, p.in_dim);
+        if (xh_b <= ctx->scratch_bytes) {
             const uint64_t xh_bda = ctx->scratch_bda;
-            const uint64_t w_bda = ctx->scratch_bda + (uint64_t)xh_b;
 
-            /* Stage 0: xh = H_128(suh * x) */
-            exl3_spv_had128_args h0 = {
-                .in_addr = ctx->input_bda[0],
-                .scale_addr = ctx->input_bda[2],
-                .bias_addr = 0ULL,
-                .out_addr = xh_bda,
+            /* Stage 0: xh_f16 = F16(H_128(suh * x)) */
+            exl3_spv_had128_f16_args h0 = {
+                .x_addr = ctx->input_bda[0],
+                .suh_addr = ctx->input_bda[2],
+                .out_f16_addr = xh_bda,
                 .rows = rows,
-                .dim = p.in_dim,
-                .in_stride = x_stride,
-                .out_stride = p.in_dim,
-                .mode = 0U,
-                .flags = 0U,
+                .in_dim = p.in_dim,
+                .x_stride = x_stride,
+                .pad = 0U,
             };
-            out_stages[0].shader_index = EXL3_LIN_SH_HAD128;
+            out_stages[0].shader_index = EXL3_LIN_SH_HAD128_F16;
             out_stages[0].gx = p.in_dim / 128U;
             out_stages[0].gy = rows;
             out_stages[0].gz = 1U;
             out_stages[0].push_const_size = sizeof(h0);
             memcpy(out_stages[0].push_const, &h0, sizeof(h0));
 
-            /* Stage 1: W_rot[N, K] F16 = reconstruct(trellis) */
-            exl3_spv_reconstruct_args ra = {
+            /* Stage 1: Fused on-the-fly dequant + CoopMat F16 GEMM + svh * H_128(y) + bias */
+            exl3_spv_gemm_coopmat_args ga = {
+                .xh_f16_addr = xh_bda,
                 .trellis_addr = ctx->input_bda[1],
-                .out_f16_addr = w_bda,
+                .svh_addr = ctx->input_bda[3],
+                .bias_addr = bias_bda,
+                .y_addr = ctx->output_bda[0],
+                .rows = rows,
                 .in_dim = p.in_dim,
                 .out_dim = p.out_dim,
+                .y_stride = y_stride,
                 .k2 = p.k2,
                 .cb = p.cb,
-            };
-            out_stages[1].shader_index = EXL3_LIN_SH_RECON_F16;
-            out_stages[1].gx = p.out_dim / 128U;
-            out_stages[1].gy = p.in_dim / 16U;
-            out_stages[1].gz = 1U;
-            out_stages[1].push_const_size = sizeof(ra);
-            memcpy(out_stages[1].push_const, &ra, sizeof(ra));
-
-            /* Stage 2: y = xh @ W_rot^T via built-in CoopMat F16 GEMM */
-            velri_ext_gemm_f32x_f16w_args ga = {
-                .x = xh_bda,
-                .w = w_bda,
-                .bias = 0ULL,
-                .y = ctx->output_bda[0],
-                .rows = rows,
-                .m = p.out_dim,
-                .k = p.in_dim,
-                .x_stride = p.in_dim,
-                .w_stride = p.in_dim,
-                .y_stride = y_stride,
-                .flags = 0U,
-                .pad = 0U,
-            };
-            out_stages[2].shader_index = VELRI_EXT_SPIRV_BUILTIN_GEMM_F32X_F16W;
-            out_stages[2].gx = (p.out_dim + 63U) / 64U;
-            out_stages[2].gy = (rows + 63U) / 64U;
-            out_stages[2].gz = 1U;
-            out_stages[2].push_const_size = sizeof(ga);
-            memcpy(out_stages[2].push_const, &ga, sizeof(ga));
-
-            /* Stage 3: y = svh * H_128(y) [+ bias] (in-place) */
-            exl3_spv_had128_args h1 = {
-                .in_addr = ctx->output_bda[0],
-                .scale_addr = ctx->input_bda[3],
-                .bias_addr = bias_bda,
-                .out_addr = ctx->output_bda[0],
-                .rows = rows,
-                .dim = p.out_dim,
-                .in_stride = y_stride,
-                .out_stride = y_stride,
-                .mode = 1U,
                 .flags = has_bias ? EXL3_FLAG_HAS_BIAS : 0U,
             };
-            out_stages[3].shader_index = EXL3_LIN_SH_HAD128;
-            out_stages[3].gx = p.out_dim / 128U;
-            out_stages[3].gy = rows;
-            out_stages[3].gz = 1U;
-            out_stages[3].push_const_size = sizeof(h1);
-            memcpy(out_stages[3].push_const, &h1, sizeof(h1));
+            out_stages[1].shader_index = EXL3_LIN_SH_GEMM_COOPMAT;
+            out_stages[1].gx = p.out_dim / 128U;
+            out_stages[1].gy = (rows + 63U) / 64U;
+            out_stages[1].gz = 1U;
+            out_stages[1].push_const_size = sizeof(ga);
+            memcpy(out_stages[1].push_const, &ga, sizeof(ga));
 
-            *out_num_stages = 4U;
-            *out_scratch_used = xh_b + w_b;
+            *out_num_stages = 2U;
+            *out_scratch_used = xh_b;
             return VELRI_OK;
         }
     }
 
-    /* Path B: Fast `mul1` INT8 residual `dotPacked4x8EXT` GEMV (GDDR7 STREAM ceiling). */
-    if (p.cb == EXL3_CB_MUL1 && ctx->allow_scratch &&
-        (ctx->caps.caps_mask & VELRI_EXT_SPIRV_CAP_INT_DOT) != 0U) {
-        const size_t splat_b = exl3_align256((size_t)rows * (size_t)p.in_dim * sizeof(uint32_t));
-        const size_t rmeta_b = exl3_align256((size_t)rows * 16U);
-        const size_t kbsum_b = exl3_align256((size_t)rows * (size_t)(p.in_dim / 128U) * 8U);
-        const size_t q_b = splat_b * 2U + rmeta_b + kbsum_b;
-        if (q_b <= ctx->scratch_bytes) {
-            const uint64_t x1_bda = ctx->scratch_bda;
-            const uint64_t x2_bda = x1_bda + (uint64_t)splat_b;
-            const uint64_t rmeta_bda = x2_bda + (uint64_t)splat_b;
-            const uint64_t kbsum_bda = rmeta_bda + (uint64_t)rmeta_b;
-            const size_t rem = ctx->scratch_bytes - q_b;
-            const bool use_k4w = (p.k2 == 8U);
-            const uint32_t cols_wg = use_k4w ? 256U : 128U;
-            const uint32_t sk = exl3_choose_split_k(rows, p.in_dim, p.out_dim, cols_wg, rem);
-            const size_t part_b =
-                (sk > 1U) ? exl3_align256((size_t)sk * (size_t)rows * (size_t)p.out_dim * sizeof(float))
-                          : 0U;
-            const uint64_t part_bda = kbsum_bda + (uint64_t)kbsum_b;
+    /* Path B: Fast `mul1` inline-H_128 INT8 residual `dotPacked4x8EXT` GEMV (GDDR7 STREAM). */
+    if (p.cb == EXL3_CB_MUL1 && (ctx->caps.caps_mask & VELRI_EXT_SPIRV_CAP_INT_DOT) != 0U) {
+        uint32_t sh_idx = EXL3_LIN_SH_GEMV_MUL1;
+        if (p.k2 == 8U) {
+            sh_idx = EXL3_LIN_SH_GEMV_MUL1_K4W;
+        } else if (p.k2 == 7U) {
+            sh_idx = EXL3_LIN_SH_GEMV_MUL1_K35W;
+        } else if (p.k2 == 6U) {
+            sh_idx = EXL3_LIN_SH_GEMV_MUL1_K3W;
+        }
+        const uint32_t cols_wg = 128U;
+        const uint32_t sk =
+            ctx->allow_scratch
+                ? exl3_choose_split_k(rows, p.in_dim, p.out_dim, cols_wg, ctx->scratch_bytes)
+                : 1U;
+        const size_t part_b =
+            (sk > 1U) ? exl3_align256((size_t)sk * (size_t)rows * (size_t)p.out_dim * sizeof(float))
+                      : 0U;
+        const size_t ctr_need = (size_t)rows * (size_t)(p.out_dim / 128U) * sizeof(uint32_t);
+        const bool use_atomic_sk =
+            (sk > 1U) && (ctx->atomic_counters_bda != 0ULL) &&
+            (ctr_need <= ctx->atomic_counters_bytes);
 
-            exl3_spv_had128_quant_args qa = {
-                .x_addr = ctx->input_bda[0],
-                .suh_addr = ctx->input_bda[2],
-                .x1_splat_addr = x1_bda,
-                .x2_splat_addr = x2_bda,
-                .row_meta_addr = rmeta_bda,
-                .kb_sums_addr = kbsum_bda,
-                .rows = rows,
-                .in_dim = p.in_dim,
-                .x_stride = x_stride,
-                .pad = 0U,
-            };
-            out_stages[0].shader_index = EXL3_LIN_SH_HAD_QUANT;
-            out_stages[0].gx = 1U;
-            out_stages[0].gy = rows;
-            out_stages[0].gz = 1U;
-            out_stages[0].push_const_size = sizeof(qa);
-            memcpy(out_stages[0].push_const, &qa, sizeof(qa));
+        exl3_spv_gemv_mul1_args ma = {
+            .x_addr = ctx->input_bda[0],
+            .suh_addr = ctx->input_bda[2],
+            .trellis_addr = ctx->input_bda[1],
+            .svh_addr = ctx->input_bda[3],
+            .bias_addr = bias_bda,
+            .y_addr = ctx->output_bda[0],
+            .partials_addr = (sk > 1U) ? ctx->scratch_bda : 0ULL,
+            .counters_addr = use_atomic_sk ? ctx->atomic_counters_bda : 0ULL,
+            .rows = rows,
+            .in_dim = p.in_dim,
+            .out_dim = p.out_dim,
+            .x_stride = x_stride,
+            .y_stride = y_stride,
+            .k2 = p.k2,
+            .split_k = sk,
+            .flags = EXL3_FLAG_RESIDUAL_I8 | (has_bias ? EXL3_FLAG_HAS_BIAS : 0U),
+        };
+        out_stages[0].shader_index = sh_idx;
+        out_stages[0].gx = (p.out_dim + cols_wg - 1U) / cols_wg;
+        out_stages[0].gy = rows;
+        out_stages[0].gz = sk;
+        out_stages[0].push_const_size = sizeof(ma);
+        memcpy(out_stages[0].push_const, &ma, sizeof(ma));
 
-            exl3_spv_gemv_mul1_args ma = {
-                .x1_splat_addr = x1_bda,
-                .x2_splat_addr = x2_bda,
-                .row_meta_addr = rmeta_bda,
-                .kb_sums_addr = kbsum_bda,
-                .trellis_addr = ctx->input_bda[1],
+        if (sk > 1U && !use_atomic_sk) {
+            exl3_spv_splitk_reduce_args ra = {
+                .partials_addr = ctx->scratch_bda,
                 .svh_addr = ctx->input_bda[3],
                 .bias_addr = bias_bda,
-                .y_addr = (sk > 1U) ? part_bda : ctx->output_bda[0],
+                .y_addr = ctx->output_bda[0],
                 .rows = rows,
-                .in_dim = p.in_dim,
                 .out_dim = p.out_dim,
                 .y_stride = y_stride,
-                .k2 = p.k2,
                 .split_k = sk,
-                .flags = EXL3_FLAG_RESIDUAL_I8 | (has_bias ? EXL3_FLAG_HAS_BIAS : 0U),
+                .flags = has_bias ? EXL3_FLAG_HAS_BIAS : 0U,
                 .pad = 0U,
             };
-            out_stages[1].shader_index =
-                use_k4w ? EXL3_LIN_SH_GEMV_MUL1_K4W : EXL3_LIN_SH_GEMV_MUL1;
-            out_stages[1].gx = (p.out_dim + cols_wg - 1U) / cols_wg;
+            out_stages[1].shader_index = EXL3_LIN_SH_SPLITK_RED;
+            out_stages[1].gx = p.out_dim / 128U;
             out_stages[1].gy = rows;
-            out_stages[1].gz = sk;
-            out_stages[1].push_const_size = sizeof(ma);
-            memcpy(out_stages[1].push_const, &ma, sizeof(ma));
-
-            if (sk > 1U) {
-                exl3_spv_splitk_reduce_args ra = {
-                    .partials_addr = part_bda,
-                    .svh_addr = ctx->input_bda[3],
-                    .bias_addr = bias_bda,
-                    .y_addr = ctx->output_bda[0],
-                    .rows = rows,
-                    .out_dim = p.out_dim,
-                    .y_stride = y_stride,
-                    .split_k = sk,
-                    .flags = has_bias ? EXL3_FLAG_HAS_BIAS : 0U,
-                    .pad = 0U,
-                };
-                out_stages[2].shader_index = EXL3_LIN_SH_SPLITK_RED;
-                out_stages[2].gx = p.out_dim / 128U;
-                out_stages[2].gy = rows;
-                out_stages[2].gz = 1U;
-                out_stages[2].push_const_size = sizeof(ra);
-                memcpy(out_stages[2].push_const, &ra, sizeof(ra));
-                *out_num_stages = 3U;
-            } else {
-                *out_num_stages = 2U;
-            }
-            *out_scratch_used = q_b + part_b;
-            return VELRI_OK;
+            out_stages[1].gz = 1U;
+            out_stages[1].push_const_size = sizeof(ra);
+            memcpy(out_stages[1].push_const, &ra, sizeof(ra));
+            *out_num_stages = 2U;
+        } else {
+            *out_num_stages = 1U;
         }
+        *out_scratch_used = part_b;
+        return VELRI_OK;
     }
 
     /* Path C: General FP32 GEMV (`mcg`, `3inst`, or `mul1` without INT_DOT / scratch). */
@@ -834,7 +798,9 @@ enum {
     EXL3_MOE_SH_MUL1 = 0,
     EXL3_MOE_SH_FP = 1,
     EXL3_MOE_SH_REDUCE = 2,
-    EXL3_MOE_SH_COUNT = 3
+    EXL3_MOE_SH_PREFILL_GROUP = 3,
+    EXL3_MOE_SH_PREFILL_CM = 4,
+    EXL3_MOE_SH_COUNT = 5
 };
 
 static const velri_ext_spirv_shader k_exl3_moe_shaders[EXL3_MOE_SH_COUNT] = {
@@ -859,6 +825,21 @@ static const velri_ext_spirv_shader k_exl3_moe_shaders[EXL3_MOE_SH_COUNT] = {
             .spirv_bytes = sizeof(spv_exl3_moe_reduce_f32),
             .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32,
         },
+    [EXL3_MOE_SH_PREFILL_GROUP] =
+        {
+            .entry_name = "main",
+            .spirv_words = spv_exl3_moe_prefill_group,
+            .spirv_bytes = sizeof(spv_exl3_moe_prefill_group),
+            .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32,
+        },
+    [EXL3_MOE_SH_PREFILL_CM] =
+        {
+            .entry_name = "main",
+            .spirv_words = spv_exl3_moe_prefill_coopmat_f16,
+            .spirv_bytes = sizeof(spv_exl3_moe_prefill_coopmat_f16),
+            .req_caps = VELRI_EXT_SPIRV_CAP_SUBGROUP_32 | VELRI_EXT_SPIRV_CAP_COOPMAT_F16 |
+                        VELRI_EXT_SPIRV_CAP_FP16_INT8 | VELRI_EXT_SPIRV_CAP_INT_DOT,
+        },
 };
 
 static uint32_t exl3_choose_moe_split_k(uint32_t active_t, uint32_t r_count, uint32_t in_dim,
@@ -867,15 +848,15 @@ static uint32_t exl3_choose_moe_split_k(uint32_t active_t, uint32_t r_count, uin
         return 1U;
     }
     const uint32_t k_blocks = in_dim / 128U;
-    if (k_blocks < 4U) {
+    if (k_blocks < 2U) {
         return 1U;
     }
     const uint32_t base_wgs = (out_dim / 128U) * active_t * r_count;
     uint32_t sk = 1U;
-    if (base_wgs < 384U) {
-        uint32_t want = (384U + base_wgs - 1U) / base_wgs;
+    if (base_wgs < 512U) {
+        uint32_t want = (512U + base_wgs - 1U) / base_wgs;
         if (want > 8U) want = 8U;
-        if (want > k_blocks / 2U) want = k_blocks / 2U;
+        if (want > k_blocks) want = k_blocks;
         uint32_t p2 = 1U;
         while (p2 * 2U <= want) {
             p2 <<= 1U;
@@ -912,12 +893,29 @@ static velri_status exl3_spv_moe_query(const velri_resolved_op *op,
             return VELRI_ERR_UNSUPPORTED;
         }
     }
-    uint32_t sk1 = exl3_choose_moe_split_k(1U, (uint32_t)r_dim, p.in_dim, p.out_dim,
-                                           caps->max_scratch_bytes);
-    if (sk1 > 1U) {
-        size_t sk_b = exl3_align256(r_dim * (size_t)sk1 * (size_t)p.out_dim * sizeof(float));
-        if (sk_b <= caps->max_scratch_bytes && sk_b > need) {
-            need = sk_b;
+    const uint32_t max_dec_t = (max_t < 7U) ? (uint32_t)max_t : 7U;
+    for (uint32_t t = 1U; t <= max_dec_t; ++t) {
+        uint32_t sk = exl3_choose_moe_split_k(t, (uint32_t)r_dim, p.in_dim, p.out_dim,
+                                              caps->max_scratch_bytes);
+        if (sk > 1U) {
+            size_t sk_b = exl3_align256((size_t)t * r_dim * (size_t)sk * (size_t)p.out_dim *
+                                        sizeof(float));
+            if (sk_b <= caps->max_scratch_bytes && sk_b > need) {
+                need = sk_b;
+            }
+        }
+    }
+    const uint32_t cm_req = VELRI_EXT_SPIRV_CAP_COOPMAT_F16 | VELRI_EXT_SPIRV_CAP_FP16_INT8 |
+                            VELRI_EXT_SPIRV_CAP_INT_DOT;
+    if (max_t >= 8U && p.num_experts <= 512U && (caps->caps_mask & cm_req) == cm_req) {
+        size_t off_b = exl3_align256(((size_t)p.num_experts + 1U) * sizeof(uint32_t));
+        size_t sp_b = exl3_align256(max_t * r_dim * sizeof(uint32_t));
+        size_t part_b = ((p.flags & EXL3_FLAG_REDUCE_SUM) != 0U)
+                            ? exl3_align256(max_t * r_dim * (size_t)p.out_dim * sizeof(float))
+                            : 0U;
+        size_t pf_b = off_b + sp_b + part_b;
+        if (pf_b <= caps->max_scratch_bytes && pf_b > need) {
+            need = pf_b;
         }
     }
     if (out_scratch_bytes) *out_scratch_bytes = need;
@@ -939,6 +937,109 @@ static velri_status exl3_spv_moe_encode(const velri_ext_spirv_encode_ctx *ctx,
     const bool x_is_3d = (p.flags & EXL3_FLAG_X_IS_3D) != 0U;
     const bool has_w = op->input_present[2];
     const uint32_t flags = p.flags | (has_w ? EXL3_FLAG_HAS_WEIGHTS : 0U);
+    const uint32_t n_blocks = p.out_dim / 128U;
+    const uint64_t svh_bda =
+        ctx->input_bda[4] + (uint64_t)p.num_experts * (uint64_t)p.in_dim * sizeof(uint16_t);
+
+    /* Fast Token-Grouped Batched Expert CoopMat F16 Prefill (`active_t >= 8`, `E <= 512`). */
+    const uint32_t cm_req = VELRI_EXT_SPIRV_CAP_COOPMAT_F16 | VELRI_EXT_SPIRV_CAP_FP16_INT8 |
+                            VELRI_EXT_SPIRV_CAP_INT_DOT;
+    if (active_t >= 8U && p.num_experts <= 512U && ctx->allow_scratch &&
+        (ctx->caps.caps_mask & cm_req) == cm_req) {
+        const size_t off_b = exl3_align256(((size_t)p.num_experts + 1U) * sizeof(uint32_t));
+        const size_t sp_b = exl3_align256((size_t)active_t * (size_t)r_count * sizeof(uint32_t));
+        const size_t part_b = reduce_sum ? exl3_align256((size_t)active_t * (size_t)r_count *
+                                                         (size_t)p.out_dim * sizeof(float))
+                                         : 0U;
+        if (off_b + sp_b + part_b <= ctx->scratch_bytes) {
+            const uint64_t off_bda = ctx->scratch_bda;
+            const uint64_t sp_bda = off_bda + (uint64_t)off_b;
+            const uint64_t y_or_part_bda =
+                reduce_sum ? (sp_bda + (uint64_t)sp_b) : ctx->output_bda[0];
+
+            exl3_spv_moe_group_args ga = {
+                .topk_ids_addr = ctx->input_bda[1],
+                .offsets_addr = off_bda,
+                .sorted_pairs_addr = sp_bda,
+                .y_or_part_addr = y_or_part_bda,
+                .active_t = active_t,
+                .r_count = r_count,
+                .num_experts = p.num_experts,
+                .out_dim = p.out_dim,
+                .idx_stride = (uint32_t)op->inputs[1].strides[0],
+                .y_t_stride = (uint32_t)op->outputs[0].strides[0],
+                .y_r_stride = reduce_sum ? 0U : (uint32_t)op->outputs[0].strides[1],
+                .flags = flags,
+            };
+            out_stages[0].shader_index = EXL3_MOE_SH_PREFILL_GROUP;
+            out_stages[0].gx = 1U;
+            out_stages[0].gy = 1U;
+            out_stages[0].gz = 1U;
+            out_stages[0].push_const_size = sizeof(ga);
+            memcpy(out_stages[0].push_const, &ga, sizeof(ga));
+
+            exl3_spv_moe_prefill_args pa = {
+                .x_addr = ctx->input_bda[0],
+                .topk_w_addr = has_w ? ctx->input_bda[2] : 0ULL,
+                .trellis_stack_addr = ctx->input_bda[3],
+                .suh_stack_addr = ctx->input_bda[4],
+                .meta_addr = ctx->input_bda[5],
+                .offsets_addr = off_bda,
+                .sorted_pairs_addr = sp_bda,
+                .y_or_part_addr = y_or_part_bda,
+                .active_t = active_t,
+                .r_count = r_count,
+                .num_experts = p.num_experts,
+                .in_dim = p.in_dim,
+                .out_dim = p.out_dim,
+                .x_t_stride = (uint32_t)op->inputs[0].strides[0],
+                .x_r_stride = x_is_3d ? (uint32_t)op->inputs[0].strides[1] : 0U,
+                .wt_stride = has_w ? (uint32_t)op->inputs[2].strides[0] : 0U,
+                .y_t_stride = (uint32_t)op->outputs[0].strides[0],
+                .y_r_stride = reduce_sum ? 0U : (uint32_t)op->outputs[0].strides[1],
+                .flags = flags,
+                .pad = 0U,
+            };
+            out_stages[1].shader_index = EXL3_MOE_SH_PREFILL_CM;
+            out_stages[1].gx = n_blocks;
+            out_stages[1].gy = p.num_experts;
+            out_stages[1].gz = 1U;
+            out_stages[1].push_const_size = sizeof(pa);
+            memcpy(out_stages[1].push_const, &pa, sizeof(pa));
+
+            if (reduce_sum) {
+                exl3_spv_moe_reduce_args ra = {
+                    .partials_addr = y_or_part_bda,
+                    .topk_ids_addr = ctx->input_bda[1],
+                    .topk_w_addr = has_w ? ctx->input_bda[2] : 0ULL,
+                    .svh_stack_addr = svh_bda,
+                    .y_addr = ctx->output_bda[0],
+                    .active_t = active_t,
+                    .r_count = r_count,
+                    .num_experts = p.num_experts,
+                    .out_dim = p.out_dim,
+                    .idx_stride = (uint32_t)op->inputs[1].strides[0],
+                    .wt_stride = has_w ? (uint32_t)op->inputs[2].strides[0] : 0U,
+                    .y_t_stride = (uint32_t)op->outputs[0].strides[0],
+                    .y_r_stride = 0U,
+                    .split_k = 1U,
+                    .flags = flags,
+                };
+                out_stages[2].shader_index = EXL3_MOE_SH_REDUCE;
+                out_stages[2].gx = n_blocks;
+                out_stages[2].gy = active_t;
+                out_stages[2].gz = 1U;
+                out_stages[2].push_const_size = sizeof(ra);
+                memcpy(out_stages[2].push_const, &ra, sizeof(ra));
+                *out_num_stages = 3U;
+            } else {
+                *out_num_stages = 2U;
+            }
+            *out_scratch_used = off_b + sp_b + part_b;
+            return VELRI_OK;
+        }
+    }
+
     const uint32_t sh_idx =
         ((ctx->caps.caps_mask & VELRI_EXT_SPIRV_CAP_INT_DOT) != 0U) ? EXL3_MOE_SH_MUL1
                                                                     : EXL3_MOE_SH_FP;
@@ -949,33 +1050,31 @@ static velri_status exl3_spv_moe_encode(const velri_ext_spirv_encode_ctx *ctx,
                             : 1U;
     const bool need_reduce = reduce_sum || (sk > 1U);
     size_t scratch_used = 0U;
-    uint64_t y_stage0 = ctx->output_bda[0];
-    uint32_t y_t_stride0 = (uint32_t)op->outputs[0].strides[0];
-    uint32_t y_r_stride0 = reduce_sum ? p.out_dim : (uint32_t)op->outputs[0].strides[1];
     if (need_reduce) {
         scratch_used = exl3_align256((size_t)active_t * (size_t)r_count * (size_t)sk *
                                      (size_t)p.out_dim * sizeof(float));
         if (!ctx->allow_scratch || scratch_used > ctx->scratch_bytes) {
             return VELRI_ERR_UNSUPPORTED;
         }
-        y_stage0 = ctx->scratch_bda;
-        y_t_stride0 = r_count * p.out_dim;
-        y_r_stride0 = p.out_dim;
     }
+    const size_t ctr_need =
+        (size_t)active_t * (size_t)(reduce_sum ? 1U : r_count) * (size_t)n_blocks * sizeof(uint32_t);
+    const bool use_atomic_red =
+        need_reduce && (sh_idx == EXL3_MOE_SH_MUL1) && (ctx->atomic_counters_bda != 0ULL) &&
+        (ctr_need <= ctx->atomic_counters_bytes);
 
-    const uint64_t svh_bda =
-        ctx->input_bda[4] + (uint64_t)p.num_experts * (uint64_t)p.in_dim * sizeof(uint16_t);
     exl3_spv_moe_args ma = {
         .x_addr = ctx->input_bda[0],
         .topk_ids_addr = ctx->input_bda[1],
         .topk_w_addr = has_w ? ctx->input_bda[2] : 0ULL,
         .trellis_stack_addr = ctx->input_bda[3],
         .suh_stack_addr = ctx->input_bda[4],
-        .svh_stack_addr = svh_bda,
         .meta_addr = ctx->input_bda[5],
-        .y_addr = y_stage0,
+        .y_addr = ctx->output_bda[0],
+        .partials_addr = need_reduce ? ctx->scratch_bda : 0ULL,
+        .counters_addr = use_atomic_red ? ctx->atomic_counters_bda : 0ULL,
         .active_t = active_t,
-        .r_count = r_count,
+        .r_sk_packed = (r_count & 0xFFFFU) | ((sk & 0xFFFFU) << 16U),
         .num_experts = p.num_experts,
         .in_dim = p.in_dim,
         .out_dim = p.out_dim,
@@ -983,21 +1082,20 @@ static velri_status exl3_spv_moe_encode(const velri_ext_spirv_encode_ctx *ctx,
         .x_r_stride = x_is_3d ? (uint32_t)op->inputs[0].strides[1] : 0U,
         .idx_stride = (uint32_t)op->inputs[1].strides[0],
         .wt_stride = has_w ? (uint32_t)op->inputs[2].strides[0] : 0U,
-        .y_t_stride = y_t_stride0,
-        .y_r_stride = y_r_stride0,
-        .split_k = sk,
+        .y_t_stride = (uint32_t)op->outputs[0].strides[0],
+        .y_r_stride = reduce_sum ? 0U : (uint32_t)op->outputs[0].strides[1],
         .flags = flags,
     };
     out_stages[0].shader_index = sh_idx;
-    out_stages[0].gx = p.out_dim / 128U;
+    out_stages[0].gx = n_blocks;
     out_stages[0].gy = active_t;
     out_stages[0].gz = r_count * sk;
     out_stages[0].push_const_size = sizeof(ma);
     memcpy(out_stages[0].push_const, &ma, sizeof(ma));
 
-    if (need_reduce) {
+    if (need_reduce && !use_atomic_red) {
         exl3_spv_moe_reduce_args ra = {
-            .partials_addr = y_stage0,
+            .partials_addr = ctx->scratch_bda,
             .topk_ids_addr = ctx->input_bda[1],
             .topk_w_addr = has_w ? ctx->input_bda[2] : 0ULL,
             .svh_stack_addr = svh_bda,
@@ -1014,7 +1112,7 @@ static velri_status exl3_spv_moe_encode(const velri_ext_spirv_encode_ctx *ctx,
             .flags = flags,
         };
         out_stages[1].shader_index = EXL3_MOE_SH_REDUCE;
-        out_stages[1].gx = p.out_dim / 128U;
+        out_stages[1].gx = n_blocks;
         out_stages[1].gy = active_t;
         out_stages[1].gz = reduce_sum ? 1U : r_count;
         out_stages[1].push_const_size = sizeof(ra);

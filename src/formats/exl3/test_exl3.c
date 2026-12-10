@@ -928,6 +928,415 @@ static void test_moe_exl3_parity(velri_context *vl_ctx) {
     free(w_ref);
 }
 
+/* ---- Test 3b: MoE Prefill CoopMat (T=20 >= 8, multi-batch >16, k2=6/7/8/16, mcg/3inst, OOB),
+ *               MoE atomic split_k==1 red_sum==1, and 3-way Wave-Disjoint Parallel EXL3 Linear ---- */
+static void test_moe_prefill_and_wave_disjoint(velri_context *vl_ctx) {
+    velri_ext_op_id moe_id = VELRI_EXT_OP_INVALID_ID;
+    velri_ext_op_id lin_id = VELRI_EXT_OP_INVALID_ID;
+    CHECK(velri_context_find_ext_op(vl_ctx, VELRI_EXL3_MOE_EXT_OP_NAME, &moe_id) == VELRI_OK,
+          "find exl3.moe_linear");
+    CHECK(velri_context_find_ext_op(vl_ctx, VELRI_EXL3_LINEAR_EXT_OP_NAME, &lin_id) == VELRI_OK,
+          "find exl3.linear");
+
+    const uint32_t num_experts = 6U;
+    const uint32_t in_dim = 256U;
+    const uint32_t out_dim = 128U;
+    const uint32_t active_t = 20U;
+    const uint32_t r_count = 3U;
+
+    const uint32_t k2_e[6] = {6U, 7U, 8U, 16U, 6U, 8U};
+    const uint32_t cb_e[6] = {EXL3_CB_MUL1, EXL3_CB_MUL1, EXL3_CB_MUL1,
+                              EXL3_CB_MUL1, EXL3_CB_MCG,  EXL3_CB_3INST};
+
+    exl3_moe_expert_meta meta[6];
+    size_t total_tr = 0U;
+    for (uint32_t e = 0U; e < num_experts; ++e) {
+        meta[e].trellis_byte_off = (uint64_t)total_tr;
+        meta[e].k2 = k2_e[e];
+        meta[e].cb = cb_e[e];
+        total_tr += (size_t)(in_dim / 16U) * (size_t)(out_dim / 16U) * exl3_tile_bytes(k2_e[e]);
+    }
+    uint8_t *tr_stack = (uint8_t *)malloc(total_tr);
+    uint16_t *suh_stack = (uint16_t *)malloc((size_t)num_experts * in_dim * sizeof(uint16_t));
+    uint16_t *svh_stack = (uint16_t *)malloc((size_t)num_experts * out_dim * sizeof(uint16_t));
+    float *w_ref = (float *)malloc((size_t)num_experts * out_dim * in_dim * sizeof(float));
+    CHECK(tr_stack && suh_stack && svh_stack && w_ref, "oom");
+
+    for (uint32_t e = 0U; e < num_experts; ++e) {
+        size_t eb = (size_t)(in_dim / 16U) * (size_t)(out_dim / 16U) * exl3_tile_bytes(k2_e[e]);
+        uint16_t *tr_e = (uint16_t *)(tr_stack + meta[e].trellis_byte_off);
+        uint16_t *su_e = suh_stack + (size_t)e * in_dim;
+        uint16_t *sv_e = svh_stack + (size_t)e * out_dim;
+        fill_random_exl3_matrix(tr_e, eb / 2U, su_e, in_dim, sv_e, out_dim);
+        exl3_reconstruct_dense_f32(tr_e, su_e, sv_e, in_dim, out_dim, k2_e[e], cb_e[e],
+                                   w_ref + (size_t)e * out_dim * in_dim);
+    }
+
+    const size_t scales_elems = (size_t)num_experts * ((size_t)in_dim + (size_t)out_dim);
+    uint16_t *scales_stack = (uint16_t *)malloc(scales_elems * sizeof(uint16_t));
+    CHECK(scales_stack != nullptr, "oom");
+    memcpy(scales_stack, suh_stack, (size_t)num_experts * in_dim * sizeof(uint16_t));
+    memcpy(scales_stack + (size_t)num_experts * in_dim, svh_stack,
+           (size_t)num_experts * out_dim * sizeof(uint16_t));
+
+    float *x2d = (float *)malloc((size_t)active_t * in_dim * sizeof(float));
+    float *x3d = (float *)malloc((size_t)active_t * r_count * in_dim * sizeof(float));
+    int32_t *ids = (int32_t *)malloc((size_t)active_t * r_count * sizeof(int32_t));
+    float *wts = (float *)malloc((size_t)active_t * r_count * sizeof(float));
+    float *y_unred_ref = (float *)calloc((size_t)active_t * r_count * out_dim, sizeof(float));
+    float *y_red_ref = (float *)calloc((size_t)active_t * out_dim, sizeof(float));
+    CHECK(x2d && x3d && ids && wts && y_unred_ref && y_red_ref, "oom");
+
+    for (size_t i = 0U; i < (size_t)active_t * in_dim; ++i) x2d[i] = rng_f32(0.8f);
+    for (size_t i = 0U; i < (size_t)active_t * r_count * in_dim; ++i) x3d[i] = rng_f32(0.8f);
+    for (uint32_t t = 0U; t < active_t; ++t) {
+        /* Slot 0: always expert 0 (20 tokens -> triggers >16 multi-batch in prefill CoopMat!). */
+        ids[t * r_count + 0U] = (t == 19U) ? -1 : 0;
+        /* Slot 1: cycle through all 6 experts (k2=6,7,8,16,mcg,3inst) + OOB 99. */
+        ids[t * r_count + 1U] = (t == 11U) ? 99 : (int32_t)(t % num_experts);
+        /* Slot 2: exercises k2=16, mcg, 3inst heavily. */
+        ids[t * r_count + 2U] = (int32_t)((t + 3U) % num_experts);
+        wts[t * r_count + 0U] = 0.5f;
+        wts[t * r_count + 1U] = 0.3f;
+        wts[t * r_count + 2U] = 0.2f;
+    }
+
+    for (uint32_t t = 0U; t < active_t; ++t) {
+        for (uint32_t r = 0U; r < r_count; ++r) {
+            int32_t ei = ids[t * r_count + r];
+            if (ei < 0 || (uint32_t)ei >= num_experts) continue;
+            uint32_t e = (uint32_t)ei;
+            ref_dense_matmul(x2d + (size_t)t * in_dim, 1U,
+                             w_ref + (size_t)e * out_dim * in_dim, nullptr,
+                             y_unred_ref + (size_t)(t * r_count + r) * out_dim, in_dim, out_dim);
+            float tmp[128] = {0};
+            ref_dense_matmul(x3d + (size_t)(t * r_count + r) * in_dim, 1U,
+                             w_ref + (size_t)e * out_dim * in_dim, nullptr, tmp, in_dim, out_dim);
+            for (uint32_t c = 0U; c < out_dim; ++c) {
+                y_red_ref[t * out_dim + c] += tmp[c] * wts[t * r_count + r];
+            }
+        }
+    }
+
+    uint32_t ndev = velri_context_device_count(vl_ctx);
+    for (uint32_t d = 0U; d < ndev; ++d) {
+        velri_device_caps caps;
+        if (velri_context_device_caps(vl_ctx, d, &caps) != VELRI_OK) continue;
+        if (strstr(caps.device_name, "llvmpipe") != nullptr) continue;
+
+        const size_t id_dims[2] = {active_t, r_count};
+        const size_t tr_dims[1] = {total_tr};
+        const size_t sc_dims[1] = {scales_elems};
+        const size_t mt_dims[1] = {sizeof(meta)};
+        velri_plan_options popts = {.allow_host_fallback = false};
+
+        /* A1: MoE Prefill T=20 unreduced (x_is_3d=0, reduce_sum=0, multi-batch >16 + OOB) */
+        float *yu_dev = (float *)calloc((size_t)active_t * r_count * out_dim, sizeof(float));
+        CHECK(yu_dev != nullptr, "oom");
+        {
+            velri_graph *g = nullptr;
+            velri_builder *b = nullptr;
+            CHECK(velri_graph_create(&g) == VELRI_OK, "g");
+            CHECK(velri_b_create(g, d, d, &b) == VELRI_OK, "b");
+            const size_t x_dims[2] = {active_t, in_dim};
+            const size_t y_dims[3] = {active_t, r_count, out_dim};
+            velri_tensor tx = velri_b_input(b, VELRI_DTYPE_F32, 2U, x_dims);
+            velri_tensor tids = velri_b_input(b, VELRI_DTYPE_I32, 2U, id_dims);
+            velri_tensor ttr = velri_b_weight(b, 30U, VELRI_DTYPE_U8, 1U, tr_dims);
+            velri_tensor tsc = velri_b_weight(b, 31U, VELRI_DTYPE_F16, 1U, sc_dims);
+            velri_tensor tmt = velri_b_weight(b, 32U, VELRI_DTYPE_U8, 1U, mt_dims);
+            velri_tensor ty = velri_b_output(b, VELRI_DTYPE_F32, 3U, y_dims);
+            exl3_moe_op_params mp = {.num_experts = num_experts,
+                                     .in_dim = in_dim,
+                                     .out_dim = out_dim,
+                                     .flags = 0U};
+            velri_tensor ins[6] = {tx, tids, VELRI_TENSOR_NONE, ttr, tsc, tmt};
+            (void)velri_b_custom_op(b, moe_id, ins, 6U, ty, &mp, (uint32_t)sizeof(mp), true);
+            CHECK(velri_b_status(b) == VELRI_OK, "moe prefill unred");
+            velri_b_destroy(b);
+
+            velri_plan *plan = nullptr;
+            CHECK(velri_plan_prepare(vl_ctx, g, &popts, &plan) == VELRI_OK, "prep");
+            CHECK(velri_plan_bind_weight_host(plan, ttr.storage_id, tr_stack, total_tr) == VELRI_OK,
+                  "tr");
+            CHECK(velri_plan_bind_weight_host(plan, tsc.storage_id, scales_stack,
+                                              scales_elems * sizeof(uint16_t)) == VELRI_OK,
+                  "sc");
+            CHECK(velri_plan_bind_weight_host(plan, tmt.storage_id, meta, sizeof(meta)) == VELRI_OK,
+                  "mt");
+            velri_slot *slot = nullptr;
+            CHECK(velri_slot_create(plan, &slot) == VELRI_OK, "slot");
+            CHECK(velri_slot_bind_host(slot, tx.storage_id, x2d,
+                                       (size_t)active_t * in_dim * sizeof(float)) == VELRI_OK,
+                  "x");
+            CHECK(velri_slot_bind_host(slot, tids.storage_id, ids,
+                                       (size_t)active_t * r_count * sizeof(int32_t)) == VELRI_OK,
+                  "ids");
+            CHECK(velri_slot_bind_host(slot, ty.storage_id, yu_dev,
+                                       (size_t)active_t * r_count * out_dim * sizeof(float)) ==
+                      VELRI_OK,
+                  "y");
+            CHECK(velri_slot_run(slot, nullptr, nullptr) == VELRI_OK, "run");
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+        }
+        float rel_pu = rel_l2_err(yu_dev, y_unred_ref, (size_t)active_t * r_count * out_dim);
+        CHECK(rel_pu < 2e-3f, "MoE prefill unred dev=%u rel=%g", d, rel_pu);
+        free(yu_dev);
+
+        /* A2: MoE Prefill T=20 reduced (x_is_3d=1, reduce_sum=1, topk_w + OOB) */
+        float *yr_dev = (float *)calloc((size_t)active_t * out_dim, sizeof(float));
+        CHECK(yr_dev != nullptr, "oom");
+        {
+            velri_graph *g = nullptr;
+            velri_builder *b = nullptr;
+            CHECK(velri_graph_create(&g) == VELRI_OK, "g");
+            CHECK(velri_b_create(g, d, d, &b) == VELRI_OK, "b");
+            const size_t x_dims[3] = {active_t, r_count, in_dim};
+            const size_t y_dims[2] = {active_t, out_dim};
+            velri_tensor tx = velri_b_input(b, VELRI_DTYPE_F32, 3U, x_dims);
+            velri_tensor tids = velri_b_input(b, VELRI_DTYPE_I32, 2U, id_dims);
+            velri_tensor twts = velri_b_input(b, VELRI_DTYPE_F32, 2U, id_dims);
+            velri_tensor ttr = velri_b_weight(b, 33U, VELRI_DTYPE_U8, 1U, tr_dims);
+            velri_tensor tsc = velri_b_weight(b, 34U, VELRI_DTYPE_F16, 1U, sc_dims);
+            velri_tensor tmt = velri_b_weight(b, 35U, VELRI_DTYPE_U8, 1U, mt_dims);
+            velri_tensor ty = velri_b_output(b, VELRI_DTYPE_F32, 2U, y_dims);
+            exl3_moe_op_params mp = {.num_experts = num_experts,
+                                     .in_dim = in_dim,
+                                     .out_dim = out_dim,
+                                     .flags = EXL3_FLAG_X_IS_3D | EXL3_FLAG_REDUCE_SUM};
+            velri_tensor ins[6] = {tx, tids, twts, ttr, tsc, tmt};
+            (void)velri_b_custom_op(b, moe_id, ins, 6U, ty, &mp, (uint32_t)sizeof(mp), true);
+            CHECK(velri_b_status(b) == VELRI_OK, "moe prefill red");
+            velri_b_destroy(b);
+
+            velri_plan *plan = nullptr;
+            CHECK(velri_plan_prepare(vl_ctx, g, &popts, &plan) == VELRI_OK, "prep");
+            CHECK(velri_plan_bind_weight_host(plan, ttr.storage_id, tr_stack, total_tr) == VELRI_OK,
+                  "tr");
+            CHECK(velri_plan_bind_weight_host(plan, tsc.storage_id, scales_stack,
+                                              scales_elems * sizeof(uint16_t)) == VELRI_OK,
+                  "sc");
+            CHECK(velri_plan_bind_weight_host(plan, tmt.storage_id, meta, sizeof(meta)) == VELRI_OK,
+                  "mt");
+            velri_slot *slot = nullptr;
+            CHECK(velri_slot_create(plan, &slot) == VELRI_OK, "slot");
+            CHECK(velri_slot_bind_host(slot, tx.storage_id, x3d,
+                                       (size_t)active_t * r_count * in_dim * sizeof(float)) ==
+                      VELRI_OK,
+                  "x3d");
+            CHECK(velri_slot_bind_host(slot, tids.storage_id, ids,
+                                       (size_t)active_t * r_count * sizeof(int32_t)) == VELRI_OK,
+                  "ids");
+            CHECK(velri_slot_bind_host(slot, twts.storage_id, wts,
+                                       (size_t)active_t * r_count * sizeof(float)) == VELRI_OK,
+                  "wts");
+            CHECK(velri_slot_bind_host(slot, ty.storage_id, yr_dev,
+                                       (size_t)active_t * out_dim * sizeof(float)) == VELRI_OK,
+                  "y");
+            CHECK(velri_slot_run(slot, nullptr, nullptr) == VELRI_OK, "run");
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+        }
+        float rel_pr = rel_l2_err(yr_dev, y_red_ref, (size_t)active_t * out_dim);
+        CHECK(rel_pr < 2e-3f, "MoE prefill red dev=%u rel=%g", d, rel_pr);
+        free(yr_dev);
+
+        /* B: MoE Decode T=2 with k2=6 (wide K=3.0), k2=16 (>8 fallback), & split_k==1 atomic red */
+        {
+            const uint32_t dt = 2U;
+            const uint32_t din = 128U; /* k_blocks = 1 -> forces split_k == 1 with reduce_sum == 1! */
+            exl3_moe_expert_meta dmeta[2];
+            const uint32_t dk2[2] = {6U, 16U};
+            size_t dtr_tot = 0U;
+            for (uint32_t e = 0U; e < 2U; ++e) {
+                dmeta[e].trellis_byte_off = (uint64_t)dtr_tot;
+                dmeta[e].k2 = dk2[e];
+                dmeta[e].cb = EXL3_CB_MUL1;
+                dtr_tot += (size_t)(din / 16U) * (size_t)(out_dim / 16U) * exl3_tile_bytes(dk2[e]);
+            }
+            uint8_t *dtr = (uint8_t *)malloc(dtr_tot);
+            uint16_t *dsc = (uint16_t *)malloc(2U * (din + out_dim) * sizeof(uint16_t));
+            float *dwref = (float *)malloc(2U * out_dim * din * sizeof(float));
+            CHECK(dtr && dsc && dwref, "oom");
+            for (uint32_t e = 0U; e < 2U; ++e) {
+                size_t eb = (size_t)(din / 16U) * (size_t)(out_dim / 16U) * exl3_tile_bytes(dk2[e]);
+                uint16_t *tr_e = (uint16_t *)(dtr + dmeta[e].trellis_byte_off);
+                uint16_t *su_e = dsc + (size_t)e * din;
+                uint16_t *sv_e = dsc + 2U * din + (size_t)e * out_dim;
+                fill_random_exl3_matrix(tr_e, eb / 2U, su_e, din, sv_e, out_dim);
+                exl3_reconstruct_dense_f32(tr_e, su_e, sv_e, din, out_dim, dk2[e], EXL3_CB_MUL1,
+                                           dwref + (size_t)e * out_dim * din);
+            }
+            float dx[2 * 128];
+            for (size_t i = 0U; i < 2U * 128U; ++i) dx[i] = rng_f32(1.0f);
+            int32_t dids[4] = {0, 1, 1, -1};
+            float dwts[4] = {0.6f, 0.4f, 0.7f, 0.3f};
+            float dy_ref[2 * 128] = {0}, dy_dev[2 * 128] = {0};
+            for (uint32_t t = 0U; t < dt; ++t) {
+                for (uint32_t r = 0U; r < 2U; ++r) {
+                    if (dids[t * 2U + r] < 0) continue;
+                    uint32_t e = (uint32_t)dids[t * 2U + r];
+                    float tmp[128] = {0};
+                    ref_dense_matmul(dx + t * din, 1U, dwref + e * out_dim * din, nullptr, tmp, din,
+                                     out_dim);
+                    for (uint32_t c = 0U; c < out_dim; ++c) {
+                        dy_ref[t * out_dim + c] += tmp[c] * dwts[t * 2U + r];
+                    }
+                }
+            }
+            velri_graph *g = nullptr;
+            velri_builder *b = nullptr;
+            CHECK(velri_graph_create(&g) == VELRI_OK, "g");
+            CHECK(velri_b_create(g, d, d, &b) == VELRI_OK, "b");
+            const size_t xd[2] = {dt, din}, idd[2] = {dt, 2U}, yd[2] = {dt, out_dim};
+            const size_t trd[1] = {dtr_tot}, scd[1] = {2U * (din + out_dim)}, mtd[1] = {sizeof(dmeta)};
+            velri_tensor tx = velri_b_input(b, VELRI_DTYPE_F32, 2U, xd);
+            velri_tensor tids = velri_b_input(b, VELRI_DTYPE_I32, 2U, idd);
+            velri_tensor twts = velri_b_input(b, VELRI_DTYPE_F32, 2U, idd);
+            velri_tensor ttr = velri_b_weight(b, 40U, VELRI_DTYPE_U8, 1U, trd);
+            velri_tensor tsc = velri_b_weight(b, 41U, VELRI_DTYPE_F16, 1U, scd);
+            velri_tensor tmt = velri_b_weight(b, 42U, VELRI_DTYPE_U8, 1U, mtd);
+            velri_tensor ty = velri_b_output(b, VELRI_DTYPE_F32, 2U, yd);
+            exl3_moe_op_params mp = {
+                .num_experts = 2U, .in_dim = din, .out_dim = out_dim, .flags = EXL3_FLAG_REDUCE_SUM};
+            velri_tensor ins[6] = {tx, tids, twts, ttr, tsc, tmt};
+            (void)velri_b_custom_op(b, moe_id, ins, 6U, ty, &mp, (uint32_t)sizeof(mp), true);
+            CHECK(velri_b_status(b) == VELRI_OK, "moe sk1");
+            velri_b_destroy(b);
+            velri_plan *plan = nullptr;
+            CHECK(velri_plan_prepare(vl_ctx, g, &popts, &plan) == VELRI_OK, "prep");
+            CHECK(velri_plan_bind_weight_host(plan, ttr.storage_id, dtr, dtr_tot) == VELRI_OK, "tr");
+            CHECK(velri_plan_bind_weight_host(plan, tsc.storage_id, dsc,
+                                              2U * (din + out_dim) * sizeof(uint16_t)) == VELRI_OK,
+                  "sc");
+            CHECK(velri_plan_bind_weight_host(plan, tmt.storage_id, dmeta, sizeof(dmeta)) ==
+                      VELRI_OK,
+                  "mt");
+            velri_slot *slot = nullptr;
+            CHECK(velri_slot_create(plan, &slot) == VELRI_OK, "slot");
+            CHECK(velri_slot_bind_host(slot, tx.storage_id, dx, sizeof(dx)) == VELRI_OK, "dx");
+            CHECK(velri_slot_bind_host(slot, tids.storage_id, dids, sizeof(dids)) == VELRI_OK, "id");
+            CHECK(velri_slot_bind_host(slot, twts.storage_id, dwts, sizeof(dwts)) == VELRI_OK, "wt");
+            CHECK(velri_slot_bind_host(slot, ty.storage_id, dy_dev, sizeof(dy_dev)) == VELRI_OK, "y");
+            CHECK(velri_slot_run(slot, nullptr, nullptr) == VELRI_OK, "run");
+            float rel_sk1 = rel_l2_err(dy_dev, dy_ref, dt * out_dim);
+            CHECK(rel_sk1 < 2e-3f, "MoE sk=1 red_sum dev=%u rel=%g", d, rel_sk1);
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+            free(dtr);
+            free(dsc);
+            free(dwref);
+        }
+
+        /* C: 3-way Wave-Disjoint Parallel EXL3 Linear (Q/K/V style: k2=8, 7, 6 in one graph) */
+        {
+            const uint32_t win = 512U, wout = 256U;
+            const uint32_t wk2[3] = {8U, 7U, 6U};
+            float wx[512];
+            for (uint32_t i = 0U; i < win; ++i) wx[i] = rng_f32(1.0f);
+            uint16_t *wtr[3], *wsu[3], *wsv[3];
+            size_t wtr_b[3];
+            float *wy_ref[3], *wy_dev[3];
+            for (uint32_t q = 0U; q < 3U; ++q) {
+                wtr_b[q] = (size_t)(win / 16U) * (size_t)(wout / 16U) * exl3_tile_bytes(wk2[q]);
+                wtr[q] = (uint16_t *)malloc(wtr_b[q]);
+                wsu[q] = (uint16_t *)malloc(win * sizeof(uint16_t));
+                wsv[q] = (uint16_t *)malloc(wout * sizeof(uint16_t));
+                float *wd = (float *)malloc((size_t)wout * win * sizeof(float));
+                wy_ref[q] = (float *)calloc(wout, sizeof(float));
+                wy_dev[q] = (float *)calloc(wout, sizeof(float));
+                CHECK(wtr[q] && wsu[q] && wsv[q] && wd && wy_ref[q] && wy_dev[q], "oom");
+                fill_random_exl3_matrix(wtr[q], wtr_b[q] / 2U, wsu[q], win, wsv[q], wout);
+                exl3_reconstruct_dense_f32(wtr[q], wsu[q], wsv[q], win, wout, wk2[q], EXL3_CB_MUL1,
+                                           wd);
+                ref_dense_matmul(wx, 1U, wd, nullptr, wy_ref[q], win, wout);
+                free(wd);
+            }
+            velri_graph *g = nullptr;
+            velri_builder *b = nullptr;
+            CHECK(velri_graph_create(&g) == VELRI_OK, "g");
+            CHECK(velri_b_create(g, d, d, &b) == VELRI_OK, "b");
+            const size_t xd[2] = {1U, win}, yd[2] = {1U, wout}, sud[1] = {win}, svd[1] = {wout};
+            velri_tensor tx = velri_b_input(b, VELRI_DTYPE_F32, 2U, xd);
+            velri_tensor ttr[3], tsu[3], tsv[3], ty[3];
+            for (uint32_t q = 0U; q < 3U; ++q) {
+                const size_t trd[1] = {wtr_b[q]};
+                ttr[q] = velri_b_weight(b, 50U + q * 3U, VELRI_DTYPE_U8, 1U, trd);
+                tsu[q] = velri_b_weight(b, 51U + q * 3U, VELRI_DTYPE_F16, 1U, sud);
+                tsv[q] = velri_b_weight(b, 52U + q * 3U, VELRI_DTYPE_F16, 1U, svd);
+                ty[q] = velri_b_output(b, VELRI_DTYPE_F32, 2U, yd);
+                exl3_linear_op_params lp = {.in_dim = win,
+                                            .out_dim = wout,
+                                            .k2 = wk2[q],
+                                            .cb = EXL3_CB_MUL1,
+                                            .flags = 0U};
+                velri_tensor ins[5] = {tx, ttr[q], tsu[q], tsv[q], VELRI_TENSOR_NONE};
+                (void)velri_b_custom_op(b, lin_id, ins, 5U, ty[q], &lp, (uint32_t)sizeof(lp), true);
+            }
+            CHECK(velri_b_status(b) == VELRI_OK, "wave lin");
+            velri_b_destroy(b);
+            velri_plan *plan = nullptr;
+            CHECK(velri_plan_prepare(vl_ctx, g, &popts, &plan) == VELRI_OK, "prep");
+            for (uint32_t q = 0U; q < 3U; ++q) {
+                CHECK(velri_plan_bind_weight_host(plan, ttr[q].storage_id, wtr[q], wtr_b[q]) ==
+                          VELRI_OK,
+                      "tr");
+                CHECK(velri_plan_bind_weight_host(plan, tsu[q].storage_id, wsu[q],
+                                                  win * sizeof(uint16_t)) == VELRI_OK,
+                      "su");
+                CHECK(velri_plan_bind_weight_host(plan, tsv[q].storage_id, wsv[q],
+                                                  wout * sizeof(uint16_t)) == VELRI_OK,
+                      "sv");
+            }
+            velri_slot *slot = nullptr;
+            CHECK(velri_slot_create(plan, &slot) == VELRI_OK, "slot");
+            CHECK(velri_slot_bind_host(slot, tx.storage_id, wx, sizeof(wx)) == VELRI_OK, "wx");
+            for (uint32_t q = 0U; q < 3U; ++q) {
+                CHECK(velri_slot_bind_host(slot, ty[q].storage_id, wy_dev[q],
+                                           wout * sizeof(float)) == VELRI_OK,
+                      "wy");
+            }
+            /* Run twice to also verify self-resetting atomic counters return cleanly to 0! */
+            for (uint32_t rep = 0U; rep < 2U; ++rep) {
+                CHECK(velri_slot_run(slot, nullptr, nullptr) == VELRI_OK, "wave run");
+                for (uint32_t q = 0U; q < 3U; ++q) {
+                    float rel = rel_l2_err(wy_dev[q], wy_ref[q], wout);
+                    CHECK(rel < 2e-3f, "wave q=%u rep=%u dev=%u rel=%g", q, rep, d, rel);
+                }
+            }
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+            for (uint32_t q = 0U; q < 3U; ++q) {
+                free(wtr[q]);
+                free(wsu[q]);
+                free(wsv[q]);
+                free(wy_ref[q]);
+                free(wy_dev[q]);
+            }
+        }
+
+        printf("  [PASS] EXL3 MoE Prefill CoopMat (T=20, 6-exp mixed+OOB) + sk=1 atomic + 3-way wave on dev=%u (%s): unred=%.3e red=%.3e\n",
+               d, caps.device_name, rel_pu, rel_pr);
+    }
+
+    free(y_red_ref);
+    free(y_unred_ref);
+    free(wts);
+    free(ids);
+    free(x3d);
+    free(x2d);
+    free(scales_stack);
+    free(tr_stack);
+    free(suh_stack);
+    free(svh_stack);
+    free(w_ref);
+}
+
 /* ---- Test 4: Multi-shard index.json, model.language_model.* canonicalization & materialize_weight fallback ---- */
 static void test_multishard_and_materialize_fallback(void) {
     const char *dir = "/tmp/velri_test_exl3_multishard";
@@ -1349,6 +1758,7 @@ int main(void) {
 
     test_all_bitrates_cpu_and_devices(vl_ctx);
     test_moe_exl3_parity(vl_ctx);
+    test_moe_prefill_and_wave_disjoint(vl_ctx);
     velri_context_destroy(vl_ctx);
 
     test_multishard_and_materialize_fallback();

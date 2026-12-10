@@ -9,6 +9,12 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RwBuf {
     float v[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer F32CohBuf {
+    float v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32CohBuf {
+    uint v[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RoBuf {
     uint v[];
 };
@@ -49,6 +55,9 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer I32Vec2RwBuf
     ivec2 v[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U32Vec2RoBuf {
+    uvec2 v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32Vec2RwBuf {
     uvec2 v[];
 };
 
