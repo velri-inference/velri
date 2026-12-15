@@ -217,7 +217,8 @@ static inline void unpack_tile_states_16x16(const uint16_t *tile_u16, uint32_t k
         return;
     }
 
-    /* General integer K in {1, 2, 5, 6, 7, 8}. */
+    /* Integer K in {1, 2, 5, 6, 7, 8}. The extra 256 states below add exactly
+     * one tile: i1 is always in [words, 2*words), i0 can also be words-1. */
     const uint32_t bits = k2 >> 1U;
     for (uint32_t lane = 0U; lane < 32U; ++lane) {
         const uint32_t r0 = (lane & 3U) * 2U;
@@ -230,7 +231,7 @@ static inline void unpack_tile_states_16x16(const uint16_t *tile_u16, uint32_t k
             const uint32_t i0 = b0 >> 5U;
             const uint32_t i1 = (b1 - 1U) >> 5U;
             const uint32_t s0 = ((i1 + 1U) << 5U) - b1;
-            w[j] = fshift_r(wbuf[i1 % words], wbuf[i0 % words], s0) & 0xFFFFU;
+            w[j] = fshift_r(wbuf[i1 - words], wbuf[wrap_word(i0, words)], s0) & 0xFFFFU;
         }
         st[r0 + 0U][c0] = w[0];
         st[r0 + 1U][c0] = w[1];
@@ -440,11 +441,11 @@ static inline void accum_tile_fp_f32(const uint32_t st[16][16], const float *xh,
     }
 }
 
-/* Precomputed per-(k2, row) SIMD extraction tables for all `k2 <= 8` (`K = 1.0..4.0`).
- * Every 16-bit trellis state in a tile of `<= 32` uint32 words is extracted as:
+/* Precomputed per-(k2, row) SIMD extraction tables for all supported MUL1 rates.
+ * Every 16-bit trellis state in a tile of `<= 64` uint32 words is extracted as:
  *   `((w[idx_b] >> sh_r) | (w[idx_a] << sh_l)) & 0xFFFFu`
  * where on x86 AVX2/AVX-512 `sh_l = 32 - sh_r` shifts out to 0 when `sh_r == 0`. */
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) || defined(__AVX2__)
 typedef struct {
     alignas(64) uint32_t idx_a[16][16];
     alignas(64) uint32_t idx_b[16][16];
@@ -452,7 +453,7 @@ typedef struct {
     alignas(64) uint32_t sh_l[16][16];
 } exl3_simd_k2_lut;
 
-alignas(64) static exl3_simd_k2_lut g_exl3_lut[9];
+alignas(64) static exl3_simd_k2_lut g_exl3_lut[17];
 static atomic_int g_exl3_lut_state = 0; /* 0 = uninit, 1 = initing, 2 = ready */
 
 static void exl3_ensure_simd_lut(void) {
@@ -462,7 +463,7 @@ static void exl3_ensure_simd_lut(void) {
     int expected = 0;
     if (atomic_compare_exchange_strong_explicit(&g_exl3_lut_state, &expected, 1,
                                                 memory_order_acq_rel, memory_order_acquire)) {
-        for (uint32_t k2 = 2U; k2 <= 8U; ++k2) {
+        for (uint32_t k2 = 2U; k2 <= 16U; ++k2) {
             const uint32_t words = 4U * k2;
             const bool is_half = (k2 & 1U) != 0U;
             const uint32_t ka = k2 >> 1U;
@@ -502,13 +503,23 @@ static void exl3_ensure_simd_lut(void) {
 /* Compile-time specialized N-row direct AVX-512 tile kernel (explicit scalar ZMM registers so
  * the compiler NEVER spills accumulators to the stack!). */
 #if defined(__AVX512F__)
+/* The low five index bits select one word within a pair of registers. For wider
+ * tiles, bit 5 selects the second pair. Narrow tiles keep the single permute. */
+static inline __m512i exl3_select_word(__m512i v0, __m512i v1, __m512i v2, __m512i v3,
+                                        __m512i idx, bool wide) {
+    const __m512i lo = _mm512_permutex2var_epi32(v0, idx, v1);
+    if (!wide) return lo;
+    const __mmask16 upper = _mm512_test_epi32_mask(idx, _mm512_set1_epi32(32));
+    return _mm512_mask_blend_epi32(upper, lo, _mm512_permutex2var_epi32(v2, idx, v3));
+}
+
 #define EXL3_AVX512_UNPACK_P(r_idx)                                                                \
     const __m512i ib_ = _mm512_load_si512((const void *)lut->idx_b[(r_idx)]);                      \
     const __m512i ia_ = _mm512_load_si512((const void *)lut->idx_a[(r_idx)]);                      \
     const __m512i sr_ = _mm512_load_si512((const void *)lut->sh_r[(r_idx)]);                       \
     const __m512i sl_ = _mm512_load_si512((const void *)lut->sh_l[(r_idx)]);                       \
-    const __m512i wb_ = _mm512_permutex2var_epi32(v0, ib_, v1);                                    \
-    const __m512i wa_ = _mm512_permutex2var_epi32(v0, ia_, v1);                                    \
+    const __m512i wb_ = exl3_select_word(v0, v1, v2, v3, ib_, wide);                               \
+    const __m512i wa_ = exl3_select_word(v0, v1, v2, v3, ia_, wide);                               \
     const __m512i st_ = _mm512_and_si512(                                                          \
         _mm512_or_si512(_mm512_srlv_epi32(wb_, sr_), _mm512_sllv_epi32(wa_, sl_)), vmask16);       \
     const __m512i p_ = _mm512_mullo_epi32(st_, vmult)
@@ -536,8 +547,18 @@ static inline void accum_tile_mul1_direct_avx512(const uint16_t *tile_u16, uint3
                                                  const exl3_kblock_act *kb_act, uint32_t k_off,
                                                  int32_t *acc1_base, int32_t *acc2_base,
                                                  size_t acc_stride, uint32_t c_off) {
-    __m512i v0, v1;
-    if (k2 == 8U) {
+    const bool wide = k2 > 8U;
+    __m512i v0, v1, v2 = _mm512_setzero_si512(), v3 = _mm512_setzero_si512();
+    if (wide) {
+        v0 = _mm512_loadu_si512((const void *)tile_u16);
+        v1 = _mm512_loadu_si512((const void *)(tile_u16 + 32));
+        const uint32_t extra = 4U * k2 - 32U;
+        v2 = extra >= 16U ? _mm512_loadu_si512((const void *)(tile_u16 + 64))
+                          : _mm512_maskz_loadu_epi32((__mmask16)((1U << extra) - 1U), tile_u16 + 64);
+        if (extra > 16U) {
+            v3 = _mm512_maskz_loadu_epi32((__mmask16)((1U << (extra - 16U)) - 1U), tile_u16 + 96);
+        }
+    } else if (k2 == 8U) {
         v0 = _mm512_loadu_si512((const void *)tile_u16);
         v1 = _mm512_loadu_si512((const void *)(tile_u16 + 32));
     } else if (safe_overread) {
@@ -715,11 +736,44 @@ static inline void avx2_mul1_step(__m256i st, __m256i vmult, __m256i vones, __m2
 }
 
 static inline void accum_tile_mul1_direct_avx2(const uint16_t *tile_u16, uint32_t k2,
-                                               const int8_t *x1, const int8_t *x2, int32_t acc1[16],
-                                               int32_t acc2[16]) {
+                                               size_t rcount, const exl3_kblock_act *act, uint32_t k_off,
+                                               int32_t *acc1, int32_t *acc2) {
     const __m256i vmult = _mm256_set1_epi32((int32_t)EXL3_MUL1_MULT);
     const __m256i vones = _mm256_set1_epi8(1);
     const __m256i vmask16 = _mm256_set1_epi32(0xFFFF);
+    if (k2 > 8U) {
+        /* The narrow four-state shift trick needs more than 32 bits for K >= 6.
+         * Gather the two words of each state directly using the shared extraction LUT. */
+        const exl3_simd_k2_lut *lut = &g_exl3_lut[k2];
+        const int *base = (const int *)(const void *)tile_u16;
+        for (uint32_t r = 0U; r < 16U; ++r) {
+            for (uint32_t c = 0U; c < 16U; c += 8U) {
+                const __m256i ia = _mm256_load_si256((const __m256i *)&lut->idx_a[r][c]);
+                const __m256i ib = _mm256_load_si256((const __m256i *)&lut->idx_b[r][c]);
+                const __m256i sl = _mm256_load_si256((const __m256i *)&lut->sh_l[r][c]);
+                const __m256i sr = _mm256_load_si256((const __m256i *)&lut->sh_r[r][c]);
+                const __m256i a = _mm256_sllv_epi32(_mm256_i32gather_epi32(base, ia, 4), sl);
+                const __m256i b = _mm256_srlv_epi32(_mm256_i32gather_epi32(base, ib, 4), sr);
+                const __m256i state = _mm256_and_si256(_mm256_or_si256(a, b), vmask16);
+                const __m256i pairs = _mm256_maddubs_epi16(_mm256_mullo_epi32(state, vmult), vones);
+                for (size_t t = 0U; t < rcount; ++t) {
+                    const size_t off = t * 512U + c;
+                    const __m256i x1 = _mm256_set1_epi16((int16_t)act[t].x1[k_off + r]);
+                    const __m256i x2 = _mm256_set1_epi16((int16_t)act[t].x2[k_off + r]);
+                    __m256i a1 = _mm256_loadu_si256((const __m256i *)(acc1 + off));
+                    __m256i a2 = _mm256_loadu_si256((const __m256i *)(acc2 + off));
+                    a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(pairs, x1));
+                    a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(pairs, x2));
+                    _mm256_storeu_si256((__m256i *)(acc1 + off), a1);
+                    _mm256_storeu_si256((__m256i *)(acc2 + off), a2);
+                }
+            }
+        }
+        return;
+    }
+
+    const int8_t *x1 = act[0].x1 + k_off;
+    const int8_t *x2 = act[0].x2 + k_off;
     __m256i a1_lo = _mm256_loadu_si256((const __m256i *)(const void *)(acc1 + 0));
     __m256i a1_hi = _mm256_loadu_si256((const __m256i *)(const void *)(acc1 + 8));
     __m256i a2_lo = _mm256_loadu_si256((const __m256i *)(const void *)(acc2 + 0));
@@ -930,12 +984,13 @@ static void exl3_linear_band_rows(const float *x, size_t r0, size_t rcount, uint
     const bool use_mul1_i8 = (cb == EXL3_CB_MUL1);
 
 #if defined(__AVX512F__)
-    const bool use_direct_simd = use_mul1_i8 && (k2 <= 8U);
+    const bool use_direct_simd = use_mul1_i8;
     if (use_direct_simd) {
         exl3_ensure_simd_lut();
     }
 #elif defined(__AVX2__)
-    const bool use_direct_simd = use_mul1_i8 && (rcount == 1U) && (k2 <= 8U);
+    const bool use_direct_simd = use_mul1_i8 && (rcount == 1U || k2 > 8U);
+    if (use_direct_simd && k2 > 8U) exl3_ensure_simd_lut();
 #endif
 
     alignas(64) uint32_t st[16][16];
@@ -988,13 +1043,13 @@ static void exl3_linear_band_rows(const float *x, size_t r0, size_t rcount, uint
                 }
 #elif defined(__AVX2__)
                 if (use_direct_simd) {
-                    if (kb_act[0].q1 == 0.0f) {
+                    if (rcount == 1U && kb_act[0].q1 == 0.0f) {
                         continue;
                     }
                     for (uint32_t sub_n = 0U; sub_n < tiles_chunk; ++sub_n) {
                         const uint32_t c_off = sub_n * 16U;
                         accum_tile_mul1_direct_avx2(row_tiles + (size_t)sub_n * tile_u16, k2,
-                                                    kb_act[0].x1 + k_off, kb_act[0].x2 + k_off,
+                                                    rcount, kb_act, k_off,
                                                     acc1[0] + c_off, acc2[0] + c_off);
                     }
                     continue;
@@ -1132,12 +1187,13 @@ static void exl3_moe_expert_batch_ex(const float *const x_ptrs[8], float *const 
     const bool use_mul1_i8 = (cb == EXL3_CB_MUL1);
 
 #if defined(__AVX512F__)
-    const bool use_direct_simd = use_mul1_i8 && (k2 <= 8U);
+    const bool use_direct_simd = use_mul1_i8;
     if (use_direct_simd) {
         exl3_ensure_simd_lut();
     }
 #elif defined(__AVX2__)
-    const bool use_direct_simd = use_mul1_i8 && (rcount == 1U) && (k2 <= 8U);
+    const bool use_direct_simd = use_mul1_i8 && (rcount == 1U || k2 > 8U);
+    if (use_direct_simd && k2 > 8U) exl3_ensure_simd_lut();
 #endif
 
     alignas(64) uint32_t st[16][16];
@@ -1189,13 +1245,13 @@ static void exl3_moe_expert_batch_ex(const float *const x_ptrs[8], float *const 
                 }
 #elif defined(__AVX2__)
                 if (use_direct_simd) {
-                    if (kb_act[0].q1 == 0.0f) {
+                    if (rcount == 1U && kb_act[0].q1 == 0.0f) {
                         continue;
                     }
                     for (uint32_t sub_n = 0U; sub_n < tiles_chunk; ++sub_n) {
                         const uint32_t c_off = sub_n * 16U;
                         accum_tile_mul1_direct_avx2(row_tiles + (size_t)sub_n * tile_u16, k2,
-                                                    kb_act[0].x1 + k_off, kb_act[0].x2 + k_off,
+                                                    rcount, kb_act, k_off,
                                                     acc1[0] + c_off, acc2[0] + c_off);
                     }
                     continue;
@@ -1690,12 +1746,13 @@ void EXL3_FN(moe)(const float *x, const int32_t *topk_ids, const float *topk_wei
             alignas(64) int32_t acc2[512];
             exl3_kblock_act kb_act;
 #if defined(__AVX512F__)
-            const bool use_direct_moe = use_mul1_i8 && (em->k2 <= 8U);
+            const bool use_direct_moe = use_mul1_i8;
             if (use_direct_moe) {
                 exl3_ensure_simd_lut();
             }
 #elif defined(__AVX2__)
-            const bool use_direct_moe = use_mul1_i8 && (em->k2 <= 8U);
+            const bool use_direct_moe = use_mul1_i8;
+            if (use_direct_moe && em->k2 > 8U) exl3_ensure_simd_lut();
 #endif
             memset(tmp_blk, 0, (size_t)cols_chunk * sizeof(float));
             const uint32_t in_act_flags = flags & EXL3_FLAG_ACT_GATED_MASK;
@@ -1732,7 +1789,7 @@ void EXL3_FN(moe)(const float *x, const int32_t *topk_ids, const float *topk_wei
                     if (use_direct_moe) {
                         for (uint32_t sub_n = 0U; sub_n < tiles_chunk; ++sub_n) {
                             accum_tile_mul1_direct_avx2(row_tiles + (size_t)sub_n * tile_u16, em->k2,
-                                                        kb_act.x1 + k_off, kb_act.x2 + k_off,
+                                                        1U, &kb_act, k_off,
                                                         acc1 + sub_n * 16U, acc2 + sub_n * 16U);
                         }
                         continue;
