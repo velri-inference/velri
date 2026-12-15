@@ -255,6 +255,40 @@ typedef struct {
     int32_t sum2;
 } exl3_kblock_act;
 
+/* Keep the reference butterfly order: first shuffle inside each vector,
+ * then combine pairs of vectors at distances 16, 32 and 64. */
+static inline void exl3_cpu_had128(float *v, size_t n) {
+#if defined(__AVX512F__)
+    const __m512i idx = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    for (size_t base = 0U; base < n; base += 128U) {
+        __m512 a[8];
+        for (size_t i = 0U; i < 8U; ++i) {
+            __m512 x = _mm512_loadu_ps(v + base + 16U * i);
+            for (uint32_t bit = 1U; bit <= 8U; bit *= 2U) {
+                const __m512i step = _mm512_set1_epi32((int)bit);
+                const __m512 other = _mm512_permutexvar_ps(_mm512_xor_si512(idx, step), x);
+                const __mmask16 odd = _mm512_test_epi32_mask(idx, step);
+                x = _mm512_mask_sub_ps(_mm512_add_ps(x, other), odd, other, x);
+            }
+            a[i] = x;
+        }
+        for (uint32_t step = 1U; step < 8U; step *= 2U) {
+            for (uint32_t i = 0U; i < 8U; ++i) {
+                if (i & step) continue;
+                const __m512 x = a[i], y = a[i + step];
+                a[i] = _mm512_add_ps(x, y);
+                a[i + step] = _mm512_sub_ps(x, y);
+            }
+        }
+        for (size_t i = 0U; i < 8U; ++i) {
+            _mm512_storeu_ps(v + base + 16U * i, _mm512_mul_ps(a[i], _mm512_set1_ps(EXL3_HAD128_SCALE_F32)));
+        }
+    }
+#else
+    exl3_had128_inplace_f32(v, n);
+#endif
+}
+
 static inline void prepare_kblock_act(const float *x_blk, const uint16_t *suh_blk, bool quant_i8,
                                       exl3_kblock_act *out) {
 #if defined(__AVX512F__) && defined(__F16C__)
@@ -268,7 +302,7 @@ static inline void prepare_kblock_act(const float *x_blk, const uint16_t *suh_bl
         out->xh[i] = x_blk[i] * velri_f16_to_f32(suh_blk[i]);
     }
 #endif
-    exl3_had128_inplace_f32(out->xh, 128U);
+    exl3_cpu_had128(out->xh, 128U);
     if (!quant_i8) {
         out->q1 = 0.0f;
         out->q2 = 0.0f;
@@ -1126,7 +1160,7 @@ static void exl3_linear_band_rows(const float *x, size_t r0, size_t rcount, uint
             sv_blk[c] = velri_f16_to_f32(svh_f16[n0 + c]);
         }
         for (size_t ri = 0U; ri < rcount; ++ri) {
-            exl3_had128_inplace_f32(y_acc[ri], cols_chunk);
+            exl3_cpu_had128(y_acc[ri], cols_chunk);
             float *dst = y + (r0 + ri) * (size_t)y_stride + (size_t)n0;
             if (bias_or_null) {
                 const float *b = bias_or_null + n0;
@@ -1142,6 +1176,35 @@ static void exl3_linear_band_rows(const float *x, size_t r0, size_t rcount, uint
     }
 }
 
+/* Split the grid of 8-row groups x 128-column blocks into contiguous runs.
+ * A run never crosses a group, so gate/up own exactly the same output cells. */
+typedef struct {
+    size_t next, end;
+    uint32_t blocks;
+} exl3_cpu_bands;
+
+static inline exl3_cpu_bands exl3_partition_bands(size_t rows, uint32_t out_dim,
+                                                   size_t worker, size_t workers) {
+    const uint32_t blocks = out_dim / 128U;
+    const size_t total = ((rows - 1U) / 8U + 1U) * blocks;
+    const size_t per = total / workers, extra = total % workers;
+    const size_t start = worker * per + (worker < extra ? worker : extra);
+    return (exl3_cpu_bands){start, start + per + (worker < extra), blocks};
+}
+
+static inline bool exl3_next_band(exl3_cpu_bands *bands, size_t *r0, uint32_t *nb_start,
+                                   uint32_t *nb_end) {
+    if (bands->next == bands->end) return false;
+    *r0 = bands->next / bands->blocks * 8U;
+    *nb_start = (uint32_t)(bands->next % bands->blocks);
+    const size_t left = bands->end - bands->next;
+    const uint32_t rest = bands->blocks - *nb_start;
+    const uint32_t count = left < rest ? (uint32_t)left : rest;
+    *nb_end = *nb_start + count;
+    bands->next += count;
+    return true;
+}
+
 void EXL3_FN(linear)(const float *x, size_t rows, uint32_t x_stride, const uint16_t *trellis,
                      const uint16_t *suh_f16, const uint16_t *svh_f16, const float *bias_or_null,
                      float *y, uint32_t y_stride, uint32_t in_dim, uint32_t out_dim, uint32_t k2,
@@ -1149,15 +1212,10 @@ void EXL3_FN(linear)(const float *x, size_t rows, uint32_t x_stride, const uint1
     if (rows == 0U || in_dim == 0U || out_dim == 0U || num_workers == 0U) {
         return;
     }
-    const uint32_t n_blocks = out_dim / 128U;
-    /* Partition 128-column blocks across workers cleanly (zero shared writes). */
-    const uint32_t nb_start = (uint32_t)(((uint64_t)n_blocks * (uint64_t)worker_id) / num_workers);
-    const uint32_t nb_end =
-        (uint32_t)(((uint64_t)n_blocks * (uint64_t)(worker_id + 1U)) / num_workers);
-    if (nb_start >= nb_end) {
-        return;
-    }
-    for (size_t r0 = 0U; r0 < rows; r0 += 8U) {
+    exl3_cpu_bands bands = exl3_partition_bands(rows, out_dim, worker_id, num_workers);
+    size_t r0;
+    uint32_t nb_start, nb_end;
+    while (exl3_next_band(&bands, &r0, &nb_start, &nb_end)) {
         size_t rc = (rows - r0 < 8U) ? (rows - r0) : 8U;
         exl3_linear_band_rows(x, r0, rc, x_stride, trellis, suh_f16, svh_f16, bias_or_null, y,
                               y_stride, in_dim, out_dim, k2, cb, nb_start, nb_end);
@@ -1329,7 +1387,7 @@ static void exl3_moe_expert_batch_ex(const float *const x_ptrs[8], float *const 
         const uint32_t dst_col0 = n0 - y_col_bias;
         const float *b_blk = bias_or_null ? (bias_or_null + dst_col0) : nullptr;
         for (size_t ri = 0U; ri < rcount; ++ri) {
-            exl3_had128_inplace_f32(y_acc[ri], cols_chunk);
+            exl3_cpu_had128(y_acc[ri], cols_chunk);
             float *dst = y_ptrs[ri] + dst_col0;
             const float w = weights[ri];
             if (post_mode == EXL3_CPU_POST_ADD) {
@@ -1847,7 +1905,7 @@ void EXL3_FN(moe)(const float *x, const int32_t *topk_ids, const float *topk_wei
                     }
                 }
             }
-            exl3_had128_inplace_f32(tmp_blk, cols_chunk);
+            exl3_cpu_had128(tmp_blk, cols_chunk);
             const uint16_t *sv_ptr = svh_ptr + (size_t)nb0 * 128U;
             for (uint32_t c = 0U; c < cols_chunk; ++c) {
                 acc_blk[c] += tmp_blk[c] * velri_f16_to_f32(sv_ptr[c]) * w;
@@ -1868,13 +1926,9 @@ void EXL3_FN(gated_linear)(const float *x, size_t rows, uint32_t x_stride, const
     if (rows == 0U || in_dim == 0U || out_dim == 0U || num_workers == 0U) {
         return;
     }
-    const uint32_t n_blocks = out_dim / 128U;
-    const uint32_t nb_start = (uint32_t)(((uint64_t)n_blocks * (uint64_t)worker_id) / num_workers);
-    const uint32_t nb_end =
-        (uint32_t)(((uint64_t)n_blocks * (uint64_t)(worker_id + 1U)) / num_workers);
-    if (nb_start >= nb_end) {
-        return;
-    }
+    exl3_cpu_bands bands = exl3_partition_bands(rows, out_dim, worker_id, num_workers);
+    size_t r0;
+    uint32_t nb_start, nb_end;
     const uint16_t *suh_g = scales_gu;
     const uint16_t *suh_u = scales_gu + (size_t)in_dim;
     const uint16_t *svh_g = scales_gu + 2U * (size_t)in_dim;
@@ -1882,7 +1936,7 @@ void EXL3_FN(gated_linear)(const float *x, size_t rows, uint32_t x_stride, const
     const uint32_t act_mode = ((flags & EXL3_FLAG_ACT_SILU_GATED) != 0U) ? EXL3_CPU_POST_ACT_SILU
                                                                          : EXL3_CPU_POST_ACT_GELU;
     const float ones[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-    for (size_t r0 = 0U; r0 < rows; r0 += 8U) {
+    while (exl3_next_band(&bands, &r0, &nb_start, &nb_end)) {
         const size_t rc = (rows - r0 < 8U) ? (rows - r0) : 8U;
         const float *x_ptrs[8];
         float *y_ptrs[8];

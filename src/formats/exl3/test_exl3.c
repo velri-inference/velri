@@ -135,8 +135,7 @@ static void register_exl3_on_context(velri_context *vl_ctx) {
 static void test_all_bitrates_cpu_and_devices(velri_context *vl_ctx) {
     static const uint32_t k_k2_list[] = {2U, 3U, 4U, 5U, 6U, 7U, 8U, 10U, 12U, 14U, 16U};
     enum { in_dim = 512U };
-    const uint32_t out_dim = 384U; /* Non-multiple of 256 -> exercises k4_wide tail WG too! */
-    const uint32_t max_t = 20U;
+    enum { out_dim = 384U, max_t = 20U }; /* Non-multiple of 256 exercises the wide tail too. */
 
     float *x = (float *)malloc((size_t)max_t * in_dim * sizeof(float));
     float *bias = (float *)malloc((size_t)out_dim * sizeof(float));
@@ -182,6 +181,32 @@ static void test_all_bitrates_cpu_and_devices(velri_context *vl_ctx) {
             float rel = rel_l2_err(y_got, y_ref, (size_t)5U * out_dim);
             if (rel > worst_rel_base) worst_rel_base = rel;
             CHECK(rel < 1e-3f, "CPU base mismatch cb=%u k2=%u rel=%.6g", cb, k2, rel);
+
+            /* 20 x 384 spans nine tiles (8 rows x 128 columns). Check a split across
+             * row groups and an oversubscribed pool, including the four-row tail. */
+            if (cb == EXL3_CB_MUL1 && k2 == 14U) {
+                const size_t pools[] = {4U, 11U};
+                for (size_t pi = 0; pi < sizeof(pools) / sizeof(pools[0]); ++pi) {
+                    uint8_t hits[max_t * out_dim] = {0};
+                    size_t active = 0U;
+                    for (size_t w = 0U; w < pools[pi]; ++w) {
+                        for (size_t i = 0; i < (size_t)max_t * out_dim; ++i) y_got[i] = NAN;
+                        velri_exl3_cpu_linear_dispatch(0U, x, max_t, in_dim, tr, suh, svh, bias,
+                                                       y_got, out_dim, in_dim, out_dim, k2, cb, w, pools[pi]);
+                        bool wrote = false;
+                        for (size_t i = 0U; i < (size_t)max_t * out_dim; ++i) {
+                            if (!isfinite(y_got[i])) continue;
+                            ++hits[i];
+                            wrote = true;
+                        }
+                        active += wrote;
+                    }
+                    for (size_t i = 0U; i < (size_t)max_t * out_dim; ++i) {
+                        CHECK(hits[i] == 1U, "CPU output %zu written %u times", i, (unsigned)hits[i]);
+                    }
+                    CHECK(active == (pools[pi] < 9U ? pools[pi] : 9U), "active CPU workers=%zu", active);
+                }
+            }
 
             /* Graph execution on EVERY non-llvmpipe device: T=1 decode (split-K!) & T=20 prefill (CoopMat!). */
             for (uint32_t d = 0U; d < ndev && d < 8U; ++d) {
