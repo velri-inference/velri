@@ -79,7 +79,9 @@ velri_tensor velri_block_ple(velri_model_builder *mb, velri_tensor hidden_hc, co
         emb = disk_in;
     } else {
         const size_t dim_tbl[2] = {spec->table_vocab_size, row_dim};
+        const uint32_t first = velri_blocks_weight_count(mb);
         velri_tensor tbl_w = velri_mb_weight(mb, table_name, VELRI_DTYPE_F32, 2U, dim_tbl);
+        velri_blocks_sparse_weights(mb, first, spec->n_heads, spec->table_vocab_size);
         const size_t dim_emb[2] = {spec->max_seq_len, spec->ple_embed_dim};
         emb = velri_b_scratch(velri_mb_compute(mb), VELRI_DTYPE_F32, 2U, dim_emb);
         if (!tbl_w.valid || !emb.valid) {

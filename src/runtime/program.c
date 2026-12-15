@@ -1837,6 +1837,18 @@ static velri_rc compute_program_memory_report(velri_program *prog) {
     const velri_manifest *dm = &prog->decode_manifest;
     for (uint32_t i = 0U; i < dm->num_weights; ++i) {
         const velri_manifest_entry *e = &dm->weights[i];
+        size_t logical = 0U;
+        if (manifest_entry_byte_size(e, &logical)) {
+            const char *source = velri_manifest_weight_source(e);
+            if (e->total_parts && e->active_parts < e->total_parts) {
+                /* Fractional sizes are estimates for mixed-width expert banks. */
+                logical = (size_t)((double)logical * ((double)e->active_parts / (double)e->total_parts));
+            } else if (is_auto_rope_weight_name(source) && strcmp(source, VELRI_WEIGHT_QSA_MEAN_W) != 0) {
+                logical /= e->dims[0];
+            }
+            out->decode_active_weight_bytes =
+                velri_rt_sat_add_size(out->decode_active_weight_bytes, logical);
+        }
         if (!e->source_name || e->source_name[0] == '\0') {
             continue;
         }

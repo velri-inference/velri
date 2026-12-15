@@ -292,6 +292,8 @@ static velri_rc session_execute_chunks(velri_session *sess, velri_slot *active_s
             .output_borrow_out = is_last_chunk ? borrowed_logits_out : nullptr,
         };
         velri_status st = velri_slot_run(active_slot, &sp, vl_cancel);
+        out->last_step_transfer_bytes += velri_slot_last_run_transfer_bytes(active_slot);
+        out->last_step_wait_ns += velri_slot_last_run_wait_ns(active_slot);
         out->last_step_allocs += velri_slot_last_run_allocs(active_slot);
         out->last_step_graph_replays += velri_slot_last_run_graph_replays(active_slot);
 

@@ -51,7 +51,9 @@ velri_tensor velri_block_embedding(velri_model_builder *mb, const velri_embeddin
         }
         if (spec->pos_weight != nullptr) {
             const size_t dim_pos[2] = {spec->max_pos, spec->dim};
+            const uint32_t first = velri_blocks_weight_count(mb);
             velri_tensor pos_w = velri_mb_weight(mb, spec->pos_weight, spec->dtype, 2U, dim_pos);
+            velri_blocks_sparse_weights(mb, first, 1U, spec->max_pos);
             velri_tensor pos =
                 velri_b_gather(velri_mb_compute(mb), pos_w, VELRI_TENSOR_NONE, 0U, spec->max_seq_len);
             /* Write into `pos` (SCRATCH) because `disk_in` is immutable INPUT storage. */
@@ -71,6 +73,7 @@ velri_tensor velri_block_embedding(velri_model_builder *mb, const velri_embeddin
     if (!token_ids.valid) {
         goto cleanup;
     }
+    const uint32_t token_start = velri_blocks_weight_count(mb);
     bool custom_handled = false;
     if (mb->custom_gather_fn && spec->dtype == VELRI_DTYPE_F32) {
         velri_tensor custom_x = VELRI_TENSOR_NONE;
@@ -100,9 +103,12 @@ velri_tensor velri_block_embedding(velri_model_builder *mb, const velri_embeddin
         goto cleanup;
     }
 
+    velri_blocks_sparse_weights(mb, token_start, 1U, spec->vocab_size);
     if (spec->pos_weight != nullptr) {
         const size_t dim_pos[2] = {spec->max_pos, spec->dim};
+        const uint32_t first = velri_blocks_weight_count(mb);
         velri_tensor pos_w = velri_mb_weight(mb, spec->pos_weight, spec->dtype, 2U, dim_pos);
+        velri_blocks_sparse_weights(mb, first, 1U, spec->max_pos);
         velri_tensor pos =
             velri_b_gather(velri_mb_compute(mb), pos_w, VELRI_TENSOR_NONE, 0U, spec->max_seq_len);
         x = velri_b_add_inplace(velri_mb_compute(mb), x, pos);

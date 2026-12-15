@@ -396,6 +396,9 @@ typedef struct {
     uint32_t num_out_of_range_selectors; /* Layer selectors referencing indices >= num_hidden_layers */
     velri_out_of_range_selector_info
         out_of_range_selectors[VELRI_PROGRAM_MAX_OUT_OF_RANGE_SELECTORS];
+    /* Estimated logical resident weight reads per decode token (uniform routing; excludes
+     * disk inputs, backend-private packing/padding and cache effects). Not physical traffic. */
+    size_t decode_active_weight_bytes;
 } velri_program_mem_report;
 
 typedef struct {
@@ -448,6 +451,8 @@ typedef struct {
     uint32_t tokens_processed;        /* Input tokens committed during this step */
     uint64_t last_step_allocs;        /* Backend device allocations during this step (0 on hot path) */
     uint64_t last_step_graph_replays; /* Persistent captured launch-graph replays during this step */
+    uint64_t last_step_transfer_bytes; /* Explicit plan transfer payload across all chunks, not bus traffic */
+    uint64_t last_step_wait_ns;        /* Host time inside backend completion waits, including useful work */
 } velri_step_result;
 
 /* `opts` may be nullptr to inherit seed from JSON config (or deterministic default). */

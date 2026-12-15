@@ -37,6 +37,9 @@ typedef struct {
     uint32_t rank;
     size_t dims[VELRI_MAX_RANK];
     velri_device_id device_id;
+    /* Fraction of this binding needed for one decode token. Zero denominator means dense. */
+    size_t active_parts;
+    size_t total_parts;
 } velri_manifest_entry;
 
 static inline const char *velri_manifest_weight_source(const velri_manifest_entry *entry) {

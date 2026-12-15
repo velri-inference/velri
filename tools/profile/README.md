@@ -22,3 +22,27 @@ For each operator shape, rates divide total useful operations or logical bytes b
 - RMSNorm counts 4D+3 basic FP32 operations and row quantization counts D+2. The reductions, absolute values, comparisons, conversions and transcendental approximations execute within the measured interval. SwiGLU counts 3D basic operations. A residual add counts D.
 - RoPE counts three arithmetic operations per rotated element. For attention, each head counts two operations per key/value component per visible position. Logical traffic includes Q, the FP32 output, the KV cache and the appended rows. The visible sequence length advances through 129–192. These are algorithmic counts; actual memory traffic depends on cache reuse and kernel partitioning.
 - Embedding and last-row copy count the input and output bytes. Embedding also reads a token ID. The host greedy sampler counts its logical logits input and output ID. Its implementation can revisit part of the logits array in cache. Readback counts the payload sent across the device/host link once.
+
+## Session roofline and hybrid placement
+
+Run `bench_session --config CONFIG --prompt 512 --decode 64 --warmups 1 --runs 3 --roofline`
+for wall time. Use `VELRI_TRACE_FILE=decode.csv VELRI_TRACE_RUN=2 tools/profile/profile_session`
+(relative to the build directory) with the same arguments for a separate diagnostic run.
+Set `VELRI_TRACE_PREFILL=1` to select prompt steps instead. Do not compare instrumented
+throughput to an uninstrumented baseline.
+
+- `decode_active_weight_bytes` estimates logical resident bytes from the decode manifest,
+  not an average bitrate over the checkpoint. It counts each binding once, including
+  scales and metadata. Routed banks use top-k / expert count (uniform-size estimate
+  for heterogeneous experts); gathers use selected rows, and tied dense heads read the
+  full local binding. Disk inputs, backend-private padding and cache effects are excluded.
+- `decode_eff_gbps` adds estimated KV reads and recurrent state traffic to those bytes.
+  This is **not** a hardware memory counter. Hybrid plans do not report a percentage
+  against one device's STREAM or GEMM reference.
+- `*_transfer_bytes*` measures explicit plan copy payload, not physical PCIe traffic.
+  It excludes direct mapped reads, file I/O and session input/output uploads/readbacks.
+- `*_host_wait_ms*` measures host time in backend completion waits, including productive
+  device work. It is not GPU idle time and must not be added to wall time. Synchronous
+  submissions and blocking copies outside completion waits are not counted.
+- Prefill metrics are per prompt (all chunks, excluding subsequent context fill);
+  decode metrics are per generated step. Both exclude warmups.

@@ -58,6 +58,21 @@ struct velri_model_builder {
     velri_device_id pending_dev;
 };
 
+/* A format hook can register multiple slabs for one logical projection. Annotate only
+ * new bindings, never unrelated weights or previously registered shared tensors. */
+static inline uint32_t velri_blocks_weight_count(const velri_model_builder *mb) {
+    return mb->manifest ? mb->manifest->num_weights : 0U;
+}
+
+static inline void velri_blocks_sparse_weights(velri_model_builder *mb, uint32_t first,
+                                                size_t active, size_t total) {
+    for (uint32_t i = first; i < velri_blocks_weight_count(mb); ++i) {
+        velri_manifest_entry *e = &mb->manifest->weights[i];
+        e->active_parts = active;
+        e->total_parts = total;
+    }
+}
+
 static inline bool velri_blocks_mul_overflow_size(size_t a, size_t b, size_t *out) {
     if (a != 0U && b > SIZE_MAX / a) {
         return true;

@@ -751,6 +751,16 @@ static velri_tensor resolve_weight(velri_model_builder *mb, const char *name, co
     const velri_manifest_entry *local =
         cross_device ? find_weight_on_dev(mb->manifest, source, dev) : src;
     if (local) {
+        /* A tied output projection consumes the entire local embedding binding. */
+        if (tie_to) {
+            for (uint32_t i = 0U; i < mb->manifest->num_weights; ++i) {
+                velri_manifest_entry *e = &mb->manifest->weights[i];
+                if (e->storage_id == local->storage_id) {
+                    e->total_parts = 0U;
+                    break;
+                }
+            }
+        }
         velri_tensor_view view;
         velri_status st =
             velri_tensor_view_contiguous(local->storage_id, dtype, rank, dims, 0U, &view);

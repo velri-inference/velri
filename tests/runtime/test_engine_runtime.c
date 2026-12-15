@@ -107,6 +107,13 @@ static void test_w8a8_model(bool tied) {
     }
 
     CHECK_RC(velri_program_prepare(ctx, model, nullptr, &prog), "W8 prepare");
+    velri_program_mem_report report;
+    CHECK_RC(velri_program_memory_report(prog, &report), "W8 memory report");
+    const size_t norms_and_rope_row = 4U * sizeof(ones);
+    const size_t proj_bytes = 7U * (sizeof(zeros) + sizeof(ones));
+    const size_t vocab_bytes = tied ? sizeof(embed) : sizeof(embed[0]) + sizeof(head) + sizeof(scale);
+    CHECK(report.decode_active_weight_bytes == norms_and_rope_row + proj_bytes + vocab_bytes,
+          "mixed W8/F32 decode counts tied embedding once, otherwise one row plus full head");
     CHECK_RC(velri_session_create(prog, nullptr, &session), "W8 session");
     const int32_t tokens[] = {1, 0, 2};
     for (uint32_t start = 0U; start < 3U;) {
@@ -1984,6 +1991,7 @@ static void test_wave1_prefill_dryrun_and_config_strictness(void) {
         velri_program_mem_report live_mr;
         CHECK_RC(velri_program_memory_report(live_prog, &live_mr), "live mem report");
         CHECK(dry_mr.total_physical_bytes == live_mr.total_physical_bytes &&
+                  dry_mr.decode_active_weight_bytes == live_mr.decode_active_weight_bytes &&
                   dry_mr.devices[0].weight_bytes == live_mr.devices[0].weight_bytes &&
                   dry_mr.devices[0].state_bytes == live_mr.devices[0].state_bytes &&
                   dry_mr.devices[0].scratch_packed_bytes == live_mr.devices[0].scratch_packed_bytes,

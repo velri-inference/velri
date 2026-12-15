@@ -283,6 +283,7 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
         goto cleanup;
     }
 
+    uint32_t routed_start = velri_blocks_weight_count(mb);
     velri_tensor gate_up = VELRI_TENSOR_NONE;
     if (!velri_mb_try_custom_moe_linear(mb, exp_prefix, "gate_up_proj", spec->num_experts, x,
                                         topk_ids, VELRI_TENSOR_NONE, two_inter, false, &gate_up)) {
@@ -301,6 +302,8 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }
+
+    velri_blocks_sparse_weights(mb, routed_start, spec->num_experts_per_tok, spec->num_experts);
 
     /* Wave 1b: Overlap shared down_proj (or shared gated_act if unfused) with routed gate_up. */
     if (interleave_shared) {
@@ -350,6 +353,7 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
     }
 
     /* Wave 2: Routed gated_down (format-plugin input-fused when available, else pure-MatOp). */
+    routed_start = velri_blocks_weight_count(mb);
     velri_tensor moe_out = VELRI_TENSOR_NONE;
     const bool fused_moe_down = velri_mb_try_custom_moe_gated_down(
         mb, exp_prefix, "down_proj", spec->num_experts, gate_up, topk_ids, topk_weights, d_model,
@@ -393,6 +397,8 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
             goto cleanup;
         }
     }
+
+    velri_blocks_sparse_weights(mb, routed_start, spec->num_experts_per_tok, spec->num_experts);
 
     if (pushed_routed) {
         velri_mb_pop_scope(mb);

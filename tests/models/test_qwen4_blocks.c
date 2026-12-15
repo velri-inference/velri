@@ -398,6 +398,22 @@ static void run_synthetic_parity(velri_ctx *ctx, const char *label, const velri_
     velri_program *prog = nullptr;
     CHECK_RC(velri_program_prepare(ctx, model, &popts, &prog), ctx, "prepare single-shot");
 
+    /* Both fixtures are F32. Sum the independent source bank, selecting one input row,
+     * one PLE vector and top-k routed experts. The graph generates two RoPE pairs and
+     * the indexer's mean filter; none of those are in the source bank. */
+    size_t active = 2U * desc->rotary_dim + desc->indexer_head_dim * desc->indexer_compress_ratio;
+    for (size_t i = 0U; i < bank.count; ++i) {
+        const char *name = bank.items[i].name;
+        size_t elems = bank.items[i].elems;
+        if (strcmp(name, "model.embed_tokens.weight") == 0) elems = desc->hidden_size;
+        if (strstr(name, "ngram_embedding.weight")) elems = desc->ple_embed_dim;
+        if (strstr(name, ".mlp.experts.")) elems = elems / desc->num_experts * desc->num_experts_per_tok;
+        active += elems;
+    }
+    velri_program_mem_report report;
+    CHECK_RC(velri_program_memory_report(prog, &report), ctx, "decode weight report");
+    CHECK(report.decode_active_weight_bytes == active * sizeof(float), "logical active decode bytes");
+
     velri_session *sess = nullptr;
     CHECK_RC(velri_session_create(prog, nullptr, &sess), ctx, "session_create");
 
@@ -422,6 +438,8 @@ static void run_synthetic_parity(velri_ctx *ctx, const char *label, const velri_
         CHECK_RC(velri_session_step(sess, &k_tokens[t], 1U, nullptr, nullptr, &res), ctx,
                  "decode token");
         CHECK(res.last_step_allocs == 0U, "0 B hot-path allocs on decode");
+        CHECK((res.last_step_transfer_bytes > 0U) == (report.num_ram_transfers_decode > 0U),
+              "decode transfer telemetry follows placement");
         if (min_decode_replays > 0U) {
             CHECK(res.last_step_graph_replays >= min_decode_replays,
                   "Vulkan Qwen4 decode must replay persistent captured graph every token");
