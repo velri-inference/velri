@@ -236,9 +236,11 @@ static void measure_builtin_ceilings(bool gpu, bool f16_matmul, unsigned workers
             snprintf(wbuf, sizeof(wbuf), "%u", workers);
             bopts[nbopts++] = (velri_backend_option){.backend_name = "cpu", .key = "threads", .value = wbuf};
         }
-    } else if (f16_matmul) {
+    } else {
         bopts[nbopts++] = (velri_backend_option){
-            .backend_name = "vulkan", .key = "prefill-matmul-bits", .value = "16",
+            .backend_name = "vulkan",
+            .key = "prefill-matmul-bits",
+            .value = f16_matmul ? "16" : "32",
         };
     }
     velri_context_config cfg = {
@@ -387,7 +389,7 @@ int main(int argc, char **argv) {
                 "usage: %s [cpu|vulkan [cpu-workers]] [--config FILE.json] [--weights MODEL.vtq]"
                 " [--isa auto|base|avx2|avx512] [--warmups N] [--runs N] [--logits FILE]"
                 " [--dtype f32|f16|bf16|w8a8] [--large] [--prompt T] [--decode D] [--ctx C]"
-                " [--chunk N] [--roofline] [--f16-matmul]"
+                " [--chunk N] [--roofline] [--f16-matmul | --f32-matmul]"
                 " [--stream-ceiling GBPS] [--gemm-ceiling TFLOPS]\n",
                 argv[0]);
         return 2;
@@ -398,7 +400,7 @@ int main(int argc, char **argv) {
     unsigned prompt_len = DEFAULT_PROMPT, decode_len = DEFAULT_DECODE, ctx_len = 0U;
     unsigned chunk_override = 0U;
     bool has_prompt = false, has_ctx = false, has_chunk = false, has_isa = false;
-    bool large = false, roofline = false, f16_matmul = false;
+    bool large = false, roofline = false, f16_matmul = true, matmul_bits_set = false;
     double stream_ceiling_override = 0.0, gemm_ceiling_override = 0.0;
     velri_type synth_dtype = VELRI_TYPE_F32;
 
@@ -419,6 +421,12 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(key, "--f16-matmul")) {
             f16_matmul = true;
+            matmul_bits_set = true;
+            continue;
+        }
+        if (!strcmp(key, "--f32-matmul")) {
+            f16_matmul = false;
+            matmul_bits_set = true;
             continue;
         }
         CHECK(i < argc, "missing option value");
@@ -483,8 +491,9 @@ int main(int argc, char **argv) {
         if (has_isa) {
             bopts[num_bopts++] = (velri_backend_opt){"cpu", "variant", isa};
         }
-        if (f16_matmul) {
-            bopts[num_bopts++] = (velri_backend_opt){"vulkan", "prefill-matmul-bits", "16"};
+        if (matmul_bits_set) {
+            bopts[num_bopts++] =
+                (velri_backend_opt){"vulkan", "prefill-matmul-bits", f16_matmul ? "16" : "32"};
         }
         velri_ctx_options options = {
             .backends = (explicit_backend && !gpu) ? cpu_only : nullptr,
@@ -496,10 +505,10 @@ int main(int argc, char **argv) {
         CHECK_RC(rc, error[0] ? error : "velri_ctx_create_from_config");
     } else {
         char config[256];
-        if (gpu && f16_matmul) {
+        if (gpu) {
             snprintf(config, sizeof(config),
-                     "{\"backends\":{\"cpu\":{\"variant\":\"%s\"},\"vulkan\":{\"prefill-matmul-bits\":16}}}",
-                     isa);
+                     "{\"backends\":{\"cpu\":{\"variant\":\"%s\"},\"vulkan\":{\"prefill-matmul-bits\":%u}}}",
+                     isa, f16_matmul ? 16U : 32U);
         } else {
             snprintf(config, sizeof(config), "{\"backends\":{\"cpu\":{\"variant\":\"%s\"}}}", isa);
         }

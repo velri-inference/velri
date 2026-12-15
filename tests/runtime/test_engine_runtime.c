@@ -1132,7 +1132,7 @@ static void check_vulkan_default_options(velri_ctx *ctx, velri_model *model) {
     /* Context with default Vulkan options must accept explicit Vulkan defaults in program JSON. */
     const char def_vk_json[] =
         "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"},"
-        "\"backends\":{\"vulkan\":{\"prefill-matmul-bits\":32,\"prefill-attention-bits\":32,"
+        "\"backends\":{\"vulkan\":{\"prefill-matmul-bits\":16,\"prefill-attention-bits\":32,"
         "\"defer-secondary-devices\":true}}}";
     velri_program_options popts = {
         .max_ctx = 32U,
