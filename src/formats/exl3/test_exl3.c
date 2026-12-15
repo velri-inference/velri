@@ -260,8 +260,8 @@ static void test_all_bitrates_cpu_and_devices(velri_context *vl_ctx) {
                 if (rel20 > worst_rel_dev[d]) worst_rel_dev[d] = rel20;
                 CHECK(rel20 < 3e-3f, "dev=%u T=20 mismatch cb=%u k2=%u rel=%.6g", d, cb, k2, rel20);
 
-                if (caps.is_host_memory && cb == EXL3_CB_MUL1 && k2 > 8U) {
-                    /* A zero first row must not skip the other rows sharing a wide tile.
+                if (caps.is_host_memory && (cb != EXL3_CB_MUL1 || k2 > 8U)) {
+                    /* A zero first row must not skip the other rows sharing a decoded tile.
                      * Exercise every tail after one full eight-row block, including T=9. */
                     float saved[in_dim];
                     memcpy(saved, x + 8U * in_dim, sizeof(saved));
@@ -270,13 +270,13 @@ static void test_all_bitrates_cpu_and_devices(velri_context *vl_ctx) {
                         velri_step_params sp = {.seq_len_override = 8U + tail, .has_seq_len = true};
                         memset(y_got, 0, (size_t)max_t * out_dim * sizeof(float));
                         CHECK(velri_slot_run(slot, &sp, nullptr) == VELRI_OK,
-                              "wide CPU tail k2=%u tail=%u", k2, tail);
+                              "CPU tail cb=%u k2=%u tail=%u", cb, k2, tail);
                         CHECK(rel_l2_err(y_got + 8U * out_dim, bias, out_dim) < 1e-5f,
-                              "wide CPU zero row k2=%u tail=%u", k2, tail);
+                              "CPU zero row cb=%u k2=%u tail=%u", cb, k2, tail);
                         if (tail > 1U) {
                             CHECK(rel_l2_err(y_got + 9U * out_dim, y_ref + 9U * out_dim,
                                              (size_t)(tail - 1U) * out_dim) < 3e-3f,
-                                  "wide CPU active rows k2=%u tail=%u", k2, tail);
+                                  "CPU active rows cb=%u k2=%u tail=%u", cb, k2, tail);
                         }
                     }
                     memcpy(x + 8U * in_dim, saved, sizeof(saved));

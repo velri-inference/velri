@@ -659,6 +659,35 @@ static inline void accum_tile_mul1_direct_avx512(const uint16_t *tile_u16, uint3
     if (rcount == 1U) {
         __m512i a1_0 = _mm512_loadu_si512((const void *)(acc1_base + c_off));
         __m512i a2_0 = _mm512_loadu_si512((const void *)(acc2_base + c_off));
+#if defined(__AVX512VNNI__)
+        if (k2 == 6U) {
+            /* At 3 bpw the four rows 2m, 2m+1, 2m+8, 2m+9 end three bits apart.
+             * Their 25-bit window needs the preceding word even if the final
+             * 16-bit state alone fits in the current word. */
+            for (uint32_t m = 0U; m < 4U; ++m) {
+                const uint32_t last = 2U * m + 9U;
+                const __m512i ib = _mm512_load_si512(lut->idx_b[last]);
+                /* Wrap the predecessor of word zero to the last of 24 words. */
+                const __m512i ia = _mm512_mask_sub_epi32(
+                    _mm512_set1_epi32(23), _mm512_test_epi32_mask(ib, ib), ib, _mm512_set1_epi32(1));
+                const __m512i b = _mm512_permutex2var_epi32(v0, ib, v1);
+                const __m512i a = _mm512_permutex2var_epi32(v0, ia, v1);
+                const __m512i sr = _mm512_load_si512(lut->sh_r[last]);
+                const __m512i sl = _mm512_load_si512(lut->sh_l[last]);
+                const __m512i window =
+                    _mm512_or_si512(_mm512_srlv_epi32(b, sr), _mm512_sllv_epi32(a, sl));
+                for (uint32_t j = 0U; j < 4U; ++j) {
+                    const uint32_t r = 2U * m + (j & 1U) + (j >> 1U) * 8U;
+                    const __m512i st = _mm512_and_si512(_mm512_srli_epi32(window, 9U - j * 3U), vmask16);
+                    const __m512i p_ = _mm512_mullo_epi32(st, vmult);
+                    EXL3_AVX512_ACCUM_ROW(a1_0, a2_0, 0U, r);
+                }
+            }
+            _mm512_storeu_si512((void *)(acc1_base + c_off), a1_0);
+            _mm512_storeu_si512((void *)(acc2_base + c_off), a2_0);
+            return;
+        }
+#endif
         for (uint32_t r = 0U; r < 16U; ++r) {
             EXL3_AVX512_UNPACK_P(r);
 #if !defined(__AVX512VNNI__) && defined(__AVX512BW__)
