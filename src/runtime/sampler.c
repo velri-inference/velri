@@ -4,6 +4,12 @@
 #include <math.h>
 #include <stdlib.h>
 
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__x86_64__) && !defined(_MSC_VER)
+#include <immintrin.h>
+#include <stdatomic.h>
+#define VELRI_SAMPLER_HAS_AVX2_DISPATCH 1
+#endif
+
 static uint64_t splitmix64_next(uint64_t *state) {
     uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
     z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
@@ -119,7 +125,7 @@ velri_rc velri_sampler_validate_params(const velri_sampling_params *params) {
 
 /* Independent lane maxima vectorize without relaxing floating-point semantics.
  * A second scan returns the first matching index, including signed-zero ties. */
-static uint32_t first_maximum(const float *logits, uint32_t count) {
+static uint32_t first_maximum_scalar(const float *logits, uint32_t count) {
     enum { width = 8 };
     float peaks[width];
     for (uint32_t j = 0U; j < width; ++j) peaks[j] = -INFINITY;
@@ -152,6 +158,122 @@ static uint32_t first_maximum(const float *logits, uint32_t count) {
     }
     while (logits[i] != peak) ++i;
     return i;
+}
+
+#if defined(VELRI_SAMPLER_HAS_AVX2_DISPATCH)
+/* Single-pass 4x-unrolled AVX2 scan (128 B/iter): preserves exact IEEE-754 validity (rejects any
+ * NaN or +INFINITY, or all -INFINITY) and lowest-index tie-breaking including -0.0f/+0.0f. */
+__attribute__((target("avx2"))) static uint32_t first_maximum_avx2(const float *logits,
+                                                                   uint32_t count) {
+    const __m256 vinf = _mm256_set1_ps(INFINITY);
+    __m256 vbad = _mm256_setzero_ps();
+    float cur_max = -INFINITY;
+    __m256 vcur_max = _mm256_set1_ps(cur_max);
+    uint32_t best_idx = UINT32_MAX;
+    uint32_t i = 0U;
+
+    for (; count - i >= 32U; i += 32U) {
+        __m256 v0 = _mm256_loadu_ps(logits + i);
+        __m256 v1 = _mm256_loadu_ps(logits + i + 8U);
+        __m256 v2 = _mm256_loadu_ps(logits + i + 16U);
+        __m256 v3 = _mm256_loadu_ps(logits + i + 24U);
+
+        /* _CMP_NLT_UQ is !(v < +INFINITY), i.e. true iff v is NaN or +INFINITY. */
+        __m256 b01 = _mm256_or_ps(_mm256_cmp_ps(v0, vinf, _CMP_NLT_UQ),
+                                  _mm256_cmp_ps(v1, vinf, _CMP_NLT_UQ));
+        __m256 b23 = _mm256_or_ps(_mm256_cmp_ps(v2, vinf, _CMP_NLT_UQ),
+                                  _mm256_cmp_ps(v3, vinf, _CMP_NLT_UQ));
+        vbad = _mm256_or_ps(vbad, _mm256_or_ps(b01, b23));
+
+        __m256 m01 = _mm256_max_ps(v0, v1);
+        __m256 m23 = _mm256_max_ps(v2, v3);
+        __m256 m = _mm256_max_ps(m01, m23);
+        /* Strict ordered > skips ties (incl. -0.0f/+0.0f) and -INFINITY; triggers O(ln N) times. */
+        if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(m, vcur_max, _CMP_GT_OQ)) != 0, 0)) {
+            for (uint32_t k = 0U; k < 32U; ++k) {
+                float v = logits[i + k];
+                if (v > cur_max) {
+                    cur_max = v;
+                    best_idx = i + k;
+                }
+            }
+            vcur_max = _mm256_set1_ps(cur_max);
+        }
+    }
+
+    if (_mm256_movemask_ps(vbad) != 0) {
+        return UINT32_MAX;
+    }
+
+    for (; i < count; ++i) {
+        float v = logits[i];
+        if (!(v < INFINITY)) {
+            return UINT32_MAX;
+        }
+        if (v > cur_max) {
+            cur_max = v;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+static void sampler_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                          uint32_t *ecx, uint32_t *edx) {
+    __asm__ __volatile__("cpuid"
+                         : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                         : "a"(leaf), "c"(subleaf));
+}
+
+__attribute__((target("xsave"))) static uint64_t sampler_read_xcr0(void) {
+    return (uint64_t)_xgetbv(0);
+}
+
+static bool sampler_detect_avx2(void) {
+    uint32_t eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    sampler_cpuid(0U, 0U, &eax, &ebx, &ecx, &edx);
+    if (eax < 7U) {
+        return false;
+    }
+    sampler_cpuid(1U, 0U, &eax, &ebx, &ecx, &edx);
+    const bool osxsave = (ecx & (1U << 27)) != 0U;
+    const bool avx = (ecx & (1U << 28)) != 0U;
+    if (!osxsave || !avx) {
+        return false;
+    }
+    if ((sampler_read_xcr0() & 0x6ULL) != 0x6ULL) {
+        return false;
+    }
+    sampler_cpuid(7U, 0U, &eax, &ebx, &ecx, &edx);
+    return (ebx & (1U << 5)) != 0U;
+}
+
+static bool sampler_cpu_has_avx2(void) {
+    static _Atomic int s_state = 0; /* 0 = uninit, 1 = initing, 2 = ready */
+    static bool s_has_avx2 = false;
+    if (atomic_load_explicit(&s_state, memory_order_acquire) == 2) {
+        return s_has_avx2;
+    }
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&s_state, &expected, 1, memory_order_acq_rel,
+                                                 memory_order_acquire)) {
+        while (atomic_load_explicit(&s_state, memory_order_acquire) != 2) {
+            _mm_pause();
+        }
+        return s_has_avx2;
+    }
+    s_has_avx2 = sampler_detect_avx2();
+    atomic_store_explicit(&s_state, 2, memory_order_release);
+    return s_has_avx2;
+}
+#endif
+
+static uint32_t first_maximum(const float *logits, uint32_t count) {
+#if defined(VELRI_SAMPLER_HAS_AVX2_DISPATCH)
+    if (count >= 32U && sampler_cpu_has_avx2()) {
+        return first_maximum_avx2(logits, count);
+    }
+#endif
+    return first_maximum_scalar(logits, count);
 }
 
 /* exp(-60) ~= 8.7e-27: negligible relative to total_w >= 1.0 even across 262k tokens. */

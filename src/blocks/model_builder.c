@@ -240,6 +240,24 @@ void velri_mb_set_custom_moe_linear(velri_model_builder *mb, velri_custom_moe_li
     mb->custom_moe_linear_user = user;
 }
 
+void velri_mb_set_custom_moe_gated_down(velri_model_builder *mb,
+                                        velri_custom_moe_gated_down_fn fn, void *user) {
+    if (!mb) {
+        return;
+    }
+    mb->custom_moe_gated_down_fn = fn;
+    mb->custom_moe_gated_down_user = user;
+}
+
+void velri_mb_set_custom_gated_mlp(velri_model_builder *mb, velri_custom_gated_mlp_fn fn,
+                                   void *user) {
+    if (!mb) {
+        return;
+    }
+    mb->custom_gated_mlp_fn = fn;
+    mb->custom_gated_mlp_user = user;
+}
+
 void velri_mb_set_weight_is_dense(velri_model_builder *mb, velri_weight_is_dense_fn fn, void *user) {
     if (!mb) {
         return;
@@ -259,6 +277,51 @@ bool velri_mb_try_custom_moe_linear(velri_model_builder *mb, const char *expert_
     return mb->custom_moe_linear_fn(mb, expert_prefix, proj_name, num_experts, x_f32, topk_ids,
                                     topk_weights_or_none, out_dim, reduce_sum,
                                     mb->custom_moe_linear_user, out_result);
+}
+
+bool velri_mb_try_custom_moe_gated_down(velri_model_builder *mb, const char *expert_prefix,
+                                        const char *proj_name, uint32_t num_experts,
+                                        velri_tensor gate_up_f32, velri_tensor topk_ids,
+                                        velri_tensor topk_weights_or_none, size_t out_dim,
+                                        velri_act_kind act, float clamp_limit, bool reduce_sum,
+                                        velri_tensor *out_result) {
+    if (!mb || !mb->custom_moe_gated_down_fn || !out_result || velri_mb_status(mb) != VELRI_OK) {
+        return false;
+    }
+    velri_blocks_flush_pending_add(mb);
+    return mb->custom_moe_gated_down_fn(mb, expert_prefix, proj_name, num_experts, gate_up_f32,
+                                        topk_ids, topk_weights_or_none, out_dim, act, clamp_limit,
+                                        reduce_sum, mb->custom_moe_gated_down_user, out_result);
+}
+
+bool velri_mb_try_custom_gated_mlp(velri_model_builder *mb, const char *prefix,
+                                   const char *gate_name, const char *up_name, bool has_bias,
+                                   velri_tensor x_f32, size_t out_dim, velri_act_kind act,
+                                   float clamp_limit, velri_tensor *out_result) {
+    if (!mb || !mb->custom_gated_mlp_fn || !out_result || velri_mb_status(mb) != VELRI_OK) {
+        return false;
+    }
+    velri_blocks_flush_pending_add(mb);
+    char gate_w[VELRI_MANIFEST_NAME_MAX];
+    char up_w[VELRI_MANIFEST_NAME_MAX];
+    if (!velri_blocks_format_name(mb, gate_w, prefix, gate_name, ".weight") ||
+        !velri_blocks_format_name(mb, up_w, prefix, up_name, ".weight")) {
+        return false;
+    }
+    char gate_b[VELRI_MANIFEST_NAME_MAX];
+    char up_b[VELRI_MANIFEST_NAME_MAX];
+    const char *gb_arg = nullptr;
+    const char *ub_arg = nullptr;
+    if (has_bias) {
+        if (!velri_blocks_format_name(mb, gate_b, prefix, gate_name, ".bias") ||
+            !velri_blocks_format_name(mb, up_b, prefix, up_name, ".bias")) {
+            return false;
+        }
+        gb_arg = gate_b;
+        ub_arg = up_b;
+    }
+    return mb->custom_gated_mlp_fn(mb, gate_w, gb_arg, up_w, ub_arg, x_f32, out_dim, act,
+                                   clamp_limit, mb->custom_gated_mlp_user, out_result);
 }
 
 velri_status velri_mb_status(const velri_model_builder *mb) {

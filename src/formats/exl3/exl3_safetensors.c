@@ -201,8 +201,23 @@ const exl3_moe_group *exl3_find_moe_group(const velri_format_reader *rd, const c
     }
     for (uint32_t i = 0U; i < rd->num_moe_groups; ++i) {
         const exl3_moe_group *g = &rd->moe_groups[i];
-        if (g->num_experts == num_experts && strcmp(g->prefix, prefix) == 0 &&
-            strcmp(g->proj_name, proj_name) == 0) {
+        if (!g->is_fused_gate_up && g->num_experts == num_experts &&
+            strcmp(g->prefix, prefix) == 0 && strcmp(g->proj_name, proj_name) == 0) {
+            return g;
+        }
+    }
+    return nullptr;
+}
+
+const exl3_moe_group *exl3_find_fused_gate_up_group(const velri_format_reader *rd,
+                                                    const char *prefix, uint32_t num_experts) {
+    if (!rd || !prefix) {
+        return nullptr;
+    }
+    for (uint32_t i = 0U; i < rd->num_moe_groups; ++i) {
+        const exl3_moe_group *g = &rd->moe_groups[i];
+        if (g->is_fused_gate_up && g->num_experts == 2U * num_experts &&
+            strcmp(g->prefix, prefix) == 0) {
             return g;
         }
     }
@@ -625,6 +640,50 @@ static void map_optional_sidecar(const char *dir_path, const char *filename,
 
 /* ---- EXL3 Linear & MoE Indexing ---- */
 
+/* Rank-2 `<key>.trellis` + `<key>.signs` = rotated-group trellis token embedding table. */
+static velri_rc index_qembed(velri_format_reader *rd, uint32_t trellis_idx, char *err_msg,
+                             size_t err_cap) {
+    const exl3_st_tensor *tt = &rd->raw_tensors[trellis_idx];
+    const size_t blen = strlen(tt->name) - strlen(".trellis");
+    char sname[VELRI_FORMAT_TENSOR_NAME_MAX];
+    if (blen + sizeof(".weight") > sizeof(sname)) {
+        velri_set_errf(err_msg, err_cap, "exl3: embedding name too long");
+        return VELRI_RC_ERR_INVALID;
+    }
+    (void)snprintf(sname, sizeof(sname), "%.*s.signs", (int)blen, tt->name);
+    const uint32_t sidx = exl3_find_raw_tensor(rd, sname);
+    const exl3_st_tensor *st = (sidx != UINT32_MAX) ? &rd->raw_tensors[sidx] : nullptr;
+    if (!st || st->st_dtype != EXL3_ST_DTYPE_F16 || st->rank != 2U || st->dims[1] != 256U ||
+        st->dims[0] == 0U || st->dims[0] > 64U) {
+        velri_set_errf(err_msg, err_cap, "exl3: rank-2 '%s' needs F16 [G, 256] '%s'", tt->name,
+                       sname);
+        return VELRI_RC_ERR_INVALID;
+    }
+    const size_t groups = st->dims[0];
+    const size_t words = tt->dims[1];
+    const size_t per = (words % groups == 0U) ? words / groups : 0U;
+    const size_t k = (per > 1U && (per - 1U) % 16U == 0U) ? (per - 1U) / 16U : 0U;
+    if (k == 0U || k > 8U || tt->dims[0] == 0U || tt->dims[0] > UINT32_MAX) {
+        velri_set_errf(err_msg, err_cap, "exl3: invalid trellis embedding shape for '%s'",
+                       tt->name);
+        return VELRI_RC_ERR_INVALID;
+    }
+    if (rd->has_qembed) {
+        velri_set_errf(err_msg, err_cap, "exl3: multiple trellis embedding tables");
+        return VELRI_RC_ERR_INVALID;
+    }
+    (void)snprintf(rd->qembed.weight_name, sizeof(rd->qembed.weight_name), "%.*s.weight",
+                   (int)blen, tt->name);
+    rd->qembed.trellis_idx = trellis_idx;
+    rd->qembed.signs_idx = sidx;
+    rd->qembed.rows = (uint32_t)tt->dims[0];
+    rd->qembed.groups = (uint32_t)groups;
+    rd->qembed.k_bits = (uint32_t)k;
+    rd->qembed.words_per_row = (uint32_t)words;
+    rd->has_qembed = true;
+    return VELRI_RC_OK;
+}
+
 static velri_rc index_exl3_linears(velri_format_reader *rd, char *err_msg, size_t err_cap) {
     /* Count `.trellis` raw tensors first. */
     uint32_t count = 0U;
@@ -644,6 +703,14 @@ static velri_rc index_exl3_linears(velri_format_reader *rd, char *err_msg, size_
     for (uint32_t i = 0U; i < rd->num_raw_tensors; ++i) {
         const exl3_st_tensor *tt = &rd->raw_tensors[i];
         if (!has_suffix(tt->name, ".trellis")) {
+            continue;
+        }
+        if ((tt->st_dtype == EXL3_ST_DTYPE_I16 || tt->st_dtype == EXL3_ST_DTYPE_U16) &&
+            tt->rank == 2U) {
+            velri_rc qrc = index_qembed(rd, i, err_msg, err_cap);
+            if (qrc != VELRI_RC_OK) {
+                return qrc;
+            }
             continue;
         }
         if ((tt->st_dtype != EXL3_ST_DTYPE_I16 && tt->st_dtype != EXL3_ST_DTYPE_U16) ||
@@ -821,6 +888,55 @@ static bool parse_expert_linear_name(const char *base_name, char *out_prefix, si
     return true;
 }
 
+/* Synthesize a fused `gate_up_proj` group (`2E` slabs: gate experts then up experts) for every
+ * `<prefix>.{gate,up}_proj` pair of equal shape so the MoE gate+up GEMV runs as one dispatch. */
+static velri_rc synthesize_fused_gate_up_groups(velri_format_reader *rd) {
+    const uint32_t base_groups = rd->num_moe_groups;
+    for (uint32_t gi = 0U; gi < base_groups; ++gi) {
+        const exl3_moe_group *gg = &rd->moe_groups[gi];
+        if (strcmp(gg->proj_name, "gate_proj") != 0) {
+            continue;
+        }
+        const exl3_moe_group *ug = exl3_find_moe_group(rd, gg->prefix, "up_proj", gg->num_experts);
+        if (!ug || ug->in_dim != gg->in_dim || ug->out_dim != gg->out_dim ||
+            exl3_find_moe_group(rd, gg->prefix, "gate_up_proj", gg->num_experts) != nullptr) {
+            continue;
+        }
+        const uint32_t ne = gg->num_experts;
+        uint32_t *ids = (uint32_t *)malloc((size_t)ne * 2U * sizeof(*ids));
+        if (!ids) {
+            return VELRI_RC_ERR_NOMEM;
+        }
+        memcpy(ids, gg->linear_ids, (size_t)ne * sizeof(*ids));
+        memcpy(ids + ne, ug->linear_ids, (size_t)ne * sizeof(*ids));
+        exl3_moe_group *g = &rd->moe_groups[rd->num_moe_groups];
+        memset(g, 0, sizeof(*g));
+        g->prefix = exl3_strdup(gg->prefix);
+        g->proj_name = exl3_strdup("gate_up_proj");
+        const size_t ncap = strlen(gg->prefix) + 48U;
+        g->trellis_vname = (char *)malloc(ncap);
+        g->scales_vname = (char *)malloc(ncap);
+        g->meta_vname = (char *)malloc(ncap);
+        g->fallback_vname = (char *)malloc(ncap);
+        g->linear_ids = ids;
+        rd->num_moe_groups++;
+        if (!g->prefix || !g->proj_name || !g->trellis_vname || !g->scales_vname ||
+            !g->meta_vname || !g->fallback_vname) {
+            return VELRI_RC_ERR_NOMEM;
+        }
+        snprintf(g->trellis_vname, ncap, "%s.gate_up_proj.exl3_trellis", g->prefix);
+        snprintf(g->scales_vname, ncap, "%s.gate_up_proj.exl3_scales", g->prefix);
+        snprintf(g->meta_vname, ncap, "%s.gate_up_proj.exl3_meta", g->prefix);
+        snprintf(g->fallback_vname, ncap, "%s.gate_up_proj.exl3_f32", g->prefix);
+        g->num_experts = 2U * ne;
+        g->in_dim = gg->in_dim;
+        g->out_dim = gg->out_dim;
+        g->is_fused_gate_up = true;
+        g->total_trellis_bytes = gg->total_trellis_bytes + ug->total_trellis_bytes;
+    }
+    return VELRI_RC_OK;
+}
+
 static velri_rc index_exl3_moe_groups(velri_format_reader *rd) {
     /* Discover all unique `(prefix, proj_name)` pairs among expert linear entries. */
     typedef struct {
@@ -878,7 +994,9 @@ static velri_rc index_exl3_moe_groups(velri_format_reader *rd) {
         return VELRI_RC_OK;
     }
 
-    rd->moe_groups = (exl3_moe_group *)calloc(num_cands, sizeof(*rd->moe_groups));
+    /* Room for every candidate plus one synthesized fused `gate_up_proj` per gate/up pair. */
+    rd->moe_groups =
+        (exl3_moe_group *)calloc((size_t)num_cands + num_cands / 2U, sizeof(*rd->moe_groups));
     if (!rd->moe_groups) {
         free(cands);
         return VELRI_RC_ERR_NOMEM;
@@ -956,9 +1074,8 @@ static velri_rc index_exl3_moe_groups(velri_format_reader *rd) {
         g->total_trellis_bytes = total_bytes;
         rd->num_moe_groups++;
     }
-
     free(cands);
-    return VELRI_RC_OK;
+    return synthesize_fused_gate_up_groups(rd);
 }
 
 static bool map_st_to_format_dtype(exl3_st_dtype st, velri_format_raw_dtype *out_raw,
@@ -1009,6 +1126,9 @@ static velri_rc build_exposed_table(velri_format_reader *rd) {
     for (uint32_t i = 0U; i < rd->num_raw_tensors; ++i) {
         const exl3_st_tensor *t = &rd->raw_tensors[i];
         if (strlen(t->name) >= VELRI_FORMAT_TENSOR_NAME_MAX) {
+            continue;
+        }
+        if (rd->has_qembed && (i == rd->qembed.trellis_idx || i == rd->qembed.signs_idx)) {
             continue;
         }
         velri_format_raw_dtype rdt = VELRI_FMT_DTYPE_U8;

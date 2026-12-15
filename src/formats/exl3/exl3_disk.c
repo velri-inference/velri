@@ -1,8 +1,17 @@
 #include "formats/exl3/exl3_internal.h"
+#include <velri_lib/platform.h>
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__x86_64__) && !defined(_MSC_VER)
+#include <immintrin.h>
+#define EXL3_HAVE_X86_AVX2_DISPATCH 1
+#else
+#define EXL3_HAVE_X86_AVX2_DISPATCH 0
+#endif
 
 /*
  * EXL3 `store: "disk"` Random-Access Row Streaming & `exl3_ngram_trellis` Decoder.
@@ -552,23 +561,144 @@ velri_rc exl3_read_u64_buffer_impl(const velri_format_reader *rd, const char *ca
 
 /* ---- Disk Table Handles & Row Reader ---- */
 
+typedef enum {
+    EXL3_DISK_DENSE = 0,
+    EXL3_DISK_NGRAM = 1,
+    EXL3_DISK_QEMBED = 2,
+} exl3_disk_kind;
+
 typedef struct {
-    bool is_ngram;
+    exl3_disk_kind kind;
     velri_sys_file *file;
-    /* Dense 2D shard fields (when `!is_ngram`). */
+    /* Shard fields (dense 2D rows, or packed trellis embedding rows). */
     uint64_t base_offset;
     uint32_t num_rows;
     uint32_t cols;
     velri_format_raw_dtype raw_dtype;
     size_t row_bytes;
+    float *qembed_signs_f32; /* Pre-converted `0.0625f * F32(signs)` for EXL3_DISK_QEMBED */
 } exl3_disk_table;
 
-typedef struct {
+#define EXL3_DISK_MAX_WORKERS 15U
+
+typedef struct exl3_disk_ctx exl3_disk_ctx;
+
+struct exl3_disk_ctx {
     const velri_format_reader *rd;
     exl3_disk_table *tables;
     uint32_t num_tables;
     uint32_t cap_tables;
-} exl3_disk_ctx;
+
+    /* Persistent zero-alloc worker pool for parallel prefill disk reads + ring decode. */
+    velri_os_mutex *mtx;
+    velri_os_cond *cv_start;
+    velri_os_cond *cv_done;
+    velri_os_thread *workers[EXL3_DISK_MAX_WORKERS];
+    uint32_t num_workers;
+    bool stop;
+    uint64_t job_gen;
+    uint32_t remaining;
+    atomic_bool pool_busy;
+
+    /* Active parallel job parameters (read-only by workers during a generation). */
+    const exl3_disk_table *job_tbl;
+    const int32_t *job_row_ids;
+    size_t job_num_rows;
+    float *job_out_f32;
+    size_t job_row_dim;
+    size_t job_chunk;
+    atomic_size_t job_next;
+    atomic_int job_rc;
+};
+
+static velri_rc disk_read_rows_range(const exl3_disk_ctx *dc, const exl3_disk_table *tbl,
+                                     const int32_t *row_ids, size_t r_begin, size_t r_end,
+                                     float *out_f32, size_t row_dim);
+
+static void disk_worker_loop(void *arg) {
+    exl3_disk_ctx *dc = (exl3_disk_ctx *)arg;
+    uint64_t seen_gen = 0ULL;
+    for (;;) {
+        velri_os_mutex_lock(dc->mtx);
+        while (!dc->stop && dc->job_gen == seen_gen) {
+            velri_os_cond_wait(dc->cv_start, dc->mtx);
+        }
+        if (dc->stop) {
+            velri_os_mutex_unlock(dc->mtx);
+            return;
+        }
+        seen_gen = dc->job_gen;
+        const exl3_disk_table *tbl = dc->job_tbl;
+        const int32_t *row_ids = dc->job_row_ids;
+        const size_t num_rows = dc->job_num_rows;
+        float *out_f32 = dc->job_out_f32;
+        const size_t row_dim = dc->job_row_dim;
+        const size_t chunk = dc->job_chunk;
+        velri_os_mutex_unlock(dc->mtx);
+
+        velri_rc local_rc = VELRI_RC_OK;
+        for (;;) {
+            if (atomic_load_explicit(&dc->job_rc, memory_order_relaxed) != (int)VELRI_RC_OK) {
+                break;
+            }
+            size_t start = atomic_fetch_add_explicit(&dc->job_next, chunk, memory_order_relaxed);
+            if (start >= num_rows) {
+                break;
+            }
+            size_t end = start + chunk;
+            if (end > num_rows) {
+                end = num_rows;
+            }
+            velri_rc rc = disk_read_rows_range(dc, tbl, row_ids, start, end, out_f32, row_dim);
+            if (rc != VELRI_RC_OK) {
+                local_rc = rc;
+                break;
+            }
+        }
+        if (local_rc != VELRI_RC_OK) {
+            int expected = (int)VELRI_RC_OK;
+            atomic_compare_exchange_strong_explicit(&dc->job_rc, &expected, (int)local_rc,
+                                                    memory_order_release, memory_order_relaxed);
+        }
+
+        velri_os_mutex_lock(dc->mtx);
+        if (dc->remaining > 0U) {
+            dc->remaining--;
+        }
+        if (dc->remaining == 0U) {
+            velri_os_cond_signal(dc->cv_done);
+        }
+        velri_os_mutex_unlock(dc->mtx);
+    }
+}
+
+static void disk_pool_destroy(exl3_disk_ctx *dc) {
+    if (dc->num_workers > 0U && dc->mtx && dc->cv_start) {
+        velri_os_mutex_lock(dc->mtx);
+        dc->stop = true;
+        velri_os_cond_broadcast(dc->cv_start);
+        velri_os_mutex_unlock(dc->mtx);
+        for (uint32_t i = 0U; i < dc->num_workers; ++i) {
+            if (dc->workers[i]) {
+                velri_os_thread_join(dc->workers[i]);
+                dc->workers[i] = nullptr;
+            }
+        }
+        dc->num_workers = 0U;
+    }
+    if (dc->cv_done) {
+        velri_os_cond_destroy(dc->cv_done);
+        dc->cv_done = nullptr;
+    }
+    if (dc->cv_start) {
+        velri_os_cond_destroy(dc->cv_start);
+        dc->cv_start = nullptr;
+    }
+    if (dc->mtx) {
+        velri_os_mutex_destroy(dc->mtx);
+        dc->mtx = nullptr;
+    }
+}
 
 static const exl3_exposed_tensor *find_exposed_2d(const velri_format_reader *rd, const char *name) {
     if (!rd || !rd->exposed_hash || !name) {
@@ -597,7 +727,6 @@ static const exl3_exposed_tensor *find_exposed_2d(const velri_format_reader *rd,
 
 void *exl3_disk_open_impl(const velri_format_reader *rd, uint32_t io_threads, char *err_msg,
                           size_t err_cap) {
-    (void)io_threads;
     if (!rd) {
         velri_set_errf(err_msg, err_cap, "exl3_disk: invalid reader");
         return nullptr;
@@ -608,6 +737,31 @@ void *exl3_disk_open_impl(const velri_format_reader *rd, uint32_t io_threads, ch
         return nullptr;
     }
     dc->rd = rd;
+    atomic_init(&dc->pool_busy, false);
+    atomic_init(&dc->job_next, 0U);
+    atomic_init(&dc->job_rc, (int)VELRI_RC_OK);
+
+    uint32_t want_threads = (io_threads > 0U) ? io_threads : 8U;
+    if (want_threads > EXL3_DISK_MAX_WORKERS + 1U) {
+        want_threads = EXL3_DISK_MAX_WORKERS + 1U;
+    }
+    if (want_threads > 1U) {
+        if (velri_os_mutex_create(&dc->mtx) && velri_os_cond_create(&dc->cv_start) &&
+            velri_os_cond_create(&dc->cv_done)) {
+            const uint32_t nw = want_threads - 1U;
+            for (uint32_t i = 0U; i < nw; ++i) {
+                if (!velri_os_thread_spawn(&dc->workers[i], disk_worker_loop, dc)) {
+                    break;
+                }
+                dc->num_workers++;
+            }
+            if (dc->num_workers == 0U) {
+                disk_pool_destroy(dc);
+            }
+        } else {
+            disk_pool_destroy(dc);
+        }
+    }
     return dc;
 }
 
@@ -620,6 +774,13 @@ velri_rc exl3_disk_query_table_impl(const velri_format_reader *rd, const char *c
         out_info->disk_bytes = rd->ngram.file_size;
         out_info->num_rows = (uint32_t)rd->ngram.total_rows;
         out_info->cols = rd->ngram.row_dim;
+        out_info->cols_padded = false;
+        return VELRI_RC_OK;
+    }
+    if (rd->has_qembed && strcmp(canonical_name, rd->qembed.weight_name) == 0) {
+        out_info->disk_bytes = (uint64_t)rd->raw_tensors[rd->qembed.trellis_idx].byte_size;
+        out_info->num_rows = rd->qembed.rows;
+        out_info->cols = rd->qembed.groups * 256U;
         out_info->cols_padded = false;
         return VELRI_RC_OK;
     }
@@ -659,11 +820,34 @@ velri_rc exl3_disk_prepare_table_impl(void *disk_ctx, const char *canonical_name
     memset(tbl, 0, sizeof(*tbl));
 
     if (dc->rd->has_ngram && strcmp(canonical_name, dc->rd->ngram.table_name) == 0) {
-        tbl->is_ngram = true;
+        tbl->kind = EXL3_DISK_NGRAM;
         if (velri_sys_file_open_ro(dc->rd->ngram.file_path, false, &tbl->file, nullptr, 0U) !=
             VELRI_SYS_IO_OK) {
             return VELRI_RC_ERR_IO;
         }
+    } else if (dc->rd->has_qembed && strcmp(canonical_name, dc->rd->qembed.weight_name) == 0) {
+        const exl3_st_tensor *rt = &dc->rd->raw_tensors[dc->rd->qembed.trellis_idx];
+        const uint32_t cols = dc->rd->qembed.groups * 256U;
+        float *signs_f32 = (float *)malloc((size_t)cols * sizeof(float));
+        if (!signs_f32) {
+            return VELRI_RC_ERR_NOMEM;
+        }
+        if (velri_sys_file_open_ro(dc->rd->shards[rt->shard_idx].path, false, &tbl->file, nullptr,
+                                   0U) != VELRI_SYS_IO_OK) {
+            free(signs_f32);
+            return VELRI_RC_ERR_IO;
+        }
+        const uint16_t *signs_f16 =
+            (const uint16_t *)exl3_raw_tensor_ptr(dc->rd, dc->rd->qembed.signs_idx);
+        for (uint32_t j = 0U; j < cols; ++j) {
+            signs_f32[j] = 0.0625f * velri_f16_to_f32(signs_f16[j]);
+        }
+        tbl->kind = EXL3_DISK_QEMBED;
+        tbl->base_offset = rt->byte_offset;
+        tbl->num_rows = dc->rd->qembed.rows;
+        tbl->cols = cols;
+        tbl->row_bytes = (size_t)dc->rd->qembed.words_per_row * sizeof(uint16_t);
+        tbl->qembed_signs_f32 = signs_f32;
     } else {
         const exl3_exposed_tensor *ex = find_exposed_2d(dc->rd, canonical_name);
         if (!ex) {
@@ -674,7 +858,7 @@ velri_rc exl3_disk_prepare_table_impl(void *disk_ctx, const char *canonical_name
         if (velri_sys_file_open_ro(spath, false, &tbl->file, nullptr, 0U) != VELRI_SYS_IO_OK) {
             return VELRI_RC_ERR_IO;
         }
-        tbl->is_ngram = false;
+        tbl->kind = EXL3_DISK_DENSE;
         tbl->base_offset = rt->byte_offset;
         tbl->num_rows = (uint32_t)ex->desc.dims[0];
         tbl->cols = (uint32_t)ex->desc.dims[1];
@@ -696,54 +880,275 @@ static void decode_ngram_ring_row(const uint16_t *raw_u16, uint32_t k_bits, uint
     const uint16_t *stream = raw_u16 + 1;
     if (k_bits == 8U) {
         const uint8_t *bytes = (const uint8_t *)stream;
-        for (uint32_t i = 0U; i < row_dim; ++i) {
-            const uint32_t prev = (i == 0U) ? (row_dim - 1U) : (i - 1U);
-            const uint32_t state16 = (uint32_t)bytes[i] | ((uint32_t)bytes[prev] << 8U);
-            out_f32[i] = exl3_decode_mul1_state_f32(state16) * scale + head_bias[i];
+        uint32_t prev = bytes[row_dim - 1U];
+        if (head_bias) {
+            for (uint32_t i = 0U; i < row_dim; ++i) {
+                const uint32_t cur = bytes[i];
+                const uint32_t state16 = cur | (prev << 8U);
+                prev = cur;
+                out_f32[i] = exl3_decode_mul1_state_f32(state16) * scale + head_bias[i];
+            }
+        } else {
+            for (uint32_t i = 0U; i < row_dim; ++i) {
+                const uint32_t cur = bytes[i];
+                const uint32_t state16 = cur | (prev << 8U);
+                prev = cur;
+                out_f32[i] = exl3_decode_mul1_state_f32(state16) * scale;
+            }
         }
         return;
     }
     const uint32_t words = (row_dim * k_bits) / 16U;
     const uint32_t kmask = (1U << k_bits) - 1U;
-    uint32_t sym[512];
+    const uint32_t steps = (15U + k_bits) / k_bits;
+    uint32_t sym[528];
     for (uint32_t i = 0U; i < row_dim; ++i) {
         const uint32_t bit = i * k_bits;
         const uint32_t w0 = bit >> 4U;
         const uint32_t w1 = (w0 + 1U < words) ? (w0 + 1U) : 0U;
         const uint32_t win = (uint32_t)stream[w0] | ((uint32_t)stream[w1] << 16U);
-        sym[i] = (win >> (bit & 15U)) & kmask;
+        sym[steps + i] = (win >> (bit & 15U)) & kmask;
     }
-    const uint32_t steps = (15U + k_bits) / k_bits;
+    for (uint32_t p = 0U; p < steps; ++p) {
+        const uint32_t back = (steps - p) % row_dim;
+        const uint32_t src_idx = (back == 0U) ? 0U : (row_dim - back);
+        sym[p] = sym[steps + src_idx];
+    }
+    if (k_bits == 4U) {
+        if (head_bias) {
+            for (uint32_t i = 0U; i < row_dim; ++i) {
+                const uint32_t st = sym[4U + i] | (sym[3U + i] << 4U) | (sym[2U + i] << 8U) |
+                                    (sym[1U + i] << 12U);
+                out_f32[i] = exl3_decode_mul1_state_f32(st) * scale + head_bias[i];
+            }
+        } else {
+            for (uint32_t i = 0U; i < row_dim; ++i) {
+                const uint32_t st = sym[4U + i] | (sym[3U + i] << 4U) | (sym[2U + i] << 8U) |
+                                    (sym[1U + i] << 12U);
+                out_f32[i] = exl3_decode_mul1_state_f32(st) * scale;
+            }
+        }
+        return;
+    }
+    if (k_bits == 6U) {
+        if (head_bias) {
+            for (uint32_t i = 0U; i < row_dim; ++i) {
+                const uint32_t st = (sym[3U + i] | (sym[2U + i] << 6U) | (sym[1U + i] << 12U)) &
+                                    0xFFFFU;
+                out_f32[i] = exl3_decode_mul1_state_f32(st) * scale + head_bias[i];
+            }
+        } else {
+            for (uint32_t i = 0U; i < row_dim; ++i) {
+                const uint32_t st = (sym[3U + i] | (sym[2U + i] << 6U) | (sym[1U + i] << 12U)) &
+                                    0xFFFFU;
+                out_f32[i] = exl3_decode_mul1_state_f32(st) * scale;
+            }
+        }
+        return;
+    }
     for (uint32_t i = 0U; i < row_dim; ++i) {
         uint32_t st = 0U;
         for (uint32_t j = 0U; j < steps; ++j) {
-            uint32_t idx = (i + row_dim - (j % row_dim)) % row_dim;
-            st |= sym[idx] << (j * k_bits);
+            st |= sym[steps + i - j] << (j * k_bits);
         }
-        out_f32[i] = exl3_decode_mul1_state_f32(st & 0xFFFFU) * scale + head_bias[i];
+        out_f32[i] =
+            exl3_decode_mul1_state_f32(st & 0xFFFFU) * scale + (head_bias ? head_bias[i] : 0.0f);
     }
 }
 
-velri_rc exl3_disk_read_rows_impl(void *disk_ctx, void *table_handle, const int32_t *row_ids,
-                                  size_t num_rows, float *out_f32, size_t row_dim) {
-    exl3_disk_ctx *dc = (exl3_disk_ctx *)disk_ctx;
-    uintptr_t hidx = (uintptr_t)table_handle;
-    if (!dc || hidx == 0U || hidx > dc->num_tables || !row_ids || !out_f32) {
-        return VELRI_RC_ERR_INVALID;
-    }
-    const exl3_disk_table *tbl = &dc->tables[hidx - 1U];
+#if EXL3_HAVE_X86_AVX2_DISPATCH
+static void qembed_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *eax, uint32_t *ebx,
+                         uint32_t *ecx, uint32_t *edx) {
+    __asm__ __volatile__("cpuid"
+                         : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                         : "a"(leaf), "c"(subleaf));
+}
 
-    if (tbl->is_ngram) {
-        const velri_format_reader *rd = dc->rd;
-        if (row_dim != rd->ngram.row_dim || row_dim > 512U) {
-            return VELRI_RC_ERR_INVALID;
+__attribute__((target("xsave"))) static uint64_t qembed_read_xcr0(void) {
+    return (uint64_t)_xgetbv(0);
+}
+
+static bool qembed_detect_avx2(void) {
+    uint32_t eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    qembed_cpuid(0U, 0U, &eax, &ebx, &ecx, &edx);
+    if (eax < 7U) {
+        return false;
+    }
+    qembed_cpuid(1U, 0U, &eax, &ebx, &ecx, &edx);
+    const bool osxsave = (ecx & (1U << 27)) != 0U;
+    const bool avx = (ecx & (1U << 28)) != 0U;
+    if (!osxsave || !avx) {
+        return false;
+    }
+    if ((qembed_read_xcr0() & 0x6ULL) != 0x6ULL) {
+        return false;
+    }
+    qembed_cpuid(7U, 0U, &eax, &ebx, &ecx, &edx);
+    return (ebx & (1U << 5)) != 0U;
+}
+
+static bool qembed_cpu_has_avx2(void) {
+    static _Atomic int s_state = 0; /* 0 = uninit, 1 = initing, 2 = ready */
+    static bool s_has_avx2 = false;
+    if (atomic_load_explicit(&s_state, memory_order_acquire) == 2) {
+        return s_has_avx2;
+    }
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&s_state, &expected, 1, memory_order_acq_rel,
+                                                 memory_order_acquire)) {
+        while (atomic_load_explicit(&s_state, memory_order_acquire) != 2) {
+            velri_os_cpu_relax();
         }
+        return s_has_avx2;
+    }
+    s_has_avx2 = qembed_detect_avx2();
+    atomic_store_explicit(&s_state, 2, memory_order_release);
+    return s_has_avx2;
+}
+
+__attribute__((target("avx2"))) static void qembed_fwht256_avx2(float *v,
+                                                                const float *signs_scaled_f32) {
+    const __m256 sign1 = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+    const __m256 sign2 = _mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f);
+    const __m256 sign4 = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, -0.0f, -0.0f, -0.0f, -0.0f);
+
+    /* Stages h = 1, 2, 4 in-register across each 8-float chunk (bit-exact IEEE-754 order). */
+    for (uint32_t j = 0U; j < 256U; j += 8U) {
+        __m256 a = _mm256_loadu_ps(v + j);
+        __m256 even1 = _mm256_moveldup_ps(a);
+        __m256 odd1 = _mm256_movehdup_ps(a);
+        a = _mm256_add_ps(even1, _mm256_xor_ps(odd1, sign1));
+
+        __m256 lo2 = _mm256_shuffle_ps(a, a, 0x44);
+        __m256 hi2 = _mm256_shuffle_ps(a, a, 0xEE);
+        a = _mm256_add_ps(lo2, _mm256_xor_ps(hi2, sign2));
+
+        __m256 lo4 = _mm256_permute2f128_ps(a, a, 0x00);
+        __m256 hi4 = _mm256_permute2f128_ps(a, a, 0x11);
+        a = _mm256_add_ps(lo4, _mm256_xor_ps(hi4, sign4));
+        _mm256_storeu_ps(v + j, a);
+    }
+
+    /* Stages h = 8, 16, 32, 64: 8-wide vector add/sub butterflies. */
+    for (uint32_t h = 8U; h < 128U; h <<= 1U) {
+        for (uint32_t b = 0U; b < 256U; b += 2U * h) {
+            for (uint32_t j = b; j < b + h; j += 8U) {
+                __m256 x = _mm256_loadu_ps(v + j);
+                __m256 y = _mm256_loadu_ps(v + j + h);
+                _mm256_storeu_ps(v + j, _mm256_add_ps(x, y));
+                _mm256_storeu_ps(v + j + h, _mm256_sub_ps(x, y));
+            }
+        }
+    }
+
+    /* Stage h = 128, fusing pre-scaled FP32 sign multiplication when available. */
+    if (signs_scaled_f32) {
+        for (uint32_t j = 0U; j < 128U; j += 8U) {
+            __m256 x = _mm256_loadu_ps(v + j);
+            __m256 y = _mm256_loadu_ps(v + j + 128U);
+            __m256 s0 = _mm256_loadu_ps(signs_scaled_f32 + j);
+            __m256 s1 = _mm256_loadu_ps(signs_scaled_f32 + j + 128U);
+            _mm256_storeu_ps(v + j, _mm256_mul_ps(_mm256_add_ps(x, y), s0));
+            _mm256_storeu_ps(v + j + 128U, _mm256_mul_ps(_mm256_sub_ps(x, y), s1));
+        }
+    } else {
+        for (uint32_t j = 0U; j < 128U; j += 8U) {
+            __m256 x = _mm256_loadu_ps(v + j);
+            __m256 y = _mm256_loadu_ps(v + j + 128U);
+            _mm256_storeu_ps(v + j, _mm256_add_ps(x, y));
+            _mm256_storeu_ps(v + j + 128U, _mm256_sub_ps(x, y));
+        }
+    }
+}
+#endif
+
+static void qembed_fwht256_scalar(float *v) {
+    for (uint32_t h = 1U; h < 256U; h <<= 1U) {
+        for (uint32_t b = 0U; b < 256U; b += 2U * h) {
+            for (uint32_t j = b; j < b + h; ++j) {
+                const float x = v[j];
+                const float y = v[j + h];
+                v[j] = x + y;
+                v[j + h] = x - y;
+            }
+        }
+    }
+}
+
+/* Token-embedding row: `G` back-to-back 256-wide rings, each `signs[g] * H256(ring * scale)`
+ * with the orthonormal Walsh-Hadamard butterfly order of exllamav3 `ngram_codec`. */
+static void qembed_decode_row_with_signs(const velri_format_reader *rd, const uint16_t *packed_row,
+                                         const float *signs_scaled_f32, float *out_f32) {
+    const uint32_t per = 1U + 16U * rd->qembed.k_bits;
+    const uint16_t *signs_f16 =
+        signs_scaled_f32 ? nullptr
+                         : (const uint16_t *)exl3_raw_tensor_ptr(rd, rd->qembed.signs_idx);
+#if EXL3_HAVE_X86_AVX2_DISPATCH
+    const bool use_avx2 = qembed_cpu_has_avx2();
+#endif
+    for (uint32_t g = 0U; g < rd->qembed.groups; ++g) {
+        float *v = out_f32 + (size_t)g * 256U;
+        decode_ngram_ring_row(packed_row + (size_t)g * per, rd->qembed.k_bits, 256U, nullptr, v);
+#if EXL3_HAVE_X86_AVX2_DISPATCH
+        if (use_avx2) {
+            const float *sg = signs_scaled_f32 ? (signs_scaled_f32 + (size_t)g * 256U) : nullptr;
+            qembed_fwht256_avx2(v, sg);
+            if (!signs_scaled_f32) {
+                const uint16_t *sg16 = signs_f16 + (size_t)g * 256U;
+                for (uint32_t j = 0U; j < 256U; ++j) {
+                    v[j] *= 0.0625f * velri_f16_to_f32(sg16[j]);
+                }
+            }
+            continue;
+        }
+#endif
+        qembed_fwht256_scalar(v);
+        if (signs_scaled_f32) {
+            const float *sg = signs_scaled_f32 + (size_t)g * 256U;
+            for (uint32_t j = 0U; j < 256U; ++j) {
+                v[j] *= sg[j];
+            }
+        } else {
+            const uint16_t *sg = signs_f16 + (size_t)g * 256U;
+            for (uint32_t j = 0U; j < 256U; ++j) {
+                v[j] *= 0.0625f * velri_f16_to_f32(sg[j]);
+            }
+        }
+    }
+}
+
+void exl3_qembed_decode_row(const velri_format_reader *rd, const uint16_t *packed_row,
+                            float *out_f32) {
+    qembed_decode_row_with_signs(rd, packed_row, nullptr, out_f32);
+}
+
+static velri_rc disk_read_rows_range(const exl3_disk_ctx *dc, const exl3_disk_table *tbl,
+                                     const int32_t *row_ids, size_t r_begin, size_t r_end,
+                                     float *out_f32, size_t row_dim) {
+    if (tbl->kind == EXL3_DISK_QEMBED) {
+        uint16_t raw_u16[8192];
+        for (size_t r = r_begin; r < r_end; ++r) {
+            float *dst = out_f32 + r * row_dim;
+            const int32_t rid_i = row_ids[r];
+            if (rid_i < 0 || (uint32_t)rid_i >= tbl->num_rows) {
+                memset(dst, 0, row_dim * sizeof(float));
+                continue;
+            }
+            const uint64_t foff =
+                tbl->base_offset + (uint64_t)(uint32_t)rid_i * (uint64_t)tbl->row_bytes;
+            if (!pread_exact(tbl->file, foff, raw_u16, tbl->row_bytes)) {
+                return VELRI_RC_ERR_IO;
+            }
+            qembed_decode_row_with_signs(dc->rd, raw_u16, tbl->qembed_signs_f32, dst);
+        }
+        return VELRI_RC_OK;
+    }
+
+    if (tbl->kind == EXL3_DISK_NGRAM) {
+        const velri_format_reader *rd = dc->rd;
         const size_t row_bytes = (size_t)rd->ngram.words_per_row * sizeof(uint16_t);
         uint16_t raw_u16[512];
-        if (rd->ngram.words_per_row > 512U) {
-            return VELRI_RC_ERR_INVALID;
-        }
-        for (size_t r = 0U; r < num_rows; ++r) {
+        for (size_t r = r_begin; r < r_end; ++r) {
             float *dst = out_f32 + r * row_dim;
             const int32_t rid_i = row_ids[r];
             if (rid_i < 0 || (uint64_t)rid_i >= rd->ngram.total_rows) {
@@ -751,7 +1156,6 @@ velri_rc exl3_disk_read_rows_impl(void *disk_ctx, void *table_handle, const int3
                 continue;
             }
             const uint64_t rid = (uint64_t)rid_i;
-            /* Resolve hash head for per-head bias. */
             uint32_t head = 0U;
             for (uint32_t h = 0U; h < rd->ngram.num_heads; ++h) {
                 if (rid >= rd->ngram.head_offsets[h] &&
@@ -777,16 +1181,13 @@ velri_rc exl3_disk_read_rows_impl(void *disk_ctx, void *table_handle, const int3
     }
 
     /* Dense 2D embedding row read from EXL3 safetensors shard. */
-    if (row_dim != tbl->cols) {
-        return VELRI_RC_ERR_INVALID;
-    }
     uint8_t stack_buf[16384];
     uint8_t *raw = (tbl->row_bytes <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(tbl->row_bytes);
     if (!raw) {
         return VELRI_RC_ERR_NOMEM;
     }
     velri_rc rc = VELRI_RC_OK;
-    for (size_t r = 0U; r < num_rows; ++r) {
+    for (size_t r = r_begin; r < r_end; ++r) {
         float *dst = out_f32 + r * row_dim;
         const int32_t rid_i = row_ids[r];
         if (rid_i < 0 || (uint32_t)rid_i >= tbl->num_rows) {
@@ -814,13 +1215,102 @@ velri_rc exl3_disk_read_rows_impl(void *disk_ctx, void *table_handle, const int3
     return rc;
 }
 
+velri_rc exl3_disk_read_rows_impl(void *disk_ctx, void *table_handle, const int32_t *row_ids,
+                                  size_t num_rows, float *out_f32, size_t row_dim) {
+    exl3_disk_ctx *dc = (exl3_disk_ctx *)disk_ctx;
+    uintptr_t hidx = (uintptr_t)table_handle;
+    if (!dc || hidx == 0U || hidx > dc->num_tables || !row_ids || !out_f32) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    const exl3_disk_table *tbl = &dc->tables[hidx - 1U];
+
+    if (tbl->kind == EXL3_DISK_QEMBED) {
+        if (row_dim != tbl->cols || tbl->row_bytes > 8192U * sizeof(uint16_t)) {
+            return VELRI_RC_ERR_INVALID;
+        }
+    } else if (tbl->kind == EXL3_DISK_NGRAM) {
+        if (row_dim != dc->rd->ngram.row_dim || row_dim > 512U ||
+            dc->rd->ngram.words_per_row > 512U) {
+            return VELRI_RC_ERR_INVALID;
+        }
+    } else {
+        if (row_dim != tbl->cols) {
+            return VELRI_RC_ERR_INVALID;
+        }
+    }
+
+    if (num_rows == 0U) {
+        return VELRI_RC_OK;
+    }
+
+    /* Parallel dispatch across persistent IO workers for prefill-sized batches (`0 B` alloc). */
+    if (dc->num_workers > 0U && num_rows >= 32U &&
+        !atomic_exchange_explicit(&dc->pool_busy, true, memory_order_acq_rel)) {
+        const size_t total_threads = (size_t)dc->num_workers + 1U;
+        size_t chunk = num_rows / (total_threads * 4U);
+        if (chunk < 8U) chunk = 8U;
+        if (chunk > 64U) chunk = 64U;
+
+        velri_os_mutex_lock(dc->mtx);
+        dc->job_tbl = tbl;
+        dc->job_row_ids = row_ids;
+        dc->job_num_rows = num_rows;
+        dc->job_out_f32 = out_f32;
+        dc->job_row_dim = row_dim;
+        dc->job_chunk = chunk;
+        atomic_store_explicit(&dc->job_next, 0U, memory_order_relaxed);
+        atomic_store_explicit(&dc->job_rc, (int)VELRI_RC_OK, memory_order_relaxed);
+        dc->remaining = dc->num_workers;
+        dc->job_gen++;
+        velri_os_cond_broadcast(dc->cv_start);
+        velri_os_mutex_unlock(dc->mtx);
+
+        velri_rc local_rc = VELRI_RC_OK;
+        for (;;) {
+            if (atomic_load_explicit(&dc->job_rc, memory_order_relaxed) != (int)VELRI_RC_OK) {
+                break;
+            }
+            size_t start = atomic_fetch_add_explicit(&dc->job_next, chunk, memory_order_relaxed);
+            if (start >= num_rows) {
+                break;
+            }
+            size_t end = start + chunk;
+            if (end > num_rows) end = num_rows;
+            velri_rc rc = disk_read_rows_range(dc, tbl, row_ids, start, end, out_f32, row_dim);
+            if (rc != VELRI_RC_OK) {
+                local_rc = rc;
+                break;
+            }
+        }
+        if (local_rc != VELRI_RC_OK) {
+            int expected = (int)VELRI_RC_OK;
+            atomic_compare_exchange_strong_explicit(&dc->job_rc, &expected, (int)local_rc,
+                                                    memory_order_release, memory_order_relaxed);
+        }
+
+        velri_os_mutex_lock(dc->mtx);
+        while (dc->remaining > 0U) {
+            velri_os_cond_wait(dc->cv_done, dc->mtx);
+        }
+        velri_os_mutex_unlock(dc->mtx);
+
+        velri_rc final_rc = (velri_rc)atomic_load_explicit(&dc->job_rc, memory_order_acquire);
+        atomic_store_explicit(&dc->pool_busy, false, memory_order_release);
+        return final_rc;
+    }
+
+    return disk_read_rows_range(dc, tbl, row_ids, 0U, num_rows, out_f32, row_dim);
+}
+
 void exl3_disk_close_impl(void *disk_ctx) {
     exl3_disk_ctx *dc = (exl3_disk_ctx *)disk_ctx;
     if (!dc) {
         return;
     }
+    disk_pool_destroy(dc);
     for (uint32_t i = 0U; i < dc->num_tables; ++i) {
         velri_sys_file_close(dc->tables[i].file);
+        free(dc->tables[i].qembed_signs_f32);
     }
     free(dc->tables);
     free(dc);

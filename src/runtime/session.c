@@ -201,7 +201,8 @@ static velri_rc session_execute_chunks(velri_session *sess, velri_slot *active_s
                                        const size_t *disk_offsets, void *const *disk_handles,
                                        const size_t *ple_offsets, const int32_t *token_ids,
                                        uint32_t num_tokens, velri_cancel_token *vl_cancel,
-                                       int32_t *greedy_argmax_out, velri_step_result *out) {
+                                       int32_t *greedy_argmax_out,
+                                       const void **borrowed_logits_out, velri_step_result *out) {
     bool any_chunk_committed = false;
     const velri_format_vtable *fvt = sess->prog->model->format_vt;
 
@@ -288,6 +289,7 @@ static velri_rc session_execute_chunks(velri_session *sess, velri_slot *active_s
             .has_kv_len = true,
             .skip_outputs = !is_last_chunk,
             .output_argmax_out = is_last_chunk ? greedy_argmax_out : nullptr,
+            .output_borrow_out = is_last_chunk ? borrowed_logits_out : nullptr,
         };
         velri_status st = velri_slot_run(active_slot, &sp, vl_cancel);
         out->last_step_allocs += velri_slot_last_run_allocs(active_slot);
@@ -569,17 +571,21 @@ velri_rc velri_session_step(velri_session *sess, const int32_t *token_ids, uint3
     velri_cancel_token *vl_cancel = cancel ? &cancel->tok : nullptr;
 
     int32_t gpu_argmax = -1;
+    const void *borrowed_logits_raw = nullptr;
     bool want_gpu_argmax = (sampling != nullptr && sampling->temperature == 0.0f &&
                             sampling->skip_logits);
     rc = session_execute_chunks(sess, active_slot, active_manifest, active_disk_offs,
                                 active_disk_handles, active_ple_offs, token_ids, num_tokens,
-                                vl_cancel, want_gpu_argmax ? &gpu_argmax : nullptr, out_result);
+                                vl_cancel, want_gpu_argmax ? &gpu_argmax : nullptr,
+                                want_gpu_argmax ? nullptr : &borrowed_logits_raw, out_result);
     if (rc != VELRI_RC_OK) {
         goto done;
     }
 
     int32_t sampled = -1;
     bool skipped_logits = (sampling != nullptr && sampling->skip_logits);
+    const float *step_logits =
+        borrowed_logits_raw ? (const float *)borrowed_logits_raw : sess->logits_buf;
     if (sampling) {
         if (want_gpu_argmax && gpu_argmax >= 0) {
             if (sampling->reseed) {
@@ -587,7 +593,7 @@ velri_rc velri_session_step(velri_session *sess, const int32_t *token_ids, uint3
             }
             sampled = gpu_argmax;
         } else {
-            rc = velri_sampler_sample(&sess->sampler, sess->logits_buf, sampling, &sampled);
+            rc = velri_sampler_sample(&sess->sampler, step_logits, sampling, &sampled);
             if (rc != VELRI_RC_OK) {
                 atomic_store_explicit(&sess->needs_reset, true, memory_order_release);
                 velri_rt_ctx_set_error(sess->prog->ctx, "session_step: sampling failed (%s)",
@@ -598,7 +604,7 @@ velri_rc velri_session_step(velri_session *sess, const int32_t *token_ids, uint3
     }
 
     out_result->stop_reason = VELRI_STEP_STOP_OK;
-    out_result->logits = skipped_logits ? nullptr : sess->logits_buf;
+    out_result->logits = skipped_logits ? nullptr : step_logits;
     out_result->sampled_token = sampled;
 
 done:

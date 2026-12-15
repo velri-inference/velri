@@ -89,7 +89,7 @@ static void bench_dense_case(velri_context *vl_ctx, uint32_t dev, velri_ext_op_i
 
     /* Allocate enough distinct cold weight slabs (>= 160 MiB, >= 3 ops/run on GPU) to exceed
      * the 48 MiB GPU L2 cache and amortize Vulkan submit + PCIe readback latency! */
-    uint32_t ops_per_run = 1U;
+    uint32_t ops_per_run = 8U;
     if (rows == 1U) {
         ops_per_run = (uint32_t)((160ULL * 1024ULL * 1024ULL + tr_bytes - 1U) / tr_bytes);
         if (ops_per_run > 20U) ops_per_run = 20U;
@@ -97,6 +97,8 @@ static void bench_dense_case(velri_context *vl_ctx, uint32_t dev, velri_ext_op_i
         while (ops_per_run > 1U && (uint64_t)ops_per_run * (uint64_t)tr_bytes > 1024ULL * 1024ULL * 1024ULL) {
             --ops_per_run;
         }
+    } else if ((uint64_t)ops_per_run * (uint64_t)tr_bytes > 256ULL * 1024ULL * 1024ULL) {
+        ops_per_run = 4U;
     }
 
     velri_tensor x = velri_b_input(b, VELRI_DTYPE_F32, 2U, x_dims);
@@ -220,12 +222,14 @@ static void bench_moe_case(velri_context *vl_ctx, uint32_t dev_id, velri_ext_op_
     velri_tensor y = reduce_sum ? velri_b_output(b, VELRI_DTYPE_F32, 2U, y_dims2)
                                 : velri_b_output(b, VELRI_DTYPE_F32, 3U, y_dims3);
 
-    const uint32_t ops_per_run = (active_t == 1U) ? 8U : 1U;
+    const uint32_t ops_per_run = (active_t == 1U) ? 8U : 4U;
     exl3_moe_op_params p = {
         .num_experts = num_experts,
         .in_dim = in_dim,
         .out_dim = out_dim,
         .flags = reduce_sum ? EXL3_FLAG_REDUCE_SUM : 0U,
+        .cb_mask = (cb < 32U) ? (1U << cb) : 0U,
+        .k2_mask = (k2 < 32U) ? (1U << k2) : 0U,
     };
     velri_tensor ins[6] = {x, ids, wts, tr, sc, mt};
     for (uint32_t op_i = 0U; op_i < ops_per_run; ++op_i) {
@@ -318,6 +322,110 @@ static void bench_moe_case(velri_context *vl_ctx, uint32_t dev_id, velri_ext_op_
     free(y_h);
 }
 
+static void bench_gated_case(velri_context *vl_ctx, uint32_t dev_id, velri_ext_op_id op_id,
+                             const char *label, uint32_t rows, uint32_t in_dim, uint32_t out_dim,
+                             uint32_t k2, uint32_t cb, int iters) {
+    velri_graph *g = nullptr;
+    velri_graph_create(&g);
+    velri_builder *b = nullptr;
+    velri_b_create(g, dev_id, dev_id, &b);
+
+    const size_t tr_bytes =
+        (size_t)(in_dim / 16U) * (size_t)(out_dim / 16U) * exl3_tile_bytes(k2);
+    const size_t sc_elems = 2U * (size_t)in_dim + 2U * (size_t)out_dim;
+    const size_t x_dims[2] = {rows, in_dim};
+    const size_t tr_dims[1] = {tr_bytes};
+    const size_t sc_dims[1] = {sc_elems};
+    const size_t y_dims[2] = {rows, out_dim};
+
+    velri_tensor x = velri_b_input(b, VELRI_DTYPE_F32, 2U, x_dims);
+    velri_tensor trg = velri_b_weight(b, 40ULL, VELRI_DTYPE_U8, 1U, tr_dims);
+    velri_tensor tru = velri_b_weight(b, 41ULL, VELRI_DTYPE_U8, 1U, tr_dims);
+    velri_tensor sc = velri_b_weight(b, 42ULL, VELRI_DTYPE_F16, 1U, sc_dims);
+    velri_tensor y = velri_b_output(b, VELRI_DTYPE_F32, 2U, y_dims);
+
+    const uint32_t ops_per_run = (rows == 1U) ? 8U : 4U;
+    exl3_gated_linear_op_params p = {
+        .in_dim = in_dim,
+        .out_dim = out_dim,
+        .k2_gate = k2,
+        .cb_gate = cb,
+        .k2_up = k2,
+        .cb_up = cb,
+        .flags = EXL3_FLAG_ACT_SILU_GATED,
+        .pad = 0U,
+    };
+    velri_tensor ins[6] = {x, trg, tru, sc, VELRI_TENSOR_NONE, VELRI_TENSOR_NONE};
+    for (uint32_t op_i = 0U; op_i < ops_per_run; ++op_i) {
+        velri_tensor out_t = (op_i + 1U == ops_per_run)
+                                 ? y
+                                 : velri_b_scratch(b, VELRI_DTYPE_F32, 2U, y_dims);
+        (void)velri_b_custom_op(b, op_id, ins, 6U, out_t, &p, (uint32_t)sizeof(p), true);
+    }
+    velri_b_destroy(b);
+
+    velri_plan *plan = nullptr;
+    velri_plan_options popts = {.allow_host_fallback = false};
+    if (velri_plan_prepare(vl_ctx, g, &popts, &plan) != VELRI_OK) {
+        fprintf(stderr, "  [SKIP] %s: prepare failed\n", label);
+        velri_graph_destroy(g);
+        return;
+    }
+
+    uint8_t *trg_h = (uint8_t *)malloc(tr_bytes);
+    uint8_t *tru_h = (uint8_t *)malloc(tr_bytes);
+    uint16_t *sc_h = (uint16_t *)malloc(sc_elems * sizeof(uint16_t));
+    float *x_h = (float *)malloc((size_t)rows * in_dim * sizeof(float));
+    float *y_h = (float *)malloc((size_t)rows * out_dim * sizeof(float));
+    for (size_t i = 0U; i < tr_bytes; ++i) {
+        trg_h[i] = (uint8_t)(rng_u32() & 0xFFU);
+        tru_h[i] = (uint8_t)(rng_u32() & 0xFFU);
+    }
+    for (size_t i = 0U; i < sc_elems; ++i) sc_h[i] = 0x3C00U;
+    for (size_t i = 0U; i < (size_t)rows * in_dim; ++i) {
+        x_h[i] = ((float)(rng_u32() & 1023U) / 512.0f) - 1.0f;
+    }
+
+    velri_plan_bind_weight_host(plan, trg.storage_id, trg_h, tr_bytes);
+    velri_plan_bind_weight_host(plan, tru.storage_id, tru_h, tr_bytes);
+    velri_plan_bind_weight_host(plan, sc.storage_id, sc_h, sc_elems * sizeof(uint16_t));
+
+    velri_slot *slot = nullptr;
+    velri_slot_create(plan, &slot);
+    velri_slot_bind_host(slot, x.storage_id, x_h, (size_t)rows * in_dim * sizeof(float));
+    velri_slot_bind_host(slot, y.storage_id, y_h, (size_t)rows * out_dim * sizeof(float));
+
+    for (int i = 0; i < 4; ++i) velri_slot_run(slot, nullptr, nullptr);
+
+    int run_iters = (iters + (int)ops_per_run - 1) / (int)ops_per_run;
+    if (run_iters < 5) run_iters = 5;
+    uint64_t t0 = velri_os_monotonic_ns();
+    for (int i = 0; i < run_iters; ++i) {
+        velri_slot_run(slot, nullptr, nullptr);
+    }
+    uint64_t t1 = velri_os_monotonic_ns();
+
+    double us = (double)(t1 - t0) / (1000.0 * (double)run_iters * (double)ops_per_run);
+    double bytes = 2.0 * (double)tr_bytes + (double)sc_elems * 2.0 +
+                   (double)rows * (double)(in_dim + out_dim) * 4.0;
+    double gbps = (bytes / 1e9) / (us / 1e6);
+    double tflops =
+        (4.0 * (double)rows * (double)in_dim * (double)out_dim / 1e12) / (us / 1e6);
+    printf("  %-26s T=%-3u K=%.1f cb=%-5s | %8.2f us | %6.1f GB/s | %5.2f TFLOPS | %.2f MiB\n",
+           label, rows, (double)k2 * 0.5,
+           (cb == EXL3_CB_MUL1) ? "mul1" : ((cb == EXL3_CB_MCG) ? "mcg" : "3inst"), us, gbps,
+           tflops, (2.0 * (double)tr_bytes) / (1024.0 * 1024.0));
+
+    velri_slot_destroy(slot);
+    velri_plan_destroy(plan);
+    velri_graph_destroy(g);
+    free(trg_h);
+    free(tru_h);
+    free(sc_h);
+    free(x_h);
+    free(y_h);
+}
+
 int main(int argc, char **argv) {
     const char *want = (argc > 1) ? argv[1] : "vulkan";
     const char *cpu_var = (argc > 2) ? argv[2] : nullptr;
@@ -362,8 +470,11 @@ int main(int argc, char **argv) {
     ensure_exl3_ops_registered(vl_ctx, chosen);
     velri_ext_op_id lin_id = VELRI_EXT_OP_INVALID_ID;
     velri_ext_op_id moe_id = VELRI_EXT_OP_INVALID_ID;
+    velri_ext_op_id gated_id = VELRI_EXT_OP_INVALID_ID;
     if (velri_context_find_ext_op(vl_ctx, VELRI_EXL3_LINEAR_EXT_OP_NAME, &lin_id) != VELRI_OK ||
-        velri_context_find_ext_op(vl_ctx, VELRI_EXL3_MOE_EXT_OP_NAME, &moe_id) != VELRI_OK) {
+        velri_context_find_ext_op(vl_ctx, VELRI_EXL3_MOE_EXT_OP_NAME, &moe_id) != VELRI_OK ||
+        velri_context_find_ext_op(vl_ctx, VELRI_EXL3_GATED_LINEAR_EXT_OP_NAME, &gated_id) !=
+            VELRI_OK) {
         fprintf(stderr, "failed finding EXL3 ext ops\n");
         velri_context_destroy(vl_ctx);
         return 1;
@@ -380,6 +491,15 @@ int main(int argc, char **argv) {
     bench_dense_case(vl_ctx, chosen, lin_id, "dense_4096x14336", 1U, 4096U, 14336U, 7U, EXL3_CB_MUL1, dec_iters);
     bench_dense_case(vl_ctx, chosen, lin_id, "dense_4096x14336", 1U, 4096U, 14336U, 8U, EXL3_CB_MUL1, dec_iters);
     bench_dense_case(vl_ctx, chosen, lin_id, "dense_2048x10240", 1U, 2048U, 10240U, 7U, EXL3_CB_MUL1, dec_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "dense_2048x512", 1U, 2048U, 512U, 14U, EXL3_CB_MUL1, dec_iters);
+    bench_gated_case(vl_ctx, chosen, gated_id, "gated_2048x512_silu", 1U, 2048U, 512U, 14U, EXL3_CB_MUL1, dec_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "dense_512x2048", 1U, 512U, 2048U, 14U, EXL3_CB_MUL1, dec_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "dense_2048x4096", 1U, 2048U, 4096U, 14U, EXL3_CB_MUL1, dec_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "dense_4096x2048", 1U, 4096U, 2048U, 14U, EXL3_CB_MUL1, dec_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "dense_2048x8192", 1U, 2048U, 8192U, 14U, EXL3_CB_MUL1, dec_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "dense_4096x4096", 1U, 4096U, 4096U, 4U, EXL3_CB_MUL1, dec_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "dense_4096x4096", 1U, 4096U, 4096U, 10U, EXL3_CB_MUL1, dec_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "dense_4096x4096", 1U, 4096U, 4096U, 16U, EXL3_CB_MUL1, dec_iters);
     bench_dense_case(vl_ctx, chosen, lin_id, "lm_head_4096x151936", 1U, 4096U, 151936U, 8U, EXL3_CB_MUL1, dec_iters);
     bench_dense_case(vl_ctx, chosen, lin_id, "lm_head_2048x248320", 1U, 2048U, 248320U, 7U, EXL3_CB_MUL1, dec_iters);
 
@@ -389,9 +509,21 @@ int main(int argc, char **argv) {
     bench_moe_case(vl_ctx, chosen, moe_id, "moe_512x2048_r8_dn", 1U, 8U, 64U, 512U, 2048U, 7U, EXL3_CB_MUL1, true, dec_iters);
     bench_moe_case(vl_ctx, chosen, moe_id, "moe_512x2048_r8_dn", 1U, 8U, 64U, 512U, 2048U, 8U, EXL3_CB_MUL1, true, dec_iters);
 
+    printf("\n--- MoE Decode 3bpw (T=1, r=8, E=256) ---\n");
+    bench_moe_case(vl_ctx, chosen, moe_id, "moe_2048x512_r8_gate", 1U, 8U, 256U, 2048U, 512U, 6U, EXL3_CB_MUL1, false, dec_iters);
+    bench_moe_case(vl_ctx, chosen, moe_id, "moe_2048x1024_r8_gu", 1U, 8U, 256U, 2048U, 1024U, 6U, EXL3_CB_MUL1, false, dec_iters);
+    bench_moe_case(vl_ctx, chosen, moe_id, "moe_512x2048_r8_dn", 1U, 8U, 256U, 512U, 2048U, 6U, EXL3_CB_MUL1, true, dec_iters);
+
     printf("\n--- Prefill (T=512) ---\n");
     bench_dense_case(vl_ctx, chosen, lin_id, "prefill_2048x6144", 512U, 2048U, 6144U, 7U, EXL3_CB_MUL1, pre_iters);
     bench_dense_case(vl_ctx, chosen, lin_id, "prefill_2048x6144", 512U, 2048U, 6144U, 8U, EXL3_CB_MUL1, pre_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "prefill_2048x8192", 512U, 2048U, 8192U, 14U, EXL3_CB_MUL1, pre_iters);
+    bench_dense_case(vl_ctx, chosen, lin_id, "prefill_2048x512", 512U, 2048U, 512U, 14U, EXL3_CB_MUL1, pre_iters);
+    bench_gated_case(vl_ctx, chosen, gated_id, "prefill_gated_2048x512", 512U, 2048U, 512U, 14U, EXL3_CB_MUL1, pre_iters);
+    bench_moe_case(vl_ctx, chosen, moe_id, "prefill_moe_2048x1024", 512U, 8U, 256U, 2048U, 1024U, 6U, EXL3_CB_MUL1, false, pre_iters);
+    bench_moe_case(vl_ctx, chosen, moe_id, "prefill_moe_512x2048", 512U, 8U, 256U, 512U, 2048U, 6U, EXL3_CB_MUL1, true, pre_iters);
+    bench_moe_case(vl_ctx, chosen, moe_id, "prefill_moe_e64_2048x1024", 512U, 8U, 64U, 2048U, 1024U, 6U, EXL3_CB_MUL1, false, pre_iters);
+    bench_moe_case(vl_ctx, chosen, moe_id, "prefill_moe_e64_512x2048", 512U, 8U, 64U, 512U, 2048U, 6U, EXL3_CB_MUL1, true, pre_iters);
 
     velri_context_destroy(vl_ctx);
     return 0;

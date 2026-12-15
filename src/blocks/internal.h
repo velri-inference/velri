@@ -42,6 +42,10 @@ struct velri_model_builder {
     void *custom_gather_user;
     velri_custom_moe_linear_fn custom_moe_linear_fn;
     void *custom_moe_linear_user;
+    velri_custom_moe_gated_down_fn custom_moe_gated_down_fn;
+    void *custom_moe_gated_down_user;
+    velri_custom_gated_mlp_fn custom_gated_mlp_fn;
+    void *custom_gated_mlp_user;
     velri_weight_is_dense_fn weight_is_dense_fn;
     void *weight_is_dense_user;
 

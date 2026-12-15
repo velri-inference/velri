@@ -1,0 +1,1281 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_control_flow_attributes : require
+
+#if defined(EXL3_ENTRY_exl3_gated_gemv_mul1) || defined(EXL3_ENTRY_exl3_gated_gemv_mul1_k14) || \
+    defined(EXL3_ENTRY_exl3_gated_gemm_coopmat_f16) || \
+    defined(EXL3_ENTRY_exl3_gated_gemm_coopmat_mul1_f16) || \
+    defined(EXL3_ENTRY_exl3_gated_gemm_coopmat_mul1_k14)
+#extension GL_EXT_integer_dot_product : require
+#define EXL3_USE_INT_DOT 1
+#endif
+
+#if defined(EXL3_ENTRY_exl3_gated_gemm_coopmat_f16) || \
+    defined(EXL3_ENTRY_exl3_gated_gemm_coopmat_mul1_f16) || \
+    defined(EXL3_ENTRY_exl3_gated_gemm_coopmat_mul1_k14)
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+
+#include "exl3_common.glsl"
+
+/* ============================================================================
+ * 1. `exl3_gated_gemv_mul1` / `exl3_gated_gemv_mul1_k14`:
+ *    Fused `act(gate(x)) * up(x)` 8-warp `mul1` decode GEMV (`k2` 2..16).
+ *    - When `split_k > 1`, `gz = 2 * split_k` launches gate (`part = 0`) and
+ *      up (`part = 1`) as independent 8-warp (`local_size_x = 256`, 3.6 KiB
+ *      SMEM, 6 WGs/SM) WGs across all SMs, with 2 CTA barriers per WG and a
+ *      0-extra-barrier warp-0 `F32Vec4CohBuf` coherent reduction + fused
+ *      `H_128 * svh + bias + act(g) * u` epilogue in the last WG across `2*sk`.
+ *    - When `split_k == 1` (`gz = 1`, zero scratch), runs gate then up in-WG.
+ *    - `scales_gu` packs `[suh_g(K), suh_u(K), svh_g(N), svh_u(N)]` F16.
+ *    - Grid: (N / 128, rows, split_k > 1 ? 2 * split_k : 1), local_size_x = 256.
+ * ============================================================================ */
+#if defined(EXL3_ENTRY_exl3_gated_gemv_mul1) || defined(EXL3_ENTRY_exl3_gated_gemv_mul1_k14)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x_addr;
+    uint64_t tr_gate_addr;
+    uint64_t tr_up_addr;
+    uint64_t scales_gu_addr;
+    uint64_t bias_gate_addr;
+    uint64_t bias_up_addr;
+    uint64_t y_addr;
+    uint64_t partials_addr;
+    uint64_t counters_addr;
+    uint rows;
+    uint in_dim;
+    uint out_dim;
+    uint x_stride;
+    uint y_stride;
+    uint k2_gate;
+    uint k2_up;
+    uint split_k;
+    uint flags;
+    uint pad;
+} pc;
+
+shared ivec4 s_xq[128];     /* 512 int15 quantized x = 2 KiB */
+shared float s_q[4];
+shared float s_bk[4];
+shared float s_y[2][128];   /* 2 K-groups x 128 cols = 1 KiB */
+shared float s_y_gate[128]; /* gate pre-Hadamard slab (split_k == 1 fallback only) = 512 B */
+
+void exl3_gated_store4(float g0, float g1, float g2, float g3,
+                       float u0, float u1, float u2, float u3,
+                       uint lane, uint row, uint col) {
+    U32Vec2RoBuf sc_v2 = U32Vec2RoBuf(pc.scales_gu_addr);
+    exl3_had128_warp(g0, g1, g2, g3, lane);
+    uvec2 svg_p = sc_v2.v[(2u * pc.in_dim + col) >> 2u];
+    vec4 gv = vec4(g0, g1, g2, g3) * vec4(unpackHalf2x16(svg_p.x), unpackHalf2x16(svg_p.y));
+    if ((pc.flags & EXL3_FLAG_HAS_BIAS) != 0u && pc.bias_gate_addr != 0ul) {
+        if ((pc.flags & EXL3_FLAG_UNALIGNED_BIAS) == 0u) {
+            gv += F32Vec4RoBuf(pc.bias_gate_addr).v[col >> 2u];
+        } else {
+            F32RoBuf bg = F32RoBuf(pc.bias_gate_addr);
+            gv += vec4(bg.v[col + 0u], bg.v[col + 1u], bg.v[col + 2u], bg.v[col + 3u]);
+        }
+    }
+    gv = exl3_act_vec4(gv, pc.flags);
+
+    exl3_had128_warp(u0, u1, u2, u3, lane);
+    uvec2 svu_p = sc_v2.v[(2u * pc.in_dim + pc.out_dim + col) >> 2u];
+    vec4 uv = vec4(u0, u1, u2, u3) * vec4(unpackHalf2x16(svu_p.x), unpackHalf2x16(svu_p.y));
+    if ((pc.flags & EXL3_FLAG_HAS_BIAS) != 0u && pc.bias_up_addr != 0ul) {
+        if ((pc.flags & EXL3_FLAG_UNALIGNED_BIAS) == 0u) {
+            uv += F32Vec4RoBuf(pc.bias_up_addr).v[col >> 2u];
+        } else {
+            F32RoBuf bu = F32RoBuf(pc.bias_up_addr);
+            uv += vec4(bu.v[col + 0u], bu.v[col + 1u], bu.v[col + 2u], bu.v[col + 3u]);
+        }
+    }
+
+    vec4 res = gv * uv;
+    uint y_off = row * pc.y_stride + col;
+    if ((pc.flags & EXL3_FLAG_UNALIGNED_Y) == 0u) {
+        F32Vec4RwBuf(pc.y_addr).v[y_off >> 2u] = res;
+    } else {
+        F32RwBuf yb = F32RwBuf(pc.y_addr);
+        yb.v[y_off + 0u] = res.x;
+        yb.v[y_off + 1u] = res.y;
+        yb.v[y_off + 2u] = res.z;
+        yb.v[y_off + 3u] = res.w;
+    }
+}
+
+void exl3_gated_mul1_pass(uint part, uint k2,
+                          uint nb128, uint row, uint kb_start, uint kb_end) {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;
+    uint k_grp = warp_id >> 2u;
+    uint n_warp = warp_id & 3u;
+    uint lane = tid & 31u;
+
+    U32Vec2RoBuf sc_v2 = U32Vec2RoBuf(pc.scales_gu_addr);
+    U32Vec4RoBuf tr_v4 = U32Vec4RoBuf((part == 0u) ? pc.tr_gate_addr : pc.tr_up_addr);
+    const uint suh_off_f16 = (part == 0u) ? 0u : pc.in_dim;
+
+    const uint row_v4 = (pc.out_dim >> 4u) * k2;
+    const uint step_v4 = 2u * row_v4;
+    const bool active_ld = lane < 2u * k2;
+    const uint ld_base = (nb128 * 4u + n_warp) * 2u * k2 + lane;
+    const uint rho_end = kb_end * 8u;
+    const uint lane_x_off = lane & 1u;
+    const bool unaligned_x = (pc.flags & EXL3_FLAG_UNALIGNED_X) != 0u;
+#if defined(EXL3_FIXED_K2)
+    const Exl3Win16Plan wp = exl3_win16_plan(lane, k2);
+#else
+    const uint wp = exl3_win16_plan_packed(lane, k2);
+#endif
+
+    uint ld_rr = kb_start * 8u + k_grp;
+    uint ld_idx = ld_base + ld_rr * row_v4;
+    uvec4 pf0 = (active_ld && ld_rr < rho_end) ? tr_v4.v[ld_idx] : uvec4(0u);
+    ld_rr += 2u; ld_idx += step_v4;
+#if defined(EXL3_FIXED_K2)
+    uvec4 pf1 = (active_ld && ld_rr < rho_end) ? tr_v4.v[ld_idx] : uvec4(0u);
+    ld_rr += 2u; ld_idx += step_v4;
+#endif
+
+    float y_c0 = 0.0;
+    float y_c1 = 0.0;
+    float bias_tot = 0.0;
+
+    for (uint kb = kb_start; kb < kb_end; kb += 4u) {
+        uint n_kb = min(4u, kb_end - kb);
+
+        if (warp_id < n_kb) {
+            uint k0 = (kb + warp_id) * 128u + lane * 4u;
+            uint x_off = row * pc.x_stride + k0;
+            uvec2 su_p = sc_v2.v[(suh_off_f16 + k0) >> 2u];
+            vec2 su01 = unpackHalf2x16(su_p.x);
+            vec2 su23 = unpackHalf2x16(su_p.y);
+            vec4 xv4;
+            if (!unaligned_x) {
+                xv4 = F32Vec4RoBuf(pc.x_addr).v[x_off >> 2u];
+            } else {
+                F32RoBuf xb = F32RoBuf(pc.x_addr);
+                xv4 = vec4(xb.v[x_off + 0u], xb.v[x_off + 1u], xb.v[x_off + 2u], xb.v[x_off + 3u]);
+            }
+            vec4 v = xv4 * vec4(su01, su23);
+            ivec4 xq;
+            float q, bk;
+            exl3_quant_block_i15(v, lane, xq, q, bk);
+            s_xq[warp_id * 32u + lane] = xq;
+            if (lane == 0u) {
+                s_q[warp_id] = q;
+                s_bk[warp_id] = bk;
+            }
+        }
+        barrier();
+
+        for (uint bw = 0u; bw < n_kb; ++bw) {
+            float q = s_q[bw];
+            int a_c0 = 0, a_c1 = 0;
+            uint xv_base = bw * 32u + k_grp * 4u + lane_x_off;
+#if defined(EXL3_FIXED_K2)
+            [[unroll]] for (uint tk = 0u; tk < 4u; ++tk) {
+                uvec4 cur = pf0;
+                pf0 = pf1;
+                pf1 = (active_ld && ld_rr < rho_end) ? tr_v4.v[ld_idx] : uvec4(0u);
+                ld_rr += 2u; ld_idx += step_v4;
+
+                uvec4 s0, s1, s2, s3;
+                exl3_win16_unpack(cur, wp, k2, s0, s1, s2, s3);
+
+                uint xv = xv_base + tk * 8u;
+                exl3_mul1_dot16_i15(s0, s1, s2, s3, s_xq[xv], s_xq[xv + 2u], a_c0, a_c1);
+            }
+#else
+            [[dont_unroll]] for (uint tk = 0u; tk < 4u; ++tk) {
+                uvec4 cur = pf0;
+                pf0 = (active_ld && ld_rr < rho_end) ? tr_v4.v[ld_idx] : uvec4(0u);
+                ld_rr += 2u; ld_idx += step_v4;
+
+                uint w0, w1, w2, w3, w4;
+                exl3_win16_gather_packed(cur, wp, w0, w1, w2, w3, w4);
+                uint xv = xv_base + tk * 8u;
+                [[dont_unroll]] for (uint p = 0u; p < 8u; ++p) {
+                    uvec2 sp = exl3_win16_pair(w0, w1, w2, w3, w4, p, k2);
+                    ivec4 xa = s_xq[xv + ((p & 1u) << 1u)];
+                    int x0 = (p >= 4u) ? xa.z : xa.x;
+                    int x1 = (p >= 4u) ? xa.w : xa.y;
+                    if ((p & 2u) == 0u) exl3_mul1_dot2_i15(sp, x0, x1, a_c0);
+                    else exl3_mul1_dot2_i15(sp, x0, x1, a_c1);
+                }
+            }
+#endif
+            if (q != 0.0) {
+                float sc = EXL3_MUL1_K_INV_F32 * q;
+                y_c0 = fma(sc, float(a_c0), y_c0);
+                y_c1 = fma(sc, float(a_c1), y_c1);
+                if (k_grp == 0u) {
+                    bias_tot += s_bk[bw];
+                }
+            }
+        }
+        if (kb + 4u < kb_end) {
+            barrier();
+        }
+    }
+
+    y_c0 += subgroupShuffleXor(y_c0, 1u);
+    y_c1 += subgroupShuffleXor(y_c1, 1u);
+    if ((lane & 1u) == 0u) {
+        uint out_c = n_warp * 32u + (lane & 16u) + ((lane & 15u) >> 1u);
+        s_y[k_grp][out_c] = y_c0 + bias_tot;
+        s_y[k_grp][out_c + 8u] = y_c1 + bias_tot;
+    }
+    barrier();
+}
+
+void exl3_gated_mul1_dispatch(uint part, uint nb128, uint row, uint kb_start, uint kb_end) {
+#if defined(EXL3_FIXED_K2)
+    exl3_gated_mul1_pass(part, uint(EXL3_FIXED_K2), nb128, row, kb_start, kb_end);
+#else
+    uint k2 = (part == 0u) ? pc.k2_gate : pc.k2_up;
+    exl3_gated_mul1_pass(part, k2, nb128, row, kb_start, kb_end);
+#endif
+}
+
+void main() {
+    uint nb128 = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint gz = gl_WorkGroupID.z;
+    uint tid = gl_LocalInvocationID.x;
+    uint n_blocks128 = pc.out_dim >> 7u;
+    bool is_sk1 = (pc.split_k == 1u);
+    if (nb128 >= n_blocks128 || row >= pc.rows || gz >= (is_sk1 ? 1u : 2u * pc.split_k)) return;
+
+    uint n0 = nb128 * 128u;
+    uint k_blocks = pc.in_dim >> 7u;
+    uint part0 = is_sk1 ? 0u : (gz / pc.split_k);
+    uint sk = is_sk1 ? 0u : (gz % pc.split_k);
+    uint kb_start = is_sk1 ? 0u : ((k_blocks * sk) / pc.split_k);
+    uint kb_end = is_sk1 ? k_blocks : ((k_blocks * (sk + 1u)) / pc.split_k);
+    uint n_passes = is_sk1 ? 2u : 1u;
+
+    [[dont_unroll]] for (uint p = 0u; p < n_passes; ++p) {
+        exl3_gated_mul1_dispatch(part0 + p, nb128, row, kb_start, kb_end);
+        if (is_sk1 && p == 0u) {
+            if (tid < 128u) {
+                s_y_gate[tid] = s_y[0][tid] + s_y[1][tid];
+            }
+            barrier();
+        }
+    }
+
+    if (is_sk1 || pc.counters_addr != 0ul) {
+        /* Warp-0 vec4 coherent split-K epilogue: 0 extra CTA barriers, 0 s_y reload! */
+        if (tid < 32u) {
+            uint s_base = tid * 4u;
+            vec4 pv = vec4(s_y[0][s_base + 0u] + s_y[1][s_base + 0u],
+                           s_y[0][s_base + 1u] + s_y[1][s_base + 1u],
+                           s_y[0][s_base + 2u] + s_y[1][s_base + 2u],
+                           s_y[0][s_base + 3u] + s_y[1][s_base + 3u]);
+            vec4 gv, uv;
+            if (is_sk1) {
+                gv = vec4(s_y_gate[s_base + 0u], s_y_gate[s_base + 1u],
+                          s_y_gate[s_base + 2u], s_y_gate[s_base + 3u]);
+                uv = pv;
+            } else {
+                F32Vec4CohBuf pb4 = F32Vec4CohBuf(pc.partials_addr);
+                uint c_idx = row * n_blocks128 + nb128;
+                uint blk_base4 = c_idx * (2u * pc.split_k) * 32u;
+                pb4.v[blk_base4 + (part0 * pc.split_k + sk) * 32u + tid] = pv;
+                memoryBarrierBuffer();
+                subgroupBarrier();
+                uint done = 0u;
+                if (tid == 0u) {
+                    done = atomicAdd(U32CohBuf(pc.counters_addr).v[c_idx], 1u) + 1u;
+                }
+                done = subgroupShuffle(done, 0u);
+                if (done != 2u * pc.split_k) {
+                    return;
+                }
+                if (tid == 0u) {
+                    U32CohBuf(pc.counters_addr).v[c_idx] = 0u;
+                }
+                memoryBarrierBuffer();
+                uint base_g4 = blk_base4 + tid;
+                uint base_u4 = blk_base4 + pc.split_k * 32u + tid;
+                vec4 g0 = vec4(0.0), u0 = vec4(0.0);
+#if defined(EXL3_FIXED_K2)
+                vec4 g1 = vec4(0.0), u1 = vec4(0.0);
+                uint s = 0u;
+                [[dont_unroll]] for (; s + 1u < pc.split_k; s += 2u) {
+                    g0 += pb4.v[base_g4 + (s + 0u) * 32u];
+                    u0 += pb4.v[base_u4 + (s + 0u) * 32u];
+                    g1 += pb4.v[base_g4 + (s + 1u) * 32u];
+                    u1 += pb4.v[base_u4 + (s + 1u) * 32u];
+                }
+                if (s < pc.split_k) {
+                    g0 += pb4.v[base_g4 + s * 32u];
+                    u0 += pb4.v[base_u4 + s * 32u];
+                }
+                gv = g0 + g1;
+                uv = u0 + u1;
+#else
+                [[dont_unroll]] for (uint s = 0u; s < pc.split_k; ++s) {
+                    g0 += pb4.v[base_g4 + s * 32u];
+                    u0 += pb4.v[base_u4 + s * 32u];
+                }
+                gv = g0;
+                uv = u0;
+#endif
+            }
+            exl3_gated_store4(gv.x, gv.y, gv.z, gv.w, uv.x, uv.y, uv.z, uv.w,
+                              tid, row, n0 + s_base);
+        }
+    } else {
+        /* 2-stage fallback: write [split_k, 2, rows, out_dim]. */
+        if (tid < 128u) {
+            F32RwBuf pb = F32RwBuf(pc.partials_addr);
+            uint p_off = ((sk * 2u + part0) * pc.rows + row) * pc.out_dim + n0 + tid;
+            pb.v[p_off] = s_y[0][tid] + s_y[1][tid];
+        }
+    }
+}
+
+#endif
+
+
+/* ============================================================================
+ * 2. `exl3_gated_gemv_fp_f32`:
+ *    General FP32 fused gated GEMV supporting all 3 codebooks (`mul1`, `mcg`,
+ *    `3inst`), all bitrates, and GPUs without `VK_CAP_INT_DOT`.
+ * ============================================================================ */
+#if defined(EXL3_ENTRY_exl3_gated_gemv_fp_f32)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x_addr;
+    uint64_t tr_gate_addr;
+    uint64_t tr_up_addr;
+    uint64_t scales_gu_addr;
+    uint64_t bias_gate_addr;
+    uint64_t bias_up_addr;
+    uint64_t y_addr; /* y when split_k == 1, else partials [split_k, 2, rows, out_dim] */
+    uint rows;
+    uint in_dim;
+    uint out_dim;
+    uint x_stride;
+    uint y_stride;
+    uint k2_gate;
+    uint k2_up;
+    uint cb_gate;
+    uint cb_up;
+    uint split_k;
+    uint flags;
+    uint pad;
+} pc;
+
+shared uint s_tiles[512];
+shared float s_xh[1024];
+shared float s_y[128];
+shared float s_y_gate[128];
+
+uint wrap_fast(uint x, uint words) {
+    return (x >= words) ? (x - words) : x;
+}
+
+void gated_fp_pass(uint64_t tr_addr, uint suh_off_f16, uint k2, uint cb,
+                   uint nb, uint row, uint kb_start, uint kb_end) {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint tiles_n = pc.out_dim >> 4u;
+    uint tile_u32 = 4u * k2;
+    uint tn0 = nb * 8u;
+
+    uint r0 = (lane & 3u) * 2u;
+    uint r1 = r0 + 1u;
+    uint r2 = r0 + 8u;
+    uint r3 = r0 + 9u;
+    uint c0 = lane >> 2u;
+
+    F32RoBuf xb = F32RoBuf(pc.x_addr);
+    U32Vec2RoBuf sc_v2 = U32Vec2RoBuf(pc.scales_gu_addr);
+    U32Vec4RoBuf tr_v4 = U32Vec4RoBuf(tr_addr);
+
+    float acc_c0 = 0.0;
+    float acc_c1 = 0.0;
+
+    uint tile_v4 = k2;
+    uint row_v4 = 8u * tile_v4;
+    uint words = tile_u32;
+    uint t0 = lane * 8u;
+
+    for (uint kb = kb_start; kb < kb_end; kb += 8u) {
+        uint n_kb = min(8u, kb_end - kb);
+        if (warp_id < n_kb) {
+            uint k0 = (kb + warp_id) * 128u + lane * 4u;
+            uint x_off = row * pc.x_stride + k0;
+            uvec2 su_p = sc_v2.v[(suh_off_f16 + k0) >> 2u];
+            vec2 su01 = unpackHalf2x16(su_p.x);
+            vec2 su23 = unpackHalf2x16(su_p.y);
+            float v0 = xb.v[x_off + 0u] * su01.x;
+            float v1 = xb.v[x_off + 1u] * su01.y;
+            float v2 = xb.v[x_off + 2u] * su23.x;
+            float v3 = xb.v[x_off + 3u] * su23.y;
+            exl3_had128_warp(v0, v1, v2, v3, lane);
+            uint s_off = warp_id * 128u + lane * 4u;
+            s_xh[s_off + 0u] = v0;
+            s_xh[s_off + 1u] = v1;
+            s_xh[s_off + 2u] = v2;
+            s_xh[s_off + 3u] = v3;
+        }
+        barrier();
+
+        uint n_tk = n_kb * 8u;
+        uint tk0 = kb * 8u;
+        for (uint sub_k = 0u; sub_k < n_tk; ++sub_k) {
+            uint base_v4 = ((tk0 + sub_k) * tiles_n + tn0) * tile_v4;
+            for (uint idx = tid; idx < row_v4; idx += 256u) {
+                uvec4 v = tr_v4.v[base_v4 + idx];
+                uint w_off = idx * 4u;
+                s_tiles[w_off + 0u] = v.x; s_tiles[w_off + 1u] = v.y;
+                s_tiles[w_off + 2u] = v.z; s_tiles[w_off + 3u] = v.w;
+            }
+            barrier();
+            uint w_base = warp_id * tile_u32;
+            uint ww[8];
+            for (uint j = 0u; j < 8u; ++j) {
+                uint b1 = ((t0 + j + 257u) * k2) >> 1u;
+                uint b0 = b1 - 16u;
+                uint i0 = wrap_fast(b0 >> 5u, words);
+                uint i1_raw = (b1 - 1u) >> 5u;
+                uint i1 = wrap_fast(i1_raw, words);
+                uint s0 = ((i1_raw + 1u) << 5u) - b1;
+                ww[j] = exl3_fshift_r(s_tiles[w_base + i1], s_tiles[w_base + i0], s0) & 0xFFFFu;
+            }
+            uint k_off = sub_k * 16u;
+            float x0 = s_xh[k_off + r0], x1 = s_xh[k_off + r1];
+            float x2 = s_xh[k_off + r2], x3 = s_xh[k_off + r3];
+            acc_c0 = fma(exl3_decode_f32(ww[0], cb), x0, acc_c0);
+            acc_c0 = fma(exl3_decode_f32(ww[1], cb), x1, acc_c0);
+            acc_c0 = fma(exl3_decode_f32(ww[2], cb), x2, acc_c0);
+            acc_c0 = fma(exl3_decode_f32(ww[3], cb), x3, acc_c0);
+            acc_c1 = fma(exl3_decode_f32(ww[4], cb), x0, acc_c1);
+            acc_c1 = fma(exl3_decode_f32(ww[5], cb), x1, acc_c1);
+            acc_c1 = fma(exl3_decode_f32(ww[6], cb), x2, acc_c1);
+            acc_c1 = fma(exl3_decode_f32(ww[7], cb), x3, acc_c1);
+            barrier();
+        }
+    }
+
+    acc_c0 += subgroupShuffleXor(acc_c0, 1u);
+    acc_c0 += subgroupShuffleXor(acc_c0, 2u);
+    acc_c1 += subgroupShuffleXor(acc_c1, 1u);
+    acc_c1 += subgroupShuffleXor(acc_c1, 2u);
+
+    if ((lane & 3u) == 0u) {
+        s_y[warp_id * 16u + c0] = acc_c0;
+        s_y[warp_id * 16u + c0 + 8u] = acc_c1;
+    }
+    barrier();
+}
+
+void main() {
+    uint nb = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint sk = gl_WorkGroupID.z;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint n_blocks = pc.out_dim >> 7u;
+    if (nb >= n_blocks || row >= pc.rows || sk >= pc.split_k) return;
+
+    uint k_blocks = pc.in_dim >> 7u;
+    uint kb_start = (k_blocks * sk) / pc.split_k;
+    uint kb_end = (k_blocks * (sk + 1u)) / pc.split_k;
+
+    gated_fp_pass(pc.tr_gate_addr, 0u, pc.k2_gate, pc.cb_gate, nb, row, kb_start, kb_end);
+    if (tid < 128u) {
+        s_y_gate[tid] = s_y[tid];
+    }
+    barrier();
+
+    gated_fp_pass(pc.tr_up_addr, pc.in_dim, pc.k2_up, pc.cb_up, nb, row, kb_start, kb_end);
+
+    F32RwBuf yb = F32RwBuf(pc.y_addr);
+    uint n0 = nb * 128u;
+    if (pc.split_k == 1u) {
+        if (tid < 32u) {
+            float g0 = s_y_gate[tid * 4u + 0u], g1 = s_y_gate[tid * 4u + 1u];
+            float g2 = s_y_gate[tid * 4u + 2u], g3 = s_y_gate[tid * 4u + 3u];
+            float u0 = s_y[tid * 4u + 0u], u1 = s_y[tid * 4u + 1u];
+            float u2 = s_y[tid * 4u + 2u], u3 = s_y[tid * 4u + 3u];
+            exl3_had128_warp(g0, g1, g2, g3, tid);
+            exl3_had128_warp(u0, u1, u2, u3, tid);
+
+            uint col = n0 + tid * 4u;
+            U32Vec2RoBuf sc_v2 = U32Vec2RoBuf(pc.scales_gu_addr);
+            uvec2 svg_p = sc_v2.v[(2u * pc.in_dim + col) >> 2u];
+            uvec2 svu_p = sc_v2.v[(2u * pc.in_dim + pc.out_dim + col) >> 2u];
+            vec4 gv = vec4(g0, g1, g2, g3) * vec4(unpackHalf2x16(svg_p.x), unpackHalf2x16(svg_p.y));
+            vec4 uv = vec4(u0, u1, u2, u3) * vec4(unpackHalf2x16(svu_p.x), unpackHalf2x16(svu_p.y));
+            if ((pc.flags & EXL3_FLAG_HAS_BIAS) != 0u) {
+                if (pc.bias_gate_addr != 0ul) {
+                    F32RoBuf bg = F32RoBuf(pc.bias_gate_addr);
+                    gv += vec4(bg.v[col + 0u], bg.v[col + 1u], bg.v[col + 2u], bg.v[col + 3u]);
+                }
+                if (pc.bias_up_addr != 0ul) {
+                    F32RoBuf bu = F32RoBuf(pc.bias_up_addr);
+                    uv += vec4(bu.v[col + 0u], bu.v[col + 1u], bu.v[col + 2u], bu.v[col + 3u]);
+                }
+            }
+            vec4 res = exl3_act_vec4(gv, pc.flags) * uv;
+            uint y_off = row * pc.y_stride + col;
+            yb.v[y_off + 0u] = res.x;
+            yb.v[y_off + 1u] = res.y;
+            yb.v[y_off + 2u] = res.z;
+            yb.v[y_off + 3u] = res.w;
+        }
+    } else {
+        uint c = tid & 127u;
+        uint part = tid >> 7u;
+        uint p_off = ((sk * 2u + part) * pc.rows + row) * pc.out_dim + n0 + c;
+        yb.v[p_off] = (part == 0u) ? s_y_gate[c] : s_y[c];
+    }
+}
+
+#endif
+
+
+/* ============================================================================
+ * 3. `exl3_gated_splitk_reduce`:
+ *    Reduces `[split_k, 2, rows, out_dim]` partials + fuses `H_128 * svh + bias`
+ *    and `act(gate) * up -> y`.
+ * ============================================================================ */
+#if defined(EXL3_ENTRY_exl3_gated_splitk_reduce)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t partials_addr;
+    uint64_t scales_gu_addr;
+    uint64_t bias_gate_addr;
+    uint64_t bias_up_addr;
+    uint64_t y_addr;
+    uint rows;
+    uint in_dim;
+    uint out_dim;
+    uint y_stride;
+    uint split_k;
+    uint flags;
+} pc;
+
+void main() {
+    uint nb = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.y * 8u + warp_id;
+    if (nb >= (pc.out_dim >> 7u) || row >= pc.rows) return;
+
+    uint col = nb * 128u + lane * 4u;
+    F32Vec4RoBuf pb4 = F32Vec4RoBuf(pc.partials_addr);
+    uint part_stride4 = (pc.rows * pc.out_dim) >> 2u;
+    uint sk_stride4 = 2u * part_stride4;
+    uint base_g4 = (row * pc.out_dim + col) >> 2u;
+    uint base_u4 = part_stride4 + base_g4;
+
+    vec4 g_acc = vec4(0.0);
+    vec4 u_acc = vec4(0.0);
+    [[dont_unroll]] for (uint sk = 0u; sk < pc.split_k; ++sk) {
+        g_acc += pb4.v[base_g4 + sk * sk_stride4];
+        u_acc += pb4.v[base_u4 + sk * sk_stride4];
+        subgroupBarrier();
+    }
+
+    float g0 = g_acc.x, g1 = g_acc.y, g2 = g_acc.z, g3 = g_acc.w;
+    float u0 = u_acc.x, u1 = u_acc.y, u2 = u_acc.z, u3 = u_acc.w;
+    exl3_had128_warp(g0, g1, g2, g3, lane);
+    exl3_had128_warp(u0, u1, u2, u3, lane);
+
+    U32Vec2RoBuf sc_v2 = U32Vec2RoBuf(pc.scales_gu_addr);
+    uvec2 svg_p = sc_v2.v[(2u * pc.in_dim + col) >> 2u];
+    uvec2 svu_p = sc_v2.v[(2u * pc.in_dim + pc.out_dim + col) >> 2u];
+    vec4 gv = vec4(g0, g1, g2, g3) * vec4(unpackHalf2x16(svg_p.x), unpackHalf2x16(svg_p.y));
+    vec4 uv = vec4(u0, u1, u2, u3) * vec4(unpackHalf2x16(svu_p.x), unpackHalf2x16(svu_p.y));
+
+    if ((pc.flags & EXL3_FLAG_HAS_BIAS) != 0u) {
+        if ((pc.flags & EXL3_FLAG_UNALIGNED_BIAS) == 0u) {
+            if (pc.bias_gate_addr != 0ul) {
+                gv += F32Vec4RoBuf(pc.bias_gate_addr).v[col >> 2u];
+            }
+            if (pc.bias_up_addr != 0ul) {
+                uv += F32Vec4RoBuf(pc.bias_up_addr).v[col >> 2u];
+            }
+        } else {
+            if (pc.bias_gate_addr != 0ul) {
+                F32RoBuf bg = F32RoBuf(pc.bias_gate_addr);
+                gv += vec4(bg.v[col + 0u], bg.v[col + 1u], bg.v[col + 2u], bg.v[col + 3u]);
+            }
+            if (pc.bias_up_addr != 0ul) {
+                F32RoBuf bu = F32RoBuf(pc.bias_up_addr);
+                uv += vec4(bu.v[col + 0u], bu.v[col + 1u], bu.v[col + 2u], bu.v[col + 3u]);
+            }
+        }
+    }
+
+    vec4 res = exl3_act_vec4(gv, pc.flags) * uv;
+    uint y_off = row * pc.y_stride + col;
+    if ((pc.flags & EXL3_FLAG_UNALIGNED_Y) == 0u) {
+        F32Vec4RwBuf(pc.y_addr).v[y_off >> 2u] = res;
+    } else {
+        F32RwBuf yb = F32RwBuf(pc.y_addr);
+        yb.v[y_off + 0u] = res.x;
+        yb.v[y_off + 1u] = res.y;
+        yb.v[y_off + 2u] = res.z;
+        yb.v[y_off + 3u] = res.w;
+    }
+}
+
+#endif
+
+
+/* ============================================================================
+ * 4. `exl3_gated_had128_f16`:
+ *    Reads `x` ONCE and produces `[2, rows, in_dim]` F16:
+ *      part 0 = F16(H_128(suh_gate * x))
+ *      part 1 = F16(H_128(suh_up   * x))
+ *    Grid: (in_dim / 128, ceil(rows / 8), 1), local_size_x = 256.
+ * ============================================================================ */
+#if defined(EXL3_ENTRY_exl3_gated_had128_f16)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x_addr;
+    uint64_t scales_gu_addr;
+    uint64_t out_f16_addr;
+    uint rows;
+    uint in_dim;
+    uint x_stride;
+    uint flags;
+} pc;
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row = gl_WorkGroupID.y * 8u + warp_id;
+    if (b >= (pc.in_dim >> 7u) || row >= pc.rows) return;
+
+    uint col = b * 128u + lane * 4u;
+    U32Vec2RoBuf sc_v2 = U32Vec2RoBuf(pc.scales_gu_addr);
+    U32Vec2RwBuf ob = U32Vec2RwBuf(pc.out_f16_addr);
+
+    uint x_off = row * pc.x_stride + col;
+    vec4 xv;
+    if ((pc.flags & EXL3_FLAG_UNALIGNED_X) == 0u) {
+        xv = F32Vec4RoBuf(pc.x_addr).v[x_off >> 2u];
+    } else {
+        F32RoBuf xb = F32RoBuf(pc.x_addr);
+        xv = vec4(xb.v[x_off + 0u], xb.v[x_off + 1u], xb.v[x_off + 2u], xb.v[x_off + 3u]);
+    }
+
+    uvec2 sug_p = sc_v2.v[col >> 2u];
+    vec4 sug = vec4(unpackHalf2x16(sug_p.x), unpackHalf2x16(sug_p.y));
+    float g0 = xv.x * sug.x, g1 = xv.y * sug.y, g2 = xv.z * sug.z, g3 = xv.w * sug.w;
+    exl3_had128_warp(g0, g1, g2, g3, lane);
+    uint oo_g = (row * pc.in_dim + col) >> 2u;
+    ob.v[oo_g] = uvec2(packHalf2x16(vec2(g0, g1)), packHalf2x16(vec2(g2, g3)));
+
+    uvec2 suu_p = sc_v2.v[(pc.in_dim + col) >> 2u];
+    vec4 suu = vec4(unpackHalf2x16(suu_p.x), unpackHalf2x16(suu_p.y));
+    float u0 = xv.x * suu.x, u1 = xv.y * suu.y, u2 = xv.z * suu.z, u3 = xv.w * suu.w;
+    exl3_had128_warp(u0, u1, u2, u3, lane);
+    uint oo_u = ((pc.rows + row) * pc.in_dim + col) >> 2u;
+    ob.v[oo_u] = uvec2(packHalf2x16(vec2(u0, u1)), packHalf2x16(vec2(u2, u3)));
+}
+
+#endif
+
+
+/* ============================================================================
+ * 5. `exl3_gated_gemm_coopmat_f16`:
+ *    Generic Fused On-The-Fly EXL3 Dequant + Tensor Core CoopMat F16xF16->F32
+ *    Gated GEMM (`act(gate(x)) * up(x)`) supporting all 3 codebooks & bitrates.
+ *    - Tile `M=64, N=128`, 8 warps (`wr=0..3, wc=0..1`, 2-pass `acc[4]` reuse).
+ *    - Single-buffered `5.0 KiB s_a + 10.0 KiB s_b = 15.0 KiB` SMEM (0 bank
+ *      conflicts, `s_b` reused for 8 KiB epilogue staging).
+ *    - Grid: (out_dim / 128, ceil(rows / 64), split_k > 1 ? 2 * split_k : 1), local_size_x = 256.
+ * ============================================================================ */
+#if defined(EXL3_ENTRY_exl3_gated_gemm_coopmat_f16)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t xh_f16_addr;
+    uint64_t tr_gate_addr;
+    uint64_t tr_up_addr;
+    uint64_t scales_gu_addr;
+    uint64_t bias_gate_addr;
+    uint64_t bias_up_addr;
+    uint64_t y_addr;
+    uint rows;
+    uint in_dim;
+    uint out_dim;
+    uint y_stride;
+    uint k2_gate;
+    uint k2_up;
+    uint cb_gate;
+    uint cb_up;
+    uint flags;
+    uint split_k;
+} pc;
+
+const uint kCmStride = 5u;
+const uint kCmStageA = 64u * kCmStride;
+const uint kCmStageB = 128u * kCmStride;
+shared uvec4 s_a[kCmStageA]; /* 5.0 KiB */
+shared uvec4 s_b[kCmStageB]; /* 10.0 KiB (also hosts 8 KiB epilogue) */
+
+uint decode_mul1_f16x2(uint s_lo, uint s_hi) {
+    uint b0 = dotPacked4x8EXT(s_lo * EXL3_MUL1_MULT, 0x01010101u);
+    uint b1 = dotPacked4x8EXT(s_hi * EXL3_MUL1_MULT, 0x01010101u);
+    f16vec2 h = unpackFloat2x16(bitfieldInsert(b0, b1, 16, 16) + 0x64006400u);
+    h = fma(h, f16vec2(float16_t(EXL3_MUL1_K_INV_F32)),
+            f16vec2(float16_t(EXL3_MUL1_K_BIAS_F32)));
+    return packFloat2x16(h);
+}
+
+float decode_fp_f32(uint state16, uint cb) {
+    uint p = (cb == uint(EXL3_CB_MCG)) ? (state16 * EXL3_MCG_MULT)
+                                       : (state16 * EXL3_3INST_A + EXL3_3INST_B);
+    p = (p & EXL3_LOP3_MASK) ^ EXL3_LOP3_XOR;
+    vec2 h = unpackHalf2x16(p);
+    return h.x + h.y;
+}
+
+void cm_unpack_to_sb(uvec4 cur, Exl3Win16Plan wp, uint k2, uint cb, uint sb_dst, uint lane) {
+    uint w0, w1, w2, w3, w4;
+    exl3_win16_gather(cur, wp, w0, w1, w2, w3, w4);
+    uvec4 s0, s1, s2, s3;
+    exl3_win16_states_switch(w0, w1, w2, w3, w4, k2, s0, s1, s2, s3);
+
+    uvec2 a0, a1, b0, b1;
+    if (cb == uint(EXL3_CB_MUL1)) {
+        a0 = uvec2(decode_mul1_f16x2(s0.x, s0.y), decode_mul1_f16x2(s2.x, s2.y));
+        a1 = uvec2(decode_mul1_f16x2(s0.z, s0.w), decode_mul1_f16x2(s2.z, s2.w));
+        b0 = uvec2(decode_mul1_f16x2(s1.x, s1.y), decode_mul1_f16x2(s3.x, s3.y));
+        b1 = uvec2(decode_mul1_f16x2(s1.z, s1.w), decode_mul1_f16x2(s3.z, s3.w));
+    } else {
+        a0 = uvec2(packHalf2x16(vec2(decode_fp_f32(s0.x, cb), decode_fp_f32(s0.y, cb))),
+                   packHalf2x16(vec2(decode_fp_f32(s2.x, cb), decode_fp_f32(s2.y, cb))));
+        a1 = uvec2(packHalf2x16(vec2(decode_fp_f32(s0.z, cb), decode_fp_f32(s0.w, cb))),
+                   packHalf2x16(vec2(decode_fp_f32(s2.z, cb), decode_fp_f32(s2.w, cb))));
+        b0 = uvec2(packHalf2x16(vec2(decode_fp_f32(s1.x, cb), decode_fp_f32(s1.y, cb))),
+                   packHalf2x16(vec2(decode_fp_f32(s3.x, cb), decode_fp_f32(s3.y, cb))));
+        b1 = uvec2(packHalf2x16(vec2(decode_fp_f32(s1.z, cb), decode_fp_f32(s1.w, cb))),
+                   packHalf2x16(vec2(decode_fp_f32(s3.z, cb), decode_fp_f32(s3.w, cb))));
+    }
+    bool odd = (lane & 1u) != 0u;
+    uvec2 p0 = subgroupShuffleXor(odd ? a0 : b0, 1u);
+    uvec2 p1 = subgroupShuffleXor(odd ? a1 : b1, 1u);
+    s_b[sb_dst + 0u] = odd ? uvec4(p0, b0) : uvec4(a0, p0);
+    s_b[sb_dst + 1u] = odd ? uvec4(p1, b1) : uvec4(a1, p1);
+}
+
+void main() {
+    uint nb = gl_WorkGroupID.x;
+    uint mb = gl_WorkGroupID.y;
+    const bool single_k = (pc.split_k <= 1u);
+    const uint sk = single_k ? 0u : (gl_WorkGroupID.z >> 1u);
+    const uint part_begin = single_k ? 0u : (gl_WorkGroupID.z & 1u);
+    const uint part_end = single_k ? 2u : (part_begin + 1u);
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint n_blocks = pc.out_dim >> 7u;
+    uint row0 = mb * 64u;
+    if (nb >= n_blocks || row0 >= pc.rows || sk >= pc.split_k) return;
+
+    const uint num_half_tk = pc.in_dim >> 5u;
+    const uint htk_q = num_half_tk / pc.split_k;
+    const uint htk_rem = num_half_tk - htk_q * pc.split_k;
+    const uint htk_start = sk * htk_q + min(sk, htk_rem);
+    const uint htk_end = htk_start + htk_q + ((sk < htk_rem) ? 1u : 0u);
+    if (htk_start >= htk_end) return;
+    const uint n_iters = htk_end - htk_start;
+    const uint tk_start = htk_start * 2u;
+
+    const uint wr = warp_id >> 1u;
+    const uint wc = warp_id & 1u;
+    const uint sub = warp_id >> 2u;
+    const uint nt_pair = warp_id & 3u;
+    const uint c0 = nt_pair * 32u + (lane & 16u) + ((lane & 15u) >> 1u);
+    const uint sb_dst = (((lane & 1u) != 0u) ? (c0 + 8u) : c0) * kCmStride + sub * 2u;
+    const uint ar = tid >> 2u;
+    const uint ac4 = tid & 3u;
+    const uint gr_a = min(row0 + ar, pc.rows - 1u);
+    const uint sa_dst = ar * kCmStride + ac4;
+    const uint sa_cur = (wr * 16u) * kCmStride;
+    const uint sb_cur = (wc * 64u) * kCmStride;
+    const uint xh_part_stride_v4 = (pc.rows * pc.in_dim) >> 3u;
+    const uint col = nb * 128u + lane * 4u;
+
+    U32Vec4RoBuf xh_v4 = U32Vec4RoBuf(pc.xh_f16_addr);
+    F32Vec4RwBuf yb4 = F32Vec4RwBuf(pc.y_addr);
+
+    [[dont_unroll]] for (uint part = part_begin; part < part_end; ++part) {
+        uint k2 = (part == 0u) ? pc.k2_gate : pc.k2_up;
+        uint cb = (part == 0u) ? pc.cb_gate : pc.cb_up;
+        U32Vec4RoBuf tr_v4 = U32Vec4RoBuf((part == 0u) ? pc.tr_gate_addr : pc.tr_up_addr);
+
+        const uint row_v4 = (pc.out_dim >> 4u) * k2;
+        const uint tr_step = 2u * row_v4;
+        const bool active_ld = (lane < 2u * k2);
+        uint tr_idx = (tk_start + sub) * row_v4 + (nb * 4u + nt_pair) * 2u * k2 + lane;
+        const Exl3Win16Plan wp = exl3_win16_plan(lane, k2);
+        uint xh_idx = part * xh_part_stride_v4 + ((gr_a * pc.in_dim) >> 3u) + (tk_start << 1u) + ac4;
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+
+        uvec4 a_pf = xh_v4.v[xh_idx];
+        uvec4 b_pf = active_ld ? tr_v4.v[tr_idx] : uvec4(0u);
+
+        [[dont_unroll]] for (uint iter = 0u; iter < n_iters; ++iter) {
+            s_a[sa_dst] = a_pf;
+            cm_unpack_to_sb(b_pf, wp, k2, cb, sb_dst, lane);
+            barrier();
+
+            if (iter + 1u < n_iters) {
+                xh_idx += 4u;
+                a_pf = xh_v4.v[xh_idx];
+                if (active_ld) {
+                    tr_idx += tr_step;
+                    b_pf = tr_v4.v[tr_idx];
+                }
+            }
+
+            [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+                coopMatLoad(mA, s_a, sa_cur + ks * 2u, kCmStride,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+                    coopMatLoad(mB, s_b, sb_cur + (j * 16u) * kCmStride + ks * 2u, kCmStride,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[j] = coopMatMulAdd(mA, mB, acc[j]);
+                }
+            }
+            barrier();
+        }
+
+        vec4 sv_sc = vec4(1.0);
+        vec4 bv = vec4(0.0);
+        if (single_k) {
+            U32Vec2RoBuf sc_v2 = U32Vec2RoBuf(pc.scales_gu_addr);
+            uint svh_off = 2u * pc.in_dim + part * pc.out_dim + col;
+            uvec2 sv_p = sc_v2.v[svh_off >> 2u];
+            sv_sc = vec4(unpackHalf2x16(sv_p.x), unpackHalf2x16(sv_p.y));
+            uint64_t b_addr = (part == 0u) ? pc.bias_gate_addr : pc.bias_up_addr;
+            if ((pc.flags & EXL3_FLAG_HAS_BIAS) != 0u && b_addr != 0ul) {
+                if ((pc.flags & EXL3_FLAG_UNALIGNED_BIAS) == 0u) {
+                    bv = F32Vec4RoBuf(b_addr).v[col >> 2u];
+                } else {
+                    F32RoBuf bb = F32RoBuf(b_addr);
+                    bv = vec4(bb.v[col + 0u], bb.v[col + 1u], bb.v[col + 2u], bb.v[col + 3u]);
+                }
+            }
+        }
+
+        for (uint mp = 0u; mp < 4u; ++mp) {
+            if (wr == mp) {
+                for (uint j = 0u; j < 4u; ++j) {
+                    coopMatStore(acc[j], s_b, wc * 16u + j * 4u, 32u,
+                                 gl_CooperativeMatrixLayoutRowMajor);
+                }
+            }
+            barrier();
+            for (uint r_sub = 0u; r_sub < 2u; ++r_sub) {
+                uint rr = warp_id + r_sub * 8u;
+                uint gr = row0 + mp * 16u + rr;
+                if (gr < pc.rows) {
+                    uvec4 sv = s_b[rr * 32u + lane];
+                    float v0 = uintBitsToFloat(sv.x), v1 = uintBitsToFloat(sv.y);
+                    float v2 = uintBitsToFloat(sv.z), v3 = uintBitsToFloat(sv.w);
+                    if (single_k) {
+                        exl3_had128_warp(v0, v1, v2, v3, lane);
+                        vec4 val = fma(vec4(v0, v1, v2, v3), sv_sc, bv);
+                        uint y_off = gr * pc.y_stride + col;
+                        if (part == 0u) {
+                            vec4 ag = exl3_act_vec4(val, pc.flags);
+                            if ((pc.flags & EXL3_FLAG_UNALIGNED_Y) == 0u) {
+                                yb4.v[y_off >> 2u] = ag;
+                            } else {
+                                F32RwBuf yb = F32RwBuf(pc.y_addr);
+                                yb.v[y_off + 0u] = ag.x; yb.v[y_off + 1u] = ag.y;
+                                yb.v[y_off + 2u] = ag.z; yb.v[y_off + 3u] = ag.w;
+                            }
+                        } else {
+                            if ((pc.flags & EXL3_FLAG_UNALIGNED_Y) == 0u) {
+                                yb4.v[y_off >> 2u] *= val;
+                            } else {
+                                F32RwBuf yb = F32RwBuf(pc.y_addr);
+                                yb.v[y_off + 0u] *= val.x; yb.v[y_off + 1u] *= val.y;
+                                yb.v[y_off + 2u] *= val.z; yb.v[y_off + 3u] *= val.w;
+                            }
+                        }
+                    } else {
+                        uint p_off = ((sk * 2u + part) * pc.rows + gr) * pc.out_dim + col;
+                        yb4.v[p_off >> 2u] = vec4(v0, v1, v2, v3);
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+#endif
+
+
+/* ============================================================================
+ * 6. `exl3_gated_gemm_coopmat_mul1_f16` & `exl3_gated_gemm_coopmat_mul1_k14`:
+ *    Specialized `EXL3_CB_MUL1` Fused CoopMat F16xF16->F32 Gated GEMM:
+ *    - Tile `M=64, N=128`, 8 warps, single-buffered `15.0 KiB` SMEM (0 bank
+ *      conflicts) with 1-step-ahead DRAM prefetch around HMMA and 2-pass
+ *      `acc[4]` reuse (`4x` weight reuse per dequant unpack!).
+ *    - Rate-specialized `EXL3_FIXED_K2=14` (`exl3_gated_gemm_coopmat_mul1_k14`)
+ *      for 7.0 bpw (`k2 = 14`) gated projections.
+ *    - Grid: (out_dim / 128, ceil(rows / 64), split_k > 1 ? 2 * split_k : 1), local_size_x = 256.
+ * ============================================================================ */
+#if defined(EXL3_ENTRY_exl3_gated_gemm_coopmat_mul1_f16) || \
+    defined(EXL3_ENTRY_exl3_gated_gemm_coopmat_mul1_k14)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t xh_f16_addr;
+    uint64_t tr_gate_addr;
+    uint64_t tr_up_addr;
+    uint64_t scales_gu_addr;
+    uint64_t bias_gate_addr;
+    uint64_t bias_up_addr;
+    uint64_t y_addr;
+    uint rows;
+    uint in_dim;
+    uint out_dim;
+    uint y_stride;
+    uint k2_gate;
+    uint k2_up;
+    uint cb_gate;
+    uint cb_up;
+    uint flags;
+    uint split_k;
+} pc;
+
+const uint kCmStride = 5u;         /* s_a stride in uvec4 (80 B, 0 bank conflicts) */
+const uint kCmStrideB2 = 10u;      /* s_b stride in uvec2 (= 5 uvec4 = 80 B, 0 bank conflicts) */
+const uint kCmStageA = 64u * kCmStride;
+const uint kCmStageB2 = 128u * kCmStrideB2;
+shared uvec4 s_a[kCmStageA];       /* 5.0 KiB */
+shared uvec2 s_b[kCmStageB2];      /* 10.0 KiB (15.0 KiB total -> 3 WGs/SM, 0 bank conflicts) */
+
+uint mul1_pair_f16x2_pos(uint src, int pos, int d) {
+    uint s_lo = bitfieldExtract(src, pos + d, 16);
+    uint s_hi = bitfieldExtract(src, pos, 16);
+    uint b0 = dotPacked4x8EXT(s_lo * EXL3_MUL1_MULT, 0x01010101u) + EXL3_MUL1_FP16_ACC;
+    uint b1 = dotPacked4x8EXT(s_hi * EXL3_MUL1_MULT, 0x01010101u) + EXL3_MUL1_FP16_ACC;
+    f16vec2 h = unpackFloat2x16(bitfieldInsert(b0, b1, 16, 16));
+    h = fma(h, f16vec2(float16_t(EXL3_MUL1_K_INV_F32)),
+            f16vec2(float16_t(EXL3_MUL1_K_BIAS_F32)));
+    return packFloat2x16(h);
+}
+
+void cm_unpack_mul1_to_sb(uvec4 cur, uint wp, uint k2, uint sb_c0) {
+    uvec4 a = subgroupShuffle(cur, wp & 31u);
+    uvec4 b = subgroupShuffle(cur, (wp >> 5u) & 31u);
+    uint rot = (wp >> 10u) & 3u;
+    bool h2 = (rot & 2u) != 0u;
+    bool h1 = (rot & 1u) != 0u;
+    uint c0w = h2 ? a.z : a.x;
+    uint c1w = h2 ? a.w : a.y;
+    uint c2w = h2 ? b.x : a.z;
+    uint c3w = h2 ? b.y : a.w;
+    uint w0 = h1 ? c1w : c0w;
+    uint w1 = h1 ? c2w : c1w;
+    uint w2 = h1 ? c3w : c2w;
+    uint sh = wp >> 12u;
+    uint rs = 32u - sh;
+    uint x0 = exl3_fshift_r(w1, w0, rs);
+    uint x1 = exl3_fshift_r(w2, w1, rs);
+    uint x2 = 0u, x3 = 0u, x4 = 0u;
+    if (k2 > 6u) {
+        uint c4w = h2 ? b.z : b.x;
+        uint w3 = h1 ? c4w : c3w;
+        x2 = exl3_fshift_r(w3, w2, rs);
+        if (k2 > 10u) {
+            uint c5w = h2 ? b.w : b.y;
+            uint w4 = h1 ? c5w : c4w;
+            x3 = exl3_fshift_r(w4, w3, rs);
+            if (k2 > 14u) {
+                x4 = w4 << sh;
+            }
+        }
+    }
+
+    uint sb_c1 = sb_c0 + 8u * kCmStrideB2;
+    if (k2 == 14u) {
+        uint q1 = exl3_fshift_r(x2, x1, 17u);
+        uint q2 = exl3_fshift_r(x1, x0, 13u);
+        uint q3 = exl3_fshift_r(x3, x2, 21u);
+        s_b[sb_c0 + 0u] = uvec2(mul1_pair_f16x2_pos(x0, 9, 7), mul1_pair_f16x2_pos(q1, 0, 7));
+        s_b[sb_c1 + 0u] = uvec2(mul1_pair_f16x2_pos(q2, 0, 7), mul1_pair_f16x2_pos(q3, 0, 7));
+        uint r0 = exl3_fshift_r(x1, x0, 27u);
+        uint r2 = exl3_fshift_r(x2, x1, 31u);
+        s_b[sb_c0 + 2u] = uvec2(mul1_pair_f16x2_pos(r0, 0, 7), mul1_pair_f16x2_pos(x2, 3, 7));
+        s_b[sb_c1 + 2u] = uvec2(mul1_pair_f16x2_pos(r2, 0, 7), mul1_pair_f16x2_pos(x3, 7, 7));
+        return;
+    }
+    if (k2 == 6u) {
+        uint mid = exl3_fshift_r(x1, x0, 15u);
+        s_b[sb_c0 + 0u] = uvec2(mul1_pair_f16x2_pos(x0, 13, 3),  mul1_pair_f16x2_pos(mid, 6, 3));
+        s_b[sb_c1 + 0u] = uvec2(mul1_pair_f16x2_pos(x0, 1, 3),   mul1_pair_f16x2_pos(x1, 9, 3));
+        s_b[sb_c0 + 2u] = uvec2(mul1_pair_f16x2_pos(x0, 7, 3),   mul1_pair_f16x2_pos(mid, 0, 3));
+        s_b[sb_c1 + 2u] = uvec2(mul1_pair_f16x2_pos(mid, 12, 3), mul1_pair_f16x2_pos(x1, 3, 3));
+        return;
+    }
+
+    int d = int((k2 + 1u) >> 1u);
+    uint q0, q1, q2, q3;
+    if (k2 == 7u) {
+        uint mid = exl3_fshift_r(x1, x0, 16u);
+        q0 = x0 >> 12u; q1 = mid;
+        q2 = exl3_fshift_r(x1, x0, 30u); q3 = x1 >> 2u;
+    } else if (k2 == 8u) {
+        uint mid01 = exl3_fshift_r(x1, x0, 20u);
+        uint mid12 = exl3_fshift_r(x2, x1, 20u);
+        q0 = x0 >> 12u;   q1 = x1 >> 12u;
+        q2 = mid01 >> 8u; q3 = mid12 >> 8u;
+    } else {
+        uint e0 = 16u + uint(d);
+        q0 = exl3_win_chunk(x0, x1, x2, x3, x4, e0);
+        q1 = exl3_win_chunk(x0, x1, x2, x3, x4, e0 + 4u * k2);
+        q2 = exl3_win_chunk(x0, x1, x2, x3, x4, e0 + 2u * k2);
+        q3 = exl3_win_chunk(x0, x1, x2, x3, x4, e0 + 6u * k2);
+    }
+    s_b[sb_c0 + 0u] = uvec2(mul1_pair_f16x2_pos(q0, 0, d), mul1_pair_f16x2_pos(q1, 0, d));
+    s_b[sb_c1 + 0u] = uvec2(mul1_pair_f16x2_pos(q2, 0, d), mul1_pair_f16x2_pos(q3, 0, d));
+
+    if (k2 == 7u) {
+        uint mid = exl3_fshift_r(x1, x0, 16u);
+        q0 = x0 >> 5u;  q1 = x1 >> 9u;
+        q2 = mid >> 7u; q3 = exl3_fshift_r(x2, x1, 27u);
+    } else if (k2 == 8u) {
+        uint mid01 = exl3_fshift_r(x1, x0, 20u);
+        uint mid12 = exl3_fshift_r(x2, x1, 20u);
+        q0 = x0 >> 4u; q1 = x1 >> 4u;
+        q2 = mid01;    q3 = mid12;
+    } else {
+        uint e0 = 16u + uint(d);
+        q0 = exl3_win_chunk(x0, x1, x2, x3, x4, e0 + k2);
+        q1 = exl3_win_chunk(x0, x1, x2, x3, x4, e0 + 5u * k2);
+        q2 = exl3_win_chunk(x0, x1, x2, x3, x4, e0 + 3u * k2);
+        q3 = exl3_win_chunk(x0, x1, x2, x3, x4, e0 + 7u * k2);
+    }
+    s_b[sb_c0 + 2u] = uvec2(mul1_pair_f16x2_pos(q0, 0, d), mul1_pair_f16x2_pos(q1, 0, d));
+    s_b[sb_c1 + 2u] = uvec2(mul1_pair_f16x2_pos(q2, 0, d), mul1_pair_f16x2_pos(q3, 0, d));
+}
+
+void main() {
+    uint nb = gl_WorkGroupID.x;
+    uint mb = gl_WorkGroupID.y;
+    const bool single_k = (pc.split_k <= 1u);
+    const uint sk = single_k ? 0u : (gl_WorkGroupID.z >> 1u);
+    const uint part_begin = single_k ? 0u : (gl_WorkGroupID.z & 1u);
+    const uint part_end = single_k ? 2u : (part_begin + 1u);
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint n_blocks = pc.out_dim >> 7u;
+    uint row0 = mb * 64u;
+    if (nb >= n_blocks || row0 >= pc.rows || sk >= pc.split_k) return;
+
+    const uint num_half_tk = pc.in_dim >> 5u;
+    const uint htk_q = num_half_tk / pc.split_k;
+    const uint htk_rem = num_half_tk - htk_q * pc.split_k;
+    const uint htk_start = sk * htk_q + min(sk, htk_rem);
+    const uint htk_end = htk_start + htk_q + ((sk < htk_rem) ? 1u : 0u);
+    if (htk_start >= htk_end) return;
+    const uint n_iters = htk_end - htk_start;
+    const uint tk_start = htk_start * 2u;
+
+    const uint wr = warp_id >> 1u;
+    const uint wc = warp_id & 1u;
+    const uint sub = warp_id >> 2u;
+    const uint nt_pair = warp_id & 3u;
+    const uint c0 = nt_pair * 32u + (lane & 16u) + ((lane & 15u) >> 1u);
+    const uint sb_c0_base = c0 * kCmStrideB2 + sub * 4u + (lane & 1u);
+    const uint ar = tid >> 2u;
+    const uint ac4 = tid & 3u;
+    const uint gr_a = min(row0 + ar, pc.rows - 1u);
+    const uint sa_dst = ar * kCmStride + ac4;
+    const uint sa_cur = (wr * 16u) * kCmStride;
+    const uint sb_cur = (wc * 64u) * kCmStrideB2;
+    const uint xh_part_stride_v4 = (pc.rows * pc.in_dim) >> 3u;
+    const uint col = nb * 128u + lane * 4u;
+
+    U32Vec4RoBuf xh_v4 = U32Vec4RoBuf(pc.xh_f16_addr);
+    F32Vec4RwBuf yb4 = F32Vec4RwBuf(pc.y_addr);
+
+    [[dont_unroll]] for (uint part = part_begin; part < part_end; ++part) {
+#if defined(EXL3_FIXED_K2)
+        const uint k2 = uint(EXL3_FIXED_K2);
+#else
+        const uint k2 = (part == 0u) ? pc.k2_gate : pc.k2_up;
+#endif
+        U32Vec4RoBuf tr_v4 = U32Vec4RoBuf((part == 0u) ? pc.tr_gate_addr : pc.tr_up_addr);
+
+        const uint row_v4 = (pc.out_dim >> 4u) * k2;
+        const uint tr_step = 2u * row_v4;
+        const bool active_ld = (lane < 2u * k2);
+        uint tr_idx = (tk_start + sub) * row_v4 + (nb * 4u + nt_pair) * 2u * k2 + lane;
+        const uint wp = exl3_win16_plan_packed(lane, k2);
+        uint xh_idx = part * xh_part_stride_v4 + ((gr_a * pc.in_dim) >> 3u) + (tk_start << 1u) + ac4;
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+
+        uvec4 a_pf = xh_v4.v[xh_idx];
+        uvec4 b_pf = active_ld ? tr_v4.v[tr_idx] : uvec4(0u);
+
+        [[dont_unroll]] for (uint iter = 0u; iter < n_iters; ++iter) {
+            s_a[sa_dst] = a_pf;
+            cm_unpack_mul1_to_sb(b_pf, wp, k2, sb_c0_base);
+            barrier();
+
+            if (iter + 1u < n_iters) {
+                xh_idx += 4u;
+                a_pf = xh_v4.v[xh_idx];
+                if (active_ld) {
+                    tr_idx += tr_step;
+                    b_pf = tr_v4.v[tr_idx];
+                }
+            }
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA0, mA1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0, mB1;
+            coopMatLoad(mA0, s_a, sa_cur + 0u, kCmStride, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB0, s_b, sb_cur + 0u * kCmStrideB2, kCmStrideB2,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mB1, s_b, sb_cur + 16u * kCmStrideB2, kCmStrideB2,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            acc[0] = coopMatMulAdd(mA0, mB0, acc[0]);
+            coopMatLoad(mB0, s_b, sb_cur + 32u * kCmStrideB2, kCmStrideB2,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            acc[1] = coopMatMulAdd(mA0, mB1, acc[1]);
+            coopMatLoad(mB1, s_b, sb_cur + 48u * kCmStrideB2, kCmStrideB2,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            acc[2] = coopMatMulAdd(mA0, mB0, acc[2]);
+            coopMatLoad(mA1, s_a, sa_cur + 2u, kCmStride, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB0, s_b, sb_cur + 0u * kCmStrideB2 + 4u, kCmStrideB2,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            acc[3] = coopMatMulAdd(mA0, mB1, acc[3]);
+
+            coopMatLoad(mB1, s_b, sb_cur + 16u * kCmStrideB2 + 4u, kCmStrideB2,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            acc[0] = coopMatMulAdd(mA1, mB0, acc[0]);
+            coopMatLoad(mB0, s_b, sb_cur + 32u * kCmStrideB2 + 4u, kCmStrideB2,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            acc[1] = coopMatMulAdd(mA1, mB1, acc[1]);
+            coopMatLoad(mB1, s_b, sb_cur + 48u * kCmStrideB2 + 4u, kCmStrideB2,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            acc[2] = coopMatMulAdd(mA1, mB0, acc[2]);
+            acc[3] = coopMatMulAdd(mA1, mB1, acc[3]);
+            barrier();
+        }
+
+        vec4 sv_sc = vec4(1.0);
+        vec4 bv = vec4(0.0);
+        if (single_k) {
+            U32Vec2RoBuf sc_v2 = U32Vec2RoBuf(pc.scales_gu_addr);
+            uint svh_off = 2u * pc.in_dim + part * pc.out_dim + col;
+            uvec2 sv_p = sc_v2.v[svh_off >> 2u];
+            sv_sc = vec4(unpackHalf2x16(sv_p.x), unpackHalf2x16(sv_p.y));
+            uint64_t b_addr = (part == 0u) ? pc.bias_gate_addr : pc.bias_up_addr;
+            if ((pc.flags & EXL3_FLAG_HAS_BIAS) != 0u && b_addr != 0ul) {
+                if ((pc.flags & EXL3_FLAG_UNALIGNED_BIAS) == 0u) {
+                    bv = F32Vec4RoBuf(b_addr).v[col >> 2u];
+                } else {
+                    F32RoBuf bb = F32RoBuf(b_addr);
+                    bv = vec4(bb.v[col + 0u], bb.v[col + 1u], bb.v[col + 2u], bb.v[col + 3u]);
+                }
+            }
+        }
+
+        for (uint mp = 0u; mp < 4u; ++mp) {
+            if (wr == mp) {
+                for (uint j = 0u; j < 4u; ++j) {
+                    coopMatStore(acc[j], s_b, wc * 32u + j * 8u, 64u,
+                                 gl_CooperativeMatrixLayoutRowMajor);
+                }
+            }
+            barrier();
+            for (uint r_sub = 0u; r_sub < 2u; ++r_sub) {
+                uint rr = warp_id + r_sub * 8u;
+                uint gr = row0 + mp * 16u + rr;
+                if (gr < pc.rows) {
+                    uvec2 sv_lo = s_b[rr * 64u + lane * 2u + 0u];
+                    uvec2 sv_hi = s_b[rr * 64u + lane * 2u + 1u];
+                    float v0 = uintBitsToFloat(sv_lo.x), v1 = uintBitsToFloat(sv_lo.y);
+                    float v2 = uintBitsToFloat(sv_hi.x), v3 = uintBitsToFloat(sv_hi.y);
+                    if (single_k) {
+                        exl3_had128_warp(v0, v1, v2, v3, lane);
+                        vec4 val = fma(vec4(v0, v1, v2, v3), sv_sc, bv);
+                        uint y_off = gr * pc.y_stride + col;
+                        if (part == 0u) {
+                            vec4 ag = exl3_act_vec4(val, pc.flags);
+                            if ((pc.flags & EXL3_FLAG_UNALIGNED_Y) == 0u) {
+                                yb4.v[y_off >> 2u] = ag;
+                            } else {
+                                F32RwBuf yb = F32RwBuf(pc.y_addr);
+                                yb.v[y_off + 0u] = ag.x; yb.v[y_off + 1u] = ag.y;
+                                yb.v[y_off + 2u] = ag.z; yb.v[y_off + 3u] = ag.w;
+                            }
+                        } else {
+                            if ((pc.flags & EXL3_FLAG_UNALIGNED_Y) == 0u) {
+                                yb4.v[y_off >> 2u] *= val;
+                            } else {
+                                F32RwBuf yb = F32RwBuf(pc.y_addr);
+                                yb.v[y_off + 0u] *= val.x; yb.v[y_off + 1u] *= val.y;
+                                yb.v[y_off + 2u] *= val.z; yb.v[y_off + 3u] *= val.w;
+                            }
+                        }
+                    } else {
+                        uint p_off = ((sk * 2u + part) * pc.rows + gr) * pc.out_dim + col;
+                        yb4.v[p_off >> 2u] = vec4(v0, v1, v2, v3);
+                    }
+                }
+            }
+            if (mp < 3u || part + 1u < part_end) barrier();
+        }
+    }
+}
+
+#endif

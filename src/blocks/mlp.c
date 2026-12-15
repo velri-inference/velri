@@ -72,7 +72,12 @@ velri_tensor velri_blocks_mlp_with_input(velri_model_builder *mb, velri_projecti
             h = velri_region_gated_mlp(velri_mb_compute(mb), input.values, input.scale, &gate_arg,
                                        &up_arg, &mp, want_quant_down ? &q_h : nullptr,
                                        want_quant_down ? &s_h : nullptr);
-        } else {
+        } else if (!velri_mb_try_custom_gated_mlp(mb, prefix, spec->gate_name, spec->up_name,
+                                                  spec->has_bias, x, d_inter, spec->act,
+                                                  spec->clamp_limit, &h)) {
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
             velri_tensor g = velri_blocks_project(mb, &input, prefix, spec->gate_name, spec->dtype,
                                                   d_inter, spec->has_bias);
             velri_tensor u = velri_blocks_project(mb, &input, prefix, spec->up_name, spec->dtype,
@@ -157,7 +162,102 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
     const velri_dtype dense_exp_dtype =
         (spec->dtype == VELRI_DTYPE_I8) ? VELRI_DTYPE_F32 : spec->dtype;
 
-    /* 1. Top-K Router: softmax(router(x)) -> topk_ids [T, R], topk_weights [T, R]. */
+    /* Check whether router, routed experts, and shared expert resolve to the same compute device;
+     * if so, wave-schedule independent stages so the planner overlaps them barrier-free:
+     *   Wave 0: shared gate/up (or fused gated MLP) || router + topk
+     *   Wave 1: routed gate_up || shared down_proj (or shared gated_act if unfused)
+     *   Wave 2: routed gated_down (or routed gated_act + routed down_proj)
+     *   Wave 3: remaining shared down_proj (if unfused) + shared_gate + sigmoid + bcast_mul + add */
+    bool interleave_shared = false;
+    if (spec->shared_intermediate_size > 0U) {
+        velri_device_id router_dev = mb->cur_compute_dev;
+        velri_mb_devices(mb, nullptr, &router_dev);
+        velri_device_id routed_dev = router_dev;
+        velri_device_id shared_dev = router_dev;
+        if (spec->routed_scope) {
+            velri_mb_push_scope(mb, spec->routed_scope);
+            velri_mb_devices(mb, nullptr, &routed_dev);
+            velri_mb_pop_scope(mb);
+        }
+        if (spec->shared_scope) {
+            velri_mb_push_scope(mb, spec->shared_scope);
+            velri_mb_devices(mb, nullptr, &shared_dev);
+            velri_mb_pop_scope(mb);
+        }
+        if (velri_mb_status(mb) != VELRI_OK) {
+            goto cleanup;
+        }
+        interleave_shared = (routed_dev == shared_dev && router_dev == shared_dev);
+    }
+
+    char sh_prefix[VELRI_MANIFEST_NAME_MAX];
+    sh_prefix[0] = '\0';
+    if (spec->shared_intermediate_size > 0U &&
+        !velri_blocks_format_name(mb, sh_prefix, prefix, spec->shared_prefix, nullptr)) {
+        goto cleanup;
+    }
+
+    /* Wave 0a: emit shared gate/up (or fused GATED_MLP) before router+topk so sh_h strictly
+     * overlaps router_logits / topk_ids in scratch lifetime and overlaps the Top-K tail. */
+    velri_tensor sh_g = VELRI_TENSOR_NONE;
+    velri_tensor sh_u = VELRI_TENSOR_NONE;
+    velri_tensor sh_h = VELRI_TENSOR_NONE;
+    velri_tensor sh_qh = VELRI_TENSOR_NONE;
+    velri_tensor sh_sh = VELRI_TENSOR_NONE;
+    velri_tensor shexp = VELRI_TENSOR_NONE;
+    bool sh_want_qdown = false;
+    if (interleave_shared) {
+        if (spec->shared_scope) {
+            velri_mb_push_scope(mb, spec->shared_scope);
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
+            pushed_shared = true;
+        }
+        const size_t sh_inter = (size_t)spec->shared_intermediate_size;
+        const velri_dtype sh_act_dt = velri_blocks_linear_out_dtype(x.dtype, spec->dtype);
+        sh_want_qdown = (spec->dtype == VELRI_DTYPE_I8 && !mb->custom_linear_fn &&
+                         sh_act_dt == VELRI_DTYPE_F32);
+        velri_projection_input sh_in = velri_blocks_projection_input(mb, x, spec->dtype);
+        if (!mb->custom_linear_fn && sh_act_dt == VELRI_DTYPE_F32) {
+            if (!velri_blocks_materialize_projection_input(mb, &sh_in)) {
+                goto cleanup;
+            }
+            velri_linear_proj_arg ga, ua;
+            if (!velri_blocks_make_proj_arg(mb, sh_prefix, "gate_proj", spec->dtype, sh_act_dt,
+                                            sh_inter, d_model, false, &ga) ||
+                !velri_blocks_make_proj_arg(mb, sh_prefix, "up_proj", spec->dtype, sh_act_dt,
+                                            sh_inter, d_model, false, &ua)) {
+                goto cleanup;
+            }
+            const velri_gated_mlp_params mp = {
+                .act_kind = spec->act,
+                .clamp_limit = 0.0f,
+                .quantize_out = sh_want_qdown,
+            };
+            sh_h = velri_region_gated_mlp(velri_mb_compute(mb), sh_in.values, sh_in.scale, &ga, &ua,
+                                          &mp, sh_want_qdown ? &sh_qh : nullptr,
+                                          sh_want_qdown ? &sh_sh : nullptr);
+        } else if (!velri_mb_try_custom_gated_mlp(mb, sh_prefix, "gate_proj", "up_proj", false, x,
+                                                  sh_inter, spec->act, 0.0f, &sh_h)) {
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
+            sh_g = velri_blocks_project(mb, &sh_in, sh_prefix, "gate_proj", spec->dtype, sh_inter,
+                                        false);
+            sh_u = velri_blocks_project(mb, &sh_in, sh_prefix, "up_proj", spec->dtype, sh_inter,
+                                        false);
+        }
+        if (pushed_shared) {
+            velri_mb_pop_scope(mb);
+            pushed_shared = false;
+        }
+        if (velri_mb_status(mb) != VELRI_OK) {
+            goto cleanup;
+        }
+    }
+
+    /* Wave 0b: Top-K Router: softmax(router(x)) -> topk_ids [T, R], topk_weights [T, R]. */
     velri_tensor router_logits = velri_block_linear(mb, x, prefix, spec->router_name, spec->dtype,
                                                     spec->num_experts, false);
     velri_tensor topk_ids = VELRI_TENSOR_NONE;
@@ -169,7 +269,7 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
         goto cleanup;
     }
 
-    /* 2. Routed experts under optional `routed_scope` (e.g. `hidden-layers/moe/routed-experts`). */
+    /* Wave 1a: Routed experts gate_up under optional `routed_scope`. */
     if (spec->routed_scope) {
         velri_mb_push_scope(mb, spec->routed_scope);
         if (velri_mb_status(mb) != VELRI_OK) {
@@ -202,40 +302,96 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
         goto cleanup;
     }
 
-    /* Split [T, R, 2*M] -> act(gate) * up using zero-copy 3D column subviews. */
-    velri_builder *gb = velri_mb_graph(mb);
-    velri_tensor gate_s = velri_b_subview_3d_cols(gb, gate_up, 0U, spec->moe_intermediate_size);
-    velri_tensor up_s = velri_b_subview_3d_cols(gb, gate_up, spec->moe_intermediate_size,
-                                                spec->moe_intermediate_size);
-    const velri_gated_act_params moe_gp = {
-        .act_kind = spec->act,
-        .clamp_limit = 0.0f,
-        .inplace_gate = false,
-        .quantize_out = false,
-    };
-    velri_tensor mid =
-        velri_region_gated_act(velri_mb_compute(mb), gate_s, up_s, &moe_gp, nullptr, nullptr);
+    /* Wave 1b: Overlap shared down_proj (or shared gated_act if unfused) with routed gate_up. */
+    if (interleave_shared) {
+        if (pushed_routed) {
+            velri_mb_pop_scope(mb);
+            pushed_routed = false;
+        }
+        if (spec->shared_scope) {
+            velri_mb_push_scope(mb, spec->shared_scope);
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
+            pushed_shared = true;
+        }
+        if (sh_h.valid) {
+            velri_projection_input down_in =
+                sh_want_qdown
+                    ? velri_blocks_projection_input_prequant(sh_h, sh_qh, sh_sh, spec->dtype)
+                    : velri_blocks_projection_input(mb, sh_h, spec->dtype);
+            shexp = velri_blocks_project(mb, &down_in, sh_prefix, "down_proj", spec->dtype, d_model,
+                                         false);
+        } else {
+            const velri_gated_act_params gp = {
+                .act_kind = spec->act,
+                .clamp_limit = 0.0f,
+                .inplace_gate = true,
+                .quantize_out = sh_want_qdown,
+            };
+            sh_h = velri_region_gated_act(velri_mb_compute(mb), sh_g, sh_u, &gp,
+                                          sh_want_qdown ? &sh_qh : nullptr,
+                                          sh_want_qdown ? &sh_sh : nullptr);
+        }
+        if (pushed_shared) {
+            velri_mb_pop_scope(mb);
+            pushed_shared = false;
+        }
+        if (velri_mb_status(mb) != VELRI_OK) {
+            goto cleanup;
+        }
+        if (spec->routed_scope) {
+            velri_mb_push_scope(mb, spec->routed_scope);
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
+            pushed_routed = true;
+        }
+    }
+
+    /* Wave 2: Routed gated_down (format-plugin input-fused when available, else pure-MatOp). */
+    velri_tensor moe_out = VELRI_TENSOR_NONE;
+    const bool fused_moe_down = velri_mb_try_custom_moe_gated_down(
+        mb, exp_prefix, "down_proj", spec->num_experts, gate_up, topk_ids, topk_weights, d_model,
+        spec->act, 0.0f, true, &moe_out);
     if (velri_mb_status(mb) != VELRI_OK) {
         goto cleanup;
     }
 
-    velri_tensor moe_out = VELRI_TENSOR_NONE;
-    if (!velri_mb_try_custom_moe_linear(mb, exp_prefix, "down_proj", spec->num_experts, mid,
-                                        topk_ids, topk_weights, d_model, true, &moe_out)) {
+    if (!fused_moe_down) {
+        /* Split [T, R, 2*M] -> act(gate) * up using zero-copy 3D column subviews. */
+        velri_builder *gb = velri_mb_graph(mb);
+        velri_tensor gate_s = velri_b_subview_3d_cols(gb, gate_up, 0U, spec->moe_intermediate_size);
+        velri_tensor up_s = velri_b_subview_3d_cols(gb, gate_up, spec->moe_intermediate_size,
+                                                    spec->moe_intermediate_size);
+        const velri_gated_act_params moe_gp = {
+            .act_kind = spec->act,
+            .clamp_limit = 0.0f,
+            .inplace_gate = false,
+            .quantize_out = false,
+        };
+        velri_tensor mid =
+            velri_region_gated_act(velri_mb_compute(mb), gate_s, up_s, &moe_gp, nullptr, nullptr);
         if (velri_mb_status(mb) != VELRI_OK) {
             goto cleanup;
         }
-        char dn_name[VELRI_MANIFEST_NAME_MAX];
-        if (!velri_blocks_format_name(mb, dn_name, exp_prefix, "down_proj", nullptr)) {
+        if (!velri_mb_try_custom_moe_linear(mb, exp_prefix, "down_proj", spec->num_experts, mid,
+                                            topk_ids, topk_weights, d_model, true, &moe_out)) {
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
+            char dn_name[VELRI_MANIFEST_NAME_MAX];
+            if (!velri_blocks_format_name(mb, dn_name, exp_prefix, "down_proj", nullptr)) {
+                goto cleanup;
+            }
+            const size_t dim_dn[3] = {spec->num_experts, d_model, spec->moe_intermediate_size};
+            velri_tensor w_dn = velri_mb_weight(mb, dn_name, dense_exp_dtype, 3U, dim_dn);
+            moe_out = velri_b_indexed_linear(velri_mb_compute(mb), mid, w_dn, topk_ids,
+                                             topk_weights, true);
+        }
+        if (velri_mb_status(mb) != VELRI_OK) {
             goto cleanup;
         }
-        const size_t dim_dn[3] = {spec->num_experts, d_model, spec->moe_intermediate_size};
-        velri_tensor w_dn = velri_mb_weight(mb, dn_name, dense_exp_dtype, 3U, dim_dn);
-        moe_out =
-            velri_b_indexed_linear(velri_mb_compute(mb), mid, w_dn, topk_ids, topk_weights, true);
-    }
-    if (velri_mb_status(mb) != VELRI_OK) {
-        goto cleanup;
     }
 
     if (pushed_routed) {
@@ -245,7 +401,7 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
 
     out = moe_out;
 
-    /* 3. Optional gated shared expert under `shared_scope` (reuses `velri_block_mlp`). */
+    /* Wave 3: Remaining shared expert work (if not interleaved or unfused) + shared gate & add. */
     if (spec->shared_intermediate_size > 0U) {
         if (spec->shared_scope) {
             velri_mb_push_scope(mb, spec->shared_scope);
@@ -255,25 +411,32 @@ velri_tensor velri_block_moe(velri_model_builder *mb, velri_tensor x, const char
             pushed_shared = true;
         }
 
-        char sh_prefix[VELRI_MANIFEST_NAME_MAX];
-        if (!velri_blocks_format_name(mb, sh_prefix, prefix, spec->shared_prefix, nullptr)) {
-            goto cleanup;
-        }
-        const velri_mlp_spec sh_spec = {
-            .scope = nullptr,
-            .gate_name = "gate_proj",
-            .up_name = "up_proj",
-            .down_name = "down_proj",
-            .intermediate_size = spec->shared_intermediate_size,
-            .act = spec->act,
-            .clamp_limit = 0.0f,
-            .is_gated = true,
-            .has_bias = false,
-            .dtype = spec->dtype,
-        };
-        velri_tensor shexp = velri_block_mlp(mb, x, sh_prefix, &sh_spec);
-        if (velri_mb_status(mb) != VELRI_OK) {
-            goto cleanup;
+        if (!shexp.valid) {
+            if (interleave_shared) {
+                velri_projection_input down_in =
+                    sh_want_qdown
+                        ? velri_blocks_projection_input_prequant(sh_h, sh_qh, sh_sh, spec->dtype)
+                        : velri_blocks_projection_input(mb, sh_h, spec->dtype);
+                shexp = velri_blocks_project(mb, &down_in, sh_prefix, "down_proj", spec->dtype,
+                                             d_model, false);
+            } else {
+                const velri_mlp_spec sh_spec = {
+                    .scope = nullptr,
+                    .gate_name = "gate_proj",
+                    .up_name = "up_proj",
+                    .down_name = "down_proj",
+                    .intermediate_size = spec->shared_intermediate_size,
+                    .act = spec->act,
+                    .clamp_limit = 0.0f,
+                    .is_gated = true,
+                    .has_bias = false,
+                    .dtype = spec->dtype,
+                };
+                shexp = velri_block_mlp(mb, x, sh_prefix, &sh_spec);
+            }
+            if (velri_mb_status(mb) != VELRI_OK) {
+                goto cleanup;
+            }
         }
 
         if (spec->shared_gate_name && spec->shared_gate_name[0] != '\0') {

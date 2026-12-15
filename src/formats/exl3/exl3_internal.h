@@ -32,8 +32,9 @@
  *     device lacks a native provider.
  */
 
-#define VELRI_EXL3_LINEAR_EXT_OP_NAME "exl3.linear"
-#define VELRI_EXL3_MOE_EXT_OP_NAME    "exl3.moe_linear"
+#define VELRI_EXL3_LINEAR_EXT_OP_NAME       "exl3.linear"
+#define VELRI_EXL3_MOE_EXT_OP_NAME          "exl3.moe_linear"
+#define VELRI_EXL3_GATED_LINEAR_EXT_OP_NAME "exl3.gated_linear"
 
 typedef enum {
     EXL3_ST_DTYPE_F32 = 0,
@@ -98,11 +99,14 @@ typedef struct {
     char *scales_vname;  /* Virtual stacked F16 `[E*in_dim + E*out_dim]` (`suh` then `svh`) */
     char *meta_vname;
     char *fallback_vname; /* Virtual dense F32 `[E, N, K]` fallback name */
-    uint32_t num_experts;
+    uint32_t num_experts; /* Stacked slabs (`2E` for a fused `gate_up_proj` group) */
     uint32_t in_dim;
-    uint32_t out_dim;
-    bool is_fused_gate_up; /* True when synthesized from separate `gate_proj` + `up_proj` */
-    uint32_t *linear_ids;  /* `[num_experts]` (or `[2 * num_experts]` if fused: gate then up) */
+    uint32_t out_dim; /* Per-slab output width (`N / 2` for a fused group) */
+    /* True when synthesized from separate `gate_proj` + `up_proj`: slabs `[0, E)` are the gate
+     * experts, `[E, 2E)` the up experts (consumed by `EXL3_FLAG_FUSED_GU` ops). Its
+     * `fallback_vname` is served by the dedicated `[E, 2 * out_dim, K]` fused fallback. */
+    bool is_fused_gate_up;
+    uint32_t *linear_ids; /* `[num_experts]` linear entry index per slab */
     uint64_t total_trellis_bytes;
 } exl3_moe_group;
 
@@ -173,6 +177,20 @@ struct velri_format_reader {
         uint64_t file_size;
     } ngram;
 
+    /* Optional rotated-group trellis token embedding (`<key>.trellis` I16 `[rows, G*(1+16K)]` +
+     * `<key>.signs` F16 `[G, 256]`), served as logical `<key>.weight` `[rows, G*256]` via disk
+     * row streaming or dense materialization (exllamav3 `ngram_codec` token-embedding form). */
+    bool has_qembed;
+    struct {
+        char weight_name[VELRI_FORMAT_TENSOR_NAME_MAX];
+        uint32_t trellis_idx;
+        uint32_t signs_idx;
+        uint32_t rows;
+        uint32_t groups;
+        uint32_t k_bits;
+        uint32_t words_per_row;
+    } qembed;
+
     /* Dense/exposed tensors visible via `tensor_count()` / `tensor_at()` / `find_tensor()`. */
     exl3_exposed_tensor *exposed;
     uint32_t num_exposed;
@@ -195,7 +213,23 @@ typedef struct {
     uint32_t in_dim;
     uint32_t out_dim;
     uint32_t flags;
+    uint32_t cb_mask; /* Bitmask of (1U << cb) across stacked slabs, or 0 for general */
+    uint32_t k2_mask; /* Bitmask of (1U << k2) across stacked slabs, or 0 for general */
 } exl3_moe_op_params;
+static_assert(sizeof(exl3_moe_op_params) <= 64U, "exl3_moe_op_params exceeds 64 B");
+
+typedef struct {
+    uint32_t in_dim;
+    uint32_t out_dim;
+    uint32_t k2_gate;
+    uint32_t cb_gate;
+    uint32_t k2_up;
+    uint32_t cb_up;
+    uint32_t flags;
+    uint32_t pad;
+} exl3_gated_linear_op_params;
+static_assert(sizeof(exl3_gated_linear_op_params) <= 64U,
+              "exl3_gated_linear_op_params exceeds 64 B");
 
 static inline bool exl3_k2_is_valid(uint32_t k2, uint32_t cb) {
     if (k2 < 2U || k2 > 16U) {
@@ -236,6 +270,9 @@ const exl3_linear_entry *exl3_find_linear_by_weight(const velri_format_reader *r
                                                     const char *logical_weight_name);
 const exl3_moe_group *exl3_find_moe_group(const velri_format_reader *rd, const char *prefix,
                                           const char *proj_name, uint32_t num_experts);
+/* Synthesized fused `gate_up_proj` group (`2 * num_experts` slabs), or nullptr. */
+const exl3_moe_group *exl3_find_fused_gate_up_group(const velri_format_reader *rd,
+                                                    const char *prefix, uint32_t num_experts);
 
 /* ---- Reference Scalar Decoder & Materializer (`exl3_ref.c`) ---- */
 void exl3_unpack_bitfield_f16(const uint16_t *packed_bits, uint32_t count, uint16_t *out_f16);
@@ -264,6 +301,15 @@ void velri_exl3_cpu_moe_dispatch(uint32_t host_isa_mask, const float *x, const i
                                  uint32_t y_r_stride, uint32_t flags, size_t worker_id,
                                  size_t num_workers);
 
+void velri_exl3_cpu_gated_linear_dispatch(uint32_t host_isa_mask, const float *x, size_t rows,
+                                          uint32_t x_stride, const uint16_t *tr_gate,
+                                          const uint16_t *tr_up, const uint16_t *scales_gu,
+                                          const float *bias_gate_or_null,
+                                          const float *bias_up_or_null, float *y, uint32_t y_stride,
+                                          uint32_t in_dim, uint32_t out_dim, uint32_t k2_gate,
+                                          uint32_t cb_gate, uint32_t k2_up, uint32_t cb_up,
+                                          uint32_t flags, size_t worker_id, size_t num_workers);
+
 /* ---- Custom Op Plugin & Builder Attachment (`exl3_ext.c`) ---- */
 velri_rc velri_exl3_attach_builder(const velri_format_reader *reader, velri_context *vl_ctx,
                                    velri_model_builder *mb, const velri_format_attach_opts *opts,
@@ -285,6 +331,10 @@ velri_rc exl3_disk_prepare_table_impl(void *disk_ctx, const char *canonical_name
 velri_rc exl3_disk_read_rows_impl(void *disk_ctx, void *table_handle, const int32_t *row_ids,
                                   size_t num_rows, float *out_f32, size_t row_dim);
 void exl3_disk_close_impl(void *disk_ctx);
+/* Decodes one packed rotated-group embedding row (`qembed.words_per_row` words) into
+ * `qembed.groups * 256` F32 values. */
+void exl3_qembed_decode_row(const velri_format_reader *rd, const uint16_t *packed_row,
+                            float *out_f32);
 
 /* ---- Public VTable (`exl3.c`) ---- */
 const velri_format_vtable *velri_format_exl3_vtable(void);

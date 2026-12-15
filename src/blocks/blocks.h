@@ -144,6 +144,27 @@ typedef bool (*velri_custom_moe_linear_fn)(
     velri_tensor topk_weights_or_none, size_t out_dim, bool reduce_sum,
     void *user, velri_tensor *out_result);
 
+/* Optional format-plugin input-fused MoE gated-activation + down projection hook:
+ * Consumes concatenated `[T, R, 2*M]` (or `[T, 2*M]`) `gate_up_f32`, fuses `act(gate) * up`
+ * on-the-fly with the routed projection `<expert_prefix>.<e>.<proj_name>.weight`, and writes
+ * `[T, out_dim]` (if `reduce_sum`) or `[T, R, out_dim]` into `*out_result`, returning `true`.
+ * Returning `false` falls back to `velri_region_gated_act` + `velri_mb_try_custom_moe_linear`. */
+typedef bool (*velri_custom_moe_gated_down_fn)(
+    velri_model_builder *mb, const char *expert_prefix, const char *proj_name,
+    uint32_t num_experts, velri_tensor gate_up_f32, velri_tensor topk_ids,
+    velri_tensor topk_weights_or_none, size_t out_dim, velri_act_kind act, float clamp_limit,
+    bool reduce_sum, void *user, velri_tensor *out_result);
+
+/* Optional format-plugin fused gated MLP hook (`act(gate(x)) * up(x)`):
+ * Projects `x_f32` (`[T, K]`) through two custom-represented weights (`gate_weight_name`,
+ * `up_weight_name`, with optional biases) and applies `act(gate) * up` directly into
+ * `[T, out_dim]` F32 in `*out_result`, returning `true`. Returning `false` falls back to
+ * separate linear projections + `velri_region_gated_act`. */
+typedef bool (*velri_custom_gated_mlp_fn)(
+    velri_model_builder *mb, const char *gate_weight_name, const char *gate_bias_or_null,
+    const char *up_weight_name, const char *up_bias_or_null, velri_tensor x_f32, size_t out_dim,
+    velri_act_kind act, float clamp_limit, void *user, velri_tensor *out_result);
+
 /* Optional format-provided predicate returning true when `logical_weight_name` is stored as a
  * dense F32/F16/BF16 2D weight (not intercepted by `velri_custom_linear_fn`). */
 typedef bool (*velri_weight_is_dense_fn)(const char *logical_weight_name, void *user);
@@ -181,11 +202,25 @@ void velri_mb_set_custom_linear(velri_model_builder *mb, velri_custom_linear_fn 
 void velri_mb_set_custom_gather(velri_model_builder *mb, velri_custom_gather_fn fn, void *user);
 void velri_mb_set_custom_moe_linear(velri_model_builder *mb, velri_custom_moe_linear_fn fn,
                                     void *user);
+void velri_mb_set_custom_moe_gated_down(velri_model_builder *mb,
+                                        velri_custom_moe_gated_down_fn fn, void *user);
+void velri_mb_set_custom_gated_mlp(velri_model_builder *mb, velri_custom_gated_mlp_fn fn,
+                                   void *user);
 void velri_mb_set_weight_is_dense(velri_model_builder *mb, velri_weight_is_dense_fn fn, void *user);
 bool velri_mb_try_custom_moe_linear(velri_model_builder *mb, const char *expert_prefix,
                                     const char *proj_name, uint32_t num_experts, velri_tensor x_f32,
                                     velri_tensor topk_ids, velri_tensor topk_weights_or_none,
                                     size_t out_dim, bool reduce_sum, velri_tensor *out_result);
+bool velri_mb_try_custom_moe_gated_down(velri_model_builder *mb, const char *expert_prefix,
+                                        const char *proj_name, uint32_t num_experts,
+                                        velri_tensor gate_up_f32, velri_tensor topk_ids,
+                                        velri_tensor topk_weights_or_none, size_t out_dim,
+                                        velri_act_kind act, float clamp_limit, bool reduce_sum,
+                                        velri_tensor *out_result);
+bool velri_mb_try_custom_gated_mlp(velri_model_builder *mb, const char *prefix,
+                                   const char *gate_name, const char *up_name, bool has_bias,
+                                   velri_tensor x_f32, size_t out_dim, velri_act_kind act,
+                                   float clamp_limit, velri_tensor *out_result);
 velri_status velri_mb_status(const velri_model_builder *mb);
 void velri_mb_set_error(velri_model_builder *mb, velri_status err);
 

@@ -191,6 +191,20 @@ static velri_rc exl3_find_tensor(const velri_format_reader *rd, const char *name
             }
             return VELRI_RC_OK;
         }
+        if (rd->has_qembed && strcmp(name, rd->qembed.weight_name) == 0) {
+            if (out_desc) {
+                const size_t cols = (size_t)rd->qembed.groups * 256U;
+                memset(out_desc, 0, sizeof(*out_desc));
+                snprintf(out_desc->name, sizeof(out_desc->name), "%s", name);
+                out_desc->type = VELRI_TYPE_F32;
+                out_desc->raw_dtype = VELRI_FMT_DTYPE_F32;
+                out_desc->rank = 2U;
+                out_desc->dims[0] = rd->qembed.rows;
+                out_desc->dims[1] = cols;
+                out_desc->byte_size = (size_t)rd->qembed.rows * cols * sizeof(float);
+            }
+            return VELRI_RC_OK;
+        }
     }
     return VELRI_RC_ERR_NOT_FOUND;
 }
@@ -252,7 +266,36 @@ static velri_rc exl3_materialize_weight(const velri_format_reader *rd, const cha
         }
     }
 
-    /* 2. Dense F32 pure-MatOp fallback for an EXL3 linear weight (`<base>.weight`). */
+    /* 2. Dense F32/F16 trellis token-embedding table (`<key>.weight`). */
+    if (rd->has_qembed && strcmp(name, rd->qembed.weight_name) == 0) {
+        const size_t rows = rd->qembed.rows;
+        const size_t cols = (size_t)rd->qembed.groups * 256U;
+        const size_t esz = (dst_dtype == VELRI_DTYPE_F32) ? 4U
+                           : (dst_dtype == VELRI_DTYPE_F16) ? 2U
+                                                            : 0U;
+        if (esz == 0U || rank != 2U || !dims || dims[0] != rows || dims[1] != cols ||
+            dst_bytes != rows * cols * esz) {
+            return VELRI_RC_ERR_INVALID;
+        }
+        float *tmp = (esz == 2U) ? (float *)malloc(cols * sizeof(float)) : nullptr;
+        if (esz == 2U && !tmp) {
+            return VELRI_RC_ERR_NOMEM;
+        }
+        const uint16_t *packed = (const uint16_t *)exl3_raw_tensor_ptr(rd, rd->qembed.trellis_idx);
+        for (size_t r = 0U; r < rows; ++r) {
+            const uint16_t *src = packed + r * rd->qembed.words_per_row;
+            if (esz == 4U) {
+                exl3_qembed_decode_row(rd, src, (float *)dst + r * cols);
+            } else {
+                exl3_qembed_decode_row(rd, src, tmp);
+                velri_f32_to_f16_bulk(tmp, (uint16_t *)dst + r * cols, cols);
+            }
+        }
+        free(tmp);
+        return VELRI_RC_OK;
+    }
+
+    /* 3. Dense F32 pure-MatOp fallback for an EXL3 linear weight (`<base>.weight`). */
     const exl3_linear_entry *le = exl3_find_linear_by_weight(rd, name);
     if (le) {
         if (dst_dtype != VELRI_DTYPE_F32 || rank != 2U || !dims || dims[0] != le->out_dim ||
@@ -279,7 +322,7 @@ static velri_rc exl3_materialize_weight(const velri_format_reader *rd, const cha
         return VELRI_RC_OK;
     }
 
-    /* 3. Stacked MoE group virtual tensors (`trellis`, `suh`, `svh`, `meta`, or dense F32 fallback). */
+    /* 4. Stacked MoE group virtual tensors (`trellis`, `suh`, `svh`, `meta`, or dense F32 fallback). */
     for (uint32_t gi = 0U; gi < rd->num_moe_groups; ++gi) {
         const exl3_moe_group *g = &rd->moe_groups[gi];
         if (strcmp(name, g->trellis_vname) == 0) {
@@ -345,7 +388,7 @@ static velri_rc exl3_materialize_weight(const velri_format_reader *rd, const cha
             }
             return VELRI_RC_OK;
         }
-        if (strcmp(name, g->fallback_vname) == 0) {
+        if (!g->is_fused_gate_up && strcmp(name, g->fallback_vname) == 0) {
             size_t expert_elems = (size_t)g->out_dim * (size_t)g->in_dim;
             size_t expect = (size_t)g->num_experts * expert_elems * sizeof(float);
             if (dst_dtype != VELRI_DTYPE_F32 || dst_bytes != expect) {
@@ -376,7 +419,7 @@ static velri_rc exl3_materialize_weight(const velri_format_reader *rd, const cha
         }
     }
 
-    /* 4. Synthesized fused `gate_up_proj.exl3_f32` fallback from separate `gate_proj` + `up_proj`. */
+    /* 5. Synthesized fused `gate_up_proj.exl3_f32` fallback from separate `gate_proj` + `up_proj`. */
     const char *gu_suf = ".gate_up_proj.exl3_f32";
     const size_t gu_suf_len = strlen(gu_suf);
     if (nlen > gu_suf_len && strcmp(name + (nlen - gu_suf_len), gu_suf) == 0 &&
@@ -424,6 +467,87 @@ static velri_rc exl3_materialize_weight(const velri_format_reader *rd, const cha
                     }
                 }
                 return VELRI_RC_OK;
+            }
+        }
+    }
+
+    /* 6. Packed F16 scales `[suh_gate(K), suh_up(K), svh_gate(N), svh_up(N)]` for `exl3.gated_linear`. */
+    const char *gu_sc_suf = ".exl3_gu_scales";
+    const size_t gu_sc_len = strlen(gu_sc_suf);
+    if (nlen > gu_sc_len && strcmp(name + (nlen - gu_sc_len), gu_sc_suf) == 0 &&
+        dst_dtype == VELRI_DTYPE_F16 && rank == 1U && dims != nullptr) {
+        const size_t stem_len = nlen - gu_sc_len;
+        const char *plus = (const char *)memchr(name, '+', stem_len);
+        if (plus && plus > name && (size_t)(plus - name) + 1U < stem_len &&
+            memchr(plus + 1U, '+', stem_len - (size_t)(plus - name) - 1U) == nullptr) {
+            const size_t plus_off = (size_t)(plus - name);
+            size_t dot_off = SIZE_MAX;
+            for (size_t i = plus_off; i > 0U; --i) {
+                if (name[i - 1U] == '.') {
+                    dot_off = i - 1U;
+                    break;
+                }
+            }
+            const size_t gate_start = (dot_off == SIZE_MAX) ? 0U : (dot_off + 1U);
+            const size_t gate_len = plus_off - gate_start;
+            const size_t up_start = plus_off + 1U;
+            const size_t up_len = stem_len - up_start;
+            char gate_wname[VELRI_FORMAT_TENSOR_NAME_MAX + 16U];
+            char up_wname[VELRI_FORMAT_TENSOR_NAME_MAX + 16U];
+            int gn = 0;
+            int un = 0;
+            if (dot_off == SIZE_MAX) {
+                gn = snprintf(gate_wname, sizeof(gate_wname), "%.*s.weight", (int)gate_len,
+                              name + gate_start);
+                un = snprintf(up_wname, sizeof(up_wname), "%.*s.weight", (int)up_len,
+                              name + up_start);
+            } else {
+                gn = snprintf(gate_wname, sizeof(gate_wname), "%.*s.%.*s.weight", (int)dot_off,
+                              name, (int)gate_len, name + gate_start);
+                un = snprintf(up_wname, sizeof(up_wname), "%.*s.%.*s.weight", (int)dot_off, name,
+                              (int)up_len, name + up_start);
+            }
+            if (gate_len > 0U && up_len > 0U && gn > 0 && (size_t)gn < sizeof(gate_wname) &&
+                un > 0 && (size_t)un < sizeof(up_wname)) {
+                const exl3_linear_entry *ge = exl3_find_linear_by_weight(rd, gate_wname);
+                const exl3_linear_entry *ue = exl3_find_linear_by_weight(rd, up_wname);
+                if (ge && ue && ge->in_dim == ue->in_dim && ge->out_dim == ue->out_dim) {
+                    const size_t in_d = ge->in_dim;
+                    const size_t out_d = ge->out_dim;
+                    const size_t total_elems = 2U * in_d + 2U * out_d;
+                    if (dims[0] != total_elems || dst_bytes != total_elems * sizeof(uint16_t)) {
+                        return VELRI_RC_ERR_INVALID;
+                    }
+                    uint16_t *tmp_ug = nullptr;
+                    uint16_t *tmp_uu = nullptr;
+                    uint16_t *tmp_vg = nullptr;
+                    uint16_t *tmp_vu = nullptr;
+                    const uint16_t *suh_g =
+                        resolve_suh_or_svh_f16(rd, ge->suh_idx, ge->su_idx, ge->in_dim, &tmp_ug);
+                    const uint16_t *suh_u =
+                        resolve_suh_or_svh_f16(rd, ue->suh_idx, ue->su_idx, ue->in_dim, &tmp_uu);
+                    const uint16_t *svh_g =
+                        resolve_suh_or_svh_f16(rd, ge->svh_idx, ge->sv_idx, ge->out_dim, &tmp_vg);
+                    const uint16_t *svh_u =
+                        resolve_suh_or_svh_f16(rd, ue->svh_idx, ue->sv_idx, ue->out_dim, &tmp_vu);
+                    if (!suh_g || !suh_u || !svh_g || !svh_u) {
+                        free(tmp_ug);
+                        free(tmp_uu);
+                        free(tmp_vg);
+                        free(tmp_vu);
+                        return VELRI_RC_ERR_NOMEM;
+                    }
+                    uint16_t *out = (uint16_t *)dst;
+                    memcpy(out, suh_g, in_d * sizeof(uint16_t));
+                    memcpy(out + in_d, suh_u, in_d * sizeof(uint16_t));
+                    memcpy(out + 2U * in_d, svh_g, out_d * sizeof(uint16_t));
+                    memcpy(out + 2U * in_d + out_d, svh_u, out_d * sizeof(uint16_t));
+                    free(tmp_ug);
+                    free(tmp_uu);
+                    free(tmp_vg);
+                    free(tmp_vu);
+                    return VELRI_RC_OK;
+                }
             }
         }
     }

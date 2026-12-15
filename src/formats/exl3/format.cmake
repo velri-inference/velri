@@ -10,36 +10,54 @@ if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
     file(MAKE_DIRECTORY "${_exl3_spv_dir}")
     set(_exl3_lin_comp "${VELRI_FORMAT_DIR}/kernels/exl3_linear.comp")
     set(_exl3_moe_comp "${VELRI_FORMAT_DIR}/kernels/exl3_moe.comp")
+    set(_exl3_gated_comp "${VELRI_FORMAT_DIR}/kernels/exl3_gated.comp")
     set(_exl3_common "${VELRI_FORMAT_DIR}/kernels/exl3_common.glsl")
     set(_exl3_const "${VELRI_FORMAT_DIR}/exl3_constants.h")
 
     set(_exl3_lin_entries
-        exl3_gemv_mul1_k4_wide
-        exl3_gemv_mul1_k35_wide
-        exl3_gemv_mul1_k3_wide
-        exl3_gemv_mul1_i8
+        exl3_gemv_mul1
+        exl3_gemv_mul1_k14
         exl3_gemv_fp_f32
         exl3_splitk_reduce_had128
         exl3_had128_f16
         exl3_gemm_coopmat_f16
+        exl3_gemm_coopmat_mul1_f16
+        exl3_gemm_coopmat_mul1_k14
     )
     set(_exl3_moe_entries
-        exl3_moe_mul1_i8
+        exl3_moe_gemv
+        exl3_moe_mul1
         exl3_moe_fp_f32
         exl3_moe_reduce_f32
         exl3_moe_prefill_group
+        exl3_moe_prefill_had128
         exl3_moe_prefill_coopmat_f16
+        exl3_moe_prefill_cm_mul1_k6
     )
-    set(_exl3_all_entries ${_exl3_lin_entries} ${_exl3_moe_entries})
+    set(_exl3_gated_entries
+        exl3_gated_gemv_mul1
+        exl3_gated_gemv_mul1_k14
+        exl3_gated_gemv_fp_f32
+        exl3_gated_splitk_reduce
+        exl3_gated_had128_f16
+        exl3_gated_gemm_coopmat_f16
+        exl3_gated_gemm_coopmat_mul1_f16
+        exl3_gated_gemm_coopmat_mul1_k14
+    )
+    set(_exl3_all_entries ${_exl3_lin_entries} ${_exl3_moe_entries} ${_exl3_gated_entries})
     set(_exl3_spvs "")
 
     foreach(_e IN LISTS _exl3_lin_entries)
         set(_spv "${_exl3_spv_dir}/${_e}.spv")
+        set(_defs "EXL3_ENTRY_${_e}=1")
+        if(_e STREQUAL "exl3_gemv_mul1_k14" OR _e STREQUAL "exl3_gemm_coopmat_mul1_k14")
+            list(APPEND _defs "EXL3_FIXED_K2=14")
+        endif()
         velri_add_glsl_spv_command(
             SOURCE "${_exl3_lin_comp}"
             OUTPUT "${_spv}"
             INCLUDE_DIRS "${VELRI_FORMAT_DIR}" "${VELRI_FORMAT_DIR}/kernels"
-            DEFINES "EXL3_ENTRY_${_e}=1"
+            DEFINES ${_defs}
             DEPENDS "${_exl3_const}" "${_exl3_common}"
             COMMENT "EXL3 plugin GLSL 460 SPIR-V: ${_e}.spv"
         )
@@ -48,11 +66,32 @@ if("vulkan" IN_LIST VELRI_LIB_BACKENDS)
 
     foreach(_e IN LISTS _exl3_moe_entries)
         set(_spv "${_exl3_spv_dir}/${_e}.spv")
+        set(_defs "EXL3_ENTRY_${_e}=1")
+        if(_e STREQUAL "exl3_moe_mul1")
+            list(APPEND _defs "EXL3_FIXED_K2=6")
+        endif()
         velri_add_glsl_spv_command(
             SOURCE "${_exl3_moe_comp}"
             OUTPUT "${_spv}"
             INCLUDE_DIRS "${VELRI_FORMAT_DIR}" "${VELRI_FORMAT_DIR}/kernels"
-            DEFINES "EXL3_ENTRY_${_e}=1"
+            DEFINES ${_defs}
+            DEPENDS "${_exl3_const}" "${_exl3_common}"
+            COMMENT "EXL3 plugin GLSL 460 SPIR-V: ${_e}.spv"
+        )
+        list(APPEND _exl3_spvs "${_spv}")
+    endforeach()
+
+    foreach(_e IN LISTS _exl3_gated_entries)
+        set(_spv "${_exl3_spv_dir}/${_e}.spv")
+        set(_defs "EXL3_ENTRY_${_e}=1")
+        if(_e STREQUAL "exl3_gated_gemv_mul1_k14" OR _e STREQUAL "exl3_gated_gemm_coopmat_mul1_k14")
+            list(APPEND _defs "EXL3_FIXED_K2=14")
+        endif()
+        velri_add_glsl_spv_command(
+            SOURCE "${_exl3_gated_comp}"
+            OUTPUT "${_spv}"
+            INCLUDE_DIRS "${VELRI_FORMAT_DIR}" "${VELRI_FORMAT_DIR}/kernels"
+            DEFINES ${_defs}
             DEPENDS "${_exl3_const}" "${_exl3_common}"
             COMMENT "EXL3 plugin GLSL 460 SPIR-V: ${_e}.spv"
         )
