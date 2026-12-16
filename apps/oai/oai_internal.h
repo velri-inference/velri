@@ -215,6 +215,13 @@ void oai_detokenize_request_free(oai_detokenize_request *req);
 bool oai_parse_detokenize_request(const char *json, size_t json_len, uint32_t vocab_size,
                                   oai_detokenize_request *out_req, char *err_msg, size_t err_cap);
 
+/* Parse the inner body of a `<tool_call>...</tool_call>` block (supports both standard JSON
+ * `{"name": "...", "arguments": ...}` and Qwen4/Qwen3.5 XML
+ * `<function=name><parameter=k>v</parameter></function>`). Writes unescaped function name into
+ * `out_name` and normalized JSON-encoded arguments string into `out_args_json`. */
+bool oai_parse_tool_call_body(const char *body, size_t body_len, oai_buf *out_name,
+                              oai_buf *out_args_json);
+
 /* ---- Chat Formatting, UTF-8 Streaming & Stop Matching (`oai_chat.c`) ---- */
 
 typedef struct oai_jinja_prog oai_jinja_prog;

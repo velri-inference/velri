@@ -51,13 +51,20 @@ typedef struct {
     bool busy;
     bool peer_dead;
 
-    /* Per-request reasoning (<think>...</think>) parser state. */
+    /* Per-request reasoning (<think>...</think>) & tool-call (<tool_call>...</tool_call>) state. */
     oai_think_state think_state;
     bool trim_content_leading_nl;
+    bool parse_tool_calls;
+    bool in_tool_call;
+    uint32_t num_tool_calls;
 
     /* Persistent per-slot scratch buffers (0 heap allocations per streamed SSE token). */
     oai_buf full_text;
     oai_buf full_reasoning;
+    oai_buf full_tool_calls_json;
+    oai_buf tool_buf;
+    oai_buf tool_name;
+    oai_buf tool_args;
     oai_buf pending;
     oai_buf tok_vis;
     oai_buf tok_raw;
@@ -566,6 +573,24 @@ static bool oai_start_sse_stream(const velri_oai_server *srv, oai_session_slot *
                                            "content", "", 0U, nullptr);
 }
 
+static bool emit_sse_tool_call_chunk(oai_socket sock, oai_buf *b, const char *cmpl_id,
+                                     int64_t created, const char *model_id, const char *sys_fp,
+                                     uint32_t tc_index, const char *call_id, const char *fn_name,
+                                     size_t fn_name_len, const char *fn_args, size_t fn_args_len) {
+    oai_buf_clear(b);
+    bool ok = append_json_envelope(b, "data: {\"id\":", cmpl_id, "chat.completion.chunk", created,
+                                   model_id, sys_fp);
+    ok &= oai_buf_appendf(b, ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%u,\"id\":",
+                          tc_index);
+    ok &= oai_buf_append_json_str(b, call_id, strlen(call_id));
+    ok &= oai_buf_append_cstr(b, ",\"type\":\"function\",\"function\":{\"name\":");
+    ok &= oai_buf_append_json_str(b, fn_name, fn_name_len);
+    ok &= oai_buf_append_cstr(b, ",\"arguments\":");
+    ok &= oai_buf_append_json_str(b, fn_args, fn_args_len);
+    ok &= oai_buf_append_cstr(b, "}}]},\"finish_reason\":null}]}\n\n");
+    return ok && oai_net_send_all(sock, b->data, b->len);
+}
+
 static bool oai_emit_text(const velri_oai_server *srv, oai_session_slot *slot,
                           const oai_gen_job *job, const char *cmpl_id, int64_t created,
                           const char *data, size_t len, bool is_reasoning, bool *out_client_gone) {
@@ -592,12 +617,91 @@ static bool oai_emit_text(const velri_oai_server *srv, oai_session_slot *slot,
     return true;
 }
 
-static void oai_clear_slot_scratch(oai_session_slot *slot, bool is_chat, bool prompt_opens_think) {
+static bool oai_finish_tool_call(const velri_oai_server *srv, oai_session_slot *slot,
+                                 const oai_gen_job *job, const char *cmpl_id, int64_t created,
+                                 bool *out_client_gone) {
+    bool parsed = oai_parse_tool_call_body(slot->tool_buf.data ? slot->tool_buf.data : "",
+                                           slot->tool_buf.len, &slot->tool_name, &slot->tool_args);
+    if (!parsed) {
+        /* Fallback: preserve malformed `<tool_call>...</tool_call>` verbatim in `content`. */
+        static const char k_tc_open[] = "<tool_call>";
+        static const char k_tc_close[] = "</tool_call>";
+        bool ok = oai_emit_text(srv, slot, job, cmpl_id, created, k_tc_open, sizeof(k_tc_open) - 1U,
+                                false, out_client_gone);
+        if (ok && slot->tool_buf.len > 0U) {
+            ok = oai_emit_text(srv, slot, job, cmpl_id, created, slot->tool_buf.data,
+                               slot->tool_buf.len, false, out_client_gone);
+        }
+        if (ok) {
+            ok = oai_emit_text(srv, slot, job, cmpl_id, created, k_tc_close,
+                               sizeof(k_tc_close) - 1U, false, out_client_gone);
+        }
+        oai_buf_clear(&slot->tool_buf);
+        return ok;
+    }
+
+    uint32_t tc_idx = slot->num_tool_calls++;
+    char call_id[64];
+    snprintf(call_id, sizeof(call_id), "call_%" PRIu64 "_%u", job->req_id, tc_idx);
+    const char *fn_name = slot->tool_name.data ? slot->tool_name.data : "";
+    const char *fn_args = slot->tool_args.data ? slot->tool_args.data : "{}";
+    size_t fn_args_len = slot->tool_args.data ? slot->tool_args.len : 2U;
+
+    oai_buf_clear(&slot->tool_buf);
+    if (job->greq.stream) {
+        if (!emit_sse_tool_call_chunk(job->sock, &slot->sse_buf, cmpl_id, created, srv->model_id,
+                                      srv->system_fingerprint, tc_idx, call_id, fn_name,
+                                      slot->tool_name.len, fn_args, fn_args_len)) {
+            *out_client_gone = true;
+            return false;
+        }
+        return true;
+    }
+
+    if (tc_idx > 0U) {
+        (void)oai_buf_append_cstr(&slot->full_tool_calls_json, ",");
+    }
+    (void)oai_buf_append_cstr(&slot->full_tool_calls_json, "{\"id\":");
+    (void)oai_buf_append_json_str(&slot->full_tool_calls_json, call_id, strlen(call_id));
+    (void)oai_buf_append_cstr(&slot->full_tool_calls_json,
+                              ",\"type\":\"function\",\"function\":{\"name\":");
+    (void)oai_buf_append_json_str(&slot->full_tool_calls_json, fn_name, slot->tool_name.len);
+    (void)oai_buf_append_cstr(&slot->full_tool_calls_json, ",\"arguments\":");
+    (void)oai_buf_append_json_str(&slot->full_tool_calls_json, fn_args, fn_args_len);
+    (void)oai_buf_append_cstr(&slot->full_tool_calls_json, "}}");
+    return true;
+}
+
+static bool oai_job_wants_tool_calls(const oai_gen_job *job) {
+    if (!job || !job->is_chat || !job->greq.tools_json || job->greq.tools_json_len <= 2U) {
+        return false;
+    }
+    if (job->greq.tool_choice_json && job->greq.tool_choice_json_len > 0U) {
+        const char *p = job->greq.tool_choice_json;
+        size_t n = job->greq.tool_choice_json_len;
+        while (n > 0U && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) { p++; n--; }
+        while (n > 0U && (p[n - 1U] == ' ' || p[n - 1U] == '\t' || p[n - 1U] == '\n' ||
+                          p[n - 1U] == '\r')) { n--; }
+        if (n == 6U && memcmp(p, "\"none\"", 6U) == 0) return false;
+    }
+    return true;
+}
+
+static void oai_clear_slot_scratch(oai_session_slot *slot, const oai_gen_job *job) {
+    bool is_chat = job ? job->is_chat : false;
+    bool prompt_opens_think = job ? job->prompt_opens_think : false;
     slot->think_state =
         !is_chat ? OAI_THINK_NONE : (prompt_opens_think ? OAI_THINK_INSIDE : OAI_THINK_MAYBE_OPEN);
     slot->trim_content_leading_nl = false;
+    slot->parse_tool_calls = oai_job_wants_tool_calls(job);
+    slot->in_tool_call = false;
+    slot->num_tool_calls = 0U;
     oai_buf_clear(&slot->full_text);
     oai_buf_clear(&slot->full_reasoning);
+    oai_buf_clear(&slot->full_tool_calls_json);
+    oai_buf_clear(&slot->tool_buf);
+    oai_buf_clear(&slot->tool_name);
+    oai_buf_clear(&slot->tool_args);
     oai_buf_clear(&slot->pending);
     oai_buf_clear(&slot->tok_vis);
     oai_buf_clear(&slot->tok_raw);
@@ -706,7 +810,91 @@ static bool oai_drain_pending(const velri_oai_server *srv, oai_session_slot *slo
             return true;
         }
 
-        /* OAI_THINK_NONE or OAI_THINK_CLOSED: emit normal content. */
+        /* OAI_THINK_NONE or OAI_THINK_CLOSED: emit normal content or parse <tool_call>. */
+        if (slot->parse_tool_calls) {
+            static const char k_tc_open[] = "<tool_call>";
+            static const char k_tc_close[] = "</tool_call>";
+            const size_t k_tc_open_len = sizeof(k_tc_open) - 1U;
+            const size_t k_tc_close_len = sizeof(k_tc_close) - 1U;
+
+            if (slot->in_tool_call) {
+                size_t close_pos = oai_find_substr(slot->pending.data, slot->pending.len,
+                                                   k_tc_close, k_tc_close_len);
+                if (close_pos < slot->pending.len) {
+                    if (close_pos > 0U) {
+                        (void)oai_buf_append(&slot->tool_buf, slot->pending.data, close_pos);
+                    }
+                    buf_consume_prefix(&slot->pending, close_pos + k_tc_close_len);
+                    slot->in_tool_call = false;
+                    slot->trim_content_leading_nl = true;
+                    if (!oai_finish_tool_call(srv, slot, job, cmpl_id, created, out_client_gone)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (flush_all) {
+                    if (slot->pending.len > 0U) {
+                        (void)oai_buf_append(&slot->tool_buf, slot->pending.data,
+                                             slot->pending.len);
+                        oai_buf_clear(&slot->pending);
+                    }
+                    slot->in_tool_call = false;
+                    bool ok = oai_emit_text(srv, slot, job, cmpl_id, created, k_tc_open,
+                                            k_tc_open_len, false, out_client_gone);
+                    if (ok && slot->tool_buf.len > 0U) {
+                        ok = oai_emit_text(srv, slot, job, cmpl_id, created, slot->tool_buf.data,
+                                           slot->tool_buf.len, false, out_client_gone);
+                    }
+                    oai_buf_clear(&slot->tool_buf);
+                    return ok;
+                }
+                size_t tag_hold = oai_partial_suffix_overlap(slot->pending.data, slot->pending.len,
+                                                             k_tc_close, k_tc_close_len);
+                size_t hold = (stop_hold > tag_hold) ? stop_hold : tag_hold;
+                if (slot->pending.len > hold) {
+                    size_t take = slot->pending.len - hold;
+                    (void)oai_buf_append(&slot->tool_buf, slot->pending.data, take);
+                    buf_consume_prefix(&slot->pending, take);
+                }
+                return true;
+            }
+
+            size_t open_pos = oai_find_substr(slot->pending.data, slot->pending.len, k_tc_open,
+                                              k_tc_open_len);
+            if (open_pos < slot->pending.len) {
+                if (open_pos > 0U &&
+                    !oai_emit_text(srv, slot, job, cmpl_id, created, slot->pending.data, open_pos,
+                                   false, out_client_gone)) {
+                    return false;
+                }
+                buf_consume_prefix(&slot->pending, open_pos + k_tc_open_len);
+                slot->in_tool_call = true;
+                oai_buf_clear(&slot->tool_buf);
+                continue;
+            }
+            if (flush_all) {
+                bool ok = oai_emit_text(srv, slot, job, cmpl_id, created, slot->pending.data,
+                                        slot->pending.len, false, out_client_gone);
+                oai_buf_clear(&slot->pending);
+                return ok;
+            }
+            size_t tag_hold = oai_partial_suffix_overlap(slot->pending.data, slot->pending.len,
+                                                         k_tc_open, k_tc_open_len);
+            size_t hold = (stop_hold > tag_hold) ? stop_hold : tag_hold;
+            if (slot->pending.len > hold) {
+                size_t emit_len =
+                    oai_utf8_complete_prefix(slot->pending.data, slot->pending.len - hold);
+                if (emit_len > 0U) {
+                    if (!oai_emit_text(srv, slot, job, cmpl_id, created, slot->pending.data,
+                                       emit_len, false, out_client_gone)) {
+                        return false;
+                    }
+                    buf_consume_prefix(&slot->pending, emit_len);
+                }
+            }
+            return true;
+        }
+
         if (flush_all) {
             bool ok = oai_emit_text(srv, slot, job, cmpl_id, created, slot->pending.data,
                                     slot->pending.len, false, out_client_gone);
@@ -725,6 +913,18 @@ static bool oai_drain_pending(const velri_oai_server *srv, oai_session_slot *slo
             }
         }
         return true;
+    }
+    if (flush_all && slot->in_tool_call) {
+        static const char k_tc_open[] = "<tool_call>";
+        slot->in_tool_call = false;
+        bool ok = oai_emit_text(srv, slot, job, cmpl_id, created, k_tc_open, sizeof(k_tc_open) - 1U,
+                                false, out_client_gone);
+        if (ok && slot->tool_buf.len > 0U) {
+            ok = oai_emit_text(srv, slot, job, cmpl_id, created, slot->tool_buf.data,
+                               slot->tool_buf.len, false, out_client_gone);
+        }
+        oai_buf_clear(&slot->tool_buf);
+        return ok;
     }
     return true;
 }
@@ -791,6 +991,8 @@ static bool oai_process_sampled_token(const velri_oai_server *srv, oai_session_s
         if (have_raw && job->is_chat) {
             static const char k_open[] = "<think>";
             static const char k_close[] = "</think>";
+            static const char k_tc_open[] = "<tool_call>";
+            static const char k_tc_close[] = "</tool_call>";
             if (slot->think_state == OAI_THINK_INSIDE &&
                 slot->tok_raw.len == sizeof(k_close) - 1U &&
                 memcmp(slot->tok_raw.data, k_close, sizeof(k_close) - 1U) == 0) {
@@ -805,6 +1007,34 @@ static bool oai_process_sampled_token(const velri_oai_server *srv, oai_session_s
                        slot->tok_raw.len == sizeof(k_open) - 1U &&
                        memcmp(slot->tok_raw.data, k_open, sizeof(k_open) - 1U) == 0) {
                 slot->think_state = OAI_THINK_INSIDE;
+            } else if (slot->parse_tool_calls && slot->think_state != OAI_THINK_INSIDE) {
+                if (!slot->in_tool_call && slot->tok_raw.len == sizeof(k_tc_open) - 1U &&
+                    memcmp(slot->tok_raw.data, k_tc_open, sizeof(k_tc_open) - 1U) == 0) {
+                    if (slot->think_state == OAI_THINK_MAYBE_OPEN) {
+                        slot->think_state = OAI_THINK_NONE;
+                    }
+                    if (slot->pending.len > 0U &&
+                        !oai_drain_pending(srv, slot, job, cmpl_id, created, 0U, true,
+                                           out_client_gone)) {
+                        snprintf(finish_reason, fr_cap, "cancelled");
+                        return true;
+                    }
+                    slot->in_tool_call = true;
+                    oai_buf_clear(&slot->tool_buf);
+                } else if (slot->in_tool_call && slot->tok_raw.len == sizeof(k_tc_close) - 1U &&
+                           memcmp(slot->tok_raw.data, k_tc_close, sizeof(k_tc_close) - 1U) == 0) {
+                    if (slot->pending.len > 0U) {
+                        (void)oai_buf_append(&slot->tool_buf, slot->pending.data,
+                                             slot->pending.len);
+                        oai_buf_clear(&slot->pending);
+                    }
+                    slot->in_tool_call = false;
+                    slot->trim_content_leading_nl = true;
+                    if (!oai_finish_tool_call(srv, slot, job, cmpl_id, created, out_client_gone)) {
+                        snprintf(finish_reason, fr_cap, "cancelled");
+                        return true;
+                    }
+                }
             }
         }
         (*io_completion_tokens)++;
@@ -837,10 +1067,14 @@ static bool oai_finalize_response(const velri_oai_server *srv, oai_session_slot 
                                   const char *err_msg_or_null, char *finish_reason, size_t fr_cap,
                                   velri_oai_request_stats *stats) {
     bool keep_alive_ok = false;
-    if (!client_gone && !had_error && slot->pending.len > 0U) {
+    if (!client_gone && !had_error && (slot->pending.len > 0U || slot->in_tool_call)) {
         if (!oai_drain_pending(srv, slot, job, cmpl_id, created, 0U, true, &client_gone)) {
             snprintf(finish_reason, fr_cap, "cancelled");
         }
+    }
+    if (!client_gone && !had_error && slot->num_tool_calls > 0U &&
+        strcmp(finish_reason, "stop") == 0) {
+        snprintf(finish_reason, fr_cap, "tool_calls");
     }
     snprintf(stats->finish_reason, sizeof(stats->finish_reason), "%s", finish_reason);
 
@@ -898,8 +1132,18 @@ static bool oai_finalize_response(const velri_oai_server *srv, oai_session_slot 
             ok &= oai_buf_append_cstr(resp, ",");
         }
         ok &= oai_buf_append_cstr(resp, "\"content\":");
-        ok &= oai_buf_append_json_str(resp, slot->full_text.data ? slot->full_text.data : "",
-                                      slot->full_text.len);
+        if (slot->num_tool_calls > 0U && slot->full_text.len == 0U) {
+            ok &= oai_buf_append_cstr(resp, "null");
+        } else {
+            ok &= oai_buf_append_json_str(resp, slot->full_text.data ? slot->full_text.data : "",
+                                          slot->full_text.len);
+        }
+        if (slot->num_tool_calls > 0U) {
+            ok &= oai_buf_append_cstr(resp, ",\"tool_calls\":[");
+            ok &= oai_buf_append(resp, slot->full_tool_calls_json.data,
+                                 slot->full_tool_calls_json.len);
+            ok &= oai_buf_append_cstr(resp, "]");
+        }
         ok &= oai_buf_append_cstr(resp, "},\"finish_reason\":");
     } else {
         ok &= oai_buf_append_cstr(resp, ",\"choices\":[{\"index\":0,\"text\":");
@@ -1046,7 +1290,7 @@ static bool run_generation_job(velri_oai_server *srv, uint32_t slot_idx, oai_gen
     }
 
     /* ---- Decode Loop + UTF-8 Safe Streaming + Stop Matching (Reusing Slot Buffers) ---- */
-    oai_clear_slot_scratch(slot, job->is_chat, job->prompt_opens_think);
+    oai_clear_slot_scratch(slot, job);
 
     char finish_reason[32] = "length";
     bool client_gone = false;
@@ -2338,7 +2582,7 @@ static void batch_scheduler_thread_main(void *raw) {
             snprintf(a->finish_reason, sizeof(a->finish_reason), "length");
 
             oai_session_slot *slot = &srv->slots[free_s];
-            oai_clear_slot_scratch(slot, job->is_chat, job->prompt_opens_think);
+            oai_clear_slot_scratch(slot, job);
 
             oai_mutex_lock(srv->slot_mtx);
             slot->active_sock = job->sock;
@@ -2677,6 +2921,10 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
         sl->active_sock = OAI_INVALID_SOCKET;
         oai_buf_init(&sl->full_text);
         oai_buf_init(&sl->full_reasoning);
+        oai_buf_init(&sl->full_tool_calls_json);
+        oai_buf_init(&sl->tool_buf);
+        oai_buf_init(&sl->tool_name);
+        oai_buf_init(&sl->tool_args);
         oai_buf_init(&sl->pending);
         oai_buf_init(&sl->tok_vis);
         oai_buf_init(&sl->tok_raw);
@@ -2890,6 +3138,10 @@ void velri_oai_server_destroy(velri_oai_server *srv) {
             if (sl->cv) oai_cond_destroy(sl->cv);
             oai_buf_free(&sl->full_text);
             oai_buf_free(&sl->full_reasoning);
+            oai_buf_free(&sl->full_tool_calls_json);
+            oai_buf_free(&sl->tool_buf);
+            oai_buf_free(&sl->tool_name);
+            oai_buf_free(&sl->tool_args);
             oai_buf_free(&sl->pending);
             oai_buf_free(&sl->tok_vis);
             oai_buf_free(&sl->tok_raw);

@@ -4103,6 +4103,162 @@ int main(void) {
                 velri_oai_server_destroy(r2_srv);
                 velri_tokenizer_destroy(r2_tok);
             }
+
+            /* 13e. `<tool_call>...</tool_call>` -> OpenAI `tool_calls` parser (JSON + Qwen4 XML,
+             * combined with `<think>`, sync + SSE, and disabled when `tools` absent or `none`). */
+            {
+                /* Direct parser unit tests */
+                oai_buf fn_n, fn_a;
+                oai_buf_init(&fn_n);
+                oai_buf_init(&fn_a);
+
+                const char *j_obj = "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Moscow\", \"units\": \"c\"}}";
+                CHECK(oai_parse_tool_call_body(j_obj, strlen(j_obj), &fn_n, &fn_a) &&
+                          strcmp(fn_n.data, "get_weather") == 0 &&
+                          strcmp(fn_a.data, "{\"city\": \"Moscow\", \"units\": \"c\"}") == 0,
+                      "parse JSON tool_call with object arguments");
+
+                const char *j_str = "{\"name\":\"ping\",\"arguments\":\"{\\\"host\\\":\\\"1.1.1.1\\\"}\"}";
+                CHECK(oai_parse_tool_call_body(j_str, strlen(j_str), &fn_n, &fn_a) &&
+                          strcmp(fn_n.data, "ping") == 0 &&
+                          strcmp(fn_a.data, "{\"host\":\"1.1.1.1\"}") == 0,
+                      "parse JSON tool_call with string arguments");
+
+                const char *j_noargs = "{\"name\":\"now\"}";
+                CHECK(oai_parse_tool_call_body(j_noargs, strlen(j_noargs), &fn_n, &fn_a) &&
+                          strcmp(fn_n.data, "now") == 0 && strcmp(fn_a.data, "{}") == 0,
+                      "parse JSON tool_call with omitted arguments");
+
+                const char *x_qwen4 =
+                    "\n<function=search_docs>\n"
+                    "<parameter=query>\nvelri vulkan\n</parameter>\n"
+                    "<parameter=limit>\n5\n</parameter>\n"
+                    "<parameter=exact>\ntrue\n</parameter>\n"
+                    "<parameter=zip>\n01234\n</parameter>\n"
+                    "<parameter=tags>\n[\"c23\",\"gpu\"]\n</parameter>\n"
+                    "</function>\n";
+                CHECK(oai_parse_tool_call_body(x_qwen4, strlen(x_qwen4), &fn_n, &fn_a) &&
+                          strcmp(fn_n.data, "search_docs") == 0 &&
+                          strcmp(fn_a.data,
+                                 "{\"query\":\"velri vulkan\",\"limit\":5,\"exact\":true,"
+                                 "\"zip\":\"01234\",\"tags\":[\"c23\",\"gpu\"]}") == 0,
+                      "parse Qwen4 XML tool_call preserving JSON types and stringifying leading-zero");
+
+                const char *bad_tc = "not a tool call";
+                CHECK(!oai_parse_tool_call_body(bad_tc, strlen(bad_tc), &fn_n, &fn_a),
+                      "reject malformed tool_call body");
+
+                oai_buf_free(&fn_n);
+                oai_buf_free(&fn_a);
+
+                /* E2E HTTP tests: token 13 emits `<think>plan</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nMoscow\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>` */
+                const char *tc_tok_json =
+                    "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+                    "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,"
+                    "\"hello\":7,\"\\u0120\":8,\"w\":9,\"r\":10,\"d\":11,\"a\":12,"
+                    "\"<think>plan</think>\\u010a<tool_call>\\u010a<function=get_weather>\\u010a"
+                    "<parameter=city>\\u010aMoscow\\u010a</parameter>\\u010a"
+                    "<parameter=days>\\u010a3\\u010a</parameter>\\u010a"
+                    "</function>\\u010a</tool_call>\":13,\"!\":14,\"<|endoftext|>\":15},"
+                    "\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
+                    "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true}],"
+                    "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}}";
+                const char *plain_tpl = "{% for m in messages %}{{ m.content }}{% endfor %}";
+                char tc_dir[256];
+                write_temp_hf_tok_dir(tc_dir, sizeof(tc_dir), "tool_calls_e2e", tc_tok_json,
+                                      plain_tpl);
+                velri_tokenizer *tc_tok = nullptr;
+                CHECK_RC(velri_tokenizer_load_from_file(tc_dir, &tc_tok, err, sizeof(err)),
+                         "load tool_calls_e2e tok");
+                remove_temp_hf_tok_dir(tc_dir);
+
+                velri_oai_server *tc_srv = nullptr;
+                velri_oai_config tc_cfg = {.host = "127.0.0.1", .port = 0U,
+                                           .max_concurrent_requests = 1U, .model_id = "tc"};
+                CHECK_RC(velri_oai_server_create(uprog, tc_tok, &tc_cfg, &tc_srv, err, sizeof(err)),
+                         "create tc_srv");
+                CHECK_RC(velri_oai_server_start(tc_srv, err, sizeof(err)), "start tc_srv");
+                uint16_t tc_port = velri_oai_server_bound_port(tc_srv);
+
+                char tc_req[2048];
+                size_t tc_rlen = 0U;
+                const char *tc_sync =
+                    "{\"model\":\"tc\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+                    "\"parameters\":{\"type\":\"object\"}}}],"
+                    "\"max_tokens\":1,\"temperature\":0.0}";
+                snprintf(tc_req, sizeof(tc_req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(tc_sync), tc_sync);
+                char *tc_resp = http_roundtrip(tc_port, tc_req, &tc_rlen);
+                CHECK(strstr(tc_resp, "200 OK") &&
+                          strstr(tc_resp, "\"reasoning_content\":\"plan\"") != nullptr &&
+                          strstr(tc_resp, "\"content\":null") != nullptr &&
+                          strstr(tc_resp, "\"tool_calls\":[{\"id\":\"call_") != nullptr &&
+                          strstr(tc_resp, "\"name\":\"get_weather\"") != nullptr &&
+                          strstr(tc_resp,
+                                 "\"arguments\":\"{\\\"city\\\":\\\"Moscow\\\",\\\"days\\\":3}\"") !=
+                              nullptr,
+                      "non-streaming <think> + Qwen4 XML <tool_call> emits reasoning_content + tool_calls");
+                free(tc_resp);
+
+                const char *tc_sse =
+                    "{\"model\":\"tc\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+                    "\"parameters\":{\"type\":\"object\"}}}],"
+                    "\"max_tokens\":1,\"temperature\":0.0,\"stream\":true}";
+                snprintf(tc_req, sizeof(tc_req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(tc_sse), tc_sse);
+                tc_resp = http_roundtrip(tc_port, tc_req, &tc_rlen);
+                CHECK(strstr(tc_resp, "200 OK") &&
+                          strstr(tc_resp, "\"delta\":{\"reasoning_content\":\"plan\"}") != nullptr &&
+                          strstr(tc_resp, "\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_") !=
+                              nullptr &&
+                          strstr(tc_resp, "\"name\":\"get_weather\"") != nullptr &&
+                          strstr(tc_resp,
+                                 "\"arguments\":\"{\\\"city\\\":\\\"Moscow\\\",\\\"days\\\":3}\"") !=
+                              nullptr,
+                      "streaming SSE <think> + Qwen4 XML <tool_call> emits delta.reasoning_content + delta.tool_calls");
+                free(tc_resp);
+
+                /* Without `tools`, raw `<tool_call>` remains untouched in `content`. */
+                const char *tc_notools =
+                    "{\"model\":\"tc\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                    "\"max_tokens\":1,\"temperature\":0.0}";
+                snprintf(tc_req, sizeof(tc_req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(tc_notools), tc_notools);
+                tc_resp = http_roundtrip(tc_port, tc_req, &tc_rlen);
+                CHECK(strstr(tc_resp, "200 OK") &&
+                          strstr(tc_resp, "\"tool_calls\"") == nullptr &&
+                          strstr(tc_resp, "<tool_call>") != nullptr,
+                      "without tools array, <tool_call> stays verbatim in content");
+                free(tc_resp);
+
+                /* With `tool_choice: "none"`, raw `<tool_call>` also stays in `content`. */
+                const char *tc_none =
+                    "{\"model\":\"tc\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                    "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}],"
+                    "\"tool_choice\":\"none\",\"max_tokens\":1,\"temperature\":0.0}";
+                snprintf(tc_req, sizeof(tc_req),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(tc_none), tc_none);
+                tc_resp = http_roundtrip(tc_port, tc_req, &tc_rlen);
+                CHECK(strstr(tc_resp, "200 OK") &&
+                          strstr(tc_resp, "\"tool_calls\"") == nullptr &&
+                          strstr(tc_resp, "<tool_call>") != nullptr,
+                      "with tool_choice=none, <tool_call> stays verbatim in content");
+                free(tc_resp);
+
+                velri_oai_server_destroy(tc_srv);
+                velri_tokenizer_destroy(tc_tok);
+                printf("  [PASS] OpenAI tool_calls parser (JSON + Qwen4 XML, sync + SSE, + <think>)\n");
+            }
         }
 
         CHECK_RC(velri_program_destroy(uprog), "destroy uprog");

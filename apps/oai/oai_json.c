@@ -1497,3 +1497,207 @@ fail:
     }
     return false;
 }
+
+/* ---- Assistant Tool-Call Body Parser (JSON + Qwen4 XML) ---- */
+
+static bool oai_is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static void oai_trim_slice(const char **p, size_t *len) {
+    const char *s = *p;
+    size_t n = *len;
+    while (n > 0U && oai_is_ws(*s)) {
+        s++;
+        n--;
+    }
+    while (n > 0U && oai_is_ws(s[n - 1U])) {
+        n--;
+    }
+    *p = s;
+    *len = n;
+}
+
+static size_t oai_find_lit(const char *hay, size_t hay_len, const char *lit, size_t lit_len) {
+    if (lit_len == 0U || hay_len < lit_len) return hay_len;
+    for (size_t i = 0U; i + lit_len <= hay_len; ++i) {
+        if (hay[i] == lit[0] && memcmp(hay + i, lit, lit_len) == 0) return i;
+    }
+    return hay_len;
+}
+
+static bool oai_decode_jstr_into(velri_json_str js, oai_buf *dst) {
+    oai_buf_clear(dst);
+    if (!js.has_escapes) {
+        return oai_buf_append(dst, js.ptr, js.len);
+    }
+    if (!oai_buf_reserve(dst, js.len + 1U)) return false;
+    size_t out_len = 0U;
+    if (velri_json_str_decode(js, dst->data, dst->cap, &out_len) != VELRI_RC_OK) return false;
+    dst->len = out_len;
+    dst->data[out_len] = '\0';
+    return true;
+}
+
+static bool oai_is_raw_json_non_string_value(const char *s, size_t len) {
+    if (len == 0U) return false;
+    char c = s[0];
+    if (c != '{' && c != '[' && c != 't' && c != 'f' && c != 'n' && c != '-' &&
+        (c < '0' || c > '9')) {
+        return false;
+    }
+    velri_json_reader r;
+    velri_json_init(&r, s, len);
+    return velri_json_skip(&r) == VELRI_RC_OK && velri_json_finish(&r) == VELRI_RC_OK;
+}
+
+static bool oai_parse_tool_call_json(const char *s, size_t len, oai_buf *out_name,
+                                     oai_buf *out_args_json) {
+    velri_json_reader r;
+    velri_json_init(&r, s, len);
+    velri_json_iter it;
+    if (velri_json_begin_object(&r, &it) != VELRI_RC_OK) return false;
+
+    bool has_name = false;
+    bool has_args = false;
+    velri_json_str key;
+    bool more = false;
+    velri_rc rc = VELRI_RC_OK;
+    while ((rc = velri_json_next_member(&r, &it, &key, &more)) == VELRI_RC_OK && more) {
+        if (velri_json_str_eq(key, "name")) {
+            velri_json_str ns;
+            if (velri_json_read_string(&r, &ns) != VELRI_RC_OK ||
+                !oai_decode_jstr_into(ns, out_name) || out_name->len == 0U) {
+                return false;
+            }
+            has_name = true;
+        } else if (velri_json_str_eq(key, "arguments")) {
+            velri_json_type vt = velri_json_peek(&r);
+            if (vt == VELRI_JSON_NULL) {
+                if (velri_json_read_null(&r) != VELRI_RC_OK) return false;
+                oai_buf_clear(out_args_json);
+                if (!oai_buf_append_cstr(out_args_json, "{}")) return false;
+                has_args = true;
+            } else if (vt == VELRI_JSON_STRING) {
+                velri_json_str as;
+                if (velri_json_read_string(&r, &as) != VELRI_RC_OK ||
+                    !oai_decode_jstr_into(as, out_args_json)) {
+                    return false;
+                }
+                if (out_args_json->len == 0U && !oai_buf_append_cstr(out_args_json, "{}")) {
+                    return false;
+                }
+                has_args = true;
+            } else {
+                size_t raw_start = r.pos;
+                if (velri_json_skip(&r) != VELRI_RC_OK) return false;
+                size_t raw_end = r.pos;
+                const char *rs = r.data + raw_start;
+                size_t rlen = raw_end - raw_start;
+                oai_trim_slice(&rs, &rlen);
+                oai_buf_clear(out_args_json);
+                if (!oai_buf_append(out_args_json, rs, rlen)) return false;
+                has_args = true;
+            }
+        } else {
+            if (velri_json_skip(&r) != VELRI_RC_OK) return false;
+        }
+    }
+    if (rc != VELRI_RC_OK || velri_json_finish(&r) != VELRI_RC_OK || !has_name) return false;
+    if (!has_args) {
+        oai_buf_clear(out_args_json);
+        if (!oai_buf_append_cstr(out_args_json, "{}")) return false;
+    }
+    return true;
+}
+
+static bool oai_parse_tool_call_xml(const char *s, size_t len, oai_buf *out_name,
+                                    oai_buf *out_args_json) {
+    static const char k_fn_open[] = "<function=";
+    static const char k_fn_close[] = "</function>";
+    static const char k_p_open[] = "<parameter=";
+    static const char k_p_close[] = "</parameter>";
+    const size_t fn_open_len = sizeof(k_fn_open) - 1U;
+    const size_t fn_close_len = sizeof(k_fn_close) - 1U;
+    const size_t p_open_len = sizeof(k_p_open) - 1U;
+    const size_t p_close_len = sizeof(k_p_close) - 1U;
+
+    if (len <= fn_open_len || memcmp(s, k_fn_open, fn_open_len) != 0) return false;
+    size_t gt = oai_find_lit(s + fn_open_len, len - fn_open_len, ">", 1U);
+    if (gt >= len - fn_open_len) return false;
+
+    const char *nm = s + fn_open_len;
+    size_t nm_len = gt;
+    oai_trim_slice(&nm, &nm_len);
+    if (nm_len == 0U) return false;
+    oai_buf_clear(out_name);
+    if (!oai_buf_append(out_name, nm, nm_len)) return false;
+
+    const char *body = s + fn_open_len + gt + 1U;
+    size_t rem = len - (fn_open_len + gt + 1U);
+    size_t fn_end = oai_find_lit(body, rem, k_fn_close, fn_close_len);
+    if (fn_end < rem) rem = fn_end;
+
+    oai_buf_clear(out_args_json);
+    if (!oai_buf_append_cstr(out_args_json, "{")) return false;
+
+    size_t pos = 0U;
+    uint32_t nparams = 0U;
+    while (pos < rem) {
+        size_t off = oai_find_lit(body + pos, rem - pos, k_p_open, p_open_len);
+        if (off >= rem - pos) break;
+        pos += off + p_open_len;
+
+        size_t k_gt = oai_find_lit(body + pos, rem - pos, ">", 1U);
+        if (k_gt >= rem - pos) return false;
+        const char *kp = body + pos;
+        size_t klen = k_gt;
+        oai_trim_slice(&kp, &klen);
+        pos += k_gt + 1U;
+
+        size_t v_end = oai_find_lit(body + pos, rem - pos, k_p_close, p_close_len);
+        if (v_end >= rem - pos) return false;
+        const char *vp = body + pos;
+        size_t vlen = v_end;
+        pos += v_end + p_close_len;
+
+        /* Strip single template framing newline (`<parameter=k>\nVALUE\n</parameter>`). */
+        if (vlen > 0U && vp[0] == '\r') { vp++; vlen--; }
+        if (vlen > 0U && vp[0] == '\n') { vp++; vlen--; }
+        if (vlen > 0U && vp[vlen - 1U] == '\n') { vlen--; }
+        if (vlen > 0U && vp[vlen - 1U] == '\r') { vlen--; }
+
+        if (klen == 0U) continue;
+        if (nparams > 0U && !oai_buf_append_cstr(out_args_json, ",")) return false;
+        if (!oai_buf_append_json_str(out_args_json, kp, klen) ||
+            !oai_buf_append_cstr(out_args_json, ":")) {
+            return false;
+        }
+        const char *vt = vp;
+        size_t vt_len = vlen;
+        oai_trim_slice(&vt, &vt_len);
+        if (oai_is_raw_json_non_string_value(vt, vt_len)) {
+            if (!oai_buf_append(out_args_json, vt, vt_len)) return false;
+        } else {
+            if (!oai_buf_append_json_str(out_args_json, vp, vlen)) return false;
+        }
+        nparams++;
+    }
+    return oai_buf_append_cstr(out_args_json, "}");
+}
+
+bool oai_parse_tool_call_body(const char *body, size_t body_len, oai_buf *out_name,
+                              oai_buf *out_args_json) {
+    if (!body || !out_name || !out_args_json) return false;
+    const char *s = body;
+    size_t len = body_len;
+    oai_trim_slice(&s, &len);
+    if (len == 0U) return false;
+    if (s[0] == '{') {
+        return oai_parse_tool_call_json(s, len, out_name, out_args_json);
+    }
+    if (s[0] == '<') {
+        return oai_parse_tool_call_xml(s, len, out_name, out_args_json);
+    }
+    return false;
+}
