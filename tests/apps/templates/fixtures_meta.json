@@ -1,0 +1,1082 @@
+{
+  "qwen2_5": {
+    "repo": "Qwen/Qwen2.5-7B-Instruct",
+    "revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "license": "Apache-2.0",
+    "bos_token": "",
+    "eos_token": "<|im_end|>",
+    "special_tokens": [
+      {
+        "id": 151643,
+        "content": "<|endoftext|>",
+        "special": true
+      },
+      {
+        "id": 151644,
+        "content": "<|im_start|>",
+        "special": true
+      },
+      {
+        "id": 151645,
+        "content": "<|im_end|>",
+        "special": true
+      },
+      {
+        "id": 151646,
+        "content": "<|object_ref_start|>",
+        "special": true
+      },
+      {
+        "id": 151647,
+        "content": "<|object_ref_end|>",
+        "special": true
+      },
+      {
+        "id": 151648,
+        "content": "<|box_start|>",
+        "special": true
+      },
+      {
+        "id": 151649,
+        "content": "<|box_end|>",
+        "special": true
+      },
+      {
+        "id": 151650,
+        "content": "<|quad_start|>",
+        "special": true
+      },
+      {
+        "id": 151651,
+        "content": "<|quad_end|>",
+        "special": true
+      },
+      {
+        "id": 151652,
+        "content": "<|vision_start|>",
+        "special": true
+      },
+      {
+        "id": 151653,
+        "content": "<|vision_end|>",
+        "special": true
+      },
+      {
+        "id": 151654,
+        "content": "<|vision_pad|>",
+        "special": true
+      },
+      {
+        "id": 151655,
+        "content": "<|image_pad|>",
+        "special": true
+      },
+      {
+        "id": 151656,
+        "content": "<|video_pad|>",
+        "special": true
+      },
+      {
+        "id": 151657,
+        "content": "<tool_call>",
+        "special": false
+      },
+      {
+        "id": 151658,
+        "content": "</tool_call>",
+        "special": false
+      },
+      {
+        "id": 151659,
+        "content": "<|fim_prefix|>",
+        "special": false
+      },
+      {
+        "id": 151660,
+        "content": "<|fim_middle|>",
+        "special": false
+      },
+      {
+        "id": 151661,
+        "content": "<|fim_suffix|>",
+        "special": false
+      },
+      {
+        "id": 151662,
+        "content": "<|fim_pad|>",
+        "special": false
+      },
+      {
+        "id": 151663,
+        "content": "<|repo_name|>",
+        "special": false
+      },
+      {
+        "id": 151664,
+        "content": "<|file_sep|>",
+        "special": false
+      }
+    ]
+  },
+  "qwen3": {
+    "repo": "Qwen/Qwen3-0.6B",
+    "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+    "license": "Apache-2.0",
+    "bos_token": "",
+    "eos_token": "<|im_end|>",
+    "special_tokens": [
+      {
+        "id": 151643,
+        "content": "<|endoftext|>",
+        "special": true
+      },
+      {
+        "id": 151644,
+        "content": "<|im_start|>",
+        "special": true
+      },
+      {
+        "id": 151645,
+        "content": "<|im_end|>",
+        "special": true
+      },
+      {
+        "id": 151646,
+        "content": "<|object_ref_start|>",
+        "special": true
+      },
+      {
+        "id": 151647,
+        "content": "<|object_ref_end|>",
+        "special": true
+      },
+      {
+        "id": 151648,
+        "content": "<|box_start|>",
+        "special": true
+      },
+      {
+        "id": 151649,
+        "content": "<|box_end|>",
+        "special": true
+      },
+      {
+        "id": 151650,
+        "content": "<|quad_start|>",
+        "special": true
+      },
+      {
+        "id": 151651,
+        "content": "<|quad_end|>",
+        "special": true
+      },
+      {
+        "id": 151652,
+        "content": "<|vision_start|>",
+        "special": true
+      },
+      {
+        "id": 151653,
+        "content": "<|vision_end|>",
+        "special": true
+      },
+      {
+        "id": 151654,
+        "content": "<|vision_pad|>",
+        "special": true
+      },
+      {
+        "id": 151655,
+        "content": "<|image_pad|>",
+        "special": true
+      },
+      {
+        "id": 151656,
+        "content": "<|video_pad|>",
+        "special": true
+      },
+      {
+        "id": 151657,
+        "content": "<tool_call>",
+        "special": false
+      },
+      {
+        "id": 151658,
+        "content": "</tool_call>",
+        "special": false
+      },
+      {
+        "id": 151659,
+        "content": "<|fim_prefix|>",
+        "special": false
+      },
+      {
+        "id": 151660,
+        "content": "<|fim_middle|>",
+        "special": false
+      },
+      {
+        "id": 151661,
+        "content": "<|fim_suffix|>",
+        "special": false
+      },
+      {
+        "id": 151662,
+        "content": "<|fim_pad|>",
+        "special": false
+      },
+      {
+        "id": 151663,
+        "content": "<|repo_name|>",
+        "special": false
+      },
+      {
+        "id": 151664,
+        "content": "<|file_sep|>",
+        "special": false
+      },
+      {
+        "id": 151665,
+        "content": "<tool_response>",
+        "special": false
+      },
+      {
+        "id": 151666,
+        "content": "</tool_response>",
+        "special": false
+      },
+      {
+        "id": 151667,
+        "content": "<think>",
+        "special": false
+      },
+      {
+        "id": 151668,
+        "content": "</think>",
+        "special": false
+      }
+    ]
+  },
+  "llama3_1": {
+    "repo": "unsloth/Meta-Llama-3.1-8B-Instruct",
+    "revision": "a2856192dd7c25b842431f39c179a6c2c2f627d1",
+    "license": "Llama 3.1 Community License",
+    "bos_token": "<|begin_of_text|>",
+    "eos_token": "<|eot_id|>",
+    "special_tokens": [
+      {
+        "id": 128000,
+        "content": "<|begin_of_text|>",
+        "special": true
+      },
+      {
+        "id": 128001,
+        "content": "<|end_of_text|>",
+        "special": true
+      },
+      {
+        "id": 128004,
+        "content": "<|finetune_right_pad_id|>",
+        "special": true
+      },
+      {
+        "id": 128006,
+        "content": "<|start_header_id|>",
+        "special": true
+      },
+      {
+        "id": 128007,
+        "content": "<|end_header_id|>",
+        "special": true
+      },
+      {
+        "id": 128008,
+        "content": "<|eom_id|>",
+        "special": true
+      },
+      {
+        "id": 128009,
+        "content": "<|eot_id|>",
+        "special": true
+      },
+      {
+        "id": 128010,
+        "content": "<|python_tag|>",
+        "special": true
+      }
+    ]
+  },
+  "llama3_2": {
+    "repo": "unsloth/Llama-3.2-3B-Instruct",
+    "revision": "006f5dcd1393c3add266de40994ba96225e9689d",
+    "license": "Llama 3.2 Community License",
+    "bos_token": "<|begin_of_text|>",
+    "eos_token": "<|eot_id|>",
+    "special_tokens": [
+      {
+        "id": 128000,
+        "content": "<|begin_of_text|>",
+        "special": true
+      },
+      {
+        "id": 128001,
+        "content": "<|end_of_text|>",
+        "special": true
+      },
+      {
+        "id": 128004,
+        "content": "<|finetune_right_pad_id|>",
+        "special": true
+      },
+      {
+        "id": 128006,
+        "content": "<|start_header_id|>",
+        "special": true
+      },
+      {
+        "id": 128007,
+        "content": "<|end_header_id|>",
+        "special": true
+      },
+      {
+        "id": 128008,
+        "content": "<|eom_id|>",
+        "special": true
+      },
+      {
+        "id": 128009,
+        "content": "<|eot_id|>",
+        "special": true
+      },
+      {
+        "id": 128010,
+        "content": "<|python_tag|>",
+        "special": true
+      }
+    ]
+  },
+  "mistral": {
+    "repo": "unsloth/Mistral-7B-Instruct-v0.3",
+    "revision": "60b99dcbc7f853b7cd18472a607e8d045b96f03e",
+    "license": "Apache-2.0",
+    "bos_token": "<s>",
+    "eos_token": "</s>",
+    "special_tokens": [
+      {
+        "id": 0,
+        "content": "<unk>",
+        "special": true
+      },
+      {
+        "id": 1,
+        "content": "<s>",
+        "special": true
+      },
+      {
+        "id": 2,
+        "content": "</s>",
+        "special": true
+      },
+      {
+        "id": 3,
+        "content": "[INST]",
+        "special": true
+      },
+      {
+        "id": 4,
+        "content": "[/INST]",
+        "special": true
+      },
+      {
+        "id": 5,
+        "content": "[TOOL_CALLS]",
+        "special": true
+      },
+      {
+        "id": 6,
+        "content": "[AVAILABLE_TOOLS]",
+        "special": true
+      },
+      {
+        "id": 7,
+        "content": "[/AVAILABLE_TOOLS]",
+        "special": true
+      },
+      {
+        "id": 8,
+        "content": "[TOOL_RESULTS]",
+        "special": true
+      },
+      {
+        "id": 9,
+        "content": "[/TOOL_RESULTS]",
+        "special": true
+      }
+    ]
+  },
+  "gemma3": {
+    "repo": "unsloth/gemma-3-4b-it",
+    "revision": "bf46152c47f5dd20b896357cb51abc4c03b8ee8c",
+    "license": "Gemma Terms of Use",
+    "bos_token": "<bos>",
+    "eos_token": "<end_of_turn>",
+    "special_tokens": [
+      {
+        "id": 0,
+        "content": "<pad>",
+        "special": true
+      },
+      {
+        "id": 1,
+        "content": "<eos>",
+        "special": true
+      },
+      {
+        "id": 2,
+        "content": "<bos>",
+        "special": true
+      },
+      {
+        "id": 3,
+        "content": "<unk>",
+        "special": true
+      },
+      {
+        "id": 4,
+        "content": "<mask>",
+        "special": false
+      },
+      {
+        "id": 5,
+        "content": "[multimodal]",
+        "special": false
+      },
+      {
+        "id": 105,
+        "content": "<start_of_turn>",
+        "special": true
+      },
+      {
+        "id": 106,
+        "content": "<end_of_turn>",
+        "special": true
+      },
+      {
+        "id": 168,
+        "content": "<table>",
+        "special": false
+      },
+      {
+        "id": 169,
+        "content": "<caption>",
+        "special": false
+      },
+      {
+        "id": 170,
+        "content": "<thead>",
+        "special": false
+      },
+      {
+        "id": 171,
+        "content": "<tbody>",
+        "special": false
+      },
+      {
+        "id": 172,
+        "content": "<tfoot>",
+        "special": false
+      },
+      {
+        "id": 173,
+        "content": "<tr>",
+        "special": false
+      },
+      {
+        "id": 174,
+        "content": "<th>",
+        "special": false
+      },
+      {
+        "id": 175,
+        "content": "<td>",
+        "special": false
+      },
+      {
+        "id": 176,
+        "content": "</table>",
+        "special": false
+      },
+      {
+        "id": 177,
+        "content": "</caption>",
+        "special": false
+      },
+      {
+        "id": 178,
+        "content": "</thead>",
+        "special": false
+      },
+      {
+        "id": 179,
+        "content": "</tbody>",
+        "special": false
+      },
+      {
+        "id": 180,
+        "content": "</tfoot>",
+        "special": false
+      },
+      {
+        "id": 181,
+        "content": "</tr>",
+        "special": false
+      },
+      {
+        "id": 182,
+        "content": "</th>",
+        "special": false
+      },
+      {
+        "id": 183,
+        "content": "</td>",
+        "special": false
+      },
+      {
+        "id": 184,
+        "content": "<h1>",
+        "special": false
+      },
+      {
+        "id": 185,
+        "content": "<h2>",
+        "special": false
+      },
+      {
+        "id": 186,
+        "content": "<h3>",
+        "special": false
+      },
+      {
+        "id": 187,
+        "content": "<h4>",
+        "special": false
+      },
+      {
+        "id": 188,
+        "content": "<h5>",
+        "special": false
+      },
+      {
+        "id": 189,
+        "content": "<h6>",
+        "special": false
+      },
+      {
+        "id": 190,
+        "content": "<blockquote>",
+        "special": false
+      },
+      {
+        "id": 191,
+        "content": "</h1>",
+        "special": false
+      },
+      {
+        "id": 192,
+        "content": "</h2>",
+        "special": false
+      },
+      {
+        "id": 193,
+        "content": "</h3>",
+        "special": false
+      },
+      {
+        "id": 194,
+        "content": "</h4>",
+        "special": false
+      },
+      {
+        "id": 195,
+        "content": "</h5>",
+        "special": false
+      },
+      {
+        "id": 196,
+        "content": "</h6>",
+        "special": false
+      },
+      {
+        "id": 197,
+        "content": "</blockquote>",
+        "special": false
+      },
+      {
+        "id": 198,
+        "content": "<strong>",
+        "special": false
+      },
+      {
+        "id": 199,
+        "content": "<em>",
+        "special": false
+      },
+      {
+        "id": 200,
+        "content": "<b>",
+        "special": false
+      },
+      {
+        "id": 201,
+        "content": "<i>",
+        "special": false
+      },
+      {
+        "id": 202,
+        "content": "<u>",
+        "special": false
+      },
+      {
+        "id": 203,
+        "content": "<s>",
+        "special": false
+      },
+      {
+        "id": 204,
+        "content": "<sub>",
+        "special": false
+      },
+      {
+        "id": 205,
+        "content": "<sup>",
+        "special": false
+      },
+      {
+        "id": 206,
+        "content": "<code>",
+        "special": false
+      },
+      {
+        "id": 207,
+        "content": "</strong>",
+        "special": false
+      },
+      {
+        "id": 208,
+        "content": "</em>",
+        "special": false
+      },
+      {
+        "id": 209,
+        "content": "</b>",
+        "special": false
+      },
+      {
+        "id": 210,
+        "content": "</i>",
+        "special": false
+      },
+      {
+        "id": 211,
+        "content": "</u>",
+        "special": false
+      },
+      {
+        "id": 212,
+        "content": "</s>",
+        "special": false
+      },
+      {
+        "id": 213,
+        "content": "</sub>",
+        "special": false
+      },
+      {
+        "id": 214,
+        "content": "</sup>",
+        "special": false
+      },
+      {
+        "id": 215,
+        "content": "</code>",
+        "special": false
+      },
+      {
+        "id": 216,
+        "content": "<a>",
+        "special": false
+      },
+      {
+        "id": 217,
+        "content": "<html>",
+        "special": false
+      },
+      {
+        "id": 218,
+        "content": "<body>",
+        "special": false
+      },
+      {
+        "id": 219,
+        "content": "<img>",
+        "special": false
+      },
+      {
+        "id": 220,
+        "content": "<span>",
+        "special": false
+      },
+      {
+        "id": 221,
+        "content": "<bbox>",
+        "special": false
+      },
+      {
+        "id": 222,
+        "content": "<ul>",
+        "special": false
+      },
+      {
+        "id": 223,
+        "content": "<li>",
+        "special": false
+      },
+      {
+        "id": 224,
+        "content": "<div>",
+        "special": false
+      },
+      {
+        "id": 225,
+        "content": "<iframe>",
+        "special": false
+      },
+      {
+        "id": 226,
+        "content": "<footer>",
+        "special": false
+      },
+      {
+        "id": 227,
+        "content": "</a>",
+        "special": false
+      },
+      {
+        "id": 228,
+        "content": "</html>",
+        "special": false
+      },
+      {
+        "id": 229,
+        "content": "</body>",
+        "special": false
+      },
+      {
+        "id": 230,
+        "content": "</img>",
+        "special": false
+      },
+      {
+        "id": 231,
+        "content": "</span>",
+        "special": false
+      },
+      {
+        "id": 232,
+        "content": "</bbox>",
+        "special": false
+      },
+      {
+        "id": 233,
+        "content": "</ul>",
+        "special": false
+      },
+      {
+        "id": 234,
+        "content": "</li>",
+        "special": false
+      },
+      {
+        "id": 235,
+        "content": "</div>",
+        "special": false
+      },
+      {
+        "id": 236,
+        "content": "</iframe>",
+        "special": false
+      },
+      {
+        "id": 237,
+        "content": "</footer>",
+        "special": false
+      },
+      {
+        "id": 255999,
+        "content": "<start_of_image>",
+        "special": true
+      },
+      {
+        "id": 256000,
+        "content": "<end_of_image>",
+        "special": true
+      },
+      {
+        "id": 262144,
+        "content": "<image_soft_token>",
+        "special": true
+      }
+    ]
+  },
+  "deepseek_r1": {
+    "repo": "deepseek-ai/DeepSeek-R1",
+    "revision": "56d4cbbb4d29f4355bab4b9a39ccb717a14ad5ad",
+    "license": "MIT",
+    "bos_token": "<｜begin▁of▁sentence｜>",
+    "eos_token": "<｜end▁of▁sentence｜>",
+    "special_tokens": [
+      {
+        "id": 0,
+        "content": "<｜begin▁of▁sentence｜>",
+        "special": true
+      },
+      {
+        "id": 1,
+        "content": "<｜end▁of▁sentence｜>",
+        "special": true
+      },
+      {
+        "id": 2,
+        "content": "<｜▁pad▁｜>",
+        "special": true
+      },
+      {
+        "id": 128798,
+        "content": "<think>",
+        "special": false
+      },
+      {
+        "id": 128799,
+        "content": "</think>",
+        "special": false
+      },
+      {
+        "id": 128800,
+        "content": "<｜fim▁hole｜>",
+        "special": false
+      },
+      {
+        "id": 128801,
+        "content": "<｜fim▁begin｜>",
+        "special": false
+      },
+      {
+        "id": 128802,
+        "content": "<｜fim▁end｜>",
+        "special": false
+      },
+      {
+        "id": 128803,
+        "content": "<｜User｜>",
+        "special": false
+      },
+      {
+        "id": 128804,
+        "content": "<｜Assistant｜>",
+        "special": false
+      },
+      {
+        "id": 128805,
+        "content": "<|EOT|>",
+        "special": true
+      },
+      {
+        "id": 128806,
+        "content": "<｜tool▁calls▁begin｜>",
+        "special": false
+      },
+      {
+        "id": 128807,
+        "content": "<｜tool▁calls▁end｜>",
+        "special": false
+      },
+      {
+        "id": 128808,
+        "content": "<｜tool▁call▁begin｜>",
+        "special": false
+      },
+      {
+        "id": 128809,
+        "content": "<｜tool▁call▁end｜>",
+        "special": false
+      },
+      {
+        "id": 128810,
+        "content": "<｜tool▁outputs▁begin｜>",
+        "special": false
+      },
+      {
+        "id": 128811,
+        "content": "<｜tool▁outputs▁end｜>",
+        "special": false
+      },
+      {
+        "id": 128812,
+        "content": "<｜tool▁output▁begin｜>",
+        "special": false
+      },
+      {
+        "id": 128813,
+        "content": "<｜tool▁output▁end｜>",
+        "special": false
+      },
+      {
+        "id": 128814,
+        "content": "<｜tool▁sep｜>",
+        "special": false
+      }
+    ]
+  },
+  "phi4": {
+    "repo": "microsoft/phi-4",
+    "revision": "2db69c1c3e91a05d2c64a3185acfbaf36f744e25",
+    "license": "MIT",
+    "bos_token": "<|endoftext|>",
+    "eos_token": "<|im_end|>",
+    "special_tokens": [
+      {
+        "id": 100257,
+        "content": "<|endoftext|>",
+        "special": true
+      },
+      {
+        "id": 100258,
+        "content": "<|fim_prefix|>",
+        "special": true
+      },
+      {
+        "id": 100259,
+        "content": "<|fim_middle|>",
+        "special": true
+      },
+      {
+        "id": 100260,
+        "content": "<|fim_suffix|>",
+        "special": true
+      },
+      {
+        "id": 100264,
+        "content": "<|im_start|>",
+        "special": true
+      },
+      {
+        "id": 100265,
+        "content": "<|im_end|>",
+        "special": true
+      },
+      {
+        "id": 100266,
+        "content": "<|im_sep|>",
+        "special": true
+      },
+      {
+        "id": 100276,
+        "content": "<|endofprompt|>",
+        "special": true
+      }
+    ]
+  },
+  "gpt_oss": {
+    "repo": "openai/gpt-oss-20b",
+    "revision": "6cee5e81ee83917806bbde320786a8fb61efebee",
+    "license": "Apache-2.0",
+    "bos_token": "<|startoftext|>",
+    "eos_token": "<|return|>",
+    "special_tokens": [
+      {
+        "content": "<|startoftext|>",
+        "special": true
+      },
+      {
+        "content": "<|endoftext|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200000|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200001|>",
+        "special": true
+      },
+      {
+        "content": "<|return|>",
+        "special": true
+      },
+      {
+        "content": "<|constrain|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200004|>",
+        "special": true
+      },
+      {
+        "content": "<|channel|>",
+        "special": true
+      },
+      {
+        "content": "<|start|>",
+        "special": true
+      },
+      {
+        "content": "<|end|>",
+        "special": true
+      },
+      {
+        "content": "<|message|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200009|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200010|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200011|>",
+        "special": true
+      },
+      {
+        "content": "<|call|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200013|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200014|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200015|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200016|>",
+        "special": true
+      },
+      {
+        "content": "<|reserved_200017|>",
+        "special": true
+      },
+      {
+        "content": "<|endofprompt|>",
+        "special": true
+      }
+    ]
+  }
+}

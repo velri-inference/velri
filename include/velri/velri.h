@@ -585,8 +585,29 @@ int32_t velri_tokenizer_eos_id(const velri_tokenizer *tok);
 bool velri_tokenizer_is_eos(const velri_tokenizer *tok, int32_t token_id);
 const char *velri_tokenizer_chat_template(const velri_tokenizer *tok);
 
+typedef enum {
+    VELRI_TOKENIZE_NONE = 0U,
+    VELRI_TOKENIZE_ADD_BOS = 1U << 0,
+    VELRI_TOKENIZE_PARSE_SPECIAL = 1U << 1
+} velri_tokenize_flags;
+
+typedef struct {
+    size_t start; /* inclusive byte offset into text */
+    size_t end;   /* exclusive byte offset (start <= end <= text_len) */
+} velri_byte_range;
+
 /* Two-call sizing: if `out_ids == nullptr` or `out_cap < needed`, writes required count to
- * `*out_len` and returns `VELRI_RC_ERR_OVERFLOW` (or `VELRI_RC_OK` when `out_ids == nullptr`). */
+ * `*out_len` and returns `VELRI_RC_ERR_OVERFLOW` (or `VELRI_RC_OK` when `out_ids == nullptr`).
+ * Non-special added tokens always match like HuggingFace `tokenizers`. Special tokens
+ * (`special: true`) match only when `VELRI_TOKENIZE_PARSE_SPECIAL` is set and the entire match
+ * lies outside all `untrusted_ranges`; otherwise those bytes are tokenized as ordinary text
+ * together with adjacent text in a single whole-text pre-tokenization and BPE pass. */
+velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t text_len,
+                        uint32_t flags, const velri_byte_range *untrusted_ranges,
+                        size_t num_untrusted, int32_t *out_ids, size_t out_cap, size_t *out_len);
+
+/* Convenience wrapper around `velri_tokenize` with `VELRI_TOKENIZE_PARSE_SPECIAL` and optional
+ * `VELRI_TOKENIZE_ADD_BOS`. */
 velri_rc velri_tokenizer_encode(const velri_tokenizer *tok, const char *text, size_t text_len,
                                 bool add_bos, int32_t *out_ids, size_t out_cap, size_t *out_len);
 

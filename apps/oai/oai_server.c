@@ -106,9 +106,11 @@ struct velri_oai_server {
     uint32_t concurrency;
     uint32_t max_ctx;
     char model_id[256];
+    char system_fingerprint[32];
     char chat_template[64];
     oai_jinja_prog *compiled_tpl;
     bool enable_thinking;
+    bool map_developer_to_system;
     int64_t created_ts;
 
     velri_oai_request_cb on_request;
@@ -456,14 +458,28 @@ static void return_socket_to_reactor(velri_oai_server *srv, oai_socket sock, oai
 /* ---- SSE Chunk Emitters (Zero Per-Token Heap Allocations via Slot Buffer) ---- */
 
 static bool append_json_envelope(oai_buf *b, const char *prefix, const char *cmpl_id,
-                                 const char *obj_type, int64_t created, const char *model_id) {
+                                 const char *obj_type, int64_t created, const char *model_id,
+                                 const char *sys_fp) {
     bool ok = true;
     ok &= oai_buf_append_cstr(b, prefix);
     ok &= oai_buf_append_json_str(b, cmpl_id, strlen(cmpl_id));
     ok &= oai_buf_appendf(b, ",\"object\":\"%s\",\"created\":%" PRId64 ",\"model\":", obj_type,
                           created);
     ok &= oai_buf_append_json_str(b, model_id, strlen(model_id));
+    if (sys_fp && sys_fp[0]) {
+        ok &= oai_buf_append_cstr(b, ",\"system_fingerprint\":");
+        ok &= oai_buf_append_json_str(b, sys_fp, strlen(sys_fp));
+    }
     return ok;
+}
+
+static bool emit_sse_error_event(oai_socket sock, oai_buf *b, const char *msg) {
+    oai_buf_clear(b);
+    const char *m = (msg && msg[0]) ? msg : "generation failed";
+    bool ok = oai_buf_append_cstr(b, "data: {\"error\":{\"message\":");
+    ok &= oai_buf_append_json_str(b, m, strlen(m));
+    ok &= oai_buf_append_cstr(b, ",\"type\":\"server_error\",\"param\":null,\"code\":null}}\n\n");
+    return ok && oai_net_send_all(sock, b->data, b->len);
 }
 
 static bool append_usage_timings(oai_buf *b, const velri_oai_request_stats *st,
@@ -481,12 +497,13 @@ static bool append_usage_timings(oai_buf *b, const velri_oai_request_stats *st,
 }
 
 static bool emit_sse_chunk(oai_socket sock, oai_buf *b, bool is_chat, const char *cmpl_id,
-                           int64_t created, const char *model_id, const char *role_or_null,
-                           const char *text, size_t text_len, const char *finish_reason_or_null) {
+                           int64_t created, const char *model_id, const char *sys_fp,
+                           const char *role_or_null, const char *text, size_t text_len,
+                           const char *finish_reason_or_null) {
     oai_buf_clear(b);
     bool ok = append_json_envelope(b, "data: {\"id\":", cmpl_id,
                                    is_chat ? "chat.completion.chunk" : "text_completion", created,
-                                   model_id);
+                                   model_id, sys_fp);
     if (is_chat) {
         ok &= oai_buf_append_cstr(b, ",\"choices\":[{\"index\":0,\"delta\":{");
         if (role_or_null) {
@@ -512,12 +529,12 @@ static bool emit_sse_chunk(oai_socket sock, oai_buf *b, bool is_chat, const char
 }
 
 static bool emit_sse_usage(oai_socket sock, oai_buf *b, bool is_chat, const char *cmpl_id,
-                           int64_t created, const char *model_id,
+                           int64_t created, const char *model_id, const char *sys_fp,
                            const velri_oai_request_stats *st) {
     oai_buf_clear(b);
     bool ok = append_json_envelope(b, "data: {\"id\":", cmpl_id,
                                    is_chat ? "chat.completion.chunk" : "text_completion", created,
-                                   model_id);
+                                   model_id, sys_fp);
     ok &= oai_buf_append_cstr(b, ",\"choices\":[]");
     ok &= append_usage_timings(b, st, "}\n\n");
     return ok && oai_net_send_all(sock, b->data, b->len);
@@ -529,7 +546,8 @@ static bool oai_start_sse_stream(const velri_oai_server *srv, oai_session_slot *
     if (!send_sse_headers(job->sock)) return false;
     *out_started = true;
     return !job->is_chat || emit_sse_chunk(job->sock, &slot->sse_buf, true, cmpl_id, created,
-                                           srv->model_id, "assistant", "", 0U, nullptr);
+                                           srv->model_id, srv->system_fingerprint, "assistant", "",
+                                           0U, nullptr);
 }
 
 static bool oai_emit_text(const velri_oai_server *srv, oai_session_slot *slot,
@@ -538,7 +556,7 @@ static bool oai_emit_text(const velri_oai_server *srv, oai_session_slot *slot,
     if (len == 0U) return true;
     if (job->greq.stream) {
         if (!emit_sse_chunk(job->sock, &slot->sse_buf, job->is_chat, cmpl_id, created,
-                            srv->model_id, nullptr, data, len, nullptr)) {
+                            srv->model_id, srv->system_fingerprint, nullptr, data, len, nullptr)) {
             *out_client_gone = true;
             return false;
         }
@@ -663,10 +681,9 @@ static bool oai_finalize_response(const velri_oai_server *srv, oai_session_slot 
     bool is_chat = job->is_chat;
     if (job->greq.stream) {
         if (had_error) {
-            static const char k_sse_err[] =
-                "data: {\"error\":{\"message\":\"generation failed\",\"type\":\"server_error\"}}\n\n";
             if (stream_started) {
-                (void)oai_net_send_all(sock, k_sse_err, sizeof(k_sse_err) - 1U);
+                (void)emit_sse_error_event(sock, &slot->sse_buf,
+                                           err_msg_or_null ? err_msg_or_null : "generation failed");
             } else {
                 (void)send_oai_error(sock, 500, "server_error",
                                      err_msg_or_null ? err_msg_or_null : "generation failed",
@@ -675,10 +692,11 @@ static bool oai_finalize_response(const velri_oai_server *srv, oai_session_slot 
             stats->http_status = 500;
         } else if (!client_gone) {
             (void)emit_sse_chunk(sock, &slot->sse_buf, is_chat, cmpl_id, created, srv->model_id,
-                                 nullptr, is_chat ? nullptr : "", 0U, finish_reason);
+                                 srv->system_fingerprint, nullptr, is_chat ? nullptr : "", 0U,
+                                 finish_reason);
             if (job->greq.include_usage) {
                 (void)emit_sse_usage(sock, &slot->sse_buf, is_chat, cmpl_id, created, srv->model_id,
-                                     stats);
+                                     srv->system_fingerprint, stats);
             }
             static const char k_done[] = "data: [DONE]\n\n";
             (void)oai_net_send_all(sock, k_done, sizeof(k_done) - 1U);
@@ -704,7 +722,7 @@ static bool oai_finalize_response(const velri_oai_server *srv, oai_session_slot 
     oai_buf_clear(resp);
     bool ok = append_json_envelope(resp, "{\"id\":", cmpl_id,
                                    is_chat ? "chat.completion" : "text_completion", created,
-                                   srv->model_id);
+                                   srv->model_id, srv->system_fingerprint);
     ok &= oai_buf_append_cstr(
         resp, is_chat ? ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
                       : ",\"choices\":[{\"index\":0,\"text\":");
@@ -840,9 +858,9 @@ static bool run_generation_job(velri_oai_server *srv, uint32_t slot_idx, oai_gen
             stats.http_status = 500;
             snprintf(stats.finish_reason, sizeof(stats.finish_reason), "error");
             if (stream_started) {
-                static const char k_sse_err[] =
-                    "data: {\"error\":{\"message\":\"prefill failed\",\"type\":\"server_error\"}}\n\n";
-                (void)oai_net_send_all(sock, k_sse_err, sizeof(k_sse_err) - 1U);
+                char perr[128];
+                snprintf(perr, sizeof(perr), "prefill failed (%s)", velri_rc_str(rc));
+                (void)emit_sse_error_event(sock, &slot->sse_buf, perr);
             } else {
                 (void)send_oai_error(sock, 500, "server_error", velri_rc_str(rc), false);
             }
@@ -975,8 +993,8 @@ static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
     snprintf(stats.method, sizeof(stats.method), "%s", job->method);
     snprintf(stats.endpoint, sizeof(stats.endpoint), "%s", job->endpoint);
 
-    oai_buf prompt_buf;
-    oai_buf_init(&prompt_buf);
+    oai_tbuf prompt_buf;
+    oai_tbuf_init(&prompt_buf);
     int err_status = 500;
     const char *err_type = "server_error";
     const char *err_msg = "out of memory";
@@ -1011,43 +1029,69 @@ static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
 
     bool add_bos = false;
     if (job->is_chat) {
-        if (!oai_format_chat_prompt(srv->tok, srv->chat_template, srv->compiled_tpl,
-                                    srv->enable_thinking, job->greq.messages,
-                                    job->greq.num_messages, &prompt_buf, job->greq.stops,
-                                    &job->greq.num_stops, &add_bos)) {
-            err_msg = "failed formatting chat prompt";
+        if (srv->map_developer_to_system) {
+            for (size_t i = 0U; i < job->greq.num_messages; ++i) {
+                if (strcmp(job->greq.messages[i].role, "developer") == 0) {
+                    snprintf(job->greq.messages[i].role, sizeof(job->greq.messages[i].role),
+                             "system");
+                }
+            }
+        }
+        oai_jinja_inputs jin = {
+            .messages = job->greq.messages,
+            .num_messages = job->greq.num_messages,
+            .tools_json = job->greq.tools_json,
+            .tools_json_len = job->greq.tools_json_len,
+            .tool_choice_json = job->greq.tool_choice_json,
+            .tool_choice_json_len = job->greq.tool_choice_json_len,
+            .kwargs_json = job->greq.chat_template_kwargs_json,
+            .kwargs_json_len = job->greq.chat_template_kwargs_json_len,
+            .add_generation_prompt = true,
+            .enable_thinking = job->greq.has_reasoning_effort
+                                   ? job->greq.reasoning_effort_enable_thinking
+                                   : srv->enable_thinking,
+            .reasoning_effort = job->greq.has_reasoning_effort ? job->greq.reasoning_effort : nullptr,
+        };
+        char tpl_err[512] = {0};
+        if (!oai_format_chat_prompt(srv->tok, srv->chat_template, srv->compiled_tpl, &jin,
+                                    &prompt_buf, job->greq.stops, &job->greq.num_stops, &add_bos,
+                                    tpl_err, sizeof(tpl_err))) {
+            snprintf(emsg, sizeof(emsg), "%s",
+                     tpl_err[0] ? tpl_err : "failed formatting chat prompt");
+            err_status = 400;
+            err_type = "invalid_request_error";
+            err_msg = emsg;
+            err_ka = job->http_keep_alive;
             goto fail_err;
         }
     } else {
         int32_t bos = velri_tokenizer_bos_id(srv->tok);
         add_bos = (bos >= 0 && !velri_tokenizer_is_eos(srv->tok, bos));
-        if (!oai_buf_append(&prompt_buf, job->greq.prompt ? job->greq.prompt : "",
-                            job->greq.prompt_len)) {
+        if (!oai_tbuf_append(&prompt_buf, job->greq.prompt ? job->greq.prompt : "",
+                             job->greq.prompt_len, true)) {
             goto fail_err;
         }
     }
 
     uint32_t max_ctx = srv->max_ctx;
-    size_t est_cap = prompt_buf.len + 1U;
+    size_t est_cap = prompt_buf.text.len + 1U;
     if (est_cap > (size_t)max_ctx) est_cap = (size_t)max_ctx;
     if (est_cap == 0U) est_cap = 1U;
     job->prompt_ids = (int32_t *)malloc(est_cap * sizeof(int32_t));
     if (!job->prompt_ids) goto fail_err;
 
     size_t prompt_tok_count = 0U;
-    velri_rc trc = velri_tokenizer_encode(srv->tok, prompt_buf.data ? prompt_buf.data : "",
-                                          prompt_buf.len, add_bos, job->prompt_ids, est_cap,
-                                          &prompt_tok_count);
+    velri_rc trc = oai_encode_trusted_prompt(srv->tok, &prompt_buf, add_bos, job->prompt_ids,
+                                             est_cap, &prompt_tok_count);
     if (trc == VELRI_RC_ERR_OVERFLOW && prompt_tok_count <= (size_t)max_ctx &&
         prompt_tok_count > est_cap) {
         int32_t *grown = (int32_t *)realloc(job->prompt_ids, prompt_tok_count * sizeof(int32_t));
         if (!grown) goto fail_err;
         job->prompt_ids = grown;
-        trc = velri_tokenizer_encode(srv->tok, prompt_buf.data ? prompt_buf.data : "",
-                                     prompt_buf.len, add_bos, job->prompt_ids, prompt_tok_count,
-                                     &prompt_tok_count);
+        trc = oai_encode_trusted_prompt(srv->tok, &prompt_buf, add_bos, job->prompt_ids,
+                                        prompt_tok_count, &prompt_tok_count);
     }
-    oai_buf_free(&prompt_buf);
+    oai_tbuf_free(&prompt_buf);
 
     if (trc == VELRI_RC_ERR_OVERFLOW || prompt_tok_count > (size_t)max_ctx) {
         snprintf(emsg, sizeof(emsg), "prompt length (%zu) exceeds context window (%u)",
@@ -1117,7 +1161,7 @@ static void prepare_and_enqueue_job(velri_oai_server *srv, oai_gen_job *job) {
     return;
 
 fail_err:
-    oai_buf_free(&prompt_buf);
+    oai_tbuf_free(&prompt_buf);
     stats.http_status = err_status;
     snprintf(stats.finish_reason, sizeof(stats.finish_reason), "%s", err_reason);
     bool ka_ok = send_oai_error(job->sock, err_status, err_type, err_msg, err_ka) && err_ka;
@@ -1237,6 +1281,172 @@ fail_err:
     return *out_keep_alive ? 0 : -1;
 }
 
+static bool is_valid_utf8(const char *s, size_t len) {
+    const unsigned char *u = (const unsigned char *)s;
+    size_t i = 0U;
+    while (i < len) {
+        unsigned char b0 = u[i];
+        if (b0 < 0x80U) {
+            i += 1U;
+        } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+            if (i + 1U >= len || (u[i + 1U] & 0xC0U) != 0x80U) return false;
+            i += 2U;
+        } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+            if (i + 2U >= len || (u[i + 1U] & 0xC0U) != 0x80U || (u[i + 2U] & 0xC0U) != 0x80U) {
+                return false;
+            }
+            uint32_t cp = ((uint32_t)(b0 & 0x0FU) << 12U) | ((uint32_t)(u[i + 1U] & 0x3FU) << 6U) |
+                          (uint32_t)(u[i + 2U] & 0x3FU);
+            if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) return false;
+            i += 3U;
+        } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+            if (i + 3U >= len || (u[i + 1U] & 0xC0U) != 0x80U || (u[i + 2U] & 0xC0U) != 0x80U ||
+                (u[i + 3U] & 0xC0U) != 0x80U) {
+                return false;
+            }
+            uint32_t cp = ((uint32_t)(b0 & 0x07U) << 18U) | ((uint32_t)(u[i + 1U] & 0x3FU) << 12U) |
+                          ((uint32_t)(u[i + 2U] & 0x3FU) << 6U) | (uint32_t)(u[i + 3U] & 0x3FU);
+            if (cp < 0x10000U || cp > 0x10FFFFU) return false;
+            i += 4U;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Handle POST /tokenize and POST /v1/tokenize (llama.cpp + vLLM compatible). */
+static bool handle_tokenize_endpoint(const velri_oai_server *srv, oai_conn *c, bool ka) {
+    char perr[256] = {0};
+    oai_tokenize_request treq;
+    if (!oai_parse_tokenize_request(c->body.data ? c->body.data : "", c->body.len, &treq, perr,
+                                    sizeof(perr))) {
+        return send_oai_error(c->sock, 400, "invalid_request_error", perr, ka);
+    }
+    if (treq.has_model && strcmp(treq.model, srv->model_id) != 0) {
+        char emsg[640];
+        snprintf(emsg, sizeof(emsg), "model '%s' not found (loaded model: '%s')", treq.model,
+                 srv->model_id);
+        oai_tokenize_request_free(&treq);
+        return send_oai_error(c->sock, 404, "invalid_request_error", emsg, ka);
+    }
+    int32_t bos = velri_tokenizer_bos_id(srv->tok);
+    bool emit_bos = treq.add_special && bos >= 0 && !velri_tokenizer_is_eos(srv->tok, bos);
+    uint32_t flags = (emit_bos ? VELRI_TOKENIZE_ADD_BOS : VELRI_TOKENIZE_NONE) |
+                     (treq.parse_special ? VELRI_TOKENIZE_PARSE_SPECIAL : VELRI_TOKENIZE_NONE);
+    size_t n_toks = 0U;
+    velri_rc rc = velri_tokenize(srv->tok, treq.content, treq.content_len, flags, nullptr, 0U,
+                                 nullptr, 0U, &n_toks);
+    if (rc != VELRI_RC_OK) {
+        oai_tokenize_request_free(&treq);
+        return send_oai_error(c->sock, 500, "server_error", "tokenization failed", ka);
+    }
+    int32_t *ids = (int32_t *)malloc((n_toks ? n_toks : 1U) * sizeof(int32_t));
+    if (!ids) {
+        oai_tokenize_request_free(&treq);
+        return send_oai_error(c->sock, 500, "server_error", "out of memory", ka);
+    }
+    if (n_toks > 0U) {
+        rc = velri_tokenize(srv->tok, treq.content, treq.content_len, flags, nullptr, 0U, ids,
+                            n_toks, &n_toks);
+    }
+    if (rc != VELRI_RC_OK) {
+        free(ids);
+        oai_tokenize_request_free(&treq);
+        return send_oai_error(c->sock, 500, "server_error", "tokenization failed", ka);
+    }
+
+    oai_buf resp, piece_b;
+    oai_buf_init(&resp);
+    oai_buf_init(&piece_b);
+    bool ok = oai_buf_append_cstr(&resp, "{\"tokens\":[");
+    for (size_t i = 0U; ok && i < n_toks; ++i) {
+        if (i > 0U) ok &= oai_buf_append_cstr(&resp, ",");
+        if (treq.with_pieces) {
+            (void)decode_single_tok(srv->tok, ids[i], false, false, &piece_b);
+            ok &= oai_buf_appendf(&resp, "{\"id\":%" PRId32 ",\"piece\":", ids[i]);
+            if (is_valid_utf8(piece_b.data ? piece_b.data : "", piece_b.len)) {
+                ok &= oai_buf_append_json_str(&resp, piece_b.data ? piece_b.data : "", piece_b.len);
+            } else {
+                ok &= oai_buf_append_cstr(&resp, "[");
+                for (size_t b = 0U; ok && b < piece_b.len; ++b) {
+                    if (b > 0U) ok &= oai_buf_append_cstr(&resp, ",");
+                    ok &= oai_buf_appendf(&resp, "%u", (unsigned)(unsigned char)piece_b.data[b]);
+                }
+                ok &= oai_buf_append_cstr(&resp, "]");
+            }
+            ok &= oai_buf_append_cstr(&resp, "}");
+        } else {
+            ok &= oai_buf_appendf(&resp, "%" PRId32, ids[i]);
+        }
+    }
+    ok &= oai_buf_appendf(&resp, "],\"count\":%zu,\"max_model_len\":%u}", n_toks, srv->max_ctx);
+    bool sent = ok ? send_http_response(c->sock, 200, "application/json; charset=utf-8", resp.data,
+                                        resp.len, ka)
+                   : send_oai_error(c->sock, 500, "server_error", "out of memory", ka);
+    oai_buf_free(&piece_b);
+    oai_buf_free(&resp);
+    free(ids);
+    oai_tokenize_request_free(&treq);
+    return sent;
+}
+
+/* Handle POST /detokenize and POST /v1/detokenize (llama.cpp + vLLM compatible). */
+static bool handle_detokenize_endpoint(const velri_oai_server *srv, oai_conn *c, bool ka) {
+    char perr[256] = {0};
+    oai_detokenize_request dreq;
+    if (!oai_parse_detokenize_request(c->body.data ? c->body.data : "", c->body.len,
+                                      velri_tokenizer_vocab_size(srv->tok), &dreq, perr,
+                                      sizeof(perr))) {
+        return send_oai_error(c->sock, 400, "invalid_request_error", perr, ka);
+    }
+    if (dreq.has_model && strcmp(dreq.model, srv->model_id) != 0) {
+        char emsg[640];
+        snprintf(emsg, sizeof(emsg), "model '%s' not found (loaded model: '%s')", dreq.model,
+                 srv->model_id);
+        oai_detokenize_request_free(&dreq);
+        return send_oai_error(c->sock, 404, "invalid_request_error", emsg, ka);
+    }
+
+    size_t dlen = 0U;
+    velri_rc rc = velri_tokenizer_decode(srv->tok, dreq.tokens, dreq.num_tokens, dreq.skip_special,
+                                         nullptr, 0U, &dlen);
+    if (rc != VELRI_RC_OK && rc != VELRI_RC_ERR_OVERFLOW) {
+        oai_detokenize_request_free(&dreq);
+        return send_oai_error(c->sock, 500, "server_error", "detokenization failed", ka);
+    }
+    char *text = (char *)malloc(dlen + 1U);
+    if (!text) {
+        oai_detokenize_request_free(&dreq);
+        return send_oai_error(c->sock, 500, "server_error", "out of memory", ka);
+    }
+    text[0] = '\0';
+    if (dreq.num_tokens > 0U) {
+        rc = velri_tokenizer_decode(srv->tok, dreq.tokens, dreq.num_tokens, dreq.skip_special, text,
+                                    dlen + 1U, &dlen);
+        if (rc != VELRI_RC_OK) {
+            free(text);
+            oai_detokenize_request_free(&dreq);
+            return send_oai_error(c->sock, 500, "server_error", "detokenization failed", ka);
+        }
+    }
+
+    oai_buf resp;
+    oai_buf_init(&resp);
+    bool ok = oai_buf_append_cstr(&resp, "{\"content\":");
+    ok &= oai_buf_append_json_str(&resp, text, dlen);
+    ok &= oai_buf_append_cstr(&resp, ",\"prompt\":");
+    ok &= oai_buf_append_json_str(&resp, text, dlen);
+    ok &= oai_buf_append_cstr(&resp, "}");
+    bool sent = ok ? send_http_response(c->sock, 200, "application/json; charset=utf-8", resp.data,
+                                        resp.len, ka)
+                   : send_oai_error(c->sock, 500, "server_error", "out of memory", ka);
+    oai_buf_free(&resp);
+    free(text);
+    oai_detokenize_request_free(&dreq);
+    return sent;
+}
+
 /* Dispatch a fully-parsed HTTP request on `c`. Returns true if `c` remains active on Keep-Alive. */
 static bool dispatch_http_request(velri_oai_server *srv, oai_conn *c) {
     bool sent = false;
@@ -1294,9 +1504,17 @@ static bool dispatch_http_request(velri_oai_server *srv, oai_conn *c) {
         }
         sent = (drc == 0);
         ka = allow_ka;
+    } else if (strcmp(c->method, "POST") == 0 &&
+               (strcmp(c->path, "/tokenize") == 0 || strcmp(c->path, "/v1/tokenize") == 0)) {
+        sent = handle_tokenize_endpoint(srv, c, ka);
+    } else if (strcmp(c->method, "POST") == 0 &&
+               (strcmp(c->path, "/detokenize") == 0 || strcmp(c->path, "/v1/detokenize") == 0)) {
+        sent = handle_detokenize_endpoint(srv, c, ka);
     } else if (strcmp(c->path, "/v1/chat/completions") == 0 ||
                strcmp(c->path, "/v1/completions") == 0 || strcmp(c->path, "/v1/models") == 0 ||
-               strcmp(c->path, "/health") == 0) {
+               strcmp(c->path, "/health") == 0 || strcmp(c->path, "/tokenize") == 0 ||
+               strcmp(c->path, "/v1/tokenize") == 0 || strcmp(c->path, "/detokenize") == 0 ||
+               strcmp(c->path, "/v1/detokenize") == 0) {
         sent = send_oai_error(c->sock, 405, "invalid_request_error", "method not allowed", ka);
     } else {
         sent = send_oai_error(c->sock, 404, "invalid_request_error", "endpoint not found", ka);
@@ -2089,6 +2307,43 @@ static void batch_scheduler_thread_main(void *raw) {
 
 /* ---- Public Lifecycle API ---- */
 
+static bool probe_needs_developer_to_system(const velri_oai_server *srv) {
+    if (strcmp(srv->chat_template, "auto") == 0) {
+        const char *raw_tpl = velri_tokenizer_chat_template(srv->tok);
+        if (raw_tpl && raw_tpl[0] && !srv->compiled_tpl) {
+            return false; /* Broken template: compile error is surfaced per request. */
+        }
+    }
+    static const char k_sentinel[] = "__VELRI_DEV_PROBE_SENTINEL__";
+    oai_chat_message pmsgs[2];
+    memset(pmsgs, 0, sizeof(pmsgs));
+    snprintf(pmsgs[0].role, sizeof(pmsgs[0].role), "developer");
+    pmsgs[0].content = (char *)k_sentinel;
+    pmsgs[0].content_len = sizeof(k_sentinel) - 1U;
+    pmsgs[0].has_content = true;
+    snprintf(pmsgs[1].role, sizeof(pmsgs[1].role), "user");
+    pmsgs[1].content = (char *)"hi";
+    pmsgs[1].content_len = 2U;
+    pmsgs[1].has_content = true;
+
+    oai_jinja_inputs pin = {
+        .messages = pmsgs,
+        .num_messages = 2U,
+        .add_generation_prompt = true,
+        .enable_thinking = srv->enable_thinking,
+    };
+    oai_tbuf pout;
+    oai_tbuf_init(&pout);
+    char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN];
+    uint32_t nstops = 0U;
+    bool add_bos = false;
+    bool ok = oai_format_chat_prompt(srv->tok, srv->chat_template, srv->compiled_tpl, &pin, &pout,
+                                     stops, &nstops, &add_bos, nullptr, 0U);
+    bool emitted = ok && pout.text.data && strstr(pout.text.data, k_sentinel) != nullptr;
+    oai_tbuf_free(&pout);
+    return !emitted;
+}
+
 velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok,
                                  const velri_oai_config *cfg, velri_oai_server **out_srv,
                                  char *err_msg, size_t err_cap) {
@@ -2147,6 +2402,11 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
             srv->compiled_tpl = oai_jinja_compile(raw_tpl, strlen(raw_tpl));
         }
     }
+    srv->map_developer_to_system = probe_needs_developer_to_system(srv);
+    if (srv->map_developer_to_system) {
+        fprintf(stderr,
+                "[velri] chat template does not emit 'developer' role; mapping 'developer' -> 'system'\n");
+    }
     srv->created_ts = oai_unix_time_sec();
     srv->on_request = cfg ? cfg->on_request : nullptr;
     srv->on_request_ctx = cfg ? cfg->on_request_ctx : nullptr;
@@ -2185,6 +2445,24 @@ velri_rc velri_oai_server_create(velri_program *prog, const velri_tokenizer *tok
         return VELRI_RC_ERR_INVALID;
     }
     srv->max_ctx = mrep.max_ctx;
+    {
+        /* Compute deterministic OpenAI `system_fingerprint` ("fp_<16-hex>"). */
+        uint64_t h = UINT64_C(14695981039346656037);
+        const char *parts[] = {srv->model_id, srv->chat_template};
+        for (size_t pi = 0U; pi < 2U; ++pi) {
+            for (const unsigned char *p = (const unsigned char *)parts[pi]; *p; ++p) {
+                h ^= (uint64_t)*p;
+                h *= UINT64_C(1099511628211);
+            }
+            h ^= 0xFFULL;
+            h *= UINT64_C(1099511628211);
+        }
+        uint64_t mix = ((uint64_t)srv->max_ctx << 32U) ^
+                       ((uint64_t)velri_tokenizer_vocab_size(tok) << 8U) ^ (uint64_t)srv->concurrency;
+        h ^= mix;
+        h *= UINT64_C(1099511628211);
+        snprintf(srv->system_fingerprint, sizeof(srv->system_fingerprint), "fp_%016" PRIx64, h);
+    }
 
     for (uint32_t i = 0U; i < OAI_MAX_CONNS; ++i) {
         srv->conns[i].sock = OAI_INVALID_SOCKET;

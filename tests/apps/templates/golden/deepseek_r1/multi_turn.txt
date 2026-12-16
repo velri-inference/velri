@@ -1,0 +1,1 @@
+<｜begin▁of▁sentence｜>You are helpful.<｜User｜>What is 2+2?<｜Assistant｜>4<｜end▁of▁sentence｜><｜User｜>Multiply by 3.<｜Assistant｜><think>

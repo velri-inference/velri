@@ -256,11 +256,82 @@ static bool prev_utf8_cp(const char *text, size_t limit_start, size_t pos, uint3
     return false;
 }
 
+typedef struct {
+    bool parse_special;
+    bool force_disallow_special;
+    size_t base_off;
+    const velri_byte_range *untrusted;
+    size_t num_untrusted;
+    bool untrusted_sorted;
+} velri_added_trust;
+
+static bool ranges_are_sorted_disjoint(const velri_byte_range *ranges, size_t n) {
+    if (n == 0U || !ranges) return true;
+    for (size_t i = 0U; i < n; ++i) {
+        if (ranges[i].start == ranges[i].end) return false;
+        if (i > 0U && ranges[i].start < ranges[i - 1U].end) return false;
+    }
+    return true;
+}
+
+static bool span_overlaps_untrusted(size_t start, size_t end, const velri_byte_range *ranges,
+                                    size_t num_ranges, bool sorted) {
+    if (num_ranges == 0U || !ranges || start >= end) return false;
+    if (sorted) {
+        size_t lo = 0U;
+        size_t hi = num_ranges;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2U;
+            if (ranges[mid].end <= start) {
+                lo = mid + 1U;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo < num_ranges && ranges[lo].start < end;
+    }
+    for (size_t i = 0U; i < num_ranges; ++i) {
+        if (ranges[i].start < ranges[i].end && start < ranges[i].end && ranges[i].start < end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool added_entry_allowed(const velri_tok_added_vocab *av, int32_t entry_idx, size_t m_start,
+                                size_t m_end, const velri_added_trust *trust) {
+    const velri_tok_added_entry *ent = &av->entries[entry_idx];
+    if (!ent->special) return true;
+    if (!trust || !trust->parse_special) return false;
+    return !span_overlaps_untrusted(trust->base_off + m_start, trust->base_off + m_end,
+                                    trust->untrusted, trust->num_untrusted,
+                                    trust->untrusted_sorted);
+}
+
+static velri_rc push_unmatched_span(velri_tok_spans *out, const char *text, size_t seg_start,
+                                    size_t seg_end, const velri_added_trust *trust) {
+    velri_rc rc = velri_tok_spans_push(out, text + seg_start, seg_end - seg_start, false, -1, false);
+    if (rc != VELRI_RC_OK) return rc;
+    velri_tok_span *sp = &out->items[out->len - 1U];
+    size_t orig_start = trust ? (trust->base_off + seg_start) : seg_start;
+    size_t orig_end = trust ? (trust->base_off + seg_end) : seg_end;
+    sp->orig_start = orig_start;
+    sp->orig_end = orig_end;
+    if (trust) {
+        sp->disallow_special =
+            trust->force_disallow_special || !trust->parse_special ||
+            span_overlaps_untrusted(orig_start, orig_end, trust->untrusted, trust->num_untrusted,
+                                    trust->untrusted_sorted);
+    }
+    return VELRI_RC_OK;
+}
+
 static velri_rc split_with_matcher(const velri_tok_added_vocab *av, const velri_tok_ac *matcher,
-                                   const char *text, size_t len, velri_tok_spans *out) {
+                                   const char *text, size_t len, const velri_added_trust *trust,
+                                   velri_tok_spans *out) {
     if (len == 0U) return VELRI_RC_OK;
     if (!matcher || matcher->empty) {
-        return velri_tok_spans_push(out, text, len, false, -1, false);
+        return push_unmatched_span(out, text, 0U, len, trust);
     }
 
     size_t start_offset = 0U;
@@ -273,13 +344,20 @@ static velri_rc split_with_matcher(const velri_tok_added_vocab *av, const velri_
             continue;
         }
 
-        int32_t best_entry = matcher->nodes[node].entry_idx;
-        size_t best_len = (best_entry >= 0) ? 1U : 0U;
+        int32_t best_entry = -1;
+        size_t best_len = 0U;
+        if (matcher->nodes[node].entry_idx >= 0 &&
+            added_entry_allowed(av, matcher->nodes[node].entry_idx, search_pos, search_pos + 1U,
+                                trust)) {
+            best_entry = matcher->nodes[node].entry_idx;
+            best_len = 1U;
+        }
         for (size_t k = search_pos + 1U; k < len; ++k) {
             node = ac_find_child(matcher, node, (uint8_t)text[k]);
             if (node < 0) break;
-            if (matcher->nodes[node].entry_idx >= 0) {
-                best_entry = matcher->nodes[node].entry_idx;
+            int32_t eidx = matcher->nodes[node].entry_idx;
+            if (eidx >= 0 && added_entry_allowed(av, eidx, search_pos, k + 1U, trust)) {
+                best_entry = eidx;
                 best_len = k - search_pos + 1U;
             }
         }
@@ -339,8 +417,7 @@ static velri_rc split_with_matcher(const velri_tok_added_vocab *av, const velri_
         }
 
         if (eff_start > start_offset) {
-            velri_rc rc = velri_tok_spans_push(out, text + start_offset, eff_start - start_offset,
-                                               false, -1, false);
+            velri_rc rc = push_unmatched_span(out, text, start_offset, eff_start, trust);
             if (rc != VELRI_RC_OK) return rc;
         }
         velri_rc rc = velri_tok_spans_push(out, text + eff_start, eff_end - eff_start, true,
@@ -352,15 +429,17 @@ static velri_rc split_with_matcher(const velri_tok_added_vocab *av, const velri_
     }
 
     if (start_offset < len) {
-        return velri_tok_spans_push(out, text + start_offset, len - start_offset, false, -1, false);
+        return push_unmatched_span(out, text, start_offset, len, trust);
     }
     return VELRI_RC_OK;
 }
 
-velri_rc velri_tok_added_split_and_normalize(const velri_tok_added_vocab *av,
-                                             const velri_tok_norm *norm, const char *text,
-                                             size_t len, velri_tok_spans *out) {
-    if (!out || (len > 0U && !text)) {
+velri_rc velri_tok_added_split_and_normalize_ex(const velri_tok_added_vocab *av,
+                                                const velri_tok_norm *norm, const char *text,
+                                                size_t len, bool parse_special,
+                                                const velri_byte_range *untrusted_ranges,
+                                                size_t num_untrusted, velri_tok_spans *out) {
+    if (!out || (len > 0U && !text) || (num_untrusted > 0U && !untrusted_ranges)) {
         return VELRI_RC_ERR_INVALID;
     }
     velri_tok_spans_clear(out);
@@ -368,10 +447,21 @@ velri_rc velri_tok_added_split_and_normalize(const velri_tok_added_vocab *av,
         return VELRI_RC_OK;
     }
 
+    bool sorted = ranges_are_sorted_disjoint(untrusted_ranges, num_untrusted);
+    velri_added_trust p1_trust = {
+        .parse_special = parse_special,
+        .force_disallow_special = false,
+        .base_off = 0U,
+        .untrusted = untrusted_ranges,
+        .num_untrusted = num_untrusted,
+        .untrusted_sorted = sorted,
+    };
+
     /* Pass 1: split raw text with non-normalized added tokens (normalized == false). */
     velri_tok_spans pass1;
     velri_tok_spans_init(&pass1);
-    velri_rc rc = split_with_matcher(av, av ? av->raw_matcher : nullptr, text, len, &pass1);
+    velri_rc rc =
+        split_with_matcher(av, av ? av->raw_matcher : nullptr, text, len, &p1_trust, &pass1);
     if (rc != VELRI_RC_OK) {
         velri_tok_spans_free(&pass1);
         return rc;
@@ -392,20 +482,49 @@ velri_rc velri_tok_added_split_and_normalize(const velri_tok_added_vocab *av,
         }
         const char *norm_ptr = seg;
         size_t norm_len = sp->len;
+        bool offsets_preserved = true;
         if (norm) {
             rc = velri_tok_norm_apply(norm, seg, sp->len, &nbuf);
             if (rc != VELRI_RC_OK) break;
             norm_ptr = nbuf.data;
             norm_len = nbuf.len;
+            offsets_preserved =
+                (norm_len == sp->len && (sp->len == 0U || memcmp(norm_ptr, seg, sp->len) == 0));
         }
         if (norm_len == 0U) {
             continue;
         }
-        rc = split_with_matcher(av, norm_ac, norm_ptr, norm_len, out);
+        velri_added_trust p2_trust;
+        if (offsets_preserved) {
+            p2_trust = (velri_added_trust){
+                .parse_special = parse_special,
+                .force_disallow_special = false,
+                .base_off = sp->orig_start,
+                .untrusted = untrusted_ranges,
+                .num_untrusted = num_untrusted,
+                .untrusted_sorted = sorted,
+            };
+        } else {
+            p2_trust = (velri_added_trust){
+                .parse_special = parse_special && !sp->disallow_special,
+                .force_disallow_special = sp->disallow_special,
+                .base_off = 0U,
+                .untrusted = nullptr,
+                .num_untrusted = 0U,
+                .untrusted_sorted = true,
+            };
+        }
+        rc = split_with_matcher(av, norm_ac, norm_ptr, norm_len, &p2_trust, out);
         if (rc != VELRI_RC_OK) break;
     }
 
     velri_tok_buf_free(&nbuf);
     velri_tok_spans_free(&pass1);
     return rc;
+}
+
+velri_rc velri_tok_added_split_and_normalize(const velri_tok_added_vocab *av,
+                                             const velri_tok_norm *norm, const char *text,
+                                             size_t len, velri_tok_spans *out) {
+    return velri_tok_added_split_and_normalize_ex(av, norm, text, len, true, nullptr, 0U, out);
 }

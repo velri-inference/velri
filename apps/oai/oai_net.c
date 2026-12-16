@@ -3,6 +3,9 @@
 #elif !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* pthread_get_stackaddr_np / pthread_get_stacksize_np */
+#endif
 
 #include "oai_internal.h"
 
@@ -433,19 +436,30 @@ static DWORD WINAPI oai_win_tramp(LPVOID raw) {
     return 0U;
 }
 
-bool oai_thread_spawn(oai_thread **out_t, oai_thread_fn fn, void *arg) {
-    if (!out_t || !fn) return false;
+bool oai_thread_spawn_sized(oai_thread **out_t, oai_thread_fn fn, void *arg, size_t stack_bytes) {
+    if (!out_t || !fn || stack_bytes == 0U || stack_bytes > (size_t)UINT32_MAX) return false;
     *out_t = nullptr;
     oai_thread *t = (oai_thread *)calloc(1U, sizeof(*t));
     if (!t) return false;
     t->fn = fn;
     t->arg = arg;
-    t->handle = CreateThread(nullptr, 0U, oai_win_tramp, t, 0U, nullptr);
+    t->handle = CreateThread(nullptr, (SIZE_T)stack_bytes, oai_win_tramp, t,
+                             STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (!t->handle) {
         free(t);
         return false;
     }
     *out_t = t;
+    return true;
+}
+
+bool oai_thread_stack_remaining(size_t *out_bytes) {
+    if (!out_bytes) return false;
+    ULONG_PTR low = 0U, high = 0U;
+    GetCurrentThreadStackLimits(&low, &high); /* reservation, guard pages included in `low` side */
+    const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    if (here <= (uintptr_t)low || here > (uintptr_t)high) return false;
+    *out_bytes = (size_t)(here - (uintptr_t)low);
     return true;
 }
 
@@ -505,18 +519,55 @@ static void *oai_posix_tramp(void *raw) {
     return nullptr;
 }
 
-bool oai_thread_spawn(oai_thread **out_t, oai_thread_fn fn, void *arg) {
-    if (!out_t || !fn) return false;
+bool oai_thread_spawn_sized(oai_thread **out_t, oai_thread_fn fn, void *arg, size_t stack_bytes) {
+    if (!out_t || !fn || stack_bytes == 0U) return false;
     *out_t = nullptr;
     oai_thread *t = (oai_thread *)calloc(1U, sizeof(*t));
     if (!t) return false;
     t->fn = fn;
     t->arg = arg;
-    if (pthread_create(&t->handle, nullptr, oai_posix_tramp, t) != 0) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
         free(t);
         return false;
     }
+    if (pthread_attr_setstacksize(&attr, stack_bytes) != 0 ||
+        pthread_create(&t->handle, &attr, oai_posix_tramp, t) != 0) {
+        (void)pthread_attr_destroy(&attr);
+        free(t);
+        return false;
+    }
+    (void)pthread_attr_destroy(&attr);
     *out_t = t;
+    return true;
+}
+
+bool oai_thread_stack_remaining(size_t *out_bytes) {
+    if (!out_bytes) return false;
+    const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t low = 0U;
+#if defined(__APPLE__)
+    pthread_t self = pthread_self();
+    const uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(self); /* highest address */
+    const size_t size = pthread_get_stacksize_np(self);
+    if (top < size) return false;
+    low = top - size;
+#elif defined(__GLIBC__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return false;
+    void *addr = nullptr;
+    size_t size = 0U;
+    const int rc = pthread_attr_getstack(&attr, &addr, &size); /* lowest address + size */
+    (void)pthread_attr_destroy(&attr);
+    if (rc != 0 || !addr) return false;
+    low = (uintptr_t)addr;
+    if (here > low + size) return false;
+#else
+    (void)here;
+    return false;
+#endif
+    if (here <= low) return false;
+    *out_bytes = (size_t)(here - low);
     return true;
 }
 
@@ -570,3 +621,7 @@ void oai_cond_signal(oai_cond *c) { pthread_cond_signal(&c->cv); }
 void oai_cond_broadcast(oai_cond *c) { pthread_cond_broadcast(&c->cv); }
 
 #endif
+
+bool oai_thread_spawn(oai_thread **out_t, oai_thread_fn fn, void *arg) {
+    return oai_thread_spawn_sized(out_t, fn, arg, OAI_THREAD_STACK_BYTES);
+}

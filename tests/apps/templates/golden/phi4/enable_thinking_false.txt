@@ -1,0 +1,1 @@
+<|im_start|>user<|im_sep|>Solve x + 1 = 3.<|im_end|><|im_start|>assistant<|im_sep|>

@@ -1,0 +1,8 @@
+<|im_start|>user
+Say hello.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+Hello!<|im_end|>

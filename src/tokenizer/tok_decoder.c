@@ -305,13 +305,14 @@ static bool parse_byte_fallback_token(const char *s, size_t len, uint8_t *out_by
     return true;
 }
 
-static velri_rc decode_chain(const velri_tok_decoder *dec, tok_str_list *tokens, bool is_first) {
+static velri_rc decode_chain(const velri_tok_decoder *dec, tok_str_list *tokens, bool is_first,
+                             bool raw_bytes) {
     if (!dec) return VELRI_RC_OK;
 
     switch (dec->kind) {
     case VELRI_DEC_IR_SEQUENCE:
         for (size_t i = 0U; i < dec->u.seq.count; ++i) {
-            velri_rc rc = decode_chain(dec->u.seq.items[i], tokens, is_first);
+            velri_rc rc = decode_chain(dec->u.seq.items[i], tokens, is_first, raw_bytes);
             if (rc != VELRI_RC_OK) return rc;
         }
         return VELRI_RC_OK;
@@ -336,11 +337,16 @@ static velri_rc decode_chain(const velri_tok_decoder *dec, tok_str_list *tokens,
                     pos += consumed;
                 } else {
                     if (sub_bytes.len > 0U) {
-                        velri_tok_buf_clear(&lossy);
-                        rc = velri_tok_append_utf8_lossy(
-                            &lossy, (const uint8_t *)sub_bytes.data, sub_bytes.len);
-                        if (rc == VELRI_RC_OK) {
-                            rc = str_list_push(&out, lossy.data ? lossy.data : "", lossy.len);
+                        if (raw_bytes) {
+                            rc = str_list_push(&out, sub_bytes.data ? sub_bytes.data : "",
+                                               sub_bytes.len);
+                        } else {
+                            velri_tok_buf_clear(&lossy);
+                            rc = velri_tok_append_utf8_lossy(
+                                &lossy, (const uint8_t *)sub_bytes.data, sub_bytes.len);
+                            if (rc == VELRI_RC_OK) {
+                                rc = str_list_push(&out, lossy.data ? lossy.data : "", lossy.len);
+                            }
                         }
                         velri_tok_buf_clear(&sub_bytes);
                     }
@@ -356,11 +362,15 @@ static velri_rc decode_chain(const velri_tok_decoder *dec, tok_str_list *tokens,
             }
         }
         if (rc == VELRI_RC_OK && sub_bytes.len > 0U) {
-            velri_tok_buf_clear(&lossy);
-            rc = velri_tok_append_utf8_lossy(&lossy, (const uint8_t *)sub_bytes.data,
-                                             sub_bytes.len);
-            if (rc == VELRI_RC_OK) {
-                rc = str_list_push(&out, lossy.data ? lossy.data : "", lossy.len);
+            if (raw_bytes) {
+                rc = str_list_push(&out, sub_bytes.data ? sub_bytes.data : "", sub_bytes.len);
+            } else {
+                velri_tok_buf_clear(&lossy);
+                rc = velri_tok_append_utf8_lossy(&lossy, (const uint8_t *)sub_bytes.data,
+                                                 sub_bytes.len);
+                if (rc == VELRI_RC_OK) {
+                    rc = str_list_push(&out, lossy.data ? lossy.data : "", lossy.len);
+                }
             }
         }
 
@@ -385,11 +395,15 @@ static velri_rc decode_chain(const velri_tok_decoder *dec, tok_str_list *tokens,
                 rc = velri_tok_buf_append_byte(&byte_buf, b);
             } else {
                 if (byte_buf.len > 0U) {
-                    velri_tok_buf_clear(&lossy);
-                    rc = velri_tok_append_utf8_lossy(&lossy, (const uint8_t *)byte_buf.data,
-                                                     byte_buf.len);
-                    if (rc == VELRI_RC_OK) {
-                        rc = str_list_push(&out, lossy.data ? lossy.data : "", lossy.len);
+                    if (raw_bytes) {
+                        rc = str_list_push(&out, byte_buf.data ? byte_buf.data : "", byte_buf.len);
+                    } else {
+                        velri_tok_buf_clear(&lossy);
+                        rc = velri_tok_append_utf8_lossy(&lossy, (const uint8_t *)byte_buf.data,
+                                                         byte_buf.len);
+                        if (rc == VELRI_RC_OK) {
+                            rc = str_list_push(&out, lossy.data ? lossy.data : "", lossy.len);
+                        }
                     }
                     velri_tok_buf_clear(&byte_buf);
                 }
@@ -399,10 +413,15 @@ static velri_rc decode_chain(const velri_tok_decoder *dec, tok_str_list *tokens,
             }
         }
         if (rc == VELRI_RC_OK && byte_buf.len > 0U) {
-            velri_tok_buf_clear(&lossy);
-            rc = velri_tok_append_utf8_lossy(&lossy, (const uint8_t *)byte_buf.data, byte_buf.len);
-            if (rc == VELRI_RC_OK) {
-                rc = str_list_push(&out, lossy.data ? lossy.data : "", lossy.len);
+            if (raw_bytes) {
+                rc = str_list_push(&out, byte_buf.data ? byte_buf.data : "", byte_buf.len);
+            } else {
+                velri_tok_buf_clear(&lossy);
+                rc = velri_tok_append_utf8_lossy(&lossy, (const uint8_t *)byte_buf.data,
+                                                 byte_buf.len);
+                if (rc == VELRI_RC_OK) {
+                    rc = str_list_push(&out, lossy.data ? lossy.data : "", lossy.len);
+                }
             }
         }
 
@@ -631,9 +650,9 @@ static velri_rc decode_chain(const velri_tok_decoder *dec, tok_str_list *tokens,
     return VELRI_RC_ERR_UNSUPPORTED;
 }
 
-velri_rc velri_tok_decoder_decode(const velri_tok_decoder *dec, const velri_tok_vocab *vocab,
-                                  const int32_t *ids, size_t num_ids, bool skip_special,
-                                  bool is_first, velri_tok_buf *out) {
+velri_rc velri_tok_decoder_decode_ex(const velri_tok_decoder *dec, const velri_tok_vocab *vocab,
+                                     const int32_t *ids, size_t num_ids, bool skip_special,
+                                     bool is_first, bool raw_bytes, velri_tok_buf *out) {
     if (!vocab || !out || (num_ids > 0U && !ids)) return VELRI_RC_ERR_INVALID;
     velri_tok_buf_clear(out);
     if (num_ids == 0U) return VELRI_RC_OK;
@@ -657,7 +676,7 @@ velri_rc velri_tok_decoder_decode(const velri_tok_decoder *dec, const velri_tok_
     if (tokens.len == 0U) goto done;
 
     if (dec) {
-        rc = decode_chain(dec, &tokens, is_first);
+        rc = decode_chain(dec, &tokens, is_first, raw_bytes);
         if (rc != VELRI_RC_OK) goto done;
         for (size_t i = 0U; i < tokens.len; ++i) {
             rc = velri_tok_buf_append(out, tokens.items[i], tokens.lens[i]);
@@ -678,4 +697,11 @@ velri_rc velri_tok_decoder_decode(const velri_tok_decoder *dec, const velri_tok_
 done:
     str_list_free(&tokens);
     return rc;
+}
+
+velri_rc velri_tok_decoder_decode(const velri_tok_decoder *dec, const velri_tok_vocab *vocab,
+                                  const int32_t *ids, size_t num_ids, bool skip_special,
+                                  bool is_first, velri_tok_buf *out) {
+    return velri_tok_decoder_decode_ex(dec, vocab, ids, num_ids, skip_special, is_first, false,
+                                       out);
 }

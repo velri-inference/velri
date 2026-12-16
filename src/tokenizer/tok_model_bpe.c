@@ -194,14 +194,15 @@ static velri_rc build_bpe_char_key(const velri_tok_model *m, const char *ch, siz
 }
 
 velri_rc velri_tok_bpe_encode_piece(const velri_tok_model *m, const velri_tok_vocab *vocab,
-                                    const char *piece, size_t len, velri_tok_ids *out) {
+                                    const char *piece, size_t len, bool allow_special,
+                                    velri_tok_ids *out) {
     if (!m || !vocab || !out) return VELRI_RC_ERR_INVALID;
     if (len == 0U) return VELRI_RC_OK;
 
     /* `ignore_merges == true`: whole-piece vocab lookup bypasses BPE merges. */
     if (m->u.bpe.ignore_merges) {
         int32_t whole = velri_tok_vocab_lookup_model(vocab, piece, len);
-        if (whole >= 0) {
+        if (whole >= 0 && (allow_special || !vocab->pieces[whole].is_special)) {
             return velri_tok_ids_push(out, whole);
         }
     }
@@ -248,6 +249,9 @@ velri_rc velri_tok_bpe_encode_piece(const velri_tok_model *m, const velri_tok_vo
         if (rc != VELRI_RC_OK) goto done;
 
         int32_t tid = velri_tok_vocab_lookup_model(vocab, key, key_len);
+        if (tid >= 0 && !allow_special && vocab->pieces[tid].is_special) {
+            tid = -1;
+        }
         if (tid >= 0) {
             if (!use_vec && n < STACK_N) {
                 stack_ids[n++] = tid;
@@ -351,7 +355,8 @@ velri_rc velri_tok_bpe_encode_piece(const velri_tok_model *m, const velri_tok_vo
     for (size_t i = 0U; i + 1U < n; ++i) {
         uint32_t rank = 0U;
         int32_t mid = -1;
-        if (bpe_merge_lookup(m, sym_ids[i], sym_ids[i + 1U], &rank, &mid)) {
+        if (bpe_merge_lookup(m, sym_ids[i], sym_ids[i + 1U], &rank, &mid) &&
+            (allow_special || !vocab->pieces[mid].is_special)) {
             rc = bpe_heap_push(&heap, (bpe_cand){.rank = rank, .pos = (uint32_t)i});
             if (rc != VELRI_RC_OK) goto done;
         }
@@ -366,7 +371,8 @@ velri_rc velri_tok_bpe_encode_piece(const velri_tok_model *m, const velri_tok_vo
 
         uint32_t cur_rank = 0U;
         int32_t mid = -1;
-        if (!bpe_merge_lookup(m, sym_ids[p], sym_ids[r], &cur_rank, &mid) || cur_rank != c.rank) {
+        if (!bpe_merge_lookup(m, sym_ids[p], sym_ids[r], &cur_rank, &mid) || cur_rank != c.rank ||
+            (!allow_special && vocab->pieces[mid].is_special)) {
             continue;
         }
 
@@ -380,7 +386,8 @@ velri_rc velri_tok_bpe_encode_piece(const velri_tok_model *m, const velri_tok_vo
         if (lp != NONE && alive[lp]) {
             uint32_t lrank = 0U;
             int32_t lmid = -1;
-            if (bpe_merge_lookup(m, sym_ids[lp], sym_ids[p], &lrank, &lmid)) {
+            if (bpe_merge_lookup(m, sym_ids[lp], sym_ids[p], &lrank, &lmid) &&
+                (allow_special || !vocab->pieces[lmid].is_special)) {
                 rc = bpe_heap_push(&heap, (bpe_cand){.rank = lrank, .pos = lp});
                 if (rc != VELRI_RC_OK) goto done;
             }
@@ -388,7 +395,8 @@ velri_rc velri_tok_bpe_encode_piece(const velri_tok_model *m, const velri_tok_vo
         if (rr != NONE && alive[rr]) {
             uint32_t rrank = 0U;
             int32_t rmid = -1;
-            if (bpe_merge_lookup(m, sym_ids[p], sym_ids[rr], &rrank, &rmid)) {
+            if (bpe_merge_lookup(m, sym_ids[p], sym_ids[rr], &rrank, &rmid) &&
+                (allow_special || !vocab->pieces[rmid].is_special)) {
                 rc = bpe_heap_push(&heap, (bpe_cand){.rank = rrank, .pos = p});
                 if (rc != VELRI_RC_OK) goto done;
             }

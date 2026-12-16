@@ -37,6 +37,29 @@ bool oai_buf_append_cstr(oai_buf *b, const char *s);
 bool oai_buf_appendf(oai_buf *b, const char *fmt, ...);
 bool oai_buf_append_json_str(oai_buf *b, const char *s, size_t n);
 
+/* ---- Trust-Annotated Byte Buffer (Special-Token Safety) ---- */
+
+typedef struct {
+    size_t len;
+    bool trusted;
+} oai_trust_span;
+
+typedef struct {
+    oai_buf text;
+    oai_trust_span *spans;
+    size_t num_spans;
+    size_t cap_spans;
+} oai_tbuf;
+
+void oai_tbuf_init(oai_tbuf *tb);
+void oai_tbuf_free(oai_tbuf *tb);
+void oai_tbuf_clear(oai_tbuf *tb);
+bool oai_tbuf_append(oai_tbuf *tb, const char *s, size_t n, bool trusted);
+bool oai_tbuf_append_cstr(oai_tbuf *tb, const char *s, bool trusted);
+bool oai_tbuf_append_spans(oai_tbuf *tb, const char *s, size_t n, const oai_trust_span *spans,
+                           size_t num_spans, bool uniform_trusted);
+bool oai_tbuf_append_json_str(oai_tbuf *tb, const char *s, size_t n, bool trusted);
+
 /* ---- Portable Sockets, Clock & Threading (`oai_net.c`) ---- */
 
 typedef intptr_t oai_socket;
@@ -85,7 +108,17 @@ void oai_wakeup_drain(oai_wakeup *w);
 
 int64_t oai_unix_time_sec(void);
 
+/* Stack size of every thread `oai_thread_spawn` creates (a reservation, committed lazily). The
+ * default differs per platform (8 MiB glibc, 512 KiB macOS secondary threads, 1 MiB Windows), and
+ * the chat-template evaluator sizes its recursion budget from this value (`oai_jinja.h`). */
+enum { OAI_THREAD_STACK_BYTES = 8U * 1024U * 1024U };
+
 bool oai_thread_spawn(oai_thread **out_t, oai_thread_fn fn, void *arg);
+/* `oai_thread_spawn` with an explicit stack size in bytes (tests use small stacks). */
+bool oai_thread_spawn_sized(oai_thread **out_t, oai_thread_fn fn, void *arg, size_t stack_bytes);
+/* Bytes of native stack left below the caller's frame on the current thread (stacks grow down on
+ * every supported target). False when the platform cannot report the current thread's stack. */
+bool oai_thread_stack_remaining(size_t *out_bytes);
 void oai_thread_join(oai_thread *t);
 bool oai_mutex_create(oai_mutex **out_m);
 void oai_mutex_destroy(oai_mutex *m);
@@ -103,6 +136,16 @@ typedef struct {
     char role[32];
     char *content;
     size_t content_len;
+    bool has_content;
+    bool content_is_null;
+    char *name;
+    size_t name_len;
+    char *tool_call_id;
+    size_t tool_call_id_len;
+    char *reasoning_content;
+    size_t reasoning_content_len;
+    char *tool_calls_json;
+    size_t tool_calls_json_len;
 } oai_chat_message;
 
 typedef struct {
@@ -115,12 +158,25 @@ typedef struct {
     size_t num_messages;
     size_t cap_messages;
 
+    char *tools_json;
+    size_t tools_json_len;
+    char *tool_choice_json;
+    size_t tool_choice_json_len;
+    char *chat_template_kwargs_json;
+    size_t chat_template_kwargs_json_len;
+
     velri_sampling_params sampling;
     bool has_seed;
 
     uint32_t max_tokens;
+    bool has_max_tokens;
+    bool has_max_completion_tokens;
     bool stream;
     bool include_usage;
+
+    bool has_reasoning_effort;
+    bool reasoning_effort_enable_thinking;
+    char reasoning_effort[16];
 
     char stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN];
     uint32_t num_stops;
@@ -133,16 +189,66 @@ bool oai_parse_gen_request(const char *json, size_t json_len, bool is_chat,
                            const velri_sampling_params *defaults, oai_gen_request *out_req,
                            char *err_msg, size_t err_cap);
 
+typedef struct {
+    char model[256];
+    bool has_model;
+    char *content;
+    size_t content_len;
+    bool add_special;
+    bool parse_special;
+    bool with_pieces;
+} oai_tokenize_request;
+
+void oai_tokenize_request_free(oai_tokenize_request *req);
+bool oai_parse_tokenize_request(const char *json, size_t json_len, oai_tokenize_request *out_req,
+                                char *err_msg, size_t err_cap);
+
+typedef struct {
+    char model[256];
+    bool has_model;
+    int32_t *tokens;
+    size_t num_tokens;
+    bool skip_special;
+} oai_detokenize_request;
+
+void oai_detokenize_request_free(oai_detokenize_request *req);
+bool oai_parse_detokenize_request(const char *json, size_t json_len, uint32_t vocab_size,
+                                  oai_detokenize_request *out_req, char *err_msg, size_t err_cap);
+
 /* ---- Chat Formatting, UTF-8 Streaming & Stop Matching (`oai_chat.c`) ---- */
 
 typedef struct oai_jinja_prog oai_jinja_prog;
 
+typedef struct {
+    const oai_chat_message *messages;
+    size_t num_messages;
+    const char *tools_json;
+    size_t tools_json_len;
+    const char *tool_choice_json;
+    size_t tool_choice_json_len;
+    const char *kwargs_json;
+    size_t kwargs_json_len;
+    bool add_generation_prompt;
+    bool enable_thinking;
+    const char *reasoning_effort; /* optional: "none", "minimal", "low", "medium", "high" */
+    const char *bos_token;
+    const char *eos_token;
+    int64_t now_unix_sec; /* 0 => current UTC time; !=0 => deterministic UTC timestamp */
+} oai_jinja_inputs;
+
 bool oai_chat_template_valid(const char *name);
 bool oai_format_chat_prompt(const velri_tokenizer *tok, const char *template_override,
-                            const oai_jinja_prog *compiled_tpl, bool enable_thinking,
-                            const oai_chat_message *msgs, size_t num_msgs, oai_buf *out_prompt,
+                            const oai_jinja_prog *compiled_tpl, const oai_jinja_inputs *inputs,
+                            oai_tbuf *out_prompt,
                             char extra_stops[OAI_MAX_STOPS][OAI_MAX_STOP_LEN],
-                            uint32_t *io_num_stops, bool *out_add_bos);
+                            uint32_t *io_num_stops, bool *out_add_bos, char *err_msg,
+                            size_t err_cap);
+
+/* Encode a trust-annotated prompt in a single whole-text `velri_tokenize` call, passing the
+ * prompt's untrusted spans as `velri_byte_range` intervals. Uses two-call sizing matching
+ * `velri_tokenize`. */
+velri_rc oai_encode_trusted_prompt(const velri_tokenizer *tok, const oai_tbuf *prompt, bool add_bos,
+                                   int32_t *out_ids, size_t out_cap, size_t *out_len);
 
 /* Return largest prefix length <= `len` ending on a complete UTF-8 codepoint boundary. */
 size_t oai_utf8_complete_prefix(const char *s, size_t len);

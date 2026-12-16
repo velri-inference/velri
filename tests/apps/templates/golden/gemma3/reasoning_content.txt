@@ -1,0 +1,9 @@
+<bos><start_of_turn>user
+Think step by step.
+
+What is 12 * 12?<end_of_turn>
+<start_of_turn>model
+144<end_of_turn>
+<start_of_turn>user
+And plus 6?<end_of_turn>
+<start_of_turn>model

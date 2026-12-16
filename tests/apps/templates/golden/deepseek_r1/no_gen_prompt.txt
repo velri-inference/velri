@@ -1,0 +1,1 @@
+<｜begin▁of▁sentence｜><｜User｜>Say hello.<｜Assistant｜>Hello!<｜end▁of▁sentence｜>

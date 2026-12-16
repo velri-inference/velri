@@ -1,0 +1,3 @@
+<s>[INST] What is 12 * 12?[/INST] 144</s>[INST] Think step by step.
+
+And plus 6?[/INST]

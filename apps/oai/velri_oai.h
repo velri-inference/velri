@@ -20,6 +20,15 @@ extern "C" {
  *   - GET  /v1/models/<id>
  *   - POST /v1/completions      (sync JSON and streaming SSE)
  *   - POST /v1/chat/completions (sync JSON and streaming SSE)
+ *   - POST /tokenize            (also /v1/tokenize; llama.cpp & vLLM compatible)
+ *   - POST /detokenize          (also /v1/detokenize; llama.cpp & vLLM compatible)
+ *
+ * Mid-stream SSE error contract:
+ *   Once HTTP 200 + `text/event-stream` headers are committed, if a backend/engine error occurs
+ *   during prefill or decode, the server emits one JSON error event
+ *     `data: {"error":{"message":"...","type":"server_error","param":null,"code":null}}\n\n`
+ *   and closes the connection WITHOUT emitting `data: [DONE]\n\n`. The request callback receives
+ *   `http_status = 500` and `finish_reason = "error"`.
  */
 
 typedef struct velri_oai_server velri_oai_server;

@@ -1,0 +1,35 @@
+<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.
+Knowledge cutoff: 2024-06
+Current date: 2026-01-01
+
+Reasoning: medium
+
+# Valid channels: analysis, commentary, final. Channel must be included for every message.
+Calls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Tools
+
+## functions
+
+namespace functions {
+
+// Submit a 6-level nested configuration object.
+type submit_nested = (_: {
+level_1: {
+level_2: 
+                {
+level_3: 
+                {
+level_4: 
+                {
+level_5: 
+                {
+leaf_val: 
+                string, leaf_num?: 
+                number}, tag_5?: 
+                string}, tag_4?: 
+                string}, tag_3?: 
+                string}, tag_2?: 
+                string},
+tag_1?: string,
+}) => any;
+
+} // namespace functions<|end|><|start|>user<|message|>Call submit_nested with defaults.<|end|><|start|>assistant

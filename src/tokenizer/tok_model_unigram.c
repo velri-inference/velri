@@ -174,9 +174,10 @@ static velri_rc flush_uni_unk(const velri_tok_model *m, const char *piece, size_
     return velri_tok_ids_push(out, m->u.unigram.unk_id);
 }
 
-velri_rc velri_tok_unigram_encode_piece(const velri_tok_model *m, const char *piece, size_t len,
-                                        velri_tok_ids *out) {
-    if (!m || !out) return VELRI_RC_ERR_INVALID;
+velri_rc velri_tok_unigram_encode_piece_ex(const velri_tok_model *m, const velri_tok_vocab *vocab,
+                                           const char *piece, size_t len, bool allow_special,
+                                           velri_tok_ids *out) {
+    if (!m || !out || (!allow_special && !vocab)) return VELRI_RC_ERR_INVALID;
     if (len == 0U) return VELRI_RC_OK;
 
     enum { STACK_LEN = 256 };
@@ -226,7 +227,8 @@ velri_rc velri_tok_unigram_encode_piece(const velri_tok_model *m, const char *pi
         while (cur >= 0) {
             pos++;
             int32_t tid = m->u.unigram.nodes[cur].token_id;
-            if (tid >= 0) {
+            if (tid >= 0 && (allow_special || (uint32_t)tid >= vocab->cap ||
+                             !vocab->pieces[tid].is_special)) {
                 double cand = base_score + m->u.unigram.scores[tid];
                 bool valid = !isnan(cand);
                 if (valid && (!dp[pos].visited || (isfinite(cand) && cand > dp[pos].best_score) ||
@@ -312,4 +314,9 @@ done:
         free(segs);
     }
     return rc;
+}
+
+velri_rc velri_tok_unigram_encode_piece(const velri_tok_model *m, const char *piece, size_t len,
+                                        velri_tok_ids *out) {
+    return velri_tok_unigram_encode_piece_ex(m, nullptr, piece, len, true, out);
 }

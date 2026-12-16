@@ -746,6 +746,11 @@ velri_rc velri_tok_pretok_apply(const velri_tok_pretok *pt, velri_tok_spans *spa
                 out.items[k].not_at_start = true;
             }
         }
+        if (sp->disallow_special) {
+            for (size_t k = out_before; k < out.len; ++k) {
+                out.items[k].disallow_special = true;
+            }
+        }
     }
 
     velri_tok_buf_free(&scratch_b);

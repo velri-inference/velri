@@ -1,0 +1,28 @@
+<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.
+Knowledge cutoff: 2024-06
+Current date: 2026-01-01
+
+Reasoning: medium
+
+# Valid channels: analysis, commentary, final. Channel must be included for every message.
+Calls to these tools must go to the commentary channel: 'functions'.<|end|><|start|>developer<|message|># Instructions
+
+Be helpful and use tools.
+
+# Tools
+
+## functions
+
+namespace functions {
+
+// Get weather for a city
+type get_weather = (_: {
+city: string,
+}) => any;
+
+// Get current time for a timezone
+type get_time = (_: {
+tz: string,
+}) => any;
+
+} // namespace functions<|end|><|start|>user<|message|>Weather and local time in Tokyo?<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{"city": "Tokyo"}<|call|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>"{\"temp\": 18}"<|end|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>"{\"time\": \"09:00\"}"<|end|><|start|>assistant

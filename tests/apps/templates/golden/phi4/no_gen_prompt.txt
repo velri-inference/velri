@@ -1,0 +1,1 @@
+<|im_start|>user<|im_sep|>Say hello.<|im_end|><|im_start|>assistant<|im_sep|>Hello!<|im_end|>

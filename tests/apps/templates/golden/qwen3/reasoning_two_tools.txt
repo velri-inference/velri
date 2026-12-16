@@ -1,0 +1,38 @@
+<|im_start|>system
+Be helpful and use tools.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_weather", "description": "Get weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+{"type": "function", "function": {"name": "get_time", "description": "Get current time for a timezone", "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}, "required": ["tz"]}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+<|im_start|>user
+Weather and local time in Tokyo?<|im_end|>
+<|im_start|>assistant
+<think>
+I should call both get_weather and get_time for Tokyo.
+</think>
+
+<tool_call>
+{"name": "get_weather", "arguments": {"city": "Tokyo"}}
+</tool_call>
+<tool_call>
+{"name": "get_time", "arguments": {"tz": "Asia/Tokyo"}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+{"temp": 18}
+</tool_response>
+<tool_response>
+{"time": "09:00"}
+</tool_response><|im_end|>
+<|im_start|>assistant

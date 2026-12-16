@@ -1,0 +1,1 @@
+<|im_start|>system<|im_sep|>Think step by step.<|im_end|><|im_start|>user<|im_sep|>What is 12 * 12?<|im_end|><|im_start|>assistant<|im_sep|>144<|im_end|><|im_start|>user<|im_sep|>And plus 6?<|im_end|><|im_start|>assistant<|im_sep|>

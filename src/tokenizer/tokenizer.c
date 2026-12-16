@@ -711,18 +711,20 @@ velri_rc velri_tokenizer_load_from_hf_path(const char *path, velri_tokenizer **o
         size_t tjl = 0U;
         read_sibling_file(path, dlen, "tokenizer.json", &tj, &tjl);
         if (tj && tjl > 0U) {
-            char *cj = nullptr, *tcj = nullptr, *gcj = nullptr;
-            size_t cjl = 0U, tcjl = 0U, gcjl = 0U;
+            char *cj = nullptr, *tcj = nullptr, *gcj = nullptr, *ct = nullptr;
+            size_t cjl = 0U, tcjl = 0U, gcjl = 0U, ctl = 0U;
             read_sibling_file(path, dlen, "config.json", &cj, &cjl);
             read_sibling_file(path, dlen, "tokenizer_config.json", &tcj, &tcjl);
             read_sibling_file(path, dlen, "generation_config.json", &gcj, &gcjl);
+            read_sibling_file(path, dlen, "chat_template.jinja", &ct, &ctl);
 
-            velri_rc rc = velri_tok_load_hf_json(tj, tjl, cj, cjl, tcj, tcjl, gcj, gcjl, nullptr,
-                                                 0U, out_tok, err_msg, err_cap);
+            velri_rc rc = velri_tok_load_hf_json(tj, tjl, cj, cjl, tcj, tcjl, gcj, gcjl, ct, ctl,
+                                                 out_tok, err_msg, err_cap);
             free(tj);
             free(cj);
             free(tcj);
             free(gcj);
+            free(ct);
             return rc;
         }
         free(tj);
@@ -730,8 +732,8 @@ velri_rc velri_tokenizer_load_from_hf_path(const char *path, velri_tokenizer **o
 
     /* 2. Direct HuggingFace `tokenizer.json` file (+ optional sibling config JSONs). */
     if (looks_like_json_file(path)) {
-        char *tj = nullptr, *cj = nullptr, *tcj = nullptr, *gcj = nullptr;
-        size_t tjl = 0U, cjl = 0U, tcjl = 0U, gcjl = 0U;
+        char *tj = nullptr, *cj = nullptr, *tcj = nullptr, *gcj = nullptr, *ct = nullptr;
+        size_t tjl = 0U, cjl = 0U, tcjl = 0U, gcjl = 0U, ctl = 0U;
         if (!read_file_alloc(path, &tj, &tjl)) {
             velri_set_errf(err_msg, err_cap, "tokenizer: failed to read '%s'", path);
             return VELRI_RC_ERR_IO;
@@ -743,13 +745,15 @@ velri_rc velri_tokenizer_load_from_hf_path(const char *path, velri_tokenizer **o
         read_sibling_file(path, dlen, "config.json", &cj, &cjl);
         read_sibling_file(path, dlen, "tokenizer_config.json", &tcj, &tcjl);
         read_sibling_file(path, dlen, "generation_config.json", &gcj, &gcjl);
+        read_sibling_file(path, dlen, "chat_template.jinja", &ct, &ctl);
 
-        velri_rc rc = velri_tok_load_hf_json(tj, tjl, cj, cjl, tcj, tcjl, gcj, gcjl, nullptr, 0U,
+        velri_rc rc = velri_tok_load_hf_json(tj, tjl, cj, cjl, tcj, tcjl, gcj, gcjl, ct, ctl,
                                              out_tok, err_msg, err_cap);
         free(tj);
         free(cj);
         free(tcj);
         free(gcj);
+        free(ct);
         return rc;
     }
 
@@ -804,10 +808,18 @@ const char *velri_tokenizer_chat_template(const velri_tokenizer *tok) {
  * ============================================================================ */
 
 static velri_rc encode_core(const velri_tokenizer *tok, const char *text, size_t text_len,
-                            bool apply_postproc, bool prepend_bos, int32_t *out_ids, size_t out_cap,
-                            size_t *out_len) {
-    if (!tok || !out_len || (text_len > 0U && !text)) {
+                            bool apply_postproc, bool prepend_bos, bool parse_special,
+                            const velri_byte_range *untrusted_ranges, size_t num_untrusted,
+                            int32_t *out_ids, size_t out_cap, size_t *out_len) {
+    if (!tok || !out_len || (text_len > 0U && !text) ||
+        (num_untrusted > 0U && !untrusted_ranges)) {
         return VELRI_RC_ERR_INVALID;
+    }
+    for (size_t i = 0U; i < num_untrusted; ++i) {
+        if (untrusted_ranges[i].start > untrusted_ranges[i].end ||
+            untrusted_ranges[i].end > text_len) {
+            return VELRI_RC_ERR_INVALID;
+        }
     }
 
     velri_tok_spans spans;
@@ -822,8 +834,9 @@ static velri_rc encode_core(const velri_tokenizer *tok, const char *text, size_t
     }
 
     if (text_len > 0U) {
-        rc = velri_tok_added_split_and_normalize(&tok->added, tok->normalizer, text, text_len,
-                                                 &spans);
+        rc = velri_tok_added_split_and_normalize_ex(&tok->added, tok->normalizer, text, text_len,
+                                                    parse_special, untrusted_ranges, num_untrusted,
+                                                    &spans);
         if (rc != VELRI_RC_OK) goto done;
 
         if (tok->pre_tokenizer) {
@@ -836,8 +849,9 @@ static velri_rc encode_core(const velri_tokenizer *tok, const char *text, size_t
             if (sp->is_matched) {
                 rc = velri_tok_ids_push(&ids, sp->token_id);
             } else if (sp->len > 0U) {
-                rc = velri_tok_model_encode_piece(&tok->model, &tok->vocab,
-                                                  spans.buf.data + sp->off, sp->len, &ids);
+                rc = velri_tok_model_encode_piece_ex(&tok->model, &tok->vocab,
+                                                     spans.buf.data + sp->off, sp->len,
+                                                     !sp->disallow_special, &ids);
             }
             if (rc != VELRI_RC_OK) goto done;
         }
@@ -864,28 +878,43 @@ done:
     return rc;
 }
 
+velri_rc velri_tokenize(const velri_tokenizer *tok, const char *text, size_t text_len,
+                        uint32_t flags, const velri_byte_range *untrusted_ranges,
+                        size_t num_untrusted, int32_t *out_ids, size_t out_cap, size_t *out_len) {
+    const uint32_t valid_flags = VELRI_TOKENIZE_ADD_BOS | VELRI_TOKENIZE_PARSE_SPECIAL;
+    if ((flags & ~valid_flags) != 0U) {
+        return VELRI_RC_ERR_INVALID;
+    }
+    bool add_bos = (flags & VELRI_TOKENIZE_ADD_BOS) != 0U;
+    bool parse_special = (flags & VELRI_TOKENIZE_PARSE_SPECIAL) != 0U;
+    return encode_core(tok, text, text_len, false, add_bos, parse_special, untrusted_ranges,
+                       num_untrusted, out_ids, out_cap, out_len);
+}
+
 velri_rc velri_tokenizer_encode(const velri_tokenizer *tok, const char *text, size_t text_len,
                                 bool add_bos, int32_t *out_ids, size_t out_cap, size_t *out_len) {
-    return encode_core(tok, text, text_len, false, add_bos, out_ids, out_cap, out_len);
+    uint32_t flags = VELRI_TOKENIZE_PARSE_SPECIAL | (add_bos ? VELRI_TOKENIZE_ADD_BOS : 0U);
+    return velri_tokenize(tok, text, text_len, flags, nullptr, 0U, out_ids, out_cap, out_len);
 }
 
 velri_rc velri_tokenizer_encode_ex(const velri_tokenizer *tok, const char *text, size_t text_len,
                                    bool add_special_tokens, int32_t *out_ids, size_t out_cap,
                                    size_t *out_len) {
-    return encode_core(tok, text, text_len, add_special_tokens, false, out_ids, out_cap, out_len);
+    return encode_core(tok, text, text_len, add_special_tokens, false, true, nullptr, 0U, out_ids,
+                       out_cap, out_len);
 }
 
 static velri_rc decode_copy(const velri_tokenizer *tok, const int32_t *ids, size_t num_ids,
-                            bool skip_special, bool is_first, char *out_text, size_t out_cap,
-                            size_t *out_len) {
+                            bool skip_special, bool is_first, bool raw_bytes, char *out_text,
+                            size_t out_cap, size_t *out_len) {
     if (!tok || !out_len || (num_ids > 0U && !ids)) {
         return VELRI_RC_ERR_INVALID;
     }
 
     velri_tok_buf buf;
     velri_tok_buf_init(&buf);
-    velri_rc rc = velri_tok_decoder_decode(tok->decoder, &tok->vocab, ids, num_ids, skip_special,
-                                           is_first, &buf);
+    velri_rc rc = velri_tok_decoder_decode_ex(tok->decoder, &tok->vocab, ids, num_ids, skip_special,
+                                              is_first, raw_bytes, &buf);
     if (rc != VELRI_RC_OK) {
         velri_tok_buf_free(&buf);
         return rc;
@@ -912,11 +941,11 @@ static velri_rc decode_copy(const velri_tokenizer *tok, const int32_t *ids, size
 velri_rc velri_tokenizer_decode(const velri_tokenizer *tok, const int32_t *ids, size_t num_ids,
                                 bool skip_special, char *out_text, size_t out_cap,
                                 size_t *out_len) {
-    return decode_copy(tok, ids, num_ids, skip_special, true, out_text, out_cap, out_len);
+    return decode_copy(tok, ids, num_ids, skip_special, true, false, out_text, out_cap, out_len);
 }
 
 velri_rc velri_tokenizer_decode_piece(const velri_tokenizer *tok, int32_t id, bool skip_special,
                                       bool is_first, char *out_text, size_t out_cap,
                                       size_t *out_len) {
-    return decode_copy(tok, &id, 1U, skip_special, is_first, out_text, out_cap, out_len);
+    return decode_copy(tok, &id, 1U, skip_special, is_first, true, out_text, out_cap, out_len);
 }

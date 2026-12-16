@@ -21,12 +21,15 @@ typedef struct {
 } velri_tok_buf;
 
 typedef struct {
-    size_t off;       /* byte offset into owning velri_tok_spans.buf */
-    size_t len;       /* byte length */
-    int32_t token_id; /* >= 0 when is_matched, otherwise -1 */
-    bool is_matched;   /* true when matched by AddedVocabulary (bypasses norm/pretok/model) */
-    bool is_special;   /* true when matched added token is marked special */
-    bool not_at_start; /* true when original start offset > 0 (leading bytes dropped) */
+    size_t off;            /* byte offset into owning velri_tok_spans.buf */
+    size_t len;            /* byte length */
+    int32_t token_id;      /* >= 0 when is_matched, otherwise -1 */
+    bool is_matched;       /* true when matched by AddedVocabulary (bypasses norm/pretok/model) */
+    bool is_special;       /* true when matched added token is marked special */
+    bool not_at_start;     /* true when original start offset > 0 (leading bytes dropped) */
+    bool disallow_special; /* true when span must not emit special token IDs via model lookup */
+    size_t orig_start;     /* original byte start in input text (used between pass1 and pass2) */
+    size_t orig_end;       /* original byte end in input text (used between pass1 and pass2) */
 } velri_tok_span;
 
 typedef struct {
@@ -586,6 +589,11 @@ velri_rc velri_tok_added_build(velri_tok_added_vocab *av, const velri_tok_norm *
 velri_rc velri_tok_added_split_and_normalize(const velri_tok_added_vocab *av,
                                              const velri_tok_norm *norm, const char *text,
                                              size_t len, velri_tok_spans *out);
+velri_rc velri_tok_added_split_and_normalize_ex(const velri_tok_added_vocab *av,
+                                                const velri_tok_norm *norm, const char *text,
+                                                size_t len, bool parse_special,
+                                                const velri_byte_range *untrusted_ranges,
+                                                size_t num_untrusted, velri_tok_spans *out);
 
 /* ============================================================================
  * Model APIs (tok_model_bpe.c, tok_model_unigram.c, tok_model_wp_wl.c)
@@ -594,6 +602,9 @@ velri_rc velri_tok_added_split_and_normalize(const velri_tok_added_vocab *av,
 void velri_tok_model_free(velri_tok_model *m);
 velri_rc velri_tok_model_encode_piece(const velri_tok_model *m, const velri_tok_vocab *vocab,
                                       const char *piece, size_t len, velri_tok_ids *out);
+velri_rc velri_tok_model_encode_piece_ex(const velri_tok_model *m, const velri_tok_vocab *vocab,
+                                         const char *piece, size_t len, bool allow_special,
+                                         velri_tok_ids *out);
 
 /* BPE helpers */
 velri_rc velri_tok_bpe_alloc_merges(velri_tok_model *m, size_t num_merges);
@@ -601,7 +612,8 @@ void velri_tok_bpe_insert_merge(velri_tok_model *m, int32_t left, int32_t right,
                                 int32_t merged_id);
 void velri_tok_bpe_populate_byte_tokens(velri_tok_model *m, const velri_tok_vocab *vocab);
 velri_rc velri_tok_bpe_encode_piece(const velri_tok_model *m, const velri_tok_vocab *vocab,
-                                    const char *piece, size_t len, velri_tok_ids *out);
+                                    const char *piece, size_t len, bool allow_special,
+                                    velri_tok_ids *out);
 
 /* Unigram helpers */
 velri_rc velri_tok_unigram_build(velri_tok_model *m, const velri_tok_vocab *vocab,
@@ -609,12 +621,17 @@ velri_rc velri_tok_unigram_build(velri_tok_model *m, const velri_tok_vocab *voca
                                  bool byte_fallback);
 velri_rc velri_tok_unigram_encode_piece(const velri_tok_model *m, const char *piece, size_t len,
                                         velri_tok_ids *out);
+velri_rc velri_tok_unigram_encode_piece_ex(const velri_tok_model *m, const velri_tok_vocab *vocab,
+                                           const char *piece, size_t len, bool allow_special,
+                                           velri_tok_ids *out);
 
 /* WordPiece & WordLevel helpers */
 velri_rc velri_tok_wordpiece_encode_piece(const velri_tok_model *m, const velri_tok_vocab *vocab,
-                                          const char *piece, size_t len, velri_tok_ids *out);
+                                          const char *piece, size_t len, bool allow_special,
+                                          velri_tok_ids *out);
 velri_rc velri_tok_wordlevel_encode_piece(const velri_tok_model *m, const velri_tok_vocab *vocab,
-                                          const char *piece, size_t len, velri_tok_ids *out);
+                                          const char *piece, size_t len, bool allow_special,
+                                          velri_tok_ids *out);
 
 /* ============================================================================
  * Post-Processor API (tok_postproc.c)
@@ -633,6 +650,9 @@ velri_rc velri_tok_append_utf8_lossy(velri_tok_buf *out, const uint8_t *bytes, s
 velri_rc velri_tok_decoder_decode(const velri_tok_decoder *dec, const velri_tok_vocab *vocab,
                                   const int32_t *ids, size_t num_ids, bool skip_special,
                                   bool is_first, velri_tok_buf *out);
+velri_rc velri_tok_decoder_decode_ex(const velri_tok_decoder *dec, const velri_tok_vocab *vocab,
+                                     const int32_t *ids, size_t num_ids, bool skip_special,
+                                     bool is_first, bool raw_bytes, velri_tok_buf *out);
 
 /* ============================================================================
  * Strict HuggingFace JSON Loader API (tokenizer/formats/hf.c)

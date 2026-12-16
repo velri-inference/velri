@@ -1,0 +1,460 @@
+{
+  "now_unix_sec": 1767225600,
+  "conversations": [
+    {
+      "name": "plain_chat",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello, how are you?"
+        }
+      ]
+    },
+    {
+      "name": "system_developer",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be concise."
+        },
+        {
+          "role": "developer",
+          "content": "Use metric units."
+        },
+        {
+          "role": "user",
+          "content": "Boiling point of water?"
+        }
+      ]
+    },
+    {
+      "name": "multi_turn",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are helpful."
+        },
+        {
+          "role": "user",
+          "content": "What is 2+2?"
+        },
+        {
+          "role": "assistant",
+          "content": "4"
+        },
+        {
+          "role": "user",
+          "content": "Multiply by 3."
+        }
+      ]
+    },
+    {
+      "name": "tool_defs",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a location",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "location": {
+                  "type": "string",
+                  "description": "City name"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "location"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "Use tools when needed."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    {
+      "name": "tool_calls",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a location",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "location": {
+                  "type": "string"
+                },
+                "unit": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "location"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "Use tools when needed."
+        },
+        {
+          "role": "user",
+          "content": "Weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call12345",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "location": "Paris",
+                  "unit": "celsius"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call12345",
+          "name": "get_weather",
+          "content": "{\"temp\": 20, \"condition\": \"sunny\"}"
+        }
+      ]
+    },
+    {
+      "name": "tool_calls_str",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a location",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "location": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "location"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "Use tools when needed."
+        },
+        {
+          "role": "user",
+          "content": "Weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call12345",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"location\": \"Paris\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call12345",
+          "name": "get_weather",
+          "content": "{\"temp\": 20}"
+        }
+      ]
+    },
+    {
+      "name": "reasoning_content",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Think step by step."
+        },
+        {
+          "role": "user",
+          "content": "What is 12 * 12?"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "12 times 12 is 144.",
+          "content": "144"
+        },
+        {
+          "role": "user",
+          "content": "And plus 6?"
+        }
+      ]
+    },
+    {
+      "name": "enable_thinking_true",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Solve x + 1 = 3."
+        }
+      ]
+    },
+    {
+      "name": "enable_thinking_false",
+      "add_generation_prompt": true,
+      "enable_thinking": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Solve x + 1 = 3."
+        }
+      ]
+    },
+    {
+      "name": "nested_tool_6",
+      "add_generation_prompt": true,
+      "enable_thinking": false,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "submit_nested",
+            "description": "Submit a 6-level nested configuration object.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "level_1": {
+                  "type": "object",
+                  "properties": {
+                    "level_2": {
+                      "type": "object",
+                      "properties": {
+                        "level_3": {
+                          "type": "object",
+                          "properties": {
+                            "level_4": {
+                              "type": "object",
+                              "properties": {
+                                "level_5": {
+                                  "type": "object",
+                                  "properties": {
+                                    "leaf_val": {
+                                      "type": "string",
+                                      "description": "Deepest leaf value"
+                                    },
+                                    "leaf_num": {
+                                      "type": "integer"
+                                    }
+                                  },
+                                  "required": [
+                                    "leaf_val"
+                                  ]
+                                },
+                                "tag_5": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "level_5"
+                              ]
+                            },
+                            "tag_4": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "level_4"
+                          ]
+                        },
+                        "tag_3": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "level_3"
+                      ]
+                    },
+                    "tag_2": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "level_2"
+                  ]
+                },
+                "tag_1": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "level_1"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call submit_nested with defaults."
+        }
+      ]
+    },
+    {
+      "name": "reasoning_two_tools",
+      "add_generation_prompt": true,
+      "enable_thinking": true,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get weather for a city",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get current time for a timezone",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "tz": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tz"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be helpful and use tools."
+        },
+        {
+          "role": "user",
+          "content": "Weather and local time in Tokyo?"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "I should call both get_weather and get_time for Tokyo.",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call00001",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Tokyo"
+                }
+              }
+            },
+            {
+              "id": "call00002",
+              "type": "function",
+              "function": {
+                "name": "get_time",
+                "arguments": {
+                  "tz": "Asia/Tokyo"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call00001",
+          "name": "get_weather",
+          "content": "{\"temp\": 18}"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call00002",
+          "name": "get_time",
+          "content": "{\"time\": \"09:00\"}"
+        }
+      ]
+    },
+    {
+      "name": "no_gen_prompt",
+      "add_generation_prompt": false,
+      "enable_thinking": false,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Say hello."
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        }
+      ]
+    }
+  ]
+}

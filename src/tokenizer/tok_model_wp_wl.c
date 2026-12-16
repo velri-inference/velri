@@ -4,7 +4,8 @@
 #include <string.h>
 
 velri_rc velri_tok_wordpiece_encode_piece(const velri_tok_model *m, const velri_tok_vocab *vocab,
-                                          const char *piece, size_t len, velri_tok_ids *out) {
+                                          const char *piece, size_t len, bool allow_special,
+                                          velri_tok_ids *out) {
     if (!m || !vocab || !out) return VELRI_RC_ERR_INVALID;
     if (len == 0U) return VELRI_RC_OK;
 
@@ -102,7 +103,8 @@ velri_rc velri_tok_wordpiece_encode_piece(const velri_tok_model *m, const velri_
             } else {
                 found_id = velri_tok_vocab_lookup_model(vocab, sub, sub_len);
             }
-            if (found_id >= 0) break;
+            if (found_id >= 0 && (allow_special || !vocab->pieces[found_id].is_special)) break;
+            found_id = -1;
             end_c--;
         }
         if (found_id < 0) {
@@ -131,12 +133,13 @@ done:
 }
 
 velri_rc velri_tok_wordlevel_encode_piece(const velri_tok_model *m, const velri_tok_vocab *vocab,
-                                          const char *piece, size_t len, velri_tok_ids *out) {
+                                          const char *piece, size_t len, bool allow_special,
+                                          velri_tok_ids *out) {
     if (!m || !vocab || !out) return VELRI_RC_ERR_INVALID;
     if (len == 0U) return VELRI_RC_OK;
 
     int32_t tid = velri_tok_vocab_lookup_model(vocab, piece, len);
-    if (tid >= 0) {
+    if (tid >= 0 && (allow_special || !vocab->pieces[tid].is_special)) {
         return velri_tok_ids_push(out, tid);
     }
     if (m->u.wordlevel.unk_id < 0) {
@@ -167,18 +170,24 @@ void velri_tok_model_free(velri_tok_model *m) {
     memset(m, 0, sizeof(*m));
 }
 
-velri_rc velri_tok_model_encode_piece(const velri_tok_model *m, const velri_tok_vocab *vocab,
-                                      const char *piece, size_t len, velri_tok_ids *out) {
+velri_rc velri_tok_model_encode_piece_ex(const velri_tok_model *m, const velri_tok_vocab *vocab,
+                                         const char *piece, size_t len, bool allow_special,
+                                         velri_tok_ids *out) {
     if (!m) return VELRI_RC_ERR_INVALID;
     switch (m->kind) {
     case VELRI_MODEL_BPE:
-        return velri_tok_bpe_encode_piece(m, vocab, piece, len, out);
+        return velri_tok_bpe_encode_piece(m, vocab, piece, len, allow_special, out);
     case VELRI_MODEL_UNIGRAM:
-        return velri_tok_unigram_encode_piece(m, piece, len, out);
+        return velri_tok_unigram_encode_piece_ex(m, vocab, piece, len, allow_special, out);
     case VELRI_MODEL_WORDPIECE:
-        return velri_tok_wordpiece_encode_piece(m, vocab, piece, len, out);
+        return velri_tok_wordpiece_encode_piece(m, vocab, piece, len, allow_special, out);
     case VELRI_MODEL_WORDLEVEL:
-        return velri_tok_wordlevel_encode_piece(m, vocab, piece, len, out);
+        return velri_tok_wordlevel_encode_piece(m, vocab, piece, len, allow_special, out);
     }
     return VELRI_RC_ERR_UNSUPPORTED;
+}
+
+velri_rc velri_tok_model_encode_piece(const velri_tok_model *m, const velri_tok_vocab *vocab,
+                                      const char *piece, size_t len, velri_tok_ids *out) {
+    return velri_tok_model_encode_piece_ex(m, vocab, piece, len, true, out);
 }
