@@ -277,10 +277,11 @@ typedef struct {
 
 typedef struct {
     bool enabled;
+    bool freq_mode;       /* True => on-the-fly frequency mode ([2, half] + [1, 2]) */
     uint32_t rotary_dim;  /* 0 => head_dim */
     velri_rope_mode mode; /* VELRI_ROPE_HALF (0) or VELRI_ROPE_INTERLEAVED (1) */
-    const char *cos_name; /* Required when enabled: shared cos table manifest name */
-    const char *sin_name; /* Required when enabled: shared sin table manifest name */
+    const char *cos_name; /* Required when enabled: shared cos/freq table manifest name */
+    const char *sin_name; /* Required when enabled: shared sin/meta table manifest name */
 } velri_rope_spec;
 
 typedef struct {

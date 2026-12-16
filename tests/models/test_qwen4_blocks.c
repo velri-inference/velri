@@ -399,9 +399,11 @@ static void run_synthetic_parity(velri_ctx *ctx, const char *label, const velri_
     CHECK_RC(velri_program_prepare(ctx, model, &popts, &prog), ctx, "prepare single-shot");
 
     /* Both fixtures are F32. Sum the independent source bank, selecting one input row,
-     * one PLE vector and top-k routed experts. The graph generates two RoPE pairs and
-     * the indexer's mean filter; none of those are in the source bank. */
-    size_t active = 2U * desc->rotary_dim + desc->indexer_head_dim * desc->indexer_compress_ratio;
+     * one PLE vector and top-k routed experts. The graph generates two on-the-fly RoPE
+     * frequency pairs (`[2, rotary_dim/2]` + `[1, 2]` meta each) and the indexer's mean
+     * filter; none of those are in the source bank. */
+    size_t active =
+        2U * (desc->rotary_dim + 2U) + desc->indexer_head_dim * desc->indexer_compress_ratio;
     for (size_t i = 0U; i < bank.count; ++i) {
         const char *name = bank.items[i].name;
         size_t elems = bank.items[i].elems;
@@ -510,11 +512,15 @@ int main(void) {
     char gpu_backend[32] = {0};
     const bool gpu = find_gpu_backend(ctx, gpu_backend);
 
-    const char *cpu_json = "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}";
-    char gpu_json[128] = {0};
+    const char *cpu_json =
+        "{\"model\":{\"store\":\"ram:0\",\"compute\":\"cpu:0\"},"
+        "\"kv-quantization\":{\"k-bits\":32,\"v-bits\":32}}";
+    char gpu_json[192] = {0};
     if (gpu) {
         snprintf(gpu_json, sizeof(gpu_json),
-                 "{\"model\":{\"store\":\"vram:0\",\"compute\":\"%s:0\"}}", gpu_backend);
+                 "{\"model\":{\"store\":\"vram:0\",\"compute\":\"%s:0\"},"
+                 "\"kv-quantization\":{\"k-bits\":32,\"v-bits\":32}}",
+                 gpu_backend);
     }
 
     /* 1. Model A (Full Qwen4-MoE + PLE + HC + GDN + QSA, 13 tokens > indexer_budget=8) */
@@ -530,11 +536,12 @@ int main(void) {
         printf("  [PASS] Model A CPU vs Vulkan max abs diff: %.2e (captured)\n", d_ag);
 
         /* Hybrid 3/4 GPU + layer-3 routed-experts on CPU (mirrors 37/40 GPU Qwen4-35B split!) */
-        char hybrid_json[256];
+        char hybrid_json[320];
         snprintf(hybrid_json, sizeof(hybrid_json),
                  "{\"model\":{\"store\":\"vram:0\",\"compute\":\"%s:0\","
                  "\"hidden-layers\":{\"3\":{\"moe\":{\"routed-experts\":"
-                 "{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}}}}}",
+                 "{\"store\":\"ram:0\",\"compute\":\"cpu:0\"}}}}},"
+                 "\"kv-quantization\":{\"k-bits\":32,\"v-bits\":32}}",
                  gpu_backend);
         float hyb_a[k_vocab];
         run_synthetic_parity(ctx, "Model A Hybrid (3/4 GPU + L3 CPU MoE)", &desc_a,

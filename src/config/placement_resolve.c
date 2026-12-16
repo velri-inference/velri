@@ -330,15 +330,40 @@ velri_status velri_placement_resolve(const velri_placement_plan *plan, const cha
     const size_t k_hl_len = sizeof(VELRI_SCOPE_HIDDEN_LAYERS) - 1U;
     bool in_hidden = (plen >= k_hl_len && memcmp(path, VELRI_SCOPE_HIDDEN_LAYERS, k_hl_len) == 0 &&
                       (plen == k_hl_len || path[k_hl_len] == '/'));
+    const bool is_idx_keys = (strcmp(path, VELRI_SCOPE_HL_INDEXER_KEYS) == 0);
+    int32_t matched_sel = -1;
     if (in_hidden && layer_idx >= 0) {
         for (uint32_t s = 0U; s < plan->cfg->num_selectors; ++s) {
             if (velri_cfg_selector_matches_layer(&plan->cfg->selectors[s], (uint32_t)layer_idx)) {
-                for (uint32_t p = 0U; p < num_prefixes; ++p) {
-                    apply_rule_cascade(find_rule(plan->cfg, path, prefix_lens[p], (int32_t)s), out,
-                                       &found);
-                }
+                matched_sel = (int32_t)s;
                 break;
             }
+        }
+    }
+    if (is_idx_keys) {
+        /* Sequence-length indexer key pool inherits `kv-cache.store` when neither `indexer.keys`
+         * nor `indexer` explicitly overrides `store`, keeping all O(max_ctx) caches colocated. */
+        static const char k_idx[] = VELRI_SCOPE_HL_INDEXER;
+        static const char k_kvc[] = VELRI_SCOPE_HL_KV_CACHE;
+        if (matched_sel >= 0) {
+            apply_rule_cascade(find_rule(plan->cfg, path, plen, matched_sel), out, &found);
+            apply_rule_cascade(find_rule(plan->cfg, k_idx, sizeof(k_idx) - 1U, matched_sel), out,
+                               &found);
+        }
+        apply_rule_cascade(find_rule(plan->cfg, path, plen, -1), out, &found);
+        apply_rule_cascade(find_rule(plan->cfg, k_idx, sizeof(k_idx) - 1U, -1), out, &found);
+        if (!found.store) {
+            if (matched_sel >= 0) {
+                apply_rule_cascade(find_rule(plan->cfg, k_kvc, sizeof(k_kvc) - 1U, matched_sel),
+                                   out, &found);
+            }
+            apply_rule_cascade(find_rule(plan->cfg, k_kvc, sizeof(k_kvc) - 1U, -1), out, &found);
+        }
+    }
+    if (matched_sel >= 0) {
+        for (uint32_t p = 0U; p < num_prefixes; ++p) {
+            apply_rule_cascade(find_rule(plan->cfg, path, prefix_lens[p], matched_sel), out,
+                               &found);
         }
     }
     for (uint32_t p = 0U; p < num_prefixes; ++p) {

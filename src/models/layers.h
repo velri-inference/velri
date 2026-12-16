@@ -42,6 +42,7 @@ typedef struct {
     float rope_local_theta;    /* 0.0f => same as rope_theta (dual local/global RoPE) */
     uint32_t rotary_dim;       /* 0 => head_dim */
     velri_rope_mode rope_mode; /* VELRI_ROPE_HALF (0) or VELRI_ROPE_INTERLEAVED (1) */
+    bool rope_freq_mode;       /* True => compact on-the-fly frequency mode (256 B instead of max_ctx table) */
     bool qkv_bias;             /* Optional Q/K/V projection bias (e.g. true for Qwen2, false for Llama) */
     bool o_bias;
     bool mlp_bias;
@@ -168,6 +169,11 @@ velri_status velri_fill_rope_tables(float *cos_out, float *sin_out, uint32_t max
 velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t max_ctx,
                                        uint32_t rotary_dim, float theta,
                                        const velri_rope_scaling_cfg *scaling);
+/* Populate compact on-the-fly RoPE double-float turns `freq_out[2, rotary_dim/2]` (hi, lo)
+ * and `meta_out[2]` (`{attn_factor, (float)pos_shift}`). */
+velri_status velri_fill_rope_freqs_ex(float *freq_out, float *meta_out, uint32_t max_ctx,
+                                      uint32_t rotary_dim, float theta,
+                                      const velri_rope_scaling_cfg *scaling, uint32_t pos_shift);
 
 /* Precomputed N-gram PLE hash parameters (built once at prepare/create; 0 B hot-path allocs). */
 enum { VELRI_MAX_NGRAM_SIZE = 16U };

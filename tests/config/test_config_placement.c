@@ -480,6 +480,29 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
         CHECK(!qr.store_is_disk && qr.store_spec.kind == VELRI_LOC_RAM,
               "indexer/keys resolves to ram:0");
 
+        /* When indexer.keys and indexer do not override store, indexer.keys inherits kv-cache.store. */
+        {
+            const char *inherit_json =
+                "{\"model\":{\"compute\":\"cpu:0\",\"store\":\"ram:0\","
+                "\"hidden-layers\":{\"attention\":{\"kv-cache\":{\"store\":\"ram:0\"}}}}}";
+            velri_engine_config icfg;
+            velri_engine_config_init(&icfg);
+            CHECK_OK(velri_engine_config_parse(inherit_json, strlen(inherit_json), &icfg, err,
+                                               sizeof(err)),
+                     "parse kv-cache inherit config");
+            velri_placement_plan iplan;
+            CHECK_OK(velri_placement_plan_bind(&icfg, ctx, cpu_dev, &iplan, err, sizeof(err)),
+                     "bind kv-cache inherit config");
+            velri_resolved_placement ir;
+            CHECK_OK(velri_placement_resolve(&iplan, "hidden-layers/attention/indexer/keys", 0, &ir,
+                                             err, sizeof(err)),
+                     "resolve inherited indexer/keys");
+            CHECK(!ir.store_is_disk && ir.store_spec.kind == VELRI_LOC_RAM &&
+                      strstr(ir.store_source, "kv-cache") != nullptr,
+                  "indexer/keys inherits kv-cache.store when unspecified");
+            velri_engine_config_destroy(&icfg);
+        }
+
         char qinspect[8192];
         size_t qn = velri_placement_format_inspect(&qplan, 4U, nullptr, qinspect, sizeof(qinspect));
         CHECK(qn > 0U && strstr(qinspect, "store=disk") != nullptr &&

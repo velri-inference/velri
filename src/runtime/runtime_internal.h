@@ -83,12 +83,16 @@ struct velri_program {
     float *auto_rope_cos;
     float *auto_rope_sin;
     size_t auto_rope_bytes;
+    size_t auto_rope_sin_bytes;
     float *auto_rope_local_cos;
     float *auto_rope_local_sin;
     size_t auto_rope_local_bytes;
+    size_t auto_rope_local_sin_bytes;
     float *auto_rope_shifted_cos;
     float *auto_rope_shifted_sin;
     size_t auto_rope_shifted_bytes;
+    size_t auto_rope_shifted_sin_bytes;
+    bool auto_rope_freq_mode;
     float *auto_qsa_mean_w;
     size_t auto_qsa_mean_bytes;
 

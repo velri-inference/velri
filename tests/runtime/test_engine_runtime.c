@@ -109,7 +109,7 @@ static void test_w8a8_model(bool tied) {
     CHECK_RC(velri_program_prepare(ctx, model, nullptr, &prog), "W8 prepare");
     velri_program_mem_report report;
     CHECK_RC(velri_program_memory_report(prog, &report), "W8 memory report");
-    const size_t norms_and_rope_row = 4U * sizeof(ones);
+    const size_t norms_and_rope_row = 4U * sizeof(ones) + 2U * sizeof(float);
     const size_t proj_bytes = 7U * (sizeof(zeros) + sizeof(ones));
     const size_t vocab_bytes = tied ? sizeof(embed) : sizeof(embed[0]) + sizeof(head) + sizeof(scale);
     CHECK(report.decode_active_weight_bytes == norms_and_rope_row + proj_bytes + vocab_bytes,

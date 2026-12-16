@@ -49,6 +49,7 @@ velri_tensor velri_layer_qsa(velri_model_builder *b, velri_tensor x, uint32_t la
         .o_bias = p->o_bias,
         .rope = {
             .enabled = true,
+            .freq_mode = p->rope_freq_mode,
             .rotary_dim = p->rotary_dim,
             .mode = p->rope_mode,
             .cos_name = VELRI_WEIGHT_ROPE_COS,

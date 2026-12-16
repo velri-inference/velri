@@ -105,7 +105,7 @@ static velri_rc program_resolve_limits(velri_program *prog, const velri_program_
         return VELRI_RC_ERR_INVALID;
     }
 
-    uint32_t chunk = 64U;
+    uint32_t chunk = 512U;
     if (opts && opts->prefill_chunk_size > 0U) {
         chunk = opts->prefill_chunk_size;
     } else {
@@ -357,6 +357,12 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
 
     const velri_model *m = prog->model;
     const velri_model_desc *d = &m->desc;
+    const bool has_custom_rope =
+        (velri_rt_model_find_weight(m, VELRI_WEIGHT_ROPE_COS) != nullptr) ||
+        (velri_rt_model_find_weight(m, VELRI_WEIGHT_ROPE_SIN) != nullptr);
+    const bool rope_freq_mode = m->arch_ops->policy->has_auto_rope && !has_custom_rope;
+    prog->auto_rope_freq_mode = rope_freq_mode;
+
     const velri_model_params mp = {
         .vocab_size = d->vocab_size,
         .max_position_embeddings = d->max_position_embeddings,
@@ -375,6 +381,7 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
         .rope_local_theta = d->rope_local_theta,
         .rotary_dim = d->rotary_dim,
         .rope_mode = m->vl_rope,
+        .rope_freq_mode = rope_freq_mode,
         .qkv_bias = d->qkv_bias,
         .o_bias = d->o_bias,
         .mlp_bias = d->mlp_bias,
@@ -535,11 +542,56 @@ static velri_rc ensure_auto_rope_pair(velri_program *prog, bool is_local) {
     float **pcos = is_local ? &prog->auto_rope_local_cos : &prog->auto_rope_cos;
     float **psin = is_local ? &prog->auto_rope_local_sin : &prog->auto_rope_sin;
     size_t *pbytes = is_local ? &prog->auto_rope_local_bytes : &prog->auto_rope_bytes;
+    size_t *psbytes = is_local ? &prog->auto_rope_local_sin_bytes : &prog->auto_rope_sin_bytes;
     if (*pcos && *psin) {
         return VELRI_RC_OK;
     }
     uint32_t half = prog->model->desc.rotary_dim / 2U;
-    if (half == 0U || (size_t)prog->max_ctx > SIZE_MAX / (size_t)half) {
+    if (half == 0U) {
+        velri_rt_ctx_set_error(prog->ctx, "program_prepare: invalid RoPE rotary_dim");
+        return VELRI_RC_ERR_INVALID;
+    }
+    const velri_model_desc *md = &prog->model->desc;
+    const float use_theta = (is_local && md->rope_local_theta > 0.0f) ? md->rope_local_theta
+                                                                       : md->rope_theta;
+    const velri_rope_scaling_cfg rsc = {
+        .type = is_local ? 0U : (uint32_t)md->rope_scaling_type,
+        .factor = md->rope_scaling_factor,
+        .low_freq_factor = md->rope_low_freq_factor,
+        .high_freq_factor = md->rope_high_freq_factor,
+        .original_max_pos = md->rope_original_max_pos,
+        .yarn_beta_fast = md->rope_yarn_beta_fast,
+        .yarn_beta_slow = md->rope_yarn_beta_slow,
+        .yarn_mscale = md->rope_yarn_mscale,
+    };
+
+    if (prog->auto_rope_freq_mode) {
+        size_t cbytes = 2U * (size_t)half * sizeof(float);
+        size_t sbytes = 2U * sizeof(float);
+        float *c = (float *)velri_os_aligned_alloc(64U, cbytes);
+        float *s = (float *)velri_os_aligned_alloc(64U, sbytes);
+        if (!c || !s) {
+            velri_os_aligned_free(c);
+            velri_os_aligned_free(s);
+            velri_rt_ctx_set_error(prog->ctx, "program_prepare: out of memory allocating RoPE freqs");
+            return VELRI_RC_ERR_NOMEM;
+        }
+        velri_status st = velri_fill_rope_freqs_ex(c, s, prog->max_ctx, md->rotary_dim, use_theta,
+                                                   is_local ? nullptr : &rsc, 0U);
+        if (st != VELRI_OK) {
+            velri_os_aligned_free(c);
+            velri_os_aligned_free(s);
+            velri_rt_ctx_set_error(prog->ctx, "program_prepare: failed generating RoPE freqs");
+            return velri_rt_rc_from_vl(st);
+        }
+        *pcos = c;
+        *psin = s;
+        *pbytes = cbytes;
+        *psbytes = sbytes;
+        return VELRI_RC_OK;
+    }
+
+    if ((size_t)prog->max_ctx > SIZE_MAX / (size_t)half) {
         velri_rt_ctx_set_error(prog->ctx, "program_prepare: RoPE table size overflow");
         return VELRI_RC_ERR_OVERFLOW;
     }
@@ -558,19 +610,6 @@ static velri_rc ensure_auto_rope_pair(velri_program *prog, bool is_local) {
                                "program_prepare: out of memory allocating auto RoPE tables");
         return VELRI_RC_ERR_NOMEM;
     }
-    const velri_model_desc *md = &prog->model->desc;
-    const float use_theta = (is_local && md->rope_local_theta > 0.0f) ? md->rope_local_theta
-                                                                       : md->rope_theta;
-    const velri_rope_scaling_cfg rsc = {
-        .type = is_local ? 0U : (uint32_t)md->rope_scaling_type,
-        .factor = md->rope_scaling_factor,
-        .low_freq_factor = md->rope_low_freq_factor,
-        .high_freq_factor = md->rope_high_freq_factor,
-        .original_max_pos = md->rope_original_max_pos,
-        .yarn_beta_fast = md->rope_yarn_beta_fast,
-        .yarn_beta_slow = md->rope_yarn_beta_slow,
-        .yarn_mscale = md->rope_yarn_mscale,
-    };
     velri_status st = velri_fill_rope_tables_ex(c, s, prog->max_ctx, md->rotary_dim, use_theta,
                                                 is_local ? nullptr : &rsc);
     if (st != VELRI_OK) {
@@ -582,6 +621,7 @@ static velri_rc ensure_auto_rope_pair(velri_program *prog, bool is_local) {
     *pcos = c;
     *psin = s;
     *pbytes = bytes;
+    *psbytes = bytes;
     return VELRI_RC_OK;
 }
 
@@ -593,10 +633,30 @@ static velri_rc ensure_auto_rope_shifted_pair(velri_program *prog) {
     if (rc != VELRI_RC_OK) {
         return rc;
     }
-    const size_t bytes = prog->auto_rope_bytes;
     const uint32_t half = prog->model->desc.rotary_dim / 2U;
     const uint32_t comp = prog->model->desc.indexer_compress_ratio;
     const uint32_t shift = (comp > 1U) ? (comp - 1U) : 0U;
+    if (prog->auto_rope_freq_mode) {
+        const size_t cbytes = prog->auto_rope_bytes;
+        const size_t sbytes = prog->auto_rope_sin_bytes;
+        float *sc = (float *)velri_os_aligned_alloc(64U, cbytes);
+        float *ss = (float *)velri_os_aligned_alloc(64U, sbytes);
+        if (!sc || !ss) {
+            velri_os_aligned_free(sc);
+            velri_os_aligned_free(ss);
+            velri_rt_ctx_set_error(prog->ctx, "program_prepare: out of memory allocating shifted RoPE");
+            return VELRI_RC_ERR_NOMEM;
+        }
+        memcpy(sc, prog->auto_rope_cos, cbytes);
+        ss[0] = prog->auto_rope_sin[0];
+        ss[1] = (float)shift;
+        prog->auto_rope_shifted_cos = sc;
+        prog->auto_rope_shifted_sin = ss;
+        prog->auto_rope_shifted_bytes = cbytes;
+        prog->auto_rope_shifted_sin_bytes = sbytes;
+        return VELRI_RC_OK;
+    }
+    const size_t bytes = prog->auto_rope_bytes;
     float *sc = (float *)velri_os_aligned_alloc(64U, bytes);
     float *ss = (float *)velri_os_aligned_alloc(64U, bytes);
     if (!sc || !ss) {
@@ -615,6 +675,7 @@ static velri_rc ensure_auto_rope_shifted_pair(velri_program *prog) {
     prog->auto_rope_shifted_cos = sc;
     prog->auto_rope_shifted_sin = ss;
     prog->auto_rope_shifted_bytes = bytes;
+    prog->auto_rope_shifted_sin_bytes = bytes;
     return VELRI_RC_OK;
 }
 
@@ -1489,7 +1550,7 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                 }
                 ptr = is_scos ? (const void *)prog->auto_rope_shifted_cos
                               : (const void *)prog->auto_rope_shifted_sin;
-                bytes = prog->auto_rope_shifted_bytes;
+                bytes = is_scos ? prog->auto_rope_shifted_bytes : prog->auto_rope_shifted_sin_bytes;
                 is_auto_rope = true;
             } else {
                 bool is_cos = (strcmp(lookup, VELRI_WEIGHT_ROPE_COS) == 0);
@@ -1506,7 +1567,9 @@ static velri_rc bind_program_weights(velri_program *prog, void *early_stream,
                                           : (const void *)prog->auto_rope_local_sin)
                                : (is_cos ? (const void *)prog->auto_rope_cos
                                          : (const void *)prog->auto_rope_sin);
-                bytes = is_local ? prog->auto_rope_local_bytes : prog->auto_rope_bytes;
+                bytes = is_local
+                            ? (is_lcos ? prog->auto_rope_local_bytes : prog->auto_rope_local_sin_bytes)
+                            : (is_cos ? prog->auto_rope_bytes : prog->auto_rope_sin_bytes);
                 is_auto_rope = true;
             }
         } else if (prog->model->format_vt && prog->model->format_reader &&
@@ -1844,7 +1907,9 @@ static velri_rc compute_program_memory_report(velri_program *prog) {
                 /* Fractional sizes are estimates for mixed-width expert banks. */
                 logical = (size_t)((double)logical * ((double)e->active_parts / (double)e->total_parts));
             } else if (is_auto_rope_weight_name(source) && strcmp(source, VELRI_WEIGHT_QSA_MEAN_W) != 0) {
-                logical /= e->dims[0];
+                if (!prog->auto_rope_freq_mode) {
+                    logical /= e->dims[0];
+                }
             }
             out->decode_active_weight_bytes =
                 velri_rt_sat_add_size(out->decode_active_weight_bytes, logical);

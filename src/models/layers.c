@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 velri_tensor velri_layer_embedding(velri_model_builder *b, const velri_model_params *p,
                                    const char *token_weight, const char *pos_weight) {
@@ -90,6 +91,7 @@ velri_tensor velri_layers_pre_norm_repeat(velri_model_builder *b, velri_tensor x
             .f16_kv = p->f16_kv,
             .rope = {
                 .enabled = desc->has_rope,
+                .freq_mode = p->rope_freq_mode,
                 .rotary_dim = p->rotary_dim,
                 .mode = p->rope_mode,
                 .cos_name = VELRI_WEIGHT_ROPE_COS,
@@ -339,10 +341,11 @@ velri_tensor velri_layer_lm_head(velri_model_builder *b, velri_tensor x, const v
     return velri_block_lm_head(b, x, &spec);
 }
 
-velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t max_ctx,
-                                       uint32_t rotary_dim, float theta,
-                                       const velri_rope_scaling_cfg *scaling) {
-    if (!cos_out || !sin_out || max_ctx == 0U || rotary_dim == 0U || (rotary_dim & 1U) != 0U) {
+static velri_status compute_rope_inv_freq(uint32_t max_ctx, uint32_t rotary_dim, float theta,
+                                          const velri_rope_scaling_cfg *scaling, double *inv_freq,
+                                          double *out_attn_factor) {
+    if (max_ctx == 0U || rotary_dim == 0U || (rotary_dim & 1U) != 0U || !inv_freq ||
+        !out_attn_factor) {
         return VELRI_ERR_INVALID;
     }
     if (theta != 0.0f && (!(theta > 0.0f) || !isfinite(theta))) {
@@ -382,20 +385,6 @@ velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t 
 
     double base = (theta == 0.0f) ? 10000.0 : (double)theta;
     uint32_t half = rotary_dim / 2U;
-    if ((size_t)max_ctx > SIZE_MAX / (size_t)half) {
-        return VELRI_ERR_OVERFLOW;
-    }
-
-    /* Hoist inv_freq[0..half-1] out of the position loop (O(rotary_dim) pow() calls instead of
-     * O(max_ctx * rotary_dim), avoiding ~8.4M pow() calls at 128k context). */
-    double stack_inv[256];
-    double *inv_freq = stack_inv;
-    if (half > (uint32_t)(sizeof(stack_inv) / sizeof(stack_inv[0]))) {
-        inv_freq = (double *)malloc((size_t)half * sizeof(double));
-        if (!inv_freq) {
-            return VELRI_ERR_NOMEM;
-        }
-    }
     const double two_pi = 6.283185307179586476925286766559;
     const double low_wavelen = (sc_type == 2U) ? (sc_orig / sc_low) : 0.0;
     const double high_wavelen = (sc_type == 2U) ? (sc_orig / sc_high) : 0.0;
@@ -445,20 +434,81 @@ velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t 
         }
         inv_freq[i] = f;
     }
+    *out_attn_factor = attn_factor;
+    return VELRI_OK;
+}
 
-    for (uint32_t pos = 0U; pos < max_ctx; ++pos) {
-        size_t row = (size_t)pos * (size_t)half;
-        double dpos = (double)pos;
+velri_status velri_fill_rope_freqs_ex(float *freq_out, float *meta_out, uint32_t max_ctx,
+                                      uint32_t rotary_dim, float theta,
+                                      const velri_rope_scaling_cfg *scaling, uint32_t pos_shift) {
+    if (!freq_out || !meta_out || max_ctx == 0U || rotary_dim == 0U || (rotary_dim & 1U) != 0U) {
+        return VELRI_ERR_INVALID;
+    }
+    const uint32_t half = rotary_dim / 2U;
+    double stack_inv[256];
+    double *inv_freq = stack_inv;
+    if (half > (uint32_t)(sizeof(stack_inv) / sizeof(stack_inv[0]))) {
+        inv_freq = (double *)malloc((size_t)half * sizeof(double));
+        if (!inv_freq) return VELRI_ERR_NOMEM;
+    }
+    double attn_factor = 1.0;
+    velri_status st =
+        compute_rope_inv_freq(max_ctx, rotary_dim, theta, scaling, inv_freq, &attn_factor);
+    if (st == VELRI_OK) {
+        const double inv_two_pi = 1.0 / 6.283185307179586476925286766559;
         for (uint32_t i = 0U; i < half; ++i) {
-            double angle = dpos * inv_freq[i];
-            cos_out[row + i] = (float)(cos(angle) * attn_factor);
-            sin_out[row + i] = (float)(sin(angle) * attn_factor);
+            double turns = inv_freq[i] * inv_two_pi;
+            float tf = (float)turns;
+            uint32_t bits = 0U;
+            memcpy(&bits, &tf, sizeof(bits));
+            bits &= 0xFFFFF000U;
+            float hi = 0.0f;
+            memcpy(&hi, &bits, sizeof(hi));
+            float lo = (float)(turns - (double)hi);
+            freq_out[i] = hi;
+            freq_out[(size_t)half + i] = lo;
+        }
+        meta_out[0] = (float)attn_factor;
+        meta_out[1] = (float)pos_shift;
+    }
+    if (inv_freq != stack_inv) free(inv_freq);
+    return st;
+}
+
+velri_status velri_fill_rope_tables_ex(float *cos_out, float *sin_out, uint32_t max_ctx,
+                                       uint32_t rotary_dim, float theta,
+                                       const velri_rope_scaling_cfg *scaling) {
+    if (!cos_out || !sin_out || max_ctx == 0U || rotary_dim == 0U || (rotary_dim & 1U) != 0U) {
+        return VELRI_ERR_INVALID;
+    }
+    uint32_t half = rotary_dim / 2U;
+    if ((size_t)max_ctx > SIZE_MAX / (size_t)half) {
+        return VELRI_ERR_OVERFLOW;
+    }
+    double stack_inv[256];
+    double *inv_freq = stack_inv;
+    if (half > (uint32_t)(sizeof(stack_inv) / sizeof(stack_inv[0]))) {
+        inv_freq = (double *)malloc((size_t)half * sizeof(double));
+        if (!inv_freq) return VELRI_ERR_NOMEM;
+    }
+    double attn_factor = 1.0;
+    velri_status st =
+        compute_rope_inv_freq(max_ctx, rotary_dim, theta, scaling, inv_freq, &attn_factor);
+    if (st == VELRI_OK) {
+        for (uint32_t pos = 0U; pos < max_ctx; ++pos) {
+            size_t row = (size_t)pos * (size_t)half;
+            double dpos = (double)pos;
+            for (uint32_t i = 0U; i < half; ++i) {
+                double angle = dpos * inv_freq[i];
+                cos_out[row + i] = (float)(cos(angle) * attn_factor);
+                sin_out[row + i] = (float)(sin(angle) * attn_factor);
+            }
         }
     }
     if (inv_freq != stack_inv) {
         free(inv_freq);
     }
-    return VELRI_OK;
+    return st;
 }
 
 velri_status velri_fill_rope_tables(float *cos_out, float *sin_out, uint32_t max_ctx,
