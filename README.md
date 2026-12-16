@@ -1,24 +1,35 @@
 # Velri — Native C23 LLM Inference Engine (CPU + Vulkan)
 
-**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/README.md)** · **[Русский](docs/RU/README.md)** · **[Velri-lib](https://github.com/velri-inference/velri-lib)** · **[VTQ Quantization](https://github.com/velri-inference/vtq-research)** · **[llms.txt](llms.txt)** · **License: [MIT](LICENSE)**
+**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/README.md)** · **[Русский](docs/RU/README.md)** · **[Velri-lib](velri-lib/README.md)** · **License: [MIT](LICENSE)**
 
-**Velri** is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large models whose weights exceed GPU VRAM through explicit memory planning and CPU+GPU offloading. Written in **C23** behind a public **C23 API**, Velri pairs portable multi-ISA **C23 CPU kernels** (x86-64 AVX2, AVX-512 / VNNI, ARM64, RISC-V 64) with ahead-of-time compiled **GLSL 460 → Vulkan 1.3 / SPIR-V 1.6** compute shaders — with **zero Python, PyTorch, CUDA, LLVM, or shader compiler dependencies at runtime**.
+**Velri** (`v0.2.0`) is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large dense, hybrid, and Mixture-of-Experts models whose weights exceed GPU VRAM through explicit memory planning, CPU+GPU offloading, and zero-copy NVMe `store: "disk"` streaming. Written in **C23** behind a public **C23 API**, Velri pairs portable multi-ISA **C23 CPU kernels** (x86-64 AVX2, AVX-512 / VNNI / BF16, ARM64, RISC-V 64) with ahead-of-time compiled **GLSL 460 → Vulkan 1.3 / SPIR-V 1.6** compute shaders — with **zero Python, PyTorch, CUDA, LLVM, or shader compiler dependencies at runtime**.
 
 ---
 
 ## Velri Ecosystem
 
-| Repository | Role | Key Technologies |
+| Component | Role | Key Technologies |
 | :--- | :--- | :--- |
-| **[velri-inference/velri](https://github.com/velri-inference/velri)** *(this repo)* | Inference engine, model composition, placement planner, and C23 runtime (`Context`, `Model`, `Program`, `Session`) | C23, cascading JSON placement, GPT-2 / Llama / Qwen2 runtime |
-| **[velri-inference/velri-lib](https://github.com/velri-inference/velri-lib)** *(also in [`velri-lib/`](velri-lib/))* | Standalone C23 computation library (`VelriLib::velri`) — tensor views, liveness scratch planner, graphs, and backends | 59 multi-ISA C23 CPU kernels (`base`/`avx2`/`avx512` + `vdpbf16ps` BF16 + VNNI W8A8), 117 Vulkan 1.3 GLSL 460 → SPIR-V 1.6 shaders (`CoopMat`, FlashAttention-2) |
-| **[velri-inference/vtq-research](https://github.com/velri-inference/vtq-research)** | **VTQ** (*Velri Trellis Quant*, `.vtq` v2) hardware-co-designed `16×256` trellis weight quantization (`1.5–6.0 bpw`) | Tail-biting Ungerboeck TCQ, Outer-DCT rotation, multi-ISA C23 (`base`/`avx2`/`avx512`, up to `2.99 TFLOPS`) & 0-scratch Vulkan CoopMat F16 (`36/36` KLD wins vs EXL3 & GGUF) |
+| **`velri_engine`** (`include/velri/`, `src/`) | Inference engine, reusable model blocks (`src/blocks/`), cascading JSON placement, tokenizer, format plugins, and C23 runtime (`Context`, `Model`, `Program`, `Session`, `BatchEngine`) | C23, `GPT-2` / `Llama` / `Qwen2-3` / `Gemma 2-3` / `Qwen4` (`GDN` + `QSA` + `MoE` + `HC` + `PLE`), EXL3 multi-shard safetensors plugin, `store: "disk"` NVMe streaming, default F16 KV cache & on-the-fly `1M+` ctx RoPE |
+| **[`velri-lib`](velri-lib/)** (`VelriLib::velri`, `v0.7.0`) | Standalone C23 tensor, graph, planner & compute library (`<velri_lib/velri_lib.h>`) | 20 pure MatOps + `VELRI_OP_CUSTOM`, 15 semantic regions, 9 multi-ISA C23 CPU kernel TUs (`base`/`avx2`/`avx512` + `vdpbf16ps` BF16 + VNNI W8A8), **172** Vulkan 1.3 GLSL 460 → SPIR-V 1.6 shaders (`CoopMat`, FlashAttention-2, Split-KV, streaming `SPARSE_INDEX_TOPK`, captured command replay) |
+| **`velri` & `velri_oai`** (`apps/`) | UNIX CLI (`velri serve`, `velri inspect`) and zero-dependency OpenAI-compatible HTTP/1.1 + SSE server | HF-compatible Jinja2 chat templates, trust-aware anti-injection `velri_tokenize`, `<think>` → `reasoning_content`, `<tool_call>` → `tool_calls` (JSON + Qwen4 XML), KV prefix caching, continuous paged-KV batching |
 
 ---
 
 ## Verified Benchmarks
 
-### Stage 10 End-to-End Session Roofline (`bench_session --roofline`, RTX 5070 Ti & Ryzen 9 9950X)
+### Live `Qwen4-35B-A3B` EXL3 (`3.17 bpw`) at **`1,048,576` (1M) Context** (`velri serve`, RTX 5070 Ti 16 GB)
+
+Config: `max_ctx = 1,048,576`, `prefill-chunk-size = 512` (default), F16 KV cache + F16 QSA indexer keys (`store: "ram:0"`), `input-layer` & `ple.table` (`21.19 GiB`) streamed from NVMe (`store: "disk"`), on-the-fly `freq_mode` RoPE (`528 B`), streaming `O(1)` `VELRI_REGION_SPARSE_INDEX_TOPK`:
+
+| Metric | Value | Notes |
+| :--- | :---: | :--- |
+| **Planned `vulkan:0` VRAM** | **`13.66 GiB`** | `weights = 13.52 GiB`, `state = 63.1 MiB`, `scratch = 64.1 MiB`, `io/ovh = 11.8 MiB` |
+| **Live `nvidia-smi` VRAM** | **`15,432 / 16,303 MiB`** | `871 MiB` free headroom at `1M` context (zero PCIe weight swap) |
+| **Prefill (`711` tok)** | **`3,916 tok/s`** | `TTFT = 181.6 ms` (`2,869 tok/s` at `262` tok; `971 tok/s` at `35` tok) |
+| **Decode (RAM KV + Disk PLE/Embed)** | **`111–134 tok/s`** | With `<think>` → `reasoning_content` & `<tool_call>` → `tool_calls` active |
+
+### Dense End-to-End Session Roofline (`bench_session --roofline`, RTX 5070 Ti & Ryzen 9 9950X)
 
 Measured against live hardware ceilings calibrated before each run (`STREAM Read/Copy` for decode, per-dtype `GEMM` for prefill; `0 B` hot-path allocations, exact trajectory hashes verified):
 
@@ -27,8 +38,8 @@ Measured against live hardware ceilings calibrated before each run (`STREAM Read
 | **GPT-2-XL 1.5B F32** (`p128–p512`) | **Vulkan 1.3** (RTX 5070 Ti) | **`8.74–9.21 ms`** (`114 tok/s`, **`90.4%–90.7%`**) | `15.2–19.1 TFLOPS` (`78.5%` at `p512`) |
 | **GPT-2-XL 1.5B F32** (`p64–p512`) | **CPU 16t** (Ryzen 9 9950X) | **`94.4–99.1 ms`** (`66.1–66.5 GB/s`, **`93.2%–99.1%`**) | **`3.65 TFLOPS`** (**`92.4%`** at `p512`) |
 | **Large Llama F32** (`ctx 64–2048`) | **Vulkan 1.3** / **CPU 16t** | **`95.8%–99.6%`** / **`99.5%–101.5%`** | **`28.1 TF`** (`115.8%`) / **`4.40 TF`** (`102.5%`) |
-| **Large Llama F16** (`--f16-matmul` on VK) | **Vulkan 1.3** / **CPU 16t** | **`94.5%–97.3%`** / **`97.5%–102.7%`** | **`75.0 TF`** (**`93.6%`**) / **`4.71 TF`** (`107.2%`) |
-| **Large Llama BF16** (`--f16-matmul` on VK) | **Vulkan 1.3** / **CPU 16t** | **`94.0%–97.4%`** / **`94.1%–101.2%`** | **`72.5 TF`** (**`91.1%`**) / **`4.63 TF`** (`104.7%`) |
+| **Large Llama F16** (`prefill-matmul-bits=16`) | **Vulkan 1.3** / **CPU 16t** | **`94.5%–97.3%`** / **`97.5%–102.7%`** | **`75.0 TF`** (**`93.6%`**) / **`4.71 TF`** (`107.2%`) |
+| **Large Llama BF16** (`prefill-matmul-bits=16`) | **Vulkan 1.3** / **CPU 16t** | **`94.0%–97.4%`** / **`94.1%–101.2%`** | **`72.5 TF`** (**`91.1%`**) / **`4.63 TF`** (`104.7%`) |
 | **Large Llama W8A8** (`ctx 64–2048`) | **Vulkan 1.3** / **CPU 16t** | **`87.0%–91.7%`** (`977 tok/s`) / **`90.9%–100.2%`** | **`158.7 TF`** (`110.6k tok/s`) / **`12.8 TF`** |
 
 ### Dense Kernel Roofline (`Velri-lib`, Ryzen 9 9950X 16c & RTX 5070 Ti)
@@ -46,7 +57,7 @@ Measured via `bench_cpu --workers 16` (`1024×4096×4096` GEMM and cold-DRAM GEM
 
 ### End-to-End 64-Token Decode (`TinyLlama-1.1B-Chat-v1.0`, W8A8, `batch=1`)
 
-Single request after a 128-token prompt, 64 dependent greedy decode steps through the public `velri_session_step` API (mean of 3 interleaved processes per backend; full methodology and SHA-256 artifacts in **[English](docs/performance/decode64/README.EN.md)** · **[Русский](docs/performance/decode64/README.md)**):
+Full methodology and SHA-256 artifacts in **[English](docs/performance/decode64/README.EN.md)** · **[Русский](docs/performance/decode64/README.md)**:
 
 | Backend | Hardware | 64-Token Time | Decode Speed | W8A8 Projection Ceiling Share |
 | :--- | :--- | :---: | :---: | :---: |
@@ -56,20 +67,20 @@ Single request after a 128-token prompt, 64 dependent greedy decode steps throug
 
 ---
 
-## Current Status
+## Current Capabilities
 
-- **`VelriLib::velri` (v0.7.0) is implemented and verified in [`velri-lib/`](velri-lib/):**
-  - Modular Lego-brick architecture (`-DVELRI_BACKENDS="cpu;vulkan"`, verified down to zero-backend builds by `tools/check_architecture.py` and `test_core_contract`): pure MatOps (`ops/`) + sanctioned `VELRI_OP_CUSTOM`, graph builder and region emitters (`builder.h`, `velri_region_sdpa`), liveness scratch planner, UMA-aware memory report, plan-shared weights (`velri_plan_bind_weight_host` and `velri_plan_bind_weight_stream`), `velri_ext_op_desc` custom-op plugin ABI, device-resident state with explicit host sync, and independent concurrent execution slots.
-  - Native multi-ISA C23 CPU kernels (portable base, x86-64 AVX2/AVX-512, ARM64, RISC-V 64) and AOT GLSL 460 → Vulkan 1.3 / SPIR-V 1.6 shaders (`glslc`/`glslangValidator` + `spirv-val` with `CoopMat`, FlashAttention-2, Split-K/Split-KV, and a 4×16 MiB write-combined async upload ring), verified by `test_kernels` ([Kernels](velri-lib/docs/EN/kernels.md)).
-- **Velri Engine (`velri_engine`) is implemented and verified:**
-  - Public C23 runtime ([`include/velri/velri.h`](include/velri/velri.h)): `Context`, `Model`, single- and dual-plan `Program` (with live prepare progress callbacks and `inspect`), `Session`, `BatchEngine`, lock-free `Cancel`, zero-alloc sampler, engine-internal reusable blocks & named placement builder (`src/blocks/`), and cascading JSON placement configs ([`examples/serve-dense.json`](examples/serve-dense.json); aspirational target schemas in [`examples/target-schema/`](examples/target-schema/)).
-  - Self-contained `.vtq` v2 container reader (multi-shard dense F32/F16/BF16/W8A8 + `vtq.trellis_16x256` ExtOp plugin with single-source multi-ISA C23 CPU kernels [`base`/`avx2`/`avx512`, up to `2.99 TFLOPS`] and `0 B` VRAM scratch Vulkan CoopMat F16 tile-dequantization prefill), double-buffered `2×16 MiB` `O_DIRECT` disk-to-VRAM weight streaming with sequential offset sorting and page-cache eviction (`~5.6 GB/s` cold NVMe on GPT-2 XL F32), spec-compliant pure-C23 tokenizer (`BPE`, `Unigram`, `WordPiece`, `WordLevel`, SentencePiece `.model`, `tiktoken`, HF `tokenizer.json` via vendored Oniguruma + utf8proc; `0` mismatches vs HF `tokenizers` across 40 tokenizers), and GPT-2 / Llama / Qwen2 models.
-- **Standalone Apps (`apps/`) are implemented and verified:**
-  - **`apps/oai/` (`velri_oai`):** zero-dependency OpenAI-compatible HTTP/1.1 + SSE server library (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, CORS, UTF-8 safe streaming, stop sequences, O(delta) session & O(1) LRU paged-KV prefix reuse with `prompt_tokens_details.cached_tokens`, shared paged-KV continuous batching when `max-concurrent-requests > 1`, client-disconnect cancellation, and per-request Prefill/Decode timings).
-  - **`apps/cli/` (`velri`):** UNIX-style CLI with `velri serve` and `velri inspect` (`stdout`/`stderr` separation, `-c -` stdin config, live weight-load progress bar, Model Load Graph, server/hardware dashboard, `inspect --json`, and per-request Prefill/Decode speed logs).
-- **Stage 11 — Modern Complex Architectures & Disk Offloading (implemented & verified):**
-  - Composable, model-agnostic building blocks (`src/blocks/`) and reusable hybrid layers (`src/models/layers/{gdn_layer,qsa_layer}.c`) over 20 pure MatOps + `VELRI_OP_CUSTOM`: **GatedDeltaNet (GDN)** linear-attention recurrence, **Mixture-of-Experts (MoE)** with packed VTQ routed experts (`vtq.moe_trellis_16x256`, `0 B` VRAM scratch) + shared expert, **Qwen Sparse Attention (QSA)** indexer & sparse SDPA, **Hyper-Connections**, optional **Per-Layer N-gram Embeddings (PLE)**, and zero-copy **`store: "disk"`** NVMe row-streaming (`0 B` RAM/VRAM allocation for multi-gigabyte tables). Verified end-to-end on **Qwen4** (`qwen4_moe` / `qwen4`, 113-line [qwen4.c](src/models/arch/qwen4.c)), including live 35B-A3B inference on **[Vemloir/Qwen4-35B-A3B-VTQ](https://huggingface.co/Vemloir/Qwen4-35B-A3B-VTQ)** (roofline optimization pass next).
-- The earlier handwritten C23/SIMD CPU backend and deprecated `VelriLib::cpu_linear` target are preserved for reference on branch `archive/c23-cpu-legacy`. Next architecture and serving milestones live in [Roadmap](docs/EN/roadmap.md).
+- **`VelriLib::velri` (`v0.7.0`) in [`velri-lib/`](velri-lib/):**
+  - Modular Lego-brick architecture (`-DVELRI_BACKENDS="cpu;vulkan"`, verified down to `""` zero-backend builds by `tools/check_architecture.py` and `test_core_contract`): **20 pure MatOps** + sanctioned `VELRI_OP_CUSTOM`, **15 semantic region emitters** (including `VELRI_REGION_SDPA`, `VELRI_REGION_SPARSE_INDEX_TOPK`, `VELRI_REGION_STREAM_MIX`, `VELRI_REGION_RECURRENT_GATE`, `VELRI_REGION_CONV1D_ACT`, `VELRI_REGION_GATED_RMSNORM`), liveness scratch planner, UMA-aware memory report, plan-shared weights, `velri_ext_op_desc` plugin ABI, device-resident state with UVA/ReBAR zero-copy host-KV support, and concurrent isolated execution slots (`0 B` hot-path allocations).
+  - **CPU backend (`src/backend/cpu/`):** 9 portable multi-ISA C23 kernel TUs (`base`/`avx2`/`avx512`, plus `vdpbf16ps` BF16 and VNNI W8A8), persistent physical-core-pinned `velri_pool`, streaming `SPARSE_INDEX_TOPK`, and on-the-fly `freq_mode` RoPE.
+  - **Vulkan backend (`src/backend/vulkan/`):** **172** `spirv-val`-verified GLSL 460 → SPIR-V 1.6 compute pipelines (`69` single-source C23/GLSL `vk_abi_types.h` structs), `VK_KHR_cooperative_matrix`, FlashAttention-2, Split-KV decode, persistent captured decode command buffers, streaming `O(1)` `sparse_index_topk.comp` with adaptive Split-K, and FMA-free 12-bit exact on-the-fly RoPE supporting `1M+` contexts across all Vulkan GPUs (including `llvmpipe`).
+- **Velri Engine (`velri_engine`, `v0.2.0`):**
+  - Public C23 runtime ([`include/velri/velri.h`](include/velri/velri.h)): `Context`, `Model`, split decode/prefill `Program` (shared weights & state, live progress callbacks, `inspect`, default F16 KV cache, default `prefill-chunk-size = 512`, automatic `indexer.keys` → `kv-cache.store` inheritance, auto on-the-fly `freq_mode` RoPE), `Session`, `BatchEngine`, lock-free `Cancel`, and zero-alloc sampler.
+  - **Plug-in weight formats (`src/formats/<name>/`):** auto-discovered one-directory format contract with built-in **EXL3** multi-shard `.safetensors` plugin (`src/formats/exl3/`: `2–8 bpw` trellis quantization with `H256` Hadamard rotation, **24** Vulkan CoopMat/decode shaders, multi-ISA C23 CPU kernels `base`/`avx2`/`avx512`/`avx512vnni`, packed routed MoE, fused gated projections, quantized ring `embed_tokens`, `store: "disk"` NVMe row streaming, and mandatory pure-MatOp fallback via `materialize_weight`).
+  - **Model architectures (`src/models/arch/`):** `GPT-2`, `Llama` (`Llama 2/3`, `Mistral`, `Qwen2/2.5/3`), `Gemma` (`Gemma 2/3`), and `Qwen4` (`qwen4` dense & `qwen4_moe` combining `GatedDeltaNet`, `Qwen Sparse Attention`, `MoE`, `Hyper-Connections`, and disk-streamed `PLE`).
+  - **Spec-compliant pure-C23 tokenizer (`src/tokenizer/`):** `BPE`, Viterbi `Unigram`, `WordPiece`, `WordLevel`, SentencePiece `.model`, `tiktoken`, and HuggingFace `tokenizer.json` via vendored pure-C Oniguruma + utf8proc (`0` mismatches vs HF `tokenizers` across 40 tokenizers), with trust-span `velri_tokenize` preventing special-token injection.
+- **Standalone Applications (`apps/`):**
+  - **`apps/oai/` (`velri_oai`):** zero-dependency OpenAI-compatible HTTP/1.1 + SSE server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/tokenize`, `/detokenize`, `/health`), full HF-compatible Jinja2 chat template engine (`9` real HF templates verified byte-identically against Python `jinja2`), `<think>...</think>` → `reasoning_content`, `<tool_call>...</tool_call>` → `tool_calls` (both JSON and Qwen4 XML formats, sync + SSE, `finish_reason: "tool_calls"`), KV prefix reuse (`prompt_tokens_details.cached_tokens`), paged-KV continuous batching, and client-disconnect cancellation.
+  - **`apps/cli/` (`velri`):** UNIX-style CLI with `velri serve` and `velri inspect` (`stdout`/`stderr` separation, `-c -` stdin config, live weight-load progress bar, load timings, hardware dashboard, `inspect --json`, and per-request Prefill/Decode logs).
 
 ---
 
@@ -83,27 +94,26 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-`glslc` / `glslangValidator` are build-time AOT tools only (zero shader-compiler or LLVM runtime dependency). Omit `vulkan` (`-DVELRI_BACKENDS="cpu"`) for a pure C23 CPU build with zero Vulkan SDK or shader-compiler dependencies, or pass `-DVELRI_BUILD_BENCHMARKS=ON` to build `bench_session`, `bench_cpu`, and `bench_vulkan`. For standalone library builds, cross-compilation (Android, Windows, ARM64, RISC-V 64), and package installation, see [velri-lib/README.md](velri-lib/README.md).
+`glslc` / `glslangValidator` are build-time AOT tools only (zero shader-compiler or LLVM runtime dependency). Omit `vulkan` (`-DVELRI_BACKENDS="cpu"`) for a pure C23 CPU build with zero Vulkan SDK or shader-compiler dependencies, or pass `-DVELRI_BUILD_BENCHMARKS=ON` to build `bench_session`, `bench_exl3`, `bench_cpu`, and `bench_vulkan`. For standalone library builds, cross-compilation (Android, Windows, ARM64, RISC-V 64), and package installation, see [velri-lib/README.md](velri-lib/README.md).
 
 Run the UNIX CLI and OpenAI-compatible server directly after building:
 
 ```sh
 ./build/velri inspect                          # list devices (or --json)
-./build/velri inspect -c config.json --json    # inspect placement & memory plan
+./build/velri inspect -c config.json --json    # inspect placement & memory plan (dry-run)
 ./build/velri serve -c config.json             # start OpenAI HTTP/SSE server
 ```
-
-With benchmarks enabled, `build/bench_session cpu 16 --roofline` or `build/bench_session vulkan --roofline` (add `--f16-matmul` for F16/BF16 CoopMat prefill) calibrates physical STREAM/GEMM ceilings and reports end-to-end prefill/decode `%` of ceiling, `GB/s`, `TFLOPS`, and scratch arena sizes. To benchmark a real checkpoint, convert a HuggingFace safetensors directory with `python3 tools/convert_to_vtq.py SNAPSHOT model.vtq --dtype w8a8` (NumPy required), then run `build/bench_session cpu 16 --roofline --weights model.vtq` or `build/bench_session vulkan --roofline --weights model.vtq`. See the [measurement protocol](tools/decode64-method.md) and the 9950X / RTX 5070 Ti results ([English](docs/performance/decode64/README.EN.md) · [Русский](docs/performance/decode64/README.md)).
 
 ---
 
 ## Design Principles
 
-- **Portable kernels without runtime compilers:** `velri-lib` shares cross-language math constants (`velri-lib/src/math/math_constants.h`) across multi-ISA C23 CPU kernels (`base`/`avx2`/`avx512`, plus `vdpbf16ps` BF16 folded into `kernels/linear.c` and VNNI W8A8) and AOT-compiled GLSL 460 → SPIR-V 1.6 Vulkan compute shaders (`vk_abi_types.h` single-source C23/GLSL ABI) — zero compiler at runtime (while the engine's optional `vtq.trellis_16x256` format plugin pairs a single-source multi-ISA C23 CPU kernel [`base`/`avx2`/`avx512`] with `0 B` scratch GLSL 460 SPIR-V GPU kernels sharing `vtq_trellis_constants.h`).
-- **Blocks without family branches:** assemble models from reusable blocks and operations; adding a model never hardcodes family names into shared kernels or backends.
+- **Portable kernels without runtime compilers:** `velri-lib` shares cross-language math constants (`velri-lib/src/math/math_constants.h`) across multi-ISA C23 CPU kernels (`base`/`avx2`/`avx512`, BF16 `vdpbf16ps`, VNNI W8A8) and AOT-compiled GLSL 460 → SPIR-V 1.6 Vulkan compute shaders (`vk_abi_types.h` single-source C23/GLSL ABI) — zero compiler at runtime.
+- **Strict Lego-brick modularity:** adding a compute backend is one self-contained directory `velri-lib/src/backend/<name>/`; adding a weight format is one self-contained directory `src/formats/<name>/` (verified automatically by `tools/check_architecture.py` and zero-backend CI builds).
+- **Blocks without family branches:** assemble models from reusable backend-agnostic blocks (`src/blocks/`) and pure MatOps + semantic regions; adding a model never hardcodes family names into shared kernels or backends.
 - **Values are not allocations:** `K` and `V` are input roles that may share storage or derive from other state; allocators reserve only declared storage.
-- **Prepare once, zero heap allocations per step:** pack weights, select AOT kernels, build pipelines, and allocate slots during `prepare`.
-- **Verify honestly:** every kernel has an independent C23 reference, memory bounds checks (`guard pages` + ASan/UBSan), and full-call benchmarks compared against measured physical hardware ceilings.
+- **Prepare once, zero heap allocations per step:** pack weights, select AOT kernels, build pipelines, and allocate slots during `prepare` (`0 B` hot-path allocations during `velri_session_step`).
+- **Verify honestly:** every kernel and region has an independent C23 reference (`test_kernels`, `backend_conformance`), memory bounds checks (`guard pages` + ASan/UBSan), and full-call benchmarks compared against measured physical hardware ceilings.
 
 ---
 
@@ -114,16 +124,16 @@ English and Russian pages stay in 1:1 sync with reciprocal links on every page.
 | English | Русский | Contents |
 | :--- | :--- | :--- |
 | [Reading Guide](docs/EN/README.md) | [Карта документации](docs/RU/README.md) | Overview and navigation |
-| [Architecture & Stack](docs/EN/architecture.md) | [Архитектура и стек](docs/RU/architecture.md) | Engine pipeline, build, and dependencies |
-| [Blocks & Configuration](docs/EN/blocks-and-config.md) | [Блоки и конфигурация](docs/RU/blocks-and-config.md) | Model composition and JSON placement schema |
-| [Public C API](docs/EN/api.md) | [Внешний C API](docs/RU/api.md) | `Context`, `Model`, `Program`, `Session`, OpenAI-compatible HTTP/SSE API |
+| [Architecture & Stack](docs/EN/architecture.md) | [Архитектура и стек](docs/RU/architecture.md) | Engine pipeline, format plugins, build, and dependencies |
+| [Blocks & Configuration](docs/EN/blocks-and-config.md) | [Блоки и конфигурация](docs/RU/blocks-and-config.md) | Model composition, KV/indexer defaults, and JSON placement schema |
+| [Public C API & Server](docs/EN/api.md) | [Внешний C API и сервер](docs/RU/api.md) | `Context`, `Model`, `Program`, `Session`, `BatchEngine`, CLI, OpenAI HTTP/SSE API (`reasoning_content`, `tool_calls`) |
 | [Performance Methodology](docs/EN/performance.md) | [Методика измерений](docs/RU/performance.md) | TFLOPS/TOPS, GB/s, ceilings, and tables |
 | [TinyLlama Decode64 Report](docs/performance/decode64/README.EN.md) | [Отчёт Decode64](docs/performance/decode64/README.md) | 9950X CPU & RTX 5070 Ti Vulkan W8A8 decode results |
-| [Roadmap](docs/EN/roadmap.md) | [План работ](docs/RU/roadmap.md) | Stages and acceptance criteria |
+| [Roadmap](docs/EN/roadmap.md) | [План работ](docs/RU/roadmap.md) | Completed stages and upcoming milestones |
 | [Glossary](docs/EN/glossary.md) | [Словарь](docs/RU/glossary.md) | Velri, `velri-lib`, kernel, and model terms |
-| [Velri-lib Architecture](velri-lib/docs/EN/architecture.md) | [Архитектура Velri-lib](velri-lib/docs/RU/architecture.md) | Library boundary, graph, storage/K-V, backend registry |
+| [Velri-lib Architecture](velri-lib/docs/EN/architecture.md) | [Архитектура Velri-lib](velri-lib/docs/RU/architecture.md) | Library boundary, graph, 20 MatOps, 15 regions, backend registry |
 | [CPU & Vulkan Kernels](velri-lib/docs/EN/kernels.md) | [Кернелы CPU и Vulkan](velri-lib/docs/RU/kernels.md) | Multi-ISA C23 CPU & GLSL 460 SPIR-V 1.6 Vulkan |
-| [Execution & Sync](velri-lib/docs/EN/execution.md) | [Исполнение и синхронизация](velri-lib/docs/RU/execution.md) | `prepare`, UMA budgets, hybrid CPU+Vulkan, cancellation |
+| [Execution & Sync](velri-lib/docs/EN/execution.md) | [Исполнение и синхронизация](velri-lib/docs/RU/execution.md) | `prepare`, UMA budgets, hybrid CPU+Vulkan, UVA/ReBAR, cancellation |
 
 ---
 
@@ -131,8 +141,8 @@ English and Russian pages stay in 1:1 sync with reciprocal links on every page.
 
 - **What language is Velri written in?** Pure C23 behind a C23 public API, with multi-ISA C23 CPU kernels and ahead-of-time compiled GLSL 460 → SPIR-V 1.6 Vulkan compute shaders. Velri is **not** written in Rust and does **not** require CUDA.
 - **Does Velri need a shader compiler, LLVM, or Python at runtime?** No. `glslc`/`glslangValidator` is a build-time tool only (and not needed at all for CPU-only builds); shipped binaries have zero runtime compiler, Python, or PyTorch dependencies.
-- **What quantization format does Velri target?** **VTQ** (*Velri Trellis Quant*, `.vtq` v2) developed in [velri-inference/vtq-research](https://github.com/velri-inference/vtq-research). VTQ supersedes earlier `LTQ` and `.liqk` research prototypes, delivering strictly lower teacher-forced KLD than EXL3 and GGUF across `1.5–6.0 bpw` with `16×256` supertiles shared across CPU (`base`/`avx2`/`avx512`, `0 B` scratch) and GPU (`0 B` VRAM scratch CoopMat F16).
-- **Can I use the compute library without the full engine?** Yes — [`velri-lib`](https://github.com/velri-inference/velri-lib) builds and installs standalone as `VelriLib::velri` (`find_package(VelriLib 0.7.0 EXACT CONFIG REQUIRED)`).
+- **What weight format does Velri load out of the box?** Multi-shard HuggingFace **EXL3** `.safetensors` checkpoints (`2–8 bpw` trellis quantization + dense F16/BF16/F32 tensors, sibling `config.json`, `tokenizer.json`/`tiktoken.model`, and `chat_template.jinja`) via the self-contained `src/formats/exl3/` plugin — with a clean plug-in contract (`src/formats/<name>/`) for adding further formats such as GGUF with zero edits elsewhere.
+- **Can I use the compute library without the full engine?** Yes — [`velri-lib`](velri-lib/README.md) builds and installs standalone as `VelriLib::velri` (`find_package(VelriLib 0.7.0 EXACT CONFIG REQUIRED)`).
 
 ---
 
