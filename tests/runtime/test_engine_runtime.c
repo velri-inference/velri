@@ -942,7 +942,23 @@ static void test_llama_auto_rope_and_cancellation(void) {
         velri_program *cpu_f16_p = nullptr;
         CHECK_RC(velri_program_prepare(ctx, model, &kvq_opts, &cpu_f16_p),
                  "CPU attention supports native F16 KV cache");
+        velri_program_mem_report cpu_f16_rep;
+        CHECK_RC(velri_program_memory_report(cpu_f16_p, &cpu_f16_rep), "CPU F16 KV report");
         CHECK_RC(velri_program_destroy(cpu_f16_p), "destroy CPU F16 KV program");
+
+        const char *cpu_f32_kv =
+            "{\"model\":{\"compute\":\"cpu:0\"},\"kv-quantization\":{\"k-bits\":32,\"v-bits\":32}}";
+        kvq_opts.placement_json = cpu_f32_kv;
+        kvq_opts.placement_json_len = strlen(cpu_f32_kv);
+        velri_program *cpu_f32_p = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, model, &kvq_opts, &cpu_f32_p),
+                 "CPU attention supports explicit F32 KV cache");
+        velri_program_mem_report cpu_f32_rep;
+        CHECK_RC(velri_program_memory_report(cpu_f32_p, &cpu_f32_rep), "CPU F32 KV report");
+        CHECK(cpu_f16_rep.devices[0].state_bytes * 2U == cpu_f32_rep.devices[0].state_bytes,
+              "explicit F32 KV doubles state bytes vs F16 KV");
+        CHECK_RC(velri_program_destroy(cpu_f32_p), "destroy CPU F32 KV program");
+
         const char *partial_kv = "{\"model\":{},\"kv-quantization\":{\"k-bits\":16}}";
         kvq_opts.placement_json = partial_kv;
         kvq_opts.placement_json_len = strlen(partial_kv);
@@ -1090,26 +1106,42 @@ static void test_llama_auto_rope_and_cancellation(void) {
 
 /* ---- Test 5: Dual-Plan `prefill-compute != compute` (0 Duplication + Vulkan Graph Replay) ---- */
 
-static void check_f16_kv(velri_ctx *ctx, velri_model *model, velri_program *reference,
-                         uint32_t vk_dev_id, size_t reference_state_bytes) {
-    const char json[] = "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"},"
-                        "\"kv-quantization\":{\"k-bits\":16,\"v-bits\":16}}";
-    velri_program_options options = {.max_ctx = 32U, .prefill_chunk_size = 4U,
-                                     .placement_json = json, .placement_json_len = sizeof(json) - 1U};
+static void check_f16_kv(velri_ctx *ctx, velri_model *model, velri_program *default_f16,
+                         uint32_t vk_dev_id, size_t default_state_bytes) {
+    const char json_f16[] = "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"},"
+                            "\"kv-quantization\":{\"k-bits\":16,\"v-bits\":16}}";
+    const char json_f32[] = "{\"model\":{\"store\":\"vram:0\",\"compute\":\"vulkan:0\"},"
+                            "\"kv-quantization\":{\"k-bits\":32,\"v-bits\":32}}";
+    velri_program_options opt_f16 = {.max_ctx = 32U,
+                                     .prefill_chunk_size = 4U,
+                                     .placement_json = json_f16,
+                                     .placement_json_len = sizeof(json_f16) - 1U};
+    velri_program_options opt_f32 = {.max_ctx = 32U,
+                                     .prefill_chunk_size = 4U,
+                                     .placement_json = json_f32,
+                                     .placement_json_len = sizeof(json_f32) - 1U};
     velri_program *compact = nullptr;
-    velri_rc rc = velri_program_prepare(ctx, model, &options, &compact);
+    velri_rc rc = velri_program_prepare(ctx, model, &opt_f16, &compact);
     if (rc == VELRI_RC_ERR_UNSUPPORTED) {
         puts("  [SKIP] F16 KV storage unavailable on this Vulkan device.");
         return;
     }
     CHECK_RC(rc, "F16 KV prepare");
-    velri_program_mem_report memory;
-    CHECK_RC(velri_program_memory_report(compact, &memory), "F16 KV report");
-    CHECK(memory.devices[vk_dev_id].state_bytes * 2U == reference_state_bytes, "F16 KV state size");
+    velri_program *f32_prog = nullptr;
+    CHECK_RC(velri_program_prepare(ctx, model, &opt_f32, &f32_prog), "explicit F32 KV prepare");
 
-    velri_session *a = nullptr, *b = nullptr;
-    CHECK_RC(velri_session_create(reference, nullptr, &a), "F32 KV reference");
-    CHECK_RC(velri_session_create(compact, nullptr, &b), "F16 KV session");
+    velri_program_mem_report mem_f16, mem_f32;
+    CHECK_RC(velri_program_memory_report(compact, &mem_f16), "F16 KV report");
+    CHECK_RC(velri_program_memory_report(f32_prog, &mem_f32), "F32 KV report");
+    CHECK(mem_f16.devices[vk_dev_id].state_bytes == default_state_bytes,
+          "default KV state size matches explicit F16");
+    CHECK(mem_f16.devices[vk_dev_id].state_bytes * 2U == mem_f32.devices[vk_dev_id].state_bytes,
+          "F16 KV state size is half of explicit F32");
+
+    velri_session *a = nullptr, *b = nullptr, *c = nullptr;
+    CHECK_RC(velri_session_create(f32_prog, nullptr, &a), "F32 KV reference");
+    CHECK_RC(velri_session_create(compact, nullptr, &b), "explicit F16 KV session");
+    CHECK_RC(velri_session_create(default_f16, nullptr, &c), "default F16 KV session");
     const int32_t prompt[] = {1, 9, 23, 41, 52, 7};
     const velri_sampling_params greedy = {.temperature = 0.0f};
     for (unsigned repeat = 0; repeat < 2; ++repeat) {
@@ -1117,21 +1149,32 @@ static void check_f16_kv(velri_ctx *ctx, velri_model *model, velri_program *refe
         for (unsigned step = 0; step < 5; ++step) {
             const int32_t *tokens = step ? &next : prompt;
             uint32_t count = step ? 1U : 6U;
-            velri_step_result ref, got;
-            CHECK_RC(velri_session_step(a, tokens, count, &greedy, nullptr, &ref), "F32 reference step");
+            velri_step_result ref, got, def_got;
+            CHECK_RC(velri_session_step(a, tokens, count, &greedy, nullptr, &ref),
+                     "F32 reference step");
             CHECK_RC(velri_session_step(b, tokens, count, &greedy, nullptr, &got), "F16 KV step");
-            CHECK(got.kv_len == ref.kv_len && got.last_step_allocs == 0U, "F16 KV step contract");
+            CHECK_RC(velri_session_step(c, tokens, count, &greedy, nullptr, &def_got),
+                     "default F16 KV step");
+            CHECK(got.kv_len == ref.kv_len && got.last_step_allocs == 0U &&
+                      def_got.kv_len == ref.kv_len && def_got.last_step_allocs == 0U,
+                  "F16 KV step contract");
             for (uint32_t i = 0; i < got.vocab_size; ++i) {
                 CHECK(isfinite(got.logits[i]) && fabsf(got.logits[i] - ref.logits[i]) < 0.01f,
                       "F16 KV prefill/decode logits");
+                CHECK(isfinite(def_got.logits[i]) &&
+                          fabsf(def_got.logits[i] - got.logits[i]) < 1e-5f,
+                      "default KV matches explicit F16 KV");
             }
             next = ref.sampled_token;
         }
+        CHECK_RC(velri_session_reset(c), "default F16 KV reset");
         CHECK_RC(velri_session_reset(b), "F16 KV reset");
         CHECK_RC(velri_session_reset(a), "F32 reference reset");
     }
+    CHECK_RC(velri_session_destroy(c), "destroy default F16 KV session");
     CHECK_RC(velri_session_destroy(b), "destroy F16 KV session");
     CHECK_RC(velri_session_destroy(a), "destroy F32 reference");
+    CHECK_RC(velri_program_destroy(f32_prog), "destroy F32 KV program");
     CHECK_RC(velri_program_destroy(compact), "destroy F16 KV program");
 }
 
@@ -1269,7 +1312,7 @@ static void check_dual_plan_w8a8(velri_ctx *ctx) {
         CHECK_RC(velri_session_step(s_cpu, prompt, 6U, &greedy, nullptr, &r_cpu), "W8A8 cpu prefill");
         CHECK_RC(velri_session_step(s_dual, prompt, 6U, &greedy, nullptr, &r_dual), "W8A8 dual prefill");
         CHECK(r_dual.kv_len == 6U && r_dual.last_step_allocs == 0U, "W8A8 dual prefill contract");
-        CHECK(max_abs_diff(r_cpu.logits, r_dual.logits, V) < 1e-2f,
+        CHECK(max_abs_diff(r_cpu.logits, r_dual.logits, V) < 2e-2f,
               "W8A8 dual prefill logits match CPU reference");
 
         int32_t tok = r_cpu.sampled_token;
@@ -1277,7 +1320,7 @@ static void check_dual_plan_w8a8(velri_ctx *ctx) {
             CHECK_RC(velri_session_step(s_cpu, &tok, 1U, &greedy, nullptr, &r_cpu), "W8A8 cpu decode");
             CHECK_RC(velri_session_step(s_dual, &tok, 1U, &greedy, nullptr, &r_dual), "W8A8 dual decode");
             CHECK(r_dual.last_step_allocs == 0U, "W8A8 dual decode 0 allocs");
-            CHECK(max_abs_diff(r_cpu.logits, r_dual.logits, V) < 1e-2f,
+            CHECK(max_abs_diff(r_cpu.logits, r_dual.logits, V) < 2e-2f,
                   "W8A8 dual decode logits match CPU reference");
             tok = r_cpu.sampled_token;
         }

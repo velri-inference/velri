@@ -82,8 +82,8 @@ typedef struct {
     velri_sampling_config sampling;
     uint32_t context_size;       /* 0 => unset */
     uint32_t prefill_chunk_size; /* 0 => unset */
-    uint32_t kv_k_bits;          /* 0 => unset / full precision */
-    uint32_t kv_v_bits;          /* 0 => unset / full precision */
+    uint32_t kv_k_bits;          /* 0 => unset (defaults to 16-bit F16 for dense attention) */
+    uint32_t kv_v_bits;          /* 0 => unset (defaults to 16-bit F16 for dense attention) */
     velri_attn_mechanism attn_mechanism;
     char chat_template_name[64];
     bool chat_template_enable_thinking;

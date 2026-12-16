@@ -392,7 +392,7 @@ static velri_rc build_program_graph_ex(velri_program *prog, bool is_prefill, uin
         .kv_ring_step_tokens = prog->prefill_chunk_size,
         .full_seq_logits = full_seq_logits,
         .latent_kv = latent_kv,
-        .f16_kv = prog->cfg.kv_k_bits == 16U,
+        .f16_kv = (prog->cfg.kv_k_bits == 16U) || (prog->cfg.kv_k_bits == 0U && !latent_kv),
         .desc = d,
     };
 

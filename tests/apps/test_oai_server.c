@@ -3976,6 +3976,133 @@ int main(void) {
                   "disable_thinking=true omits <think> (1 prompt token) with split CRLFCRLF headers");
             velri_oai_server_destroy(s_off);
             velri_tokenizer_destroy(th_tok);
+
+            /* 13d. `<think>...</think>` -> `reasoning_content` parsing (prompt-opened + literal +
+             * streaming SSE + non-streaming JSON + disabled thinking). */
+            {
+                /* Case 1: prompt opens `<think>`, model emits token 13 = "why" (visible text). */
+                const char *r1_tok_json =
+                    "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+                    "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,"
+                    "\"hello\":7,\"\\u0120\":8,\"w\":9,\"r\":10,\"d\":11,\"a\":12,"
+                    "\"why\":13,\"<think>\":14,\"<|endoftext|>\":15},"
+                    "\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
+                    "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true},"
+                    "{\"id\":14,\"content\":\"<think>\",\"special\":true}],"
+                    "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}}";
+                write_temp_hf_tok_dir(tmp_tok_dir, sizeof(tmp_tok_dir), "think_rc1", r1_tok_json,
+                                      think_tpl);
+                velri_tokenizer *r1_tok = nullptr;
+                CHECK_RC(velri_tokenizer_load_from_file(tmp_tok_dir, &r1_tok, err, sizeof(err)),
+                         "load think_rc1 tok");
+                remove_temp_hf_tok_dir(tmp_tok_dir);
+
+                velri_oai_server *r1_srv = nullptr;
+                velri_oai_config r1_cfg = {.host = "127.0.0.1", .port = 0U,
+                                           .max_concurrent_requests = 1U, .model_id = "rc1"};
+                CHECK_RC(velri_oai_server_create(uprog, r1_tok, &r1_cfg, &r1_srv, err, sizeof(err)),
+                         "create r1_srv");
+                CHECK_RC(velri_oai_server_start(r1_srv, err, sizeof(err)), "start r1_srv");
+                uint16_t r1_port = velri_oai_server_bound_port(r1_srv);
+
+                /* Non-streaming: prompt opens <think> -> "why" goes to reasoning_content! */
+                const char *r1_sync =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],"
+                    "\"max_tokens\":1,\"temperature\":0.0}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(r1_sync), r1_sync);
+                resp = http_roundtrip(r1_port, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") &&
+                          strstr(resp, "\"reasoning_content\":\"why\"") != nullptr &&
+                          strstr(resp, "\"content\":\"\"") != nullptr,
+                      "prompt-opened <think> routes non-streaming tokens to reasoning_content");
+                free(resp);
+
+                /* Streaming SSE: emits delta.reasoning_content! */
+                const char *r1_sse =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],"
+                    "\"max_tokens\":1,\"temperature\":0.0,\"stream\":true}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(r1_sse), r1_sse);
+                resp = http_roundtrip(r1_port, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") &&
+                          strstr(resp, "\"delta\":{\"reasoning_content\":\"why\"}") != nullptr,
+                      "prompt-opened <think> routes SSE tokens to delta.reasoning_content");
+                free(resp);
+
+                /* Thinking disabled: routes to normal content with no reasoning_content key! */
+                const char *r1_off =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],"
+                    "\"chat_template_kwargs\":{\"enable_thinking\":false},"
+                    "\"max_tokens\":1,\"temperature\":0.0}";
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(r1_off), r1_off);
+                resp = http_roundtrip(r1_port, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") &&
+                          strstr(resp, "\"reasoning_content\"") == nullptr &&
+                          strstr(resp, "\"content\":\"why\"") != nullptr,
+                      "enable_thinking=false emits normal content without reasoning_content");
+                free(resp);
+
+                velri_oai_server_destroy(r1_srv);
+                velri_tokenizer_destroy(r1_tok);
+
+                /* Case 2: model emits literal `<think>plan</think>\n\nanswer` as a single token. */
+                const char *r2_tok_json =
+                    "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\","
+                    "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"he\":4,\"hel\":5,\"hell\":6,"
+                    "\"hello\":7,\"\\u0120\":8,\"w\":9,\"r\":10,\"d\":11,\"a\":12,"
+                    "\"<think>plan</think>\\u010a\\u010aanswer\":13,\"!\":14,\"<|endoftext|>\":15},"
+                    "\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o\"]},"
+                    "\"added_tokens\":[{\"id\":15,\"content\":\"<|endoftext|>\",\"special\":true}],"
+                    "\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"decoder\":{\"type\":\"ByteLevel\"}}";
+                const char *plain_tpl = "{% for m in messages %}{{ m.content }}{% endfor %}";
+                write_temp_hf_tok_dir(tmp_tok_dir, sizeof(tmp_tok_dir), "think_rc2", r2_tok_json,
+                                      plain_tpl);
+                velri_tokenizer *r2_tok = nullptr;
+                CHECK_RC(velri_tokenizer_load_from_file(tmp_tok_dir, &r2_tok, err, sizeof(err)),
+                         "load think_rc2 tok");
+                remove_temp_hf_tok_dir(tmp_tok_dir);
+
+                velri_oai_server *r2_srv = nullptr;
+                velri_oai_config r2_cfg = {.host = "127.0.0.1", .port = 0U,
+                                           .max_concurrent_requests = 1U, .model_id = "rc2"};
+                CHECK_RC(velri_oai_server_create(uprog, r2_tok, &r2_cfg, &r2_srv, err, sizeof(err)),
+                         "create r2_srv");
+                CHECK_RC(velri_oai_server_start(r2_srv, err, sizeof(err)), "start r2_srv");
+                uint16_t r2_port = velri_oai_server_bound_port(r2_srv);
+
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(r1_sync), r1_sync);
+                resp = http_roundtrip(r2_port, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") &&
+                          strstr(resp, "\"reasoning_content\":\"plan\"") != nullptr &&
+                          strstr(resp, "\"content\":\"answer\"") != nullptr,
+                      "model-emitted <think>...</think> splits reasoning_content and trims post-tag newlines");
+                free(resp);
+
+                snprintf(req_buf, sizeof(req_buf),
+                         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                         strlen(r1_sse), r1_sse);
+                resp = http_roundtrip(r2_port, req_buf, &rlen);
+                CHECK(strstr(resp, "200 OK") &&
+                          strstr(resp, "\"delta\":{\"reasoning_content\":\"plan\"}") != nullptr &&
+                          strstr(resp, "\"delta\":{\"content\":\"answer\"}") != nullptr,
+                      "model-emitted <think>...</think> splits SSE delta.reasoning_content and delta.content");
+                free(resp);
+
+                velri_oai_server_destroy(r2_srv);
+                velri_tokenizer_destroy(r2_tok);
+            }
         }
 
         CHECK_RC(velri_program_destroy(uprog), "destroy uprog");

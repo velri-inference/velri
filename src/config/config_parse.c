@@ -807,8 +807,8 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
          "context.prefill-chunk-size"},
     };
     const u32_obj_field kvq_fields[] = {
-        {"k-bits", &tmp.kv_k_bits, 1U, 16U, "kv-quantization.k-bits"},
-        {"v-bits", &tmp.kv_v_bits, 1U, 16U, "kv-quantization.v-bits"},
+        {"k-bits", &tmp.kv_k_bits, 1U, 32U, "kv-quantization.k-bits"},
+        {"v-bits", &tmp.kv_v_bits, 1U, 32U, "kv-quantization.v-bits"},
     };
     const u32_obj_field disk_fields[] = {
         {"io-threads", &tmp.disk_io_threads, 1U, UINT32_MAX, "disk.io-threads"},
@@ -848,10 +848,12 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
                 st = parse_u32_object(&r, "kv-quantization", kvq_fields,
                                       VELRI_CFG_ARRAY_COUNT(kvq_fields), err_msg, err_cap);
                 if (st == VELRI_OK && (tmp.kv_k_bits != 0U || tmp.kv_v_bits != 0U) &&
-                    (tmp.kv_k_bits != 16U || tmp.kv_v_bits != 16U)) {
+                    !((tmp.kv_k_bits == 16U && tmp.kv_v_bits == 16U) ||
+                      (tmp.kv_k_bits == 32U && tmp.kv_v_bits == 32U))) {
                     velri_set_errf(
                         err_msg, err_cap,
-                        "kv-quantization: requires k-bits=16 and v-bits=16 (got %u, %u)",
+                        "kv-quantization: requires k-bits=16 and v-bits=16, or k-bits=32 and "
+                        "v-bits=32 (got %u, %u)",
                         tmp.kv_k_bits, tmp.kv_v_bits);
                     st = VELRI_ERR_UNSUPPORTED;
                 }

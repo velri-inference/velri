@@ -288,6 +288,28 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
     CHECK(dense_cfg.kv_k_bits == 16U && dense_cfg.kv_v_bits == 16U, "dense kv quant 16/16");
     CHECK(dense_cfg.attn_mechanism == VELRI_ATTN_MECH_AUTO, "dense attn mech");
     {
+        const char *def_kv_json = "{\"model\":{}}";
+        velri_engine_config def_kv_cfg;
+        velri_engine_config_init(&def_kv_cfg);
+        CHECK_OK(velri_engine_config_parse(def_kv_json, strlen(def_kv_json), &def_kv_cfg, err,
+                                           sizeof(err)),
+                 "parse default kv-quantization config");
+        CHECK(def_kv_cfg.kv_k_bits == 0U && def_kv_cfg.kv_v_bits == 0U,
+              "omitted kv-quantization parses as 0/0 (defaults to F16 at prepare time)");
+        velri_engine_config_destroy(&def_kv_cfg);
+
+        const char *f32_kv_json =
+            "{\"model\":{},\"kv-quantization\":{\"k-bits\":32,\"v-bits\":32}}";
+        velri_engine_config f32_kv_cfg;
+        velri_engine_config_init(&f32_kv_cfg);
+        CHECK_OK(velri_engine_config_parse(f32_kv_json, strlen(f32_kv_json), &f32_kv_cfg, err,
+                                           sizeof(err)),
+                 "parse explicit F32 kv-quantization 32/32");
+        CHECK(f32_kv_cfg.kv_k_bits == 32U && f32_kv_cfg.kv_v_bits == 32U,
+              "explicit kv quant 32/32");
+        velri_engine_config_destroy(&f32_kv_cfg);
+    }
+    {
         const char *lkv_json = "{\"model\":{},\"attention-mechanism\":\"latent-kv\"}";
         velri_engine_config lkv_cfg;
         velri_engine_config_init(&lkv_cfg);
@@ -362,7 +384,11 @@ static void test_example_configs_and_cascade(velri_context *ctx, velri_device_id
         "{\"model\":{\"hidden-layers\":{\"gdn\":{\"store\":\"disk\"}}}}",
         "{\"model\":{\"hidden-layers\":{\"conv\":{\"store\":\"ram:0\"}}}}",
         "{\"model\":{},\"kv-quantization\":{\"k-bits\":8,\"v-bits\":5}}",
+        "{\"model\":{},\"kv-quantization\":{\"k-bits\":8,\"v-bits\":8}}",
+        "{\"model\":{},\"kv-quantization\":{\"k-bits\":16,\"v-bits\":32}}",
+        "{\"model\":{},\"kv-quantization\":{\"k-bits\":32,\"v-bits\":16}}",
         "{\"model\":{},\"kv-quantization\":{\"k-bits\":16}}",
+        "{\"model\":{},\"kv-quantization\":{\"k-bits\":32}}",
     };
     for (size_t i = 0U; i < sizeof(unsup_cases) / sizeof(unsup_cases[0]); ++i) {
         velri_engine_config ucfg;
@@ -665,7 +691,7 @@ static void test_placement_validation_errors(velri_context *ctx, velri_device_id
         {"{\"model\":{\"sampling\":{\"temperature\":1e-100}}}", "temperature"},
         {"{\"model\":{\"sampling\":{\"top-p\":1e-46}}}", "top-p"},
         {"{\"model\":{\"sampling\":{\"min-p\":1e-100}}}", "min-p"},
-        {"{\"model\":{},\"kv-quantization\":{\"k-bits\":99}}", "1..16"},
+        {"{\"model\":{},\"kv-quantization\":{\"k-bits\":99}}", "1..32"},
         {"{\"model\":{},\"attention-mechanism\":\"flash-attention\"}", "attention-mechanism"},
         {"{\"model\":{\"hidden-layers\":{\"0-3\":{},\"3-5\":{}}}}", "overlapping"},
         {"{\"model\":{\"hidden-layers\":{\"1,1-2\":{}}}}", "duplicated"},
