@@ -4,7 +4,7 @@
 
 #include "ui.h"
 
-#include <velri/json.h>
+#include <velri/velri.h>
 
 #include <inttypes.h>
 #include <stdio.h>

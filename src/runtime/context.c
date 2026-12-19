@@ -21,6 +21,8 @@ velri_rc velri_rt_rc_from_vl(velri_status st) {
         return VELRI_RC_ERR_NOMEM;
     case VELRI_ERR_CANCELLED:
         return VELRI_RC_ERR_CANCELLED;
+    case VELRI_ERR_IO:
+        return VELRI_RC_ERR_IO;
     case VELRI_ERR_EXEC:
         return VELRI_RC_ERR_EXEC;
     case VELRI_ERR_BUSY:

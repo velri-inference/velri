@@ -13,6 +13,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang-18
       - name: Check architectural boundaries
         run: python3 tools/check_architecture.py
+      - name: Test isolated modules
+        env:
+          CC: clang-18
+        run: python3 tools/module_tests.py json platform tokenizer lib-core cpu blocks models config toy runtime architecture history runner
       - name: Configure library and engine consumer
         run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

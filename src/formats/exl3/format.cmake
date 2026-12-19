@@ -143,7 +143,7 @@ target_sources(${VELRI_FORMAT_TARGET} PRIVATE
     "${VELRI_FORMAT_DIR}/exl3.c"
     "${VELRI_FORMAT_DIR}/exl3_safetensors.c"
     "${VELRI_FORMAT_DIR}/exl3_ref.c"
-    "${VELRI_FORMAT_DIR}/exl3_disk.c"
+    "${VELRI_FORMAT_DIR}/exl3_embeddings.c"
     "${VELRI_FORMAT_DIR}/exl3_ext.c"
     ${VELRI_EXL3_SPV_HEADER}
 )

@@ -9,8 +9,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "platform/os.h"
-#include "util/errf.h"
+#include "rows.h"
+#include "io_error.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -39,41 +39,50 @@ size_t velri_sys_page_size(void) {
     return ps;
 }
 
-/* Open a regular file read-only (optionally attempting O_DIRECT), fstat it, and reject dirs. */
+/* Open a regular file read-only (requiring O_DIRECT when requested), fstat it, and reject dirs. */
 static velri_sys_io_status posix_open_regular_ro(const char *path, bool direct_io, int *out_fd,
                                                  struct stat *out_st, bool *out_direct,
                                                  char *err_msg, size_t err_cap) {
     int flags = O_RDONLY | O_CLOEXEC;
-    bool used_direct = false;
-    int fd = -1;
-#if defined(O_DIRECT)
     if (direct_io) {
-        fd = open(path, flags | O_DIRECT);
-        if (fd >= 0) used_direct = true;
-    }
+#if defined(O_DIRECT)
+        flags |= O_DIRECT;
 #else
-    (void)direct_io;
+        velri_io_errf(err_msg, err_cap, "direct I/O unavailable for '%s'", path);
+        return VELRI_SYS_IO_ERR_IO;
 #endif
-    if (fd < 0) fd = open(path, flags);
+    }
+    int fd = open(path, flags);
     if (fd < 0) {
-        velri_set_errf(err_msg, err_cap, "cannot open '%s': %s", path, strerror(errno));
+        velri_io_errf(err_msg, err_cap, "cannot open '%s'%s: %s", path,
+                       direct_io ? " with direct I/O" : "", strerror(errno));
         return VELRI_SYS_IO_ERR_IO;
     }
     struct stat st;
     if (fstat(fd, &st) != 0) {
         int e = errno;
         close(fd);
-        velri_set_errf(err_msg, err_cap, "cannot stat '%s': %s", path, strerror(e));
+        velri_io_errf(err_msg, err_cap, "cannot stat '%s': %s", path, strerror(e));
         return VELRI_SYS_IO_ERR_IO;
     }
     if (S_ISDIR(st.st_mode)) {
         close(fd);
-        velri_set_errf(err_msg, err_cap, "'%s' is a directory", path);
+        velri_io_errf(err_msg, err_cap, "'%s' is a directory", path);
         return VELRI_SYS_IO_ERR_IS_DIR;
     }
+#if defined(O_DIRECT)
+    if (direct_io) {
+        int actual = fcntl(fd, F_GETFL);
+        if (actual < 0 || !(actual & O_DIRECT) || !S_ISREG(st.st_mode)) {
+            close(fd);
+            velri_io_errf(err_msg, err_cap, "direct I/O unavailable for '%s'", path);
+            return VELRI_SYS_IO_ERR_IO;
+        }
+    }
+#endif
     *out_fd = fd;
     if (out_st) *out_st = st;
-    if (out_direct) *out_direct = used_direct;
+    if (out_direct) *out_direct = direct_io;
     return VELRI_SYS_IO_OK;
 }
 
@@ -83,7 +92,7 @@ velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size
                                                size_t *out_read, char *err_msg, size_t err_cap) {
     if (out_read) *out_read = 0U;
     if (!path || path[0] == '\0' || (!buf && max_bytes > 0U)) {
-        velri_set_errf(err_msg, err_cap, "invalid arguments");
+        velri_io_errf(err_msg, err_cap, "invalid arguments");
         return VELRI_SYS_IO_ERR_INVALID;
     }
     int fd = -1;
@@ -99,7 +108,7 @@ velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size
             if (errno == EINTR) continue;
             int e = errno;
             close(fd);
-            velri_set_errf(err_msg, err_cap, "cannot read '%s': %s", path, strerror(e));
+            velri_io_errf(err_msg, err_cap, "cannot read '%s': %s", path, strerror(e));
             return VELRI_SYS_IO_ERR_IO;
         }
         if (n == 0) break;
@@ -116,6 +125,7 @@ struct velri_sys_file {
     int fd;
     uint64_t size;
     bool direct_io;
+    size_t alignment;
 };
 
 velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
@@ -124,7 +134,7 @@ velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
     if (!out_file) return VELRI_SYS_IO_ERR_INVALID;
     *out_file = nullptr;
     if (!path || path[0] == '\0') {
-        velri_set_errf(err_msg, err_cap, "empty file path");
+        velri_io_errf(err_msg, err_cap, "empty file path");
         return VELRI_SYS_IO_ERR_INVALID;
     }
 
@@ -136,19 +146,34 @@ velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
     if (st_rc != VELRI_SYS_IO_OK) return st_rc;
     if (st.st_size < 0) {
         close(fd);
-        velri_set_errf(err_msg, err_cap, "invalid file size for '%s'", path);
+        velri_io_errf(err_msg, err_cap, "invalid file size for '%s'", path);
         return VELRI_SYS_IO_ERR_IO;
     }
 
     velri_sys_file *f = (velri_sys_file *)calloc(1U, sizeof(*f));
     if (!f) {
         close(fd);
-        velri_set_errf(err_msg, err_cap, "out of memory allocating file handle");
+        velri_io_errf(err_msg, err_cap, "out of memory allocating file handle");
         return VELRI_SYS_IO_ERR_IO;
     }
     f->fd = fd;
     f->size = (uint64_t)st.st_size;
     f->direct_io = used_direct;
+    f->alignment = velri_sys_page_size();
+#if defined(__linux__) && defined(STATX_DIOALIGN)
+    struct statx sx;
+    if (used_direct && statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &sx) == 0 &&
+        (sx.stx_mask & STATX_DIOALIGN)) {
+        size_t align = sx.stx_dio_offset_align;
+        if (!align || f->alignment % align || !sx.stx_dio_mem_align ||
+            f->alignment % sx.stx_dio_mem_align) {
+            velri_io_errf(err_msg, err_cap, "unsupported direct I/O alignment for '%s'", path);
+            velri_sys_file_close(f);
+            return VELRI_SYS_IO_ERR_IO;
+        }
+        f->alignment = align;
+    }
+#endif
     *out_file = f;
     return VELRI_SYS_IO_OK;
 }
@@ -164,6 +189,8 @@ void velri_sys_file_close(velri_sys_file *file) {
 }
 
 uint64_t velri_sys_file_size(const velri_sys_file *file) { return file ? file->size : 0U; }
+
+size_t velri_sys_file_alignment(const velri_sys_file *file) { return file->alignment; }
 
 bool velri_sys_file_is_direct(const velri_sys_file *file) { return file ? file->direct_io : false; }
 
@@ -228,7 +255,7 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     if (!out_map) return VELRI_SYS_MMAP_ERR_INVALID;
     *out_map = nullptr;
     if (!path || path[0] == '\0') {
-        velri_set_errf(err_msg, err_cap, "empty file path");
+        velri_io_errf(err_msg, err_cap, "empty file path");
         return VELRI_SYS_MMAP_ERR_INVALID;
     }
 
@@ -242,12 +269,12 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     }
     if (st.st_size == 0) {
         close(fd);
-        velri_set_errf(err_msg, err_cap, "'%s' is empty", path);
+        velri_io_errf(err_msg, err_cap, "'%s' is empty", path);
         return VELRI_SYS_MMAP_ERR_EMPTY;
     }
     if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
         close(fd);
-        velri_set_errf(err_msg, err_cap, "file size out of range for '%s'", path);
+        velri_io_errf(err_msg, err_cap, "file size out of range for '%s'", path);
         return VELRI_SYS_MMAP_ERR_TOO_LARGE;
     }
 
@@ -256,7 +283,7 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     if (mapped == MAP_FAILED) {
         int e = errno;
         close(fd);
-        velri_set_errf(err_msg, err_cap, "mmap failed for '%s': %s", path, strerror(e));
+        velri_io_errf(err_msg, err_cap, "mmap failed for '%s': %s", path, strerror(e));
         return VELRI_SYS_MMAP_ERR_IO;
     }
 
@@ -264,7 +291,7 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     if (!m) {
         (void)munmap(mapped, file_size);
         close(fd);
-        velri_set_errf(err_msg, err_cap, "out of memory allocating mmap handle");
+        velri_io_errf(err_msg, err_cap, "out of memory allocating mmap handle");
         return VELRI_SYS_MMAP_ERR_NOMEM;
     }
     m->base = (const uint8_t *)mapped;
@@ -346,6 +373,7 @@ void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes
 }
 
 void velri_sys_mmap_prefetch(const velri_sys_mmap *map, size_t offset, size_t bytes) {
+    if (velri_stream_active()) return;
     if (!map || !map->base || map->size == 0U || bytes == 0U || offset >= map->size) {
         return;
     }
@@ -367,7 +395,17 @@ void velri_sys_mmap_prefetch(const velri_sys_mmap *map, size_t offset, size_t by
     if (end <= start) {
         return;
     }
-#if defined(MADV_WILLNEED)
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+    /* Linux may silently cap a single WILLNEED to the device readahead window.
+     * Request page-aligned runs (128 KiB on the measured NVMe) rather than
+     * leaving the rest of a multi-MiB range to synchronous mmap faults. */
+    const size_t block = ps > 128U * 1024U ? ps : 128U * 1024U;
+    while (start < end && !velri_stream_active()) {
+        size_t len = end - start < block ? end - start : block;
+        if (posix_fadvise(map->fd, (off_t)start, (off_t)len, POSIX_FADV_WILLNEED) != 0) break;
+        start += len;
+    }
+#elif defined(MADV_WILLNEED)
     (void)madvise((void *)(map->base + start), end - start, MADV_WILLNEED);
 #elif defined(POSIX_FADV_WILLNEED)
     if (map->fd >= 0 && (uint64_t)start <= (uint64_t)INT64_MAX &&

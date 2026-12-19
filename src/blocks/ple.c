@@ -44,10 +44,12 @@ velri_tensor velri_block_ple(velri_model_builder *mb, velri_tensor hidden_hc, co
     }
 
     char mod_prefix[VELRI_MANIFEST_NAME_MAX];
-    char table_name[VELRI_MANIFEST_NAME_MAX];
-    if (!velri_blocks_format_name(mb, mod_prefix, prefix, spec->module_name, nullptr) ||
-        !velri_blocks_format_name(mb, table_name, mod_prefix, "ple_embedding.ngram_embedding",
-                                  ".weight")) {
+    const char *table_name = spec->table_name;
+    if (!table_name || !*table_name) {
+        velri_mb_set_error(mb, VELRI_ERR_INVALID);
+        goto cleanup;
+    }
+    if (!velri_blocks_format_name(mb, mod_prefix, prefix, spec->module_name, nullptr)) {
         goto cleanup;
     }
 
@@ -70,10 +72,9 @@ velri_tensor velri_block_ple(velri_model_builder *mb, velri_tensor hidden_hc, co
             goto cleanup;
         }
         disk_in.is_seq_dynamic = true;
-        if (velri_mb_register_disk_input_ex(
+        if (velri_mb_register_disk_input(
                 mb, table_name, VELRI_DISK_INPUT_ROW_IDS, disk_in, spec->table_vocab_size,
-                spec->ple_embed_dim, spec->n_heads, row_dim, spec->max_seq_len,
-                spec->ple_layer_index) != VELRI_OK) {
+                spec->ple_embed_dim, spec->n_heads, row_dim, spec->max_seq_len) != VELRI_OK) {
             goto cleanup;
         }
         emb = disk_in;

@@ -1,5 +1,5 @@
 #include "formats/exl3/exl3_internal.h"
-#include "platform/os.h"
+#include <velri_lib/io.h>
 #include "velri/velri.h"
 
 #include <velri_lib/velri_lib.h>
@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "watch_alloc.h"
 
 static uint64_t g_rng = UINT64_C(0x9E3779B97F4A7C15);
 
@@ -2369,6 +2371,22 @@ static void test_unaligned_subview_parity(velri_context *vl_ctx) {
 }
 
 /* ---- Test 4: Multi-shard index.json, model.language_model.* canonicalization & materialize_weight fallback ---- */
+typedef struct {
+    const void *data[3];
+    size_t bytes[3];
+    uint32_t count;
+} range_check;
+
+static void check_range(void *ctx, const velri_sys_mmap *map, size_t offset, size_t bytes) {
+    range_check *check = ctx;
+    uint32_t i = check->count++;
+    CHECK(i < 3 && bytes == check->bytes[i], "unexpected range %u", i);
+    CHECK(offset <= velri_sys_mmap_size(map) && bytes <= velri_sys_mmap_size(map) - offset,
+          "range outside shard");
+    CHECK(memcmp(velri_sys_mmap_data(map) + offset, check->data[i], bytes) == 0,
+          "wrong data for range %u", i);
+}
+
 static void test_multishard_and_materialize_fallback(void) {
     const char *dir = "/tmp/velri_test_exl3_multishard";
     CHECK(velri_sys_mkdir(dir), "mkdir multishard");
@@ -2460,6 +2478,17 @@ static void test_multishard_and_materialize_fallback(void) {
               ti.raw_dtype == VELRI_FMT_DTYPE_F32,
           "unexpected fallback tensor info");
 
+    range_check check = {.data = {tr, suh, svh},
+                         .bytes = {tr_bytes, in_dim * sizeof(*suh), out_dim * sizeof(*svh)}};
+    CHECK(vt->weight_ranges != nullptr, "missing mapped input ranges");
+    vt->weight_ranges(reader, "missing", check_range, &check);
+    CHECK(check.count == 0, "unknown weight must not prefetch");
+    vt->weight_ranges(reader, "model.layers.0.self_attn.q_proj.trellis", check_range, &check);
+    CHECK(check.count == 1, "direct range count");
+    check.count = 0;
+    vt->weight_ranges(reader, "model.layers.0.self_attn.q_proj.weight", check_range, &check);
+    CHECK(check.count == 3, "multi-shard dense input range count");
+
     /* Materialize dense F32 weight and verify bit-exact parity with `exl3_reconstruct_dense_f32`. */
     const size_t mat_dims[2] = {out_dim, in_dim};
     CHECK(vt->materialize_weight(reader, "model.layers.0.self_attn.q_proj.weight", VELRI_DTYPE_F32,
@@ -2509,10 +2538,69 @@ static void ref_decode_ngram_row(const uint16_t *raw_u16, uint32_t k_bits, uint3
     }
 }
 
+static void test_dense_disk_rows(void) {
+    const velri_format_vtable *vt = velri_format_exl3_vtable();
+    const char *dir = "/tmp/velri_test_exl3_dense_rows";
+    CHECK(velri_sys_mkdir(dir), "mkdir dense rows");
+    write_text_file("/tmp/velri_test_exl3_dense_rows/config.json",
+                    "{\"quantization_config\":{\"quant_method\":\"exl3\"}}");
+    const char *types[] = {"F32", "F16", "BF16"};
+    enum { N = 64, MAX_COLS = 8193 };
+    float *dst = malloc(N * MAX_COLS * sizeof(float));
+    CHECK(dst, "row output");
+    for (unsigned t = 0; t < 3; ++t) {
+        const uint32_t boundary = t == 0 ? 4096 : 8192;
+        for (uint32_t cols = boundary - 1; cols <= boundary + 1; ++cols) {
+            float f32[2 * MAX_COLS];
+            uint16_t u16[2 * MAX_COLS];
+            for (uint32_t c = 0; c < 2 * cols; ++c) {
+                f32[c] = (float)((int)(c % 97) - 48) * 0.125f;
+                u16[c] = t == 1 ? velri_f32_to_f16(f32[c]) : velri_f32_to_bf16(f32[c]);
+            }
+            st_write_item item = {.name = "model.embed_tokens.weight", .rank = 2U,
+                                  .dims = {2U, cols}, .dtype_str = types[t],
+                                  .data = t == 0 ? (const void *)f32 : (const void *)u16,
+                                  .bytes = 2U * cols * (t == 0 ? 4U : 2U)};
+            write_safetensors_file("/tmp/velri_test_exl3_dense_rows/model.safetensors", &item, 1U);
+            velri_format_reader *rd = nullptr;
+            char err[256] = {0};
+            CHECK(vt->open(dir, &rd, err, sizeof(err)) == VELRI_RC_OK, "dense: %s", err);
+            for (unsigned threads = 1; threads <= 4; threads += 3) {
+                velri_sys_row_reader *dc = velri_sys_rows_open(threads);
+                velri_sys_row_table *table = nullptr;
+                velri_format_disk_table_info info;
+                CHECK(dc && velri_format_prepare_table(vt, rd, dc, item.name, &table, &info) == VELRI_RC_OK,
+                      "dense prepare %s", err);
+                int32_t ids[N];
+                for (unsigned r = 0; r < N; ++r) ids[r] = (int32_t)(r % 4) - 1;
+                memset(dst, 0xff, N * cols * sizeof(float));
+#if defined(VELRI_TEST_WRAP_ALLOC)
+                atomic_store(&alloc_calls, 0U);
+                atomic_store(&watch_allocs, true);
+#endif
+                velri_rc rc = velri_format_read_rows(table, ids, N, dst, cols);
+#if defined(VELRI_TEST_WRAP_ALLOC)
+                atomic_store(&watch_allocs, false);
+                CHECK(atomic_load(&alloc_calls) == 0U, "heap during %s/%u/%u", types[t], cols, threads);
+#endif
+                CHECK(rc == VELRI_RC_OK, "dense read");
+                for (unsigned r = 0; r < N; ++r) {
+                    for (uint32_t c = 0; c < cols; ++c) {
+                        float ref = ids[r] == 0 || ids[r] == 1 ? f32[(uint32_t)ids[r] * cols + c] : 0;
+                        CHECK(dst[r * cols + c] == ref, "dense mismatch %s/%u/%u", types[t], r, c);
+                    }
+                }
+                velri_sys_rows_close(dc);
+            }
+            vt->close(rd);
+        }
+    }
+    free(dst);
+}
+
 static void test_disk_streaming_and_ngram_trellis(void) {
     const velri_format_vtable *vt = velri_format_exl3_vtable();
-    CHECK(vt && vt->read_u64_buffer && vt->disk_open && vt->disk_query_table &&
-              vt->disk_prepare_table && vt->disk_read_rows && vt->disk_close,
+    CHECK(vt && vt->read_u64_buffer && vt->disk_query_table,
           "exl3 disk vtable hooks missing");
 
     /* Case 1: Sharded K=8 `exl3_ngram_trellis` + BF16 `embed_tokens` on `store: "disk"`. */
@@ -2637,19 +2725,19 @@ static void test_disk_streaming_and_ngram_trellis(void) {
         /* Query & stream n-gram trellis rows across both shards + OOB. */
         const char *ng_name = "model.layers.1.ple.ple_embedding.ngram_embedding.weight";
         velri_format_disk_table_info info;
-        CHECK(vt->disk_query_table(rd, ng_name, &info) == VELRI_RC_OK &&
+        CHECK(vt->disk_query_table(rd, ng_name, &info, nullptr) == VELRI_RC_OK &&
                   info.num_rows == total_rows && info.cols == row_dim && info.disk_bytes > 0ULL,
               "disk_query_table ngram");
 
-        void *dctx = vt->disk_open(rd, 1U, err, sizeof(err));
+        velri_sys_row_reader *dctx = velri_sys_rows_open(1U);
         CHECK(dctx != nullptr, "disk_open: %s", err);
-        void *h_ng = nullptr;
-        CHECK(vt->disk_prepare_table(dctx, ng_name, &h_ng, &info) == VELRI_RC_OK && h_ng != nullptr,
+        velri_sys_row_table *h_ng = nullptr;
+        CHECK(velri_format_prepare_table(vt, rd, dctx, ng_name, &h_ng, &info) == VELRI_RC_OK && h_ng != nullptr,
               "disk_prepare_table ngram");
 
         const int32_t rids[5] = {0, 2, 3, 6, -1};
         float got[5 * 160];
-        CHECK(vt->disk_read_rows(dctx, h_ng, rids, 5U, got, row_dim) == VELRI_RC_OK,
+        CHECK(velri_format_read_rows(h_ng, rids, 5U, got, row_dim) == VELRI_RC_OK,
               "disk_read_rows ngram");
 
         float ref[160];
@@ -2667,14 +2755,14 @@ static void test_disk_streaming_and_ngram_trellis(void) {
         }
 
         /* Also test dense BF16 `model.embed_tokens.weight` disk streaming. */
-        void *h_emb = nullptr;
-        CHECK(vt->disk_prepare_table(dctx, "model.embed_tokens.weight", &h_emb, &info) ==
+        velri_sys_row_table *h_emb = nullptr;
+        CHECK(velri_format_prepare_table(vt, rd, dctx, "model.embed_tokens.weight", &h_emb, &info) ==
                       VELRI_RC_OK &&
                   info.num_rows == 8U && info.cols == 32U,
               "disk_prepare_table embed_tokens");
         const int32_t eids[3] = {1, 7, 99};
         float egot[3 * 32];
-        CHECK(vt->disk_read_rows(dctx, h_emb, eids, 3U, egot, 32U) == VELRI_RC_OK,
+        CHECK(velri_format_read_rows(h_emb, eids, 3U, egot, 32U) == VELRI_RC_OK,
               "disk_read_rows embed");
         for (uint32_t c = 0U; c < 32U; ++c) {
             CHECK(egot[0 * 32U + c] == velri_bf16_to_f32(emb_bf16[1 * 32U + c]), "emb r1");
@@ -2682,7 +2770,7 @@ static void test_disk_streaming_and_ngram_trellis(void) {
             CHECK(egot[2 * 32U + c] == 0.0f, "emb oob");
         }
 
-        vt->disk_close(dctx);
+        velri_sys_rows_close(dctx);
         vt->close(rd);
     }
 
@@ -2761,28 +2849,28 @@ static void test_disk_streaming_and_ngram_trellis(void) {
         char err[256] = {0};
         CHECK(vt->open(dir, &rd, err, sizeof(err)) == VELRI_RC_OK && rd != nullptr,
               "open disk_k4: %s", err);
-        void *dctx = vt->disk_open(rd, 1U, err, sizeof(err));
+        velri_sys_row_reader *dctx = velri_sys_rows_open(1U);
         CHECK(dctx != nullptr, "disk_open k4");
-        void *h_ng = nullptr;
+        velri_sys_row_table *h_ng = nullptr;
         velri_format_disk_table_info info;
-        CHECK(vt->disk_prepare_table(dctx, "model.layers.0.ple.ple_embedding.ngram_embedding.weight",
+        CHECK(velri_format_prepare_table(vt, rd, dctx, "model.layers.0.ple.ple_embedding.ngram_embedding.weight",
                                      &h_ng, &info) == VELRI_RC_OK,
               "disk_prepare_table k4");
         const int32_t rids[2] = {0, 2};
         float got[2 * 64], ref[64];
-        CHECK(vt->disk_read_rows(dctx, h_ng, rids, 2U, got, 64U) == VELRI_RC_OK, "read k4");
+        CHECK(velri_format_read_rows(h_ng, rids, 2U, got, 64U) == VELRI_RC_OK, "read k4");
         for (uint32_t k = 0U; k < 2U; ++k) {
             ref_decode_ngram_row(rows + (uint32_t)rids[k] * words, k_bits, row_dim, head_bias, ref);
             CHECK(max_abs_diff(got + k * row_dim, ref, row_dim) == 0.0f, "k4 row %u mismatch", k);
         }
-        vt->disk_close(dctx);
+        velri_sys_rows_close(dctx);
         vt->close(rd);
     }
 
     printf("  [PASS] EXL3 disk streaming (`exl3_ngram_trellis` K=8 sharded, K=4 unsharded, BF16 embed_tokens): bit-exact\n");
 }
 
-static void test_quantized_ring_embed_tokens(void) {
+static void test_quantized_ring_embed_tokens(uint32_t groups, uint32_t k_bits) {
     const velri_format_vtable *vt = velri_format_exl3_vtable();
     const char *dir = "/tmp/velri_test_exl3_qembed";
     CHECK(velri_sys_mkdir(dir), "mkdir qembed");
@@ -2791,18 +2879,25 @@ static void test_quantized_ring_embed_tokens(void) {
     snprintf(pcfg, sizeof(pcfg), "%s/config.json", dir);
     snprintf(pst, sizeof(pst), "%s/model.safetensors", dir);
 
-    const char *cfg =
-        "{\"model_type\":\"llama\",\"vocab_size\":4,\"hidden_size\":512,"
-        "\"num_hidden_layers\":1,\"num_attention_heads\":4,\"num_key_value_heads\":4,"
-        "\"intermediate_size\":1024,\"max_position_embeddings\":64,\"rms_norm_eps\":1e-5,"
-        "\"quantization_config\":{\"quant_method\":\"exl3\"}}";
+    const uint32_t cols = groups * 256U;
+    char cfg[384];
+    snprintf(cfg, sizeof(cfg),
+             "{\"model_type\":\"llama\",\"vocab_size\":4,\"hidden_size\":%u,"
+             "\"num_hidden_layers\":1,\"num_attention_heads\":4,\"num_key_value_heads\":4,"
+             "\"intermediate_size\":1024,\"max_position_embeddings\":64,\"rms_norm_eps\":1e-5,"
+             "\"quantization_config\":{\"quant_method\":\"exl3\"}}", cols);
     write_text_file(pcfg, cfg);
 
-    /* Rank-2 rotated-group ring embedding: vocab=4, groups=2 (hidden=512), k_bits=6 => 1+16*6=97 words/group. */
-    const uint32_t vocab = 4U, groups = 2U, k_bits = 6U, per = 1U + 16U * k_bits;
+    const uint32_t vocab = 4U, per = 1U + 16U * k_bits;
     const uint32_t row_words = groups * per;
-    uint16_t trellis[4 * 2 * 97];
-    uint16_t signs[2 * 256];
+    const size_t trellis_bytes = vocab * row_words * sizeof(uint16_t);
+    const size_t signs_bytes = cols * sizeof(uint16_t);
+    const size_t output_bytes = vocab * cols * sizeof(float);
+    uint16_t *trellis = malloc(trellis_bytes);
+    uint16_t *signs = malloc(signs_bytes);
+    float *ref = malloc(output_bytes);
+    float *mat = malloc(output_bytes);
+    CHECK(trellis && signs && ref && mat, "allocate embedding fixture");
     for (uint32_t i = 0U; i < vocab * row_words; ++i) {
         trellis[i] = (uint16_t)(rng_u32() & 0xFFFFU);
     }
@@ -2821,13 +2916,13 @@ static void test_quantized_ring_embed_tokens(void) {
          .rank = 2U,
          .dims = {vocab, row_words},
          .data = trellis,
-         .bytes = sizeof(trellis)},
+         .bytes = trellis_bytes},
         {.name = "model.embed_tokens.signs",
          .dtype_str = "F16",
          .rank = 2U,
          .dims = {groups, 256U},
          .data = signs,
-         .bytes = sizeof(signs)},
+         .bytes = signs_bytes},
     };
     write_safetensors_file(pst, items, 2U);
 
@@ -2843,10 +2938,9 @@ static void test_quantized_ring_embed_tokens(void) {
           "qembed shape mismatch");
 
     /* Reference decode for all 4 rows. */
-    float ref[4 * 512];
     for (uint32_t r = 0U; r < vocab; ++r) {
         for (uint32_t g = 0U; g < groups; ++g) {
-            float *v = ref + (size_t)r * 512U + (size_t)g * 256U;
+            float *v = ref + (size_t)r * cols + (size_t)g * 256U;
             ref_decode_ngram_row(trellis + (size_t)r * row_words + (size_t)g * per, k_bits, 256U,
                                  nullptr, v);
             for (uint32_t h = 1U; h < 256U; h <<= 1U) {
@@ -2864,63 +2958,66 @@ static void test_quantized_ring_embed_tokens(void) {
         }
     }
 
-    /* 1. Verify multi-threaded disk_read_rows path first (io_threads=4, >=32 rows exercises
+    /* 1. Verify multi-threaded disk_read_rows path first (io_threads=4, first batch probes
      * concurrent worker-thread `qembed_cpu_has_avx2` init & `qembed_fwht256_avx2`). */
     {
-        void *dctx_mt = vt->disk_open(rd, 4U, err, sizeof(err));
+        velri_sys_row_reader *dctx_mt = velri_sys_rows_open(4U);
         CHECK(dctx_mt != nullptr, "disk_open qembed mt: %s", err);
-        void *h_emb_mt = nullptr;
+        velri_sys_row_table *h_emb_mt = nullptr;
         velri_format_disk_table_info dinfo_mt;
-        CHECK(vt->disk_prepare_table(dctx_mt, "model.embed_tokens.weight", &h_emb_mt, &dinfo_mt) ==
+        CHECK(velri_format_prepare_table(vt, rd, dctx_mt, "model.embed_tokens.weight", &h_emb_mt, &dinfo_mt) ==
                   VELRI_RC_OK,
               "disk_prepare_table qembed mt");
-        CHECK(dinfo_mt.num_rows == vocab && dinfo_mt.cols == 512U, "disk qembed mt info");
+        CHECK(dinfo_mt.num_rows == vocab && dinfo_mt.cols == cols, "disk qembed mt info");
         const uint32_t par_rows = 40U;
         int32_t rids_mt[40];
         for (uint32_t k = 0U; k < par_rows; ++k) {
             rids_mt[k] = (int32_t)((k * 3U + 1U) % vocab);
         }
-        float *got_mt = (float *)malloc((size_t)par_rows * 512U * sizeof(float));
+        float *got_mt = (float *)malloc((size_t)par_rows * cols * sizeof(float));
         CHECK(got_mt != nullptr, "oom got_mt");
-        CHECK(vt->disk_read_rows(dctx_mt, h_emb_mt, rids_mt, par_rows, got_mt, 512U) == VELRI_RC_OK,
+        CHECK(velri_format_read_rows(h_emb_mt, rids_mt, par_rows, got_mt, cols) == VELRI_RC_OK,
               "disk_read_rows qembed mt");
         for (uint32_t k = 0U; k < par_rows; ++k) {
-            CHECK(max_abs_diff(got_mt + (size_t)k * 512U, ref + (size_t)rids_mt[k] * 512U, 512U) ==
+            CHECK(max_abs_diff(got_mt + (size_t)k * cols, ref + (size_t)rids_mt[k] * cols, cols) ==
                       0.0f,
                   "disk qembed mt row %u mismatch", k);
         }
         free(got_mt);
-        vt->disk_close(dctx_mt);
+        velri_sys_rows_close(dctx_mt);
     }
 
     /* 2. Verify materialize_weight path. */
-    float mat[4 * 512];
-    memset(mat, 0, sizeof(mat));
-    const size_t mat_dims[2] = {vocab, 512U};
+    memset(mat, 0, output_bytes);
+    const size_t mat_dims[2] = {vocab, cols};
     CHECK(vt->materialize_weight(rd, "model.embed_tokens.weight", VELRI_DTYPE_F32, 2U, mat_dims,
-                                 mat, sizeof(mat)) == VELRI_RC_OK,
+                                 mat, output_bytes) == VELRI_RC_OK,
           "materialize qembed");
-    CHECK(max_abs_diff(mat, ref, vocab * 512U) == 0.0f, "materialize qembed mismatch");
+    CHECK(max_abs_diff(mat, ref, vocab * cols) == 0.0f, "materialize qembed mismatch");
 
     /* 3. Verify single-threaded disk_read_rows path. */
-    void *dctx = vt->disk_open(rd, 1U, err, sizeof(err));
+    velri_sys_row_reader *dctx = velri_sys_rows_open(1U);
     CHECK(dctx != nullptr, "disk_open qembed");
-    void *h_emb = nullptr;
+    velri_sys_row_table *h_emb = nullptr;
     velri_format_disk_table_info dinfo;
-    CHECK(vt->disk_prepare_table(dctx, "model.embed_tokens.weight", &h_emb, &dinfo) == VELRI_RC_OK,
+    CHECK(velri_format_prepare_table(vt, rd, dctx, "model.embed_tokens.weight", &h_emb, &dinfo) == VELRI_RC_OK,
           "disk_prepare_table qembed");
-    CHECK(dinfo.num_rows == vocab && dinfo.cols == 512U, "disk qembed info");
+    CHECK(dinfo.num_rows == vocab && dinfo.cols == cols, "disk qembed info");
     const int32_t rids[3] = {3, 0, 2};
-    float got[3 * 512];
-    CHECK(vt->disk_read_rows(dctx, h_emb, rids, 3U, got, 512U) == VELRI_RC_OK,
+    float *got = mat;
+    CHECK(velri_format_read_rows(h_emb, rids, 3U, got, cols) == VELRI_RC_OK,
           "disk_read_rows qembed");
     for (uint32_t k = 0U; k < 3U; ++k) {
-        CHECK(max_abs_diff(got + (size_t)k * 512U, ref + (size_t)rids[k] * 512U, 512U) == 0.0f,
+        CHECK(max_abs_diff(got + (size_t)k * cols, ref + (size_t)rids[k] * cols, cols) == 0.0f,
               "disk qembed row %u mismatch", k);
     }
-    vt->disk_close(dctx);
+    velri_sys_rows_close(dctx);
     vt->close(rd);
-    printf("  [PASS] EXL3 quantized ring `embed_tokens` (K=6, H256+signs, materialize, ST & 4T disk_read_rows): bit-exact\n");
+    free(mat);
+    free(ref);
+    free(signs);
+    free(trellis);
+    printf("  [PASS] EXL3 quantized ring `embed_tokens` (K=%u G=%u): bit-exact\n", k_bits, groups);
 }
 
 static float ref_act_f32(float x, uint32_t act_flag) {
@@ -3939,8 +4036,13 @@ int main(void) {
     velri_context_destroy(vl_ctx);
 
     test_multishard_and_materialize_fallback();
+    test_dense_disk_rows();
     test_disk_streaming_and_ngram_trellis();
-    test_quantized_ring_embed_tokens();
+    test_quantized_ring_embed_tokens(2U, 6U);
+    /* Keep the existing E2E fixture independent of the new wide-row case. */
+    const uint64_t saved_rng = g_rng;
+    test_quantized_ring_embed_tokens(64U, 8U); /* 8256 packed words, not 8192 */
+    g_rng = saved_rng;
     test_e2e_hf_exl3_llama();
 
     printf("=== ALL EXL3 Tests PASSED ===\n");

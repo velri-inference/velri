@@ -13,6 +13,8 @@
 #define VELRI_WEIGHT_ROPE_SHIFTED_SIN "model.rope.shifted.sin"
 #define VELRI_WEIGHT_QSA_MEAN_W "model.qsa.mean_w"
 
+void velri_qsa_fill_mean_kernel(float *kernel, size_t channels, size_t ratio);
+
 /*
  * Velri Engine Model Metadata Parameters, Placement Scope Conventions, and
  * Metadata-Driven Layer Composition Helpers.
@@ -179,7 +181,7 @@ velri_status velri_fill_rope_freqs_ex(float *freq_out, float *meta_out, uint32_t
 enum { VELRI_MAX_NGRAM_SIZE = 16U };
 
 typedef struct {
-    uint32_t ple_layer_index;
+    char table_name[VELRI_MANIFEST_NAME_MAX];
     uint32_t ngram_size;
     uint32_t heads_per_ngram;
     uint32_t n_heads;
@@ -192,6 +194,16 @@ typedef struct {
 
 velri_status velri_ple_build_hash_plan(const velri_model_desc *desc, uint32_t ple_layer_index,
                                        velri_ple_hash_plan *out);
+typedef struct {
+    const uint64_t *data;
+    size_t count;
+} velri_ple_buffer;
+
+enum { VELRI_PLE_MULTIPLIERS, VELRI_PLE_OFFSETS, VELRI_PLE_VOCABS, VELRI_PLE_BUFFER_COUNT };
+velri_status velri_ple_buffer_name(const velri_ple_hash_plan *plan, unsigned index,
+                                    char name[VELRI_MANIFEST_NAME_MAX]);
+velri_status velri_ple_apply_buffers(velri_ple_hash_plan *plan, const velri_ple_buffer *buffers,
+                                     size_t table_rows);
 void velri_ple_hash_chunk(const velri_ple_hash_plan *plan, const int32_t *committed_tokens,
                           uint32_t kv_pos, const int32_t *chunk_tokens, uint32_t num_tokens,
                           int32_t *out_row_ids, bool head_major, uint32_t head_stride);

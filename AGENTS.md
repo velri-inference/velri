@@ -1,6 +1,14 @@
 # Velri & Velri-lib Architecture Rules (Mandatory)
 
-Every change in this repository MUST obey these hard boundaries. They are enforced automatically by `tools/check_architecture.py` in `ctest` and by zero-backend / minimal-MatOps CI builds.
+Every change in this repository MUST obey these hard boundaries. Structural boundaries are checked by `tools/check_architecture.py` in `ctest` and by zero-backend / minimal-MatOps CI builds.
+
+## Simplicity and correctness (mandatory review)
+- Prefer the smallest clear implementation. Keep ownership, bounds and error paths explicit. Remove obsolete branches; do not hide them behind wrappers. Explain non-obvious invariants, not syntax.
+- Preserve extensibility for new models without encoding the first model's dimensions, layout or precision as general limits. Derive bounds from the data and the actual algorithm, format or device contract. Validate external sizes before arithmetic and allocation.
+- Keep policy with its owner. Formats describe file ranges and transformations; reusable I/O (scheduling, buffering, prefetch) must not depend on a particular format. Do not copy a loader into each plugin or branch on format names in runtime.
+- **Strict disk placement:** `store: "disk"` weight rows require direct, unbuffered positional I/O. Never silently retry through buffered I/O, mmap, or materialization. Fail explicitly if unavailable. Preallocate bounded aligned staging and include it in dry-run, program and batch memory reports. Test actual handle mode, refusal, unaligned rows/EOF and repeated reads without page-cache population on a disk-backed filesystem. Metadata parsing and ordinary RAM/VRAM weight loading are separate paths.
+- For each new fast-path restriction, state the correctness constraint or measured tradeoff. Test the selected path as well as output against the reference at relevant boundaries. Never remove a safety check just to broaden coverage.
+- Check that optimizations are reachable end to end. When removing a provider, identify orphaned consumers and lost capabilities. Measure the affected stage before claiming a speedup; distinguish cold and warm cache for I/O.
 
 ## 1. Strict Layer Hierarchy (Top → Bottom Only)
 - **Apps** (`apps/`): talk **only** to public `include/velri/velri.h`. Never include `src/*` (including engine-internal `blocks/blocks.h`) or `<velri_lib/*>`.

@@ -680,6 +680,13 @@ static velri_rc index_qembed(velri_format_reader *rd, uint32_t trellis_idx, char
     rd->qembed.groups = (uint32_t)groups;
     rd->qembed.k_bits = (uint32_t)k;
     rd->qembed.words_per_row = (uint32_t)words;
+    /* Shared by materialization and positional reads, independent of placement. */
+    const uint16_t *signs = (const uint16_t *)exl3_raw_tensor_ptr(rd, sidx);
+    rd->qembed.signs_scaled = malloc(groups * 256U * sizeof(float));
+    if (!rd->qembed.signs_scaled) return VELRI_RC_ERR_NOMEM;
+    for (size_t j = 0; j < groups * 256U; ++j) {
+        rd->qembed.signs_scaled[j] = 0.0625f * velri_f16_to_f32(signs[j]);
+    }
     rd->has_qembed = true;
     return VELRI_RC_OK;
 }

@@ -1,0 +1,111 @@
+{
+  "setup": [
+    ["cmake", "-S", "tests/isolation", "-B", "build", "-DMODULE={module}", "-DCMAKE_BUILD_TYPE=Release"],
+    ["cmake", "--build", "build", "--config", "Release", "--parallel", "4"]
+  ],
+  "tests": [["ctest", "--test-dir", "build", "-C", "Release", "--no-tests=error", "--output-on-failure"]],
+  "modules": {
+    "json": {
+      "files": ["tests/isolation", "velri-lib/cmake/velri_strict.cmake", "include/velri", "src/json", "tests/json"]
+    },
+    "platform": {
+      "files": ["tests/isolation", "velri-lib/cmake/velri_strict.cmake", "velri-lib/include/velri_lib/platform.h", "velri-lib/include/velri_lib/io.h",
+                "velri-lib/src/platform", "src/util", "tests/platform"]
+    },
+    "tokenizer": {
+      "files": ["tests/isolation", "velri-lib/cmake/velri_strict.cmake", "include/velri", "src/tokenizer",
+                "src/json", "src/util/errf.h", "third_party", "tests/tokenizer"]
+    },
+    "lib-core": {
+      "files": ["velri-lib/CMakeLists.txt", "velri-lib/cmake", "velri-lib/include", "velri-lib/src/core",
+                "velri-lib/src/platform", "velri-lib/src/graph", "velri-lib/src/math", "velri-lib/src/ops",
+                "velri-lib/src/plan", "velri-lib/src/runtime", "velri-lib/tests/core", "velri-lib/tests/reference",
+                "velri-lib/tests/test_graph_helpers.h", "velri-lib/tests/test_conformance.c"],
+      "setup": [
+        ["cmake", "-S", "velri-lib", "-B", "build", "-DVELRI_BACKENDS=", "-DCMAKE_BUILD_TYPE=Release"],
+        ["cmake", "--build", "build", "--config", "Release", "--parallel", "4"]
+      ]
+    },
+    "cpu": {
+      "files": ["velri-lib/CMakeLists.txt", "velri-lib/cmake", "velri-lib/include", "velri-lib/src/core", "velri-lib/src/platform",
+                "velri-lib/src/graph", "velri-lib/src/math", "velri-lib/src/ops", "velri-lib/src/plan",
+                "velri-lib/src/runtime", "velri-lib/tests", "velri-lib/src/backend/cpu"],
+      "setup": [
+        ["cmake", "-S", "velri-lib", "-B", "build", "-DVELRI_BACKENDS=cpu", "-DCMAKE_BUILD_TYPE=Release"],
+        ["cmake", "--build", "build", "--config", "Release", "--parallel", "4"]
+      ]
+    },
+    "vulkan": {
+      "files": ["velri-lib/CMakeLists.txt", "velri-lib/cmake", "velri-lib/include", "velri-lib/src/core", "velri-lib/src/platform",
+                "velri-lib/src/graph", "velri-lib/src/math", "velri-lib/src/ops", "velri-lib/src/plan",
+                "velri-lib/src/runtime", "velri-lib/tests", "velri-lib/src/backend/vulkan"],
+      "setup": [
+        ["cmake", "-S", "velri-lib", "-B", "build", "-DVELRI_BACKENDS=vulkan", "-DCMAKE_BUILD_TYPE=Release"],
+        ["cmake", "--build", "build", "--config", "Release", "--parallel", "4"]
+      ]
+    },
+    "blocks": {
+      "files": ["velri-lib/CMakeLists.txt", "velri-lib/cmake", "velri-lib/include",
+                "velri-lib/src/core", "velri-lib/src/platform", "velri-lib/src/graph",
+                "velri-lib/src/math", "velri-lib/src/ops", "velri-lib/src/plan",
+                "velri-lib/src/runtime", "velri-lib/src/backend/cpu", "tests/isolation",
+                "src/blocks", "tests/blocks"]
+    },
+    "models": {
+      "files": ["velri-lib/CMakeLists.txt", "velri-lib/cmake", "velri-lib/include",
+                "velri-lib/src/core", "velri-lib/src/platform", "velri-lib/src/graph",
+                "velri-lib/src/math", "velri-lib/src/ops", "velri-lib/src/plan",
+                "velri-lib/src/runtime", "velri-lib/src/backend/cpu", "tests/isolation",
+                "src/blocks", "include/velri", "cmake/model_registry.cmake",
+                "src/models", "src/config/placement_scopes.h", "tests/models/test_gpt2_blocks.c",
+                "tests/models/test_layer_inputs.c",
+                "tests/watch_alloc.h", "cmake/watch_alloc.cmake"]
+    },
+    "config": {
+      "files": ["velri-lib/CMakeLists.txt", "velri-lib/cmake", "velri-lib/include",
+                "velri-lib/src/core", "velri-lib/src/platform", "velri-lib/src/graph",
+                "velri-lib/src/math", "velri-lib/src/ops", "velri-lib/src/plan",
+                "velri-lib/src/runtime", "velri-lib/src/backend/cpu", "tests/isolation",
+                "include/velri", "src/config", "src/json",
+                "src/util/errf.h", "examples", "tests/config/test_config_rules.c"]
+    },
+    "toy": {
+      "files": ["velri-lib/CMakeLists.txt", "velri-lib/cmake", "velri-lib/include",
+                "velri-lib/src/core", "velri-lib/src/platform", "velri-lib/src/graph",
+                "velri-lib/src/math", "velri-lib/src/ops", "velri-lib/src/plan",
+                "velri-lib/src/runtime", "velri-lib/src/backend/cpu", "tests/isolation",
+                "src/blocks", "include/velri", "cmake/model_registry.cmake",
+                "src/models", "src/config/placement_scopes.h", "src/formats/format.h",
+                "src/formats/format_helpers.c", "src/formats/format_registry.c", "src/util",
+                "src/json", "src/tokenizer/tokenizer_source.h",
+                "tests/formats/toy/toy.c", "tests/formats/toy/toy_format.h", "tests/formats/toy/test_reader.c"]
+    },
+    "runtime": {
+      "files": ["velri-lib/CMakeLists.txt", "velri-lib/cmake", "velri-lib/include",
+                "velri-lib/src/core", "velri-lib/src/platform", "velri-lib/src/graph",
+                "velri-lib/src/math", "velri-lib/src/ops", "velri-lib/src/plan",
+                "velri-lib/src/runtime", "velri-lib/src/backend/cpu", "tests/isolation",
+                "src/blocks", "include/velri", "cmake/model_registry.cmake",
+                "src/models", "src/formats/format.h", "src/formats/format_helpers.c",
+                "src/formats/format_registry.c", "src/util",
+                "src/json", "src/runtime", "src/tokenizer",
+                "src/config", "third_party", "tests/runtime",
+                "examples/serve-dense.json"]
+    },
+    "history": {
+      "files": ["tools/boundary_history.py", "tests/tools/test_boundary_history.py"],
+      "setup": [],
+      "tests": [["{python}", "tests/tools/test_boundary_history.py"]]
+    },
+    "runner": {
+      "files": ["tools/module_tests.py", "tests/tools/test_module_tests.py"],
+      "setup": [],
+      "tests": [["{python}", "tests/tools/test_module_tests.py"]]
+    },
+    "architecture": {
+      "files": ["tools/check_architecture.py", "tests/tools/test_check_architecture.py"],
+      "setup": [],
+      "tests": [["{python}", "tests/tools/test_check_architecture.py", "TestCheckArchitecture"]]
+    }
+  }
+}

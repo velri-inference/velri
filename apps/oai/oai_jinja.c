@@ -7,7 +7,7 @@
 #include "oai_jinja.h"
 #include "oai_jinja_casemap.h"
 
-#include <velri/json.h>
+#include <velri/velri.h>
 
 #include <ctype.h>
 #include <errno.h>

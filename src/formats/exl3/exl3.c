@@ -57,6 +57,7 @@ static void exl3_close(velri_format_reader *rd) {
 
     free(rd->exposed);
     free(rd->exposed_hash);
+    free(rd->qembed.signs_scaled);
     free(rd->root_path);
     free(rd);
 }
@@ -555,6 +556,52 @@ static velri_rc exl3_materialize_weight(const velri_format_reader *rd, const cha
     return VELRI_RC_ERR_NOT_FOUND;
 }
 
+static void raw_range(const velri_format_reader *rd, uint32_t idx, velri_format_range_fn emit,
+                      void *ctx) {
+    if (idx == UINT32_MAX) return;
+    const exl3_st_tensor *t = &rd->raw_tensors[idx];
+    emit(ctx, rd->shards[t->shard_idx].map, (size_t)t->byte_offset, t->byte_size);
+}
+
+static void linear_ranges(const velri_format_reader *rd, const exl3_linear_entry *le,
+                          bool trellis, bool scales, velri_format_range_fn emit, void *ctx) {
+    if (trellis) raw_range(rd, le->trellis_idx, emit, ctx);
+    if (scales) {
+        raw_range(rd, le->suh_idx != UINT32_MAX ? le->suh_idx : le->su_idx, emit, ctx);
+        raw_range(rd, le->svh_idx != UINT32_MAX ? le->svh_idx : le->sv_idx, emit, ctx);
+    }
+}
+
+static void exl3_weight_ranges(const velri_format_reader *rd, const char *name,
+                               velri_format_range_fn emit, void *ctx) {
+    velri_format_tensor_desc desc;
+    const void *data = nullptr;
+    if (exl3_find_tensor(rd, name, &desc, &data) == VELRI_RC_OK && data) {
+        emit(ctx, rd->shards[desc.shard_index].map, (size_t)desc.byte_offset, desc.byte_size);
+        return;
+    }
+    if (rd->has_qembed && strcmp(name, rd->qembed.weight_name) == 0) {
+        raw_range(rd, rd->qembed.trellis_idx, emit, ctx);
+        return;
+    }
+    const exl3_linear_entry *le = exl3_find_linear_by_weight(rd, name);
+    if (le) {
+        linear_ranges(rd, le, true, true, emit, ctx);
+        return;
+    }
+    for (uint32_t i = 0; i < rd->num_moe_groups; ++i) {
+        const exl3_moe_group *g = &rd->moe_groups[i];
+        bool dense = strcmp(name, g->fallback_vname) == 0;
+        bool scales = dense || strcmp(name, g->scales_vname) == 0;
+        bool trellis = dense || strcmp(name, g->trellis_vname) == 0;
+        if (!trellis && !scales) continue;
+        for (uint32_t e = 0; e < g->num_experts; ++e) {
+            linear_ranges(rd, &rd->linears[g->linear_ids[e]], trellis, scales, emit, ctx);
+        }
+        return;
+    }
+}
+
 static void exl3_release_host_pages(const velri_format_reader *rd, const void *data, size_t bytes) {
     if (!rd) {
         return;
@@ -599,12 +646,9 @@ const velri_format_vtable *velri_format_exl3_vtable(void) {
         .attach_builder = velri_exl3_attach_builder,
         .materialize_weight = exl3_materialize_weight,
         .read_u64_buffer = exl3_read_u64_buffer_impl,
+        .weight_ranges = exl3_weight_ranges,
         .release_host_pages = exl3_release_host_pages,
-        .disk_open = exl3_disk_open_impl,
         .disk_query_table = exl3_disk_query_table_impl,
-        .disk_prepare_table = exl3_disk_prepare_table_impl,
-        .disk_read_rows = exl3_disk_read_rows_impl,
-        .disk_close = exl3_disk_close_impl,
     };
     return &k_vt;
 }

@@ -1,6 +1,6 @@
 #include "oai_internal.h"
 
-#include <velri/json.h>
+#include <velri/velri.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -192,7 +192,7 @@ bool oai_tbuf_append_json_str(oai_tbuf *tb, const char *s, size_t n, bool truste
     return velri_json_write_str(s, n, oai_tbuf_json_sink, &jc);
 }
 
-/* ---- Streaming JSON Helpers (delegating to `<velri/json.h>`) ---- */
+/* ---- Streaming JSON Helpers (delegating to `<velri/velri.h>`) ---- */
 
 static void j_set_err(velri_json_reader *r, const char *msg) {
     if (r->err_msg[0] == '\0') {

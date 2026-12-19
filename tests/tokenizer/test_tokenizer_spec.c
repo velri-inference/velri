@@ -927,7 +927,7 @@ static void test_converters(void) {
             CHECK(velri_tokenizer_load_from_sentencepiece(mbytes, mlen, &t_spm, err, sizeof(err)) ==
                       VELRI_RC_OK,
                   "load real SentencePiece .model file");
-            CHECK(velri_tokenizer_load_from_file(k_real_spm[r][1], &t_hf, err, sizeof(err)) ==
+            CHECK(velri_tokenizer_load_from_hf_path(k_real_spm[r][1], &t_hf, err, sizeof(err)) ==
                       VELRI_RC_OK,
                   "load sibling HF tokenizer.json");
             if (t_spm && t_hf) {

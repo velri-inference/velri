@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdio.h>
 #include <velri_lib/velri_lib.h>
 
 /* Check public C23 headers, exported `VelriLib::velri` target, and end-to-end
@@ -89,6 +90,93 @@ static int check_linear_graph(velri_dtype dt, velri_linear_desc desc, const void
     return rc;
 }
 
+static void count_hint(void *ctx, uint32_t index, velri_sys_range_fn emit, void *arg) {
+    (void)index;
+    (void)emit;
+    (void)arg;
+    ++*(unsigned *)ctx;
+}
+
+static bool hints_suppressed(void) {
+    unsigned calls = 0;
+    velri_sys_prefetch hints = {0};
+    uint32_t next = velri_sys_prefetch_batch(&hints, 0, 3, count_hint, &calls);
+    return next == 1 && !calls && !hints.sample_bytes;
+}
+
+/* Deliberately put the late table first in the binding order. Its bad row
+ * must fail the run rather than reusing the previous successful input. */
+static bool locate_row(const void *ctx, uint32_t id, uint64_t *offset) {
+    (void)ctx;
+    *offset = id == 2 || !hints_suppressed() ? UINT64_MAX : id * sizeof(float);
+    return true;
+}
+
+static int check_streams(unsigned threads) {
+    const char *path = "velri-test-streams.bin";
+    float data[] = {2, 3}, result = 0;
+    int32_t i = 0, j = 1;
+    FILE *f = fopen(path, "wbx");
+    if (!f) return 30;
+    bool written = fwrite(data, sizeof(data), 1, f) == 1;
+    if (fclose(f) != 0 || !written) {
+        remove(path);
+        return 31;
+    }
+    int rc = 32;
+    velri_context *ctx = nullptr;
+    velri_device_id dev;
+    velri_graph *g = nullptr;
+    velri_builder *b = nullptr;
+    velri_plan *plan = nullptr;
+    velri_slot *slot = nullptr;
+    velri_sys_row_reader *reader = velri_sys_rows_open(threads);
+    velri_sys_row_table *table = nullptr;
+    const velri_sys_row_source src = {.path = path, .rows = 3, .row_bytes = sizeof(float),
+        .output_bytes = sizeof(float), .locate = locate_row};
+    if (!reader || velri_sys_rows_add(reader, &src, &table) != VELRI_SYS_IO_OK ||
+        velri_context_create(nullptr, &ctx) != VELRI_OK ||
+        velri_context_find_device(ctx, "cpu", 0, &dev) != VELRI_OK ||
+        velri_graph_create(&g) != VELRI_OK || velri_b_create(g, dev, dev, &b) != VELRI_OK) goto done;
+    const size_t shape[2] = {1, 1};
+    velri_tensor a = velri_b_input(b, VELRI_DTYPE_F32, 2, shape);
+    velri_tensor w = velri_b_input(b, VELRI_DTYPE_F32, 2, shape);
+    velri_tensor out = velri_b_output(b, VELRI_DTYPE_F32, 2, shape);
+    velri_tensor sum = velri_b_add(b, a, a);
+    velri_b_linear_into(b, sum, w, VELRI_TENSOR_NONE, out);
+    velri_memory_report report;
+    if (velri_b_status(b) != VELRI_OK ||
+        velri_graph_stream_input(g, out.storage_id) != VELRI_ERR_INVALID ||
+        velri_graph_stream_input(g, a.storage_id) != VELRI_OK ||
+        velri_graph_stream_input(g, w.storage_id) != VELRI_OK ||
+        velri_plan_prepare(ctx, g, nullptr, &plan) != VELRI_OK ||
+        velri_slot_create(plan, &slot) != VELRI_OK ||
+        velri_plan_memory_report(plan, &report) != VELRI_OK || report.ram_staging_bytes < 68 ||
+        velri_slot_bind_host(slot, out.storage_id, &result, sizeof(result)) != VELRI_OK ||
+        velri_slot_bind_rows(slot, w.storage_id, table, &j, 2) != VELRI_ERR_INVALID ||
+        velri_slot_bind_rows(slot, w.storage_id, table, &j, 1) != VELRI_OK ||
+        velri_slot_bind_rows(slot, a.storage_id, table, &i, 1) != VELRI_OK) goto done;
+    rc = 33;
+    if (velri_slot_run(slot, nullptr, nullptr) != VELRI_OK || result != 12 ||
+        velri_slot_last_run_allocs(slot) != 0) goto done;
+    if (hints_suppressed()) goto done;
+    j = 2;
+    if (velri_slot_run(slot, nullptr, nullptr) != VELRI_ERR_IO) goto done;
+    if (hints_suppressed() || velri_slot_reset(slot) != VELRI_OK) goto done;
+    i = j = 1;
+    if (velri_slot_run(slot, nullptr, nullptr) != VELRI_OK || result != 18) goto done;
+    rc = 0;
+done:
+    velri_slot_destroy(slot);
+    velri_plan_destroy(plan);
+    velri_b_destroy(b);
+    velri_graph_destroy(g);
+    velri_context_destroy(ctx);
+    velri_sys_rows_close(reader);
+    remove(path);
+    return rc;
+}
+
 int main(void) {
     /* 1. FP64 Linear with bias */
     const double x64[3] = {1.0, 2.0, 3.0};
@@ -110,5 +198,6 @@ int main(void) {
     if (rc != 0 || fabsf(y32[0] - 32.0f) > 1e-5f || fabsf(y32[1] - 2.0f) > 1e-5f) {
         return rc ? rc : 20;
     }
-    return 0;
+    rc = check_streams(1);
+    return rc ? rc : check_streams(4);
 }

@@ -32,5 +32,6 @@
 | Документ | Содержание |
 | :--- | :--- |
 | [Архитектура Velri-lib](../../velri-lib/docs/RU/architecture.md) | Трёхслойная схема, роли K/V, 20 MatOps, 15 регионов, реестр бэкендов и шина передач через RAM |
+| [Сравнение ядер с GGML](ggml-kernel-audit.md) | CPU, SIMD и Vulkan: кандидаты для переноса, ограничения и критерии проверки. |
 | [Кернелы: Multi-ISA C23 и GLSL 460](../../velri-lib/docs/RU/kernels.md) | Мульти-ISA C23 CPU-кернелы (`base`/`avx2`/`avx512`, BF16, VNNI), **172** GLSL 460 → SPIR-V 1.6 Vulkan-шейдера и численные контракты |
 | [Исполнение и синхронизация](../../velri-lib/docs/RU/execution.md) | `prepare`, бюджеты памяти и UMA, гибрид GPU↔RAM↔CPU, UVA/ReBAR, синхронизация Vulkan и отмена |

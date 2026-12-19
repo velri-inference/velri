@@ -402,11 +402,11 @@ const velri_manifest_disk_input *velri_manifest_find_disk_input(const velri_mani
     return nullptr;
 }
 
-velri_status velri_mb_register_disk_input_ex(velri_model_builder *mb, const char *name,
-                                             velri_disk_input_kind kind, velri_tensor input_tensor,
-                                             uint32_t vocab_size, uint32_t dim,
-                                             uint32_t rows_per_token, uint32_t row_dim,
-                                             uint32_t max_seq_len, uint32_t ple_layer_index) {
+velri_status velri_mb_register_disk_input(velri_model_builder *mb, const char *name,
+                                          velri_disk_input_kind kind, velri_tensor input_tensor,
+                                          uint32_t vocab_size, uint32_t dim,
+                                          uint32_t rows_per_token, uint32_t row_dim,
+                                          uint32_t max_seq_len) {
     if (!mb) {
         return VELRI_ERR_INVALID;
     }
@@ -450,18 +450,8 @@ velri_status velri_mb_register_disk_input_ex(velri_model_builder *mb, const char
         .rows_per_token = rows_per_token,
         .row_dim = row_dim,
         .max_seq_len = max_seq_len,
-        .ple_layer_index = ple_layer_index,
     };
     return VELRI_OK;
-}
-
-velri_status velri_mb_register_disk_input(velri_model_builder *mb, const char *name,
-                                          velri_disk_input_kind kind, velri_tensor input_tensor,
-                                          uint32_t vocab_size, uint32_t dim,
-                                          uint32_t rows_per_token, uint32_t row_dim,
-                                          uint32_t max_seq_len) {
-    return velri_mb_register_disk_input_ex(mb, name, kind, input_tensor, vocab_size, dim,
-                                           rows_per_token, row_dim, max_seq_len, 0U);
 }
 
 velri_status velri_mb_register_ple_input(velri_model_builder *mb, uint32_t ple_layer_index,

@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
-#include "platform/os.h"
+#include <velri_lib/io.h>
 #include "util/bytes.h"
 #include "util/float16.h"
 
@@ -55,6 +55,17 @@ static void test_system_queries_and_cpu(void) {
            "Win32 basename");
     EXPECT(strcmp(velri_sys_path_basename("plain.vtq"), "plain.vtq") == 0, "bare filename");
     EXPECT(velri_sys_path_basename(nullptr) == nullptr, "null basename");
+}
+
+static void test_ranges(void *ctx, uint32_t index, velri_sys_range_fn emit, void *arg) {
+    const velri_sys_mmap *map = ctx;
+    size_t bytes = velri_sys_mmap_size(map);
+    emit(arg, map, SIZE_MAX, 1U);
+    emit(arg, map, 1U, SIZE_MAX);
+    emit(arg, map, bytes, 0U);
+    if (index == 0U) return; /* No valid ranges for this item. */
+    emit(arg, map, 0U, bytes - 1U);
+    emit(arg, map, bytes - 1U, 1U);
 }
 
 static void test_read_prefix_and_mmap_evict(void) {
@@ -135,6 +146,13 @@ static void test_read_prefix_and_mmap_evict(void) {
         EXPECT(base != nullptr, "mmap data non-null");
         EXPECT(velri_sys_mmap_size(map) == total_bytes, "mmap size matches file");
 
+        /* One empty item plus 16 x 8 MiB fills the hint window exactly. */
+        velri_sys_prefetch hints = {.fixed_mib = 128U};
+        uint32_t next = velri_sys_prefetch_batch(&hints, 0U, 18U, test_ranges, map);
+        EXPECT(next == 17U, "prefetch counts only valid ranges");
+        EXPECT(velri_sys_prefetch_batch(&hints, next, 18U, test_ranges, map) == 18U, "prefetch tail");
+        EXPECT(velri_sys_prefetch_batch(&hints, 18U, 18U, test_ranges, map) == 18U, "empty batch");
+
         /* Fault every page in and verify contents. */
         EXPECT(memcmp(base, pattern, total_bytes) == 0, "initial mmap contents match");
 
@@ -177,6 +195,23 @@ static void test_read_prefix_and_mmap_evict(void) {
                 EXPECT(resident_full == 0U,
                        "Linux page cache evicted 100% of pages on full evict");
             }
+        }
+        if (!is_tmpfs && vec) {
+            velri_sys_row_reader *reader = velri_sys_rows_open(1);
+            velri_sys_row_table *table = nullptr;
+            int32_t id = 0;
+            uint8_t row[17];
+            velri_sys_row_source src = {.path = data_path, .rows = 1, .offset = ps - 5,
+                                        .row_bytes = sizeof(row), .output_bytes = sizeof(row)};
+            EXPECT(velri_sys_rows_add(reader, &src, &table) == VELRI_SYS_IO_OK &&
+                   velri_sys_rows_is_direct(table), "disk table must be direct");
+            for (unsigned repeat = 0; repeat < 2; ++repeat) {
+                EXPECT(velri_sys_rows_read(table, &id, 1, row, sizeof(row)) == VELRI_SYS_IO_OK &&
+                       !memcmp(row, pattern + ps - 5, sizeof(row)), "cross-page disk row");
+                EXPECT(mincore((void *)base, 2 * ps, vec) == 0 && !(vec[0] & 1) && !(vec[1] & 1),
+                       "disk reads must not populate the page cache");
+            }
+            velri_sys_rows_close(reader);
         }
         free(vec);
 #else
@@ -237,6 +272,113 @@ static void producer_thread(void *raw) {
     velri_os_mutex_unlock(h->mtx);
 }
 
+static bool locate_test_row(const void *ctx, uint32_t id, uint64_t *offset) {
+    (void)ctx;
+    if (id == 1) return false;
+    *offset = id == 2 ? UINT64_MAX : 3U;
+    return true;
+}
+
+typedef struct {
+    velri_sys_row_table *table;
+    const uint8_t *pattern;
+    bool ok;
+} row_test;
+
+static void row_caller(void *arg) {
+    row_test *test = arg;
+    int32_t ids[65];
+    uint8_t out[65][7];
+    for (size_t i = 0; i < 65; ++i) ids[i] = (int32_t)(i % 5) - 1;
+    for (size_t n = 0; n <= 65; ++n) {
+        memset(out, 0xff, sizeof(out));
+        if (velri_sys_rows_read(test->table, ids, n, out, 7) != VELRI_SYS_IO_OK) return;
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t zeros[7] = {0};
+            const uint8_t *expected = ids[i] < 0 || ids[i] >= 3 ? zeros
+                                      : test->pattern + 3 + 7 * ids[i];
+            if (memcmp(out[i], expected, 7)) return;
+        }
+    }
+    test->ok = true;
+}
+
+static void test_rows(const char *path, const uint8_t *pattern, size_t size) {
+    EXPECT(velri_sys_rows_staging_bytes(0) == 8 * velri_sys_page_size() &&
+           velri_sys_rows_staging_bytes(1) == velri_sys_page_size() &&
+           velri_sys_rows_staging_bytes(UINT32_MAX) == 16 * velri_sys_page_size(),
+           "one direct I/O page per configured reader");
+    EXPECT(velri_sys_row_parallelism(1, 7, 0, 0) == 1, "single row stays local");
+    EXPECT(velri_sys_row_parallelism(2, 7, 0, 0) == 2, "probe bounded by rows");
+    EXPECT(velri_sys_row_parallelism(16, 7, 200000, 10000) == 8, "slow rows use the pool");
+    EXPECT(velri_sys_row_parallelism(16, 7, 3000, 10000) == 2, "stop at marginal saving");
+    EXPECT(velri_sys_row_parallelism(16, 7, 1000, 10000) == 1, "cached rows stay local");
+    EXPECT(velri_sys_row_parallelism(16, 0, 200000, 10000) == 1, "respect single-reader mode");
+    velri_sys_row_reader *reader = velri_sys_rows_open(4);
+    velri_sys_row_table *flat = nullptr, *mapped = nullptr;
+    velri_sys_row_source src = {.path = path, .offset = size - 1, .rows = 3,
+                                .row_bytes = 7, .output_bytes = 7};
+    EXPECT(velri_sys_rows_add(reader, &src, &flat) == VELRI_SYS_IO_ERR_IO, "short table");
+    src.offset = 3;
+    EXPECT(velri_sys_rows_add(reader, &src, &flat) == VELRI_SYS_IO_OK, "flat table");
+    EXPECT(velri_sys_rows_is_direct(flat), "flat disk table must use direct I/O");
+    size_t width = 2 * velri_sys_page_size() + 13;
+    velri_sys_row_source tail = {.path = path, .rows = 1, .offset = size - width,
+                                 .row_bytes = width, .output_bytes = width};
+    velri_sys_row_table *wide = nullptr;
+    int32_t id = 0;
+    uint8_t *buf = malloc(width + 1);
+    EXPECT(velri_sys_rows_add(reader, &tail, &wide) == VELRI_SYS_IO_OK && buf &&
+           velri_sys_rows_read(wide, &id, 1, buf + 1, width) == VELRI_SYS_IO_OK &&
+           memcmp(buf + 1, pattern + tail.offset, width) == 0, "unaligned multi-page row at EOF");
+    free(buf);
+    src.locate = locate_test_row;
+    EXPECT(velri_sys_rows_add(reader, &src, &mapped) == VELRI_SYS_IO_OK, "scattered table");
+    int32_t ids[64] = {2, 1};
+    uint8_t out[64][7];
+    EXPECT(velri_sys_rows_read(mapped, ids, 64, out, 6) == VELRI_SYS_IO_ERR_INVALID, "bad stride");
+    EXPECT(velri_sys_rows_read(mapped, ids, 64, out, 7) == VELRI_SYS_IO_ERR_IO, "bad offset");
+    ids[0] = 0;
+    EXPECT(velri_sys_rows_read(mapped, ids, 64, out, 7) == VELRI_SYS_IO_OK &&
+           !memcmp(out[0], pattern + 3, 7) && !memcmp(out[1], (uint8_t[7]){0}, 7),
+           "pool recovers after I/O error, missing rows are zero");
+    /* The first chunk crosses a table boundary. A missing mapped row must
+     * not zero the adjacent output, including after a failed submission. */
+    int32_t first = 2;
+    uint8_t head[7];
+    velri_sys_row_request pair[] = {{flat, &first, 1, head, sizeof(head)},
+                                    {mapped, ids, 64, out, 7}};
+    ids[63] = 2;
+    EXPECT(velri_sys_rows_readv(pair, 2) == VELRI_SYS_IO_ERR_IO, "second table read error");
+    ids[63] = 0;
+    memset(out, 0xff, sizeof(out));
+    EXPECT(velri_sys_rows_readv(pair, 2) == VELRI_SYS_IO_OK &&
+           !memcmp(head, pattern + 17, 7) && !memcmp(out[0], pattern + 3, 7) &&
+           !memcmp(out[1], (uint8_t[7]){0}, 7) && !memcmp(out[63], pattern + 3, 7),
+           "batch recovers and preserves table and row destinations");
+    pair[1].stride = 6;
+    memset(head, 0, sizeof(head));
+    EXPECT(velri_sys_rows_readv(pair, 2) == VELRI_SYS_IO_ERR_INVALID &&
+           !memcmp(head, (uint8_t[7]){0}, 7), "validate all requests before writing");
+    pair[1].stride = 7;
+    pair[0].count = 0;
+    EXPECT(velri_sys_rows_readv(pair, 2) == VELRI_SYS_IO_OK && !memcmp(out[0], pattern + 3, 7),
+           "empty leading request");
+    velri_sys_row_reader *other = velri_sys_rows_open(1);
+    EXPECT(other && velri_sys_rows_add(other, &tail, &pair[0].table) == VELRI_SYS_IO_OK,
+           "separate reader");
+    pair[0].stride = width;
+    EXPECT(velri_sys_rows_readv(pair, 2) == VELRI_SYS_IO_ERR_INVALID, "reject mixed ownership");
+    velri_sys_rows_close(other);
+    row_test a = {flat, pattern, false}, b = a;
+    velri_os_thread *thread = nullptr;
+    EXPECT(velri_os_thread_spawn(&thread, row_caller, &a), "spawn concurrent reader");
+    row_caller(&b);
+    if (thread) velri_os_thread_join(thread);
+    EXPECT(a.ok && b.ok, "independent simultaneous reads with varying job sizes");
+    velri_sys_rows_close(reader);
+}
+
 static void test_file_pread_and_threads(void) {
     /* 1) Mutex + Condvar + Thread handoff */
     sync_handoff h = {0};
@@ -270,12 +412,14 @@ static void test_file_pread_and_threads(void) {
     EXPECT(f != nullptr && fwrite(pattern, 1U, total, f) == total, "write pread test file");
     if (f) fclose(f);
 
+    test_rows(path, pattern, total);
     for (int direct = 0; direct <= 1; ++direct) {
         char err[256] = {0};
         velri_sys_file *sf = nullptr;
         velri_sys_io_status st = velri_sys_file_open_ro(path, direct != 0, &sf, err, sizeof(err));
         EXPECT(st == VELRI_SYS_IO_OK && sf != nullptr, "open velri_sys_file");
         if (st == VELRI_SYS_IO_OK && sf) {
+            EXPECT(velri_sys_file_is_direct(sf) == (direct != 0), "requested mode is mandatory");
             EXPECT(velri_sys_file_size(sf) == (uint64_t)total, "velri_sys_file_size");
             pread_worker_arg args[4];
             velri_os_thread *threads[4] = {nullptr};
@@ -316,6 +460,14 @@ static void test_file_pread_and_threads(void) {
         }
     }
 
+#if defined(__linux__)
+    velri_sys_file *proc = nullptr;
+    char err_direct[128] = {0};
+    EXPECT(velri_sys_file_open_ro("/proc/self/status", true, &proc, err_direct,
+                                  sizeof(err_direct)) != VELRI_SYS_IO_OK && !proc &&
+           strstr(err_direct, "direct I/O"), "no buffered retry on unsupported direct open");
+    velri_sys_file_close(proc);
+#endif
     char derr[128] = {0};
     velri_sys_file *df = nullptr;
     EXPECT(velri_sys_file_open_ro(".", false, &df, derr, sizeof(derr)) == VELRI_SYS_IO_ERR_IS_DIR,
@@ -349,7 +501,41 @@ static void test_util_bytes_and_float16(void) {
     EXPECT(f32_out[0] == 1.0f && f32_out[1] == -2.0f && f32_out[2] == 1.5f, "bf16 bulk");
 }
 
+static void test_prefetch_control(void) {
+    velri_sys_prefetch s = {0};
+    velri_sys_prefetch_update(&s, 0);
+    EXPECT(s.window_mib == 32U, "start small");
+    s.sample_bytes = 256ULL << 20;
+    velri_sys_prefetch_update(&s, 0);
+    EXPECT(s.window_mib == 32U, "ignore zero duration");
+    velri_sys_prefetch_update(&s, 100000000);
+    EXPECT(s.window_mib == 64U, "probe a larger window");
+    s.sample_bytes = 256ULL << 20;
+    velri_sys_prefetch_update(&s, 180000000);
+    EXPECT(s.window_mib == 128U, "continue after improvement");
+    s.sample_bytes = 256ULL << 20;
+    velri_sys_prefetch_update(&s, 260000000);
+    EXPECT(s.window_mib == 64U, "revert when throughput plateaus");
+    s.sample_bytes = 256ULL << 20;
+    velri_sys_prefetch_update(&s, 340000000);
+    EXPECT(s.window_mib == 64U, "avoid immediate retry");
+    for (unsigned i = 0; i < 5; ++i) {
+        s.sample_bytes = 256ULL << 20;
+        velri_sys_prefetch_update(&s, s.started_ns + 2000000000ULL);
+    }
+    EXPECT(s.window_mib == 16U, "128 MiB/s fits 16 MiB in 150 ms");
+    for (unsigned i = 0; i < 2; ++i) {
+        s.sample_bytes = 256ULL << 20;
+        velri_sys_prefetch_update(&s, s.started_ns + 4000000000ULL);
+    }
+    EXPECT(s.window_mib == 8U, "back off on slow media without reaching zero");
+    s = (velri_sys_prefetch){.fixed_mib = 96U, .sample_bytes = 256ULL << 20};
+    velri_sys_prefetch_update(&s, 2000000000ULL);
+    EXPECT(s.window_mib == 96U, "manual mode bypasses feedback");
+}
+
 int main(void) {
+    test_prefetch_control();
     test_aligned_alloc();
     test_system_queries_and_cpu();
     test_read_prefix_and_mmap_evict();

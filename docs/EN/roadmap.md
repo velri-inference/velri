@@ -22,7 +22,7 @@ The goal is a verifiable, maintainable, fast native C23 LLM inference engine (ze
 
 ### Stage 11–12 *(Completed)* — `Qwen4` (`GDN` + `QSA` + `MoE` + `HC` + `PLE`), EXL3 Format & `1M`-Context Serving
 - **20 pure MatOps + `VELRI_OP_CUSTOM` & 15 semantic regions:** added `CONV1D`, `DELTA_RULE` (decode + chunkwise WY prefill), `TOPK`, `INDEXED_LINEAR`, `AXIS_OP`, grouped `RMSNORM`, sparse `SDPA`/`MASK`, `STREAM_MIX`, `STREAM_COMBINE`, `RECURRENT_GATE`, `CONV1D_ACT`, `GATED_RMSNORM`, and streaming `O(1)` **`VELRI_REGION_SPARSE_INDEX_TOPK`**.
-- **EXL3 multi-shard safetensors plugin (`src/formats/exl3/`):** full `2–8 bpw` trellis quantization (`H256` Hadamard), **24** GLSL 460 SPIR-V Vulkan CoopMat/decode shaders, multi-ISA C23 CPU kernels (`base`/`avx2`/`avx512`/`avx512vnni`), packed routed MoE, fused gated linear, quantized ring `embed_tokens`, zero-copy NVMe **`store: "disk"`** row streaming (`exl3_disk.c`), and mandatory pure-MatOp fallback.
+- **EXL3 multi-shard safetensors plugin (`src/formats/exl3/`):** full `2–8 bpw` trellis quantization (`H256` Hadamard), **24** GLSL 460 SPIR-V Vulkan CoopMat/decode shaders, multi-ISA C23 CPU kernels (`base`/`avx2`/`avx512`/`avx512vnni`), packed routed MoE, fused gated linear, quantized ring `embed_tokens`, on-demand **`store: "disk"`** row streaming (`exl3_embeddings.c` + `velri-lib/src/platform/rows.c`), and mandatory pure-MatOp fallback.
 - **`1M`-Context VRAM Optimization & Runtime Defaults:**
   - Streaming `O(1)` `VELRI_REGION_SPARSE_INDEX_TOPK` (eliminates `O(chunk × max_blocks)` score scratch; adaptive Split-K for decode, `0 B` scratch for prefill).
   - F16 default KV cache (`16/16`) + F16 `idx_k_pool` + automatic `indexer.keys` → `kv-cache.store` inheritance (tiny `idx_conv_state` kept in VRAM).

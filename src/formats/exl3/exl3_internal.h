@@ -3,7 +3,7 @@
 
 #include "formats/exl3/exl3_constants.h"
 #include "formats/format.h"
-#include "platform/os.h"
+#include <velri_lib/io.h>
 #include "util/bytes.h"
 #include "util/errf.h"
 #include "util/float16.h"
@@ -185,6 +185,7 @@ struct velri_format_reader {
         char weight_name[VELRI_FORMAT_TENSOR_NAME_MAX];
         uint32_t trellis_idx;
         uint32_t signs_idx;
+        float *signs_scaled;
         uint32_t rows;
         uint32_t groups;
         uint32_t k_bits;
@@ -315,22 +316,14 @@ velri_rc velri_exl3_attach_builder(const velri_format_reader *reader, velri_cont
                                    velri_model_builder *mb, const velri_format_attach_opts *opts,
                                    velri_format_builder_ctx *bctx);
 
-/* ---- Disk Random-Access Row Streaming & `exl3_ngram_trellis` (`exl3_disk.c`) ---- */
+/* ---- Disk Random-Access Row Streaming & `exl3_ngram_trellis` (`exl3_embeddings.c`) ---- */
 velri_rc exl3_load_ngram_sidecar(velri_format_reader *rd, const char *dir_path, char *err_msg,
                                  size_t err_cap);
 void exl3_free_ngram_sidecar(velri_format_reader *rd);
 velri_rc exl3_read_u64_buffer_impl(const velri_format_reader *rd, const char *canonical_name,
                                    const uint64_t **out_data, size_t *out_len);
-void *exl3_disk_open_impl(const velri_format_reader *rd, uint32_t io_threads, char *err_msg,
-                          size_t err_cap);
 velri_rc exl3_disk_query_table_impl(const velri_format_reader *rd, const char *canonical_name,
-                                    velri_format_disk_table_info *out_info);
-velri_rc exl3_disk_prepare_table_impl(void *disk_ctx, const char *canonical_name,
-                                      void **out_table_handle,
-                                      velri_format_disk_table_info *out_info);
-velri_rc exl3_disk_read_rows_impl(void *disk_ctx, void *table_handle, const int32_t *row_ids,
-                                  size_t num_rows, float *out_f32, size_t row_dim);
-void exl3_disk_close_impl(void *disk_ctx);
+                                    velri_format_disk_table_info *info, velri_sys_row_source *src);
 /* Decodes one packed rotated-group embedding row (`qembed.words_per_row` words) into
  * `qembed.groups * 256` F32 values. */
 void exl3_qembed_decode_row(const velri_format_reader *rd, const uint16_t *packed_row,

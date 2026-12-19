@@ -62,6 +62,95 @@ typedef enum {
     VELRI_RC_ERR_IO = 9
 } velri_rc;
 
+/*
+ * Minimal Zero-Dependency Streaming C23 JSON Scanner (RFC 8259).
+ *
+ * Guarantees:
+ *   - 0 B heap allocations across all operations.
+ *   - Works directly on non-null-terminated `(data, len)` buffers.
+ *   - Non-recursive `velri_json_skip` bounded by `VELRI_JSON_MAX_DEPTH`.
+ *   - Strict RFC 8259 validation (strings, UTF-16 surrogates, numbers, trailing commas/garbage).
+ */
+
+enum {
+    VELRI_JSON_MAX_DEPTH = 64,
+    VELRI_JSON_ERR_MSG_MAX = 160
+};
+
+typedef enum {
+    VELRI_JSON_INVALID = 0,
+    VELRI_JSON_OBJECT,
+    VELRI_JSON_ARRAY,
+    VELRI_JSON_STRING,
+    VELRI_JSON_NUMBER,
+    VELRI_JSON_BOOL,
+    VELRI_JSON_NULL
+} velri_json_type;
+
+/* Zero-copy raw JSON string slice (content between quotes, unescaped on demand). */
+typedef struct {
+    const char *ptr;
+    size_t len;
+    bool has_escapes;
+} velri_json_str;
+
+typedef struct {
+    bool first;
+    bool done;
+} velri_json_iter;
+
+typedef struct {
+    const char *data;
+    size_t len;
+    size_t pos;
+    uint32_t depth;
+    uint32_t line;
+    uint32_t col;
+    size_t err_offset;
+    char err_msg[VELRI_JSON_ERR_MSG_MAX];
+} velri_json_reader;
+
+void velri_json_init(velri_json_reader *r, const char *data, size_t len);
+
+/* Inspect the type of the next JSON value (skipping leading whitespace). */
+velri_json_type velri_json_peek(velri_json_reader *r);
+
+/* Object iteration: begin_object -> loop next_member until !has_more. */
+velri_rc velri_json_begin_object(velri_json_reader *r, velri_json_iter *it);
+velri_rc velri_json_next_member(velri_json_reader *r, velri_json_iter *it,
+                                velri_json_str *out_key, bool *out_has_more);
+
+/* Array iteration: begin_array -> loop next_elem until !has_more. */
+velri_rc velri_json_begin_array(velri_json_reader *r, velri_json_iter *it);
+velri_rc velri_json_next_elem(velri_json_reader *r, velri_json_iter *it, bool *out_has_more);
+
+/* Scalar readers. */
+velri_rc velri_json_read_string(velri_json_reader *r, velri_json_str *out);
+velri_rc velri_json_read_string_buf(velri_json_reader *r, char *dst, size_t dst_cap,
+                                    size_t *out_len);
+velri_rc velri_json_read_i64(velri_json_reader *r, int64_t *out);
+velri_rc velri_json_read_u64(velri_json_reader *r, uint64_t *out);
+velri_rc velri_json_read_f64(velri_json_reader *r, double *out);
+velri_rc velri_json_read_bool(velri_json_reader *r, bool *out);
+velri_rc velri_json_read_null(velri_json_reader *r);
+
+/* Non-recursive O(n), 0 B-allocation skip of any valid JSON value. */
+velri_rc velri_json_skip(velri_json_reader *r);
+
+/* Ensure only whitespace remains after the top-level JSON value. */
+velri_rc velri_json_finish(velri_json_reader *r);
+
+/* String & UTF-8 helpers (handling escape decoding when `s.has_escapes` is true). */
+velri_rc velri_json_str_decode(velri_json_str s, char *dst, size_t dst_cap, size_t *out_len);
+bool velri_json_str_eq(velri_json_str s, const char *lit);
+
+/* Sink callback invoked sequentially by `velri_json_write_str` to emit JSON string chunks. */
+typedef bool (*velri_json_write_fn)(void *ctx, const char *data, size_t len);
+
+/* Write `s[0..len)` as an RFC 8259 JSON string literal via `write_fn` (0 B heap allocs), escaping
+ * control characters and replacing any invalid/truncated UTF-8 byte sequence with U+FFFD. */
+bool velri_json_write_str(const char *s, size_t len, velri_json_write_fn write_fn, void *ctx);
+
 const char *velri_rc_str(velri_rc rc);
 
 /* Engine semantic version string generated from CMake PROJECT_VERSION. */
@@ -386,7 +475,7 @@ typedef struct {
     uint32_t num_ram_transfers_decode;
     uint32_t num_ram_transfers_prefill;
     size_t total_physical_bytes; /* Exact de-duplicated concurrent budget (1x weights + 1x state) */
-    size_t disk_bytes;           /* File-backed random-access table bytes (`store: "disk"`, 0 B RAM/VRAM) */
+    size_t disk_bytes;           /* File-backed random-access table bytes (`store: "disk"`; direct I/O buffers in ram_staging_bytes) */
     bool has_distinct_prefill_plan;
     uint32_t max_ctx;
     uint32_t prefill_chunk_size;
@@ -490,8 +579,9 @@ uint32_t velri_session_common_prefix(const velri_session *sess, const int32_t *t
 
 /* Rewind logical KV length to `prefix_len <= velri_session_kv_len(sess)` without clearing valid
  * earlier KV cache entries, enabling O(delta) prefix-cached prefill. If the model uses a wrapped
- * sliding-window ring KV (`kv_len > sliding_window`) and `prefix_len < kv_len`, falls back safely
- * to a full `velri_session_reset` (leaving `velri_session_kv_len(sess) == 0`). Returns
+ * sliding-window ring KV (`kv_len` exceeds the smallest physical ring capacity)
+ * and `prefix_len < kv_len`, falls back safely to a full `velri_session_reset`
+ * (leaving `velri_session_kv_len(sess) == 0`). Returns
  * `VELRI_RC_ERR_UNSUPPORTED` when `prefix_len > 0` (and `< kv_len`) on models with persistent
  * recurrent state (e.g. GatedDeltaNet, Conv1D, or PLE), since recurrent states cannot be unwound
  * mid-sequence; `prefix_len == 0` always resets cleanly. */

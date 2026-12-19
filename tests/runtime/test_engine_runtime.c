@@ -866,6 +866,17 @@ static void *cancel_thread_fn(void *arg) {
 }
 #endif
 
+static void check_weight_progress(void *ctx, velri_prepare_stage stage, uint64_t done, uint64_t total,
+                                  uint32_t tensors, uint32_t count) {
+    uint64_t *last = ctx;
+    if (stage == VELRI_PREPARE_STAGE_WEIGHTS && tensors == count) {
+        CHECK(done == total && total > 0U, "exact manifest weight progress");
+        *last = done;
+    } else if (stage == VELRI_PREPARE_STAGE_DONE) {
+        CHECK(done == *last && done == total, "no jump on DONE");
+    }
+}
+
 static void test_llama_auto_rope_and_cancellation(void) {
     velri_ctx *ctx = nullptr;
     const char *cpu_only[] = {"cpu"};
@@ -901,6 +912,30 @@ static void test_llama_auto_rope_and_cancellation(void) {
           "unknown architecture name");
     CHECK(velri_arch_from_name(nullptr, &md.arch) == VELRI_RC_ERR_INVALID, "null architecture name");
     CHECK(md.arch == VELRI_ARCH_LLAMA, "failed lookup leaves architecture ID intact");
+    /* A one-layer model with exactly four attention and three MLP projections. */
+    {
+        enum { D = 128, V = 64 };
+        velri_model_desc wide = md;
+        wide.max_position_embeddings = 131072U;
+        wide.hidden_size = wide.rotary_dim = wide.head_dim = wide.intermediate_size = D;
+        wide.num_attention_heads = wide.num_key_value_heads = wide.num_hidden_layers = 1U;
+        wide.vocab_size = V;
+        wide.qkv_bias = false;
+        velri_model *wm = nullptr;
+        CHECK_RC(velri_model_create_synthetic(ctx, &wide, &wm), "wide RoPE");
+        weight_pool weights = {0};
+        populate_llama_weights(wm, &wide, &weights);
+        uint64_t bytes = 0;
+        velri_program_options opts = {.prefill_chunk_size = 4U, .progress_cb = check_weight_progress,
+                                      .progress_ctx = &bytes};
+        velri_program *wp = nullptr;
+        CHECK_RC(velri_program_prepare(ctx, wm, &opts, &wp), "wide RoPE prepare");
+        const size_t supplied = (2U * V * D + 7U * D * D + 3U * D) * sizeof(float);
+        CHECK(bytes == supplied + 520U, "128K context adds only 520 bytes of RoPE weights");
+        CHECK_RC(velri_program_destroy(wp), "wide program destroy");
+        CHECK_RC(velri_model_destroy(wm), "wide model destroy");
+        pool_destroy(&weights);
+    }
     CHECK_RC(velri_model_create_synthetic(ctx, &md, &model), "llama model");
     weight_pool pool = {0};
     populate_llama_weights(model, &md, &pool); /* Intentionally omits model.rope.cos/sin -> auto! */
@@ -986,7 +1021,11 @@ static void test_llama_auto_rope_and_cancellation(void) {
         pool_destroy(&partial_pool);
     }
 
+    uint64_t last_weight = 0;
+    popts.progress_cb = check_weight_progress;
+    popts.progress_ctx = &last_weight;
     CHECK_RC(velri_program_prepare(ctx, model, &popts, &prog), "llama prog");
+    CHECK(last_weight != 0U, "received final weight progress");
 
     /* Inspect output check. */
     char inspect_buf[4096];
@@ -2140,7 +2179,7 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
         velri_ctx *ctx = nullptr;
         CHECK_RC(velri_ctx_create(&copts, &ctx), "w7 cpu ctx");
 
-        enum { V = 16, CTX = 32, D = 32, L = 1, H = 4, KVH = 2, HD = 8, FF = 64 };
+        enum { V = 16, CTX = 256, D = 32, L = 1, H = 4, KVH = 2, HD = 8, FF = 64 };
         velri_model_desc md = {
             .arch = VELRI_ARCH_LLAMA,
             .vocab_size = V,
@@ -2161,7 +2200,7 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
         };
         velri_model *m_full = nullptr;
         CHECK_RC(velri_model_create_synthetic(ctx, &md, &m_full), "w7 llama full");
-        md.sliding_window = 8U;
+        md.sliding_window = 128U;
         velri_model *m_sw = nullptr;
         CHECK_RC(velri_model_create_synthetic(ctx, &md, &m_sw), "w7 llama sw");
 
@@ -2200,7 +2239,7 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
                      specs[i].name);
         }
 
-        velri_program_options popts = {.max_ctx = CTX, .prefill_chunk_size = 16U};
+        velri_program_options popts = {.max_ctx = CTX, .prefill_chunk_size = 64U};
         velri_program *p_full = nullptr, *p_sw = nullptr;
         CHECK_RC(velri_program_prepare(ctx, m_full, &popts, &p_full), "prep full");
         CHECK_RC(velri_program_prepare(ctx, m_sw, &popts, &p_sw), "prep sw");
@@ -2223,12 +2262,26 @@ static void test_wave7_prefix_rewind_and_paged_batching(void) {
             CHECK(fabsf(r1.logits[i] - r2.logits[i]) < 1e-5f, "rewind logits match fresh prefill");
         }
 
-        /* Sliding-window wrap safety: kv=12 > sw=8 -> rewind to 6 MUST fall back safely to 0. */
-        const int32_t long_p[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-        CHECK_RC(velri_session_step(s_sw, long_p, 12U, nullptr, nullptr, &r1), "sw step 12");
-        CHECK(velri_session_kv_len(s_sw) == 12U, "sw kv == 12");
-        CHECK_RC(velri_session_rewind_to(s_sw, 6U), "sw wrapped rewind");
-        CHECK(velri_session_kv_len(s_sw) == 0U, "wrapped sliding-window rewind safely resets to 0");
+        velri_session *fresh = nullptr;
+        CHECK_RC(velri_session_create(p_sw, nullptr, &fresh), "fresh sliding session");
+        int32_t tokens[194];
+        for (uint32_t i = 0; i < 194U; ++i) tokens[i] = (int32_t)(i % V);
+        const uint32_t lengths[] = {150U, 192U, 193U};
+        for (size_t i = 0; i < 3U; ++i) {
+            CHECK_RC(velri_session_reset(s_sw), "reset sliding");
+            CHECK_RC(velri_session_reset(fresh), "reset reference");
+            CHECK_RC(velri_session_step(s_sw, tokens, lengths[i], nullptr, nullptr, &r1), "fill ring");
+            const uint32_t keep = lengths[i] <= 192U ? 140U : 0U;
+            CHECK(velri_session_common_prefix(s_sw, tokens, 140U) == keep, "ring prefix");
+            CHECK_RC(velri_session_rewind_to(s_sw, 140U), "ring rewind");
+            CHECK(velri_session_kv_len(s_sw) == keep, "physical ring wrap");
+            CHECK_RC(velri_session_step(s_sw, tokens + keep, 145U - keep, nullptr, nullptr, &r1), "resume");
+            CHECK_RC(velri_session_step(fresh, tokens, 145U, nullptr, nullptr, &r2), "fresh prefix");
+            for (uint32_t j = 0; j < V; ++j) {
+                CHECK(fabsf(r1.logits[j] - r2.logits[j]) < 1e-5f, "ring logits match fresh");
+            }
+        }
+        CHECK_RC(velri_session_destroy(fresh), "destroy fresh");
 
         CHECK_RC(velri_session_destroy(s_sw), "destroy s_sw");
         CHECK_RC(velri_session_destroy(s_rw), "destroy s_rw");
@@ -3400,6 +3453,8 @@ static void test_synthetic_model_disk_store_rejection(void) {
     CHECK_RC(velri_program_memory_report(dry_prog, &rep), "synthetic dry_run mem report");
     CHECK(rep.disk_bytes == (size_t)md.vocab_size * (size_t)md.hidden_size * sizeof(float),
           "synthetic dry_run reports expected disk_bytes");
+    CHECK(rep.ram_staging_bytes >= 8U * 4096U,
+          "dry_run budgets the shared direct I/O pages");
     CHECK_RC(velri_program_destroy(dry_prog), "destroy synthetic dry_run prog");
 
     velri_program_options live_opts = {

@@ -76,6 +76,11 @@ jobs:
             PKGS="$PKGS libvulkan-dev shaderc spirv-tools"
           fi
           sudo apt-get update && sudo apt-get install -y $PKGS
+      - name: Test Vulkan without other backend sources
+        if: matrix.name == 'clang-release-vulkan'
+        env:
+          CC: ${{ matrix.compiler }}
+        run: python3 tools/module_tests.py vulkan
       - name: Configure root project
         run: >-
           cmake -S . -B build -G Ninja

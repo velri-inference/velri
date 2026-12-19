@@ -181,6 +181,7 @@ velri_tensor velri_hybrid_layer_begin(velri_model_builder *b, velri_tensor x, ui
             .scope = VELRI_SCOPE_PLE,
             .table_scope = VELRI_SCOPE_KEY_TABLE,
             .module_name = ple_mod,
+            .table_name = hp.table_name,
             .state_prefix = ple_mod,
             .ple_layer_index = ple_ord,
             .hc_count = hc_count,
@@ -568,12 +569,21 @@ velri_status velri_ple_build_hash_plan(const velri_model_desc *desc, uint32_t pl
     }
 
     velri_ple_hash_plan plan = {
-        .ple_layer_index = ple_layer_index,
         .ngram_size = ngram_size,
         .heads_per_ngram = heads_per,
         .n_heads = n_heads,
         .eos_token_id = desc->eos_token_id,
     };
+
+    if (ple_layer_index >= desc->ple_num_layers || ple_layer_index >= VELRI_MAX_PLE_LAYERS ||
+        !desc->ple_layer_ids[ple_layer_index] ||
+        desc->ple_layer_ids[ple_layer_index] > desc->num_hidden_layers) {
+        return VELRI_ERR_INVALID;
+    }
+    int n = snprintf(plan.table_name, sizeof(plan.table_name),
+                     "model.layers.%u.ple.ple_embedding.ngram_embedding.weight",
+                     desc->ple_layer_ids[ple_layer_index] - 1U);
+    if (n <= 0 || (size_t)n >= sizeof(plan.table_name)) return VELRI_ERR_OVERFLOW;
 
     const uint64_t max_long = (UINT64_C(1) << 63U) - 1ULL;
     const uint64_t mult_max = max_long / (uint64_t)desc->vocab_size;
@@ -607,6 +617,37 @@ velri_status velri_ple_build_hash_plan(const velri_model_desc *desc, uint32_t pl
     }
     plan.padded_vocab_size = (uint32_t)padded;
     *out = plan;
+    return VELRI_OK;
+}
+
+velri_status velri_ple_buffer_name(const velri_ple_hash_plan *plan, unsigned index,
+                                    char name[VELRI_MANIFEST_NAME_MAX]) {
+    static const char *const suffixes[] = {"layer_multipliers", "ngram_heads_offsets",
+                                          "ngram_heads_vocab_sizes"};
+    if (index >= VELRI_PLE_BUFFER_COUNT) return VELRI_ERR_INVALID;
+    const char *suffix = strstr(plan->table_name, "ngram_embedding.weight");
+    if (!suffix) return VELRI_ERR_INVALID;
+    int n = snprintf(name, VELRI_MANIFEST_NAME_MAX, "%.*s%s", (int)(suffix - plan->table_name),
+                     plan->table_name, suffixes[index]);
+    return n > 0 && n < VELRI_MANIFEST_NAME_MAX ? VELRI_OK : VELRI_ERR_OVERFLOW;
+}
+
+velri_status velri_ple_apply_buffers(velri_ple_hash_plan *plan, const velri_ple_buffer *buffers,
+                                     size_t table_rows) {
+    const velri_ple_buffer m = buffers[VELRI_PLE_MULTIPLIERS];
+    const velri_ple_buffer o = buffers[VELRI_PLE_OFFSETS];
+    const velri_ple_buffer v = buffers[VELRI_PLE_VOCABS];
+    if (!m.data || !o.data || !v.data || m.count != plan->ngram_size ||
+        o.count != plan->n_heads || v.count != plan->n_heads) return VELRI_ERR_INVALID;
+    if (!table_rows || table_rows > plan->padded_vocab_size) table_rows = plan->padded_vocab_size;
+    for (size_t i = 0; i < v.count; ++i) {
+        if (!v.data[i] || v.data[i] > INT32_MAX || o.data[i] > INT32_MAX ||
+            o.data[i] > table_rows || v.data[i] > table_rows - o.data[i]) return VELRI_ERR_INVALID;
+    }
+    memcpy(plan->multipliers, m.data, m.count * sizeof(*m.data));
+    memcpy(plan->offsets, o.data, o.count * sizeof(*o.data));
+    memcpy(plan->vocab_sizes, v.data, v.count * sizeof(*v.data));
+    plan->padded_vocab_size = (uint32_t)table_rows;
     return VELRI_OK;
 }
 

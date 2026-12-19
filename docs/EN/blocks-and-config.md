@@ -58,7 +58,7 @@ Any node in the `model` tree accepts three inheritable placement keys:
 - **`store`** — persistent storage location:
   - `vram:<index>` — device VRAM of the N-th non-host accelerator (`vram:0`, …)
   - `ram:0` — host RAM (direct UVA/ReBAR zero-copy read by Vulkan shaders for KV cache & `idx_k_pool`!)
-  - `disk` — zero-copy NVMe `pread` row streaming (`0 B` RAM/VRAM allocation), supported for massive lookup tables (`input-layer` and `ple.table`)
+  - `disk` — direct row streaming (requires unbuffered I/O; bounded staging in RAM), supported for massive lookup tables (`input-layer` and `ple.table`)
 - **`compute`** — compute backend device for decode (and default for prefill), formatted as `<backend>:<index>` (`cpu:0`, `vulkan:0`, …).
 - **`prefill-compute`** *(optional)* — separate compute device for prefill (`<backend>:<index>`).
 

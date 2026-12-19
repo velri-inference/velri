@@ -3,6 +3,13 @@
 
 #include <math.h>
 
+void velri_qsa_fill_mean_kernel(float *kernel, size_t channels, size_t ratio) {
+    const float mean = 1.0f / (float)ratio;
+    for (size_t i = 0; i < channels * ratio; ++i) {
+        kernel[i] = mean;
+    }
+}
+
 velri_tensor velri_layer_qsa(velri_model_builder *b, velri_tensor x, uint32_t layer_idx,
                              const velri_model_params *p, const velri_hybrid_layer_desc *cfg) {
     if (velri_mb_status(b) != VELRI_OK) {

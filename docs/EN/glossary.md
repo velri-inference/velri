@@ -40,7 +40,7 @@ Concise reference of terms specific to Velri, `velri-lib`, kernels, and model ar
 - **K/V roles** — attention input roles that never mandate two distinct buffers (supports separate K/V, F16 KV, latent KV, derived keys, or recurrent state).
 - **GDN (`GatedDeltaNet`)** — linear recurrent attention using a fixed-size state matrix and short causal convolution (`CONV1D` + `DELTA_RULE`) instead of a growing KV cache.
 - **QSA (`Qwen Sparse Attention`)** — sparse attention with a lightweight compressed-key indexer (`idx_k_pool`, streamed in `O(1)` scratch via `VELRI_REGION_SPARSE_INDEX_TOPK`) selecting top-k KV blocks per token.
-- **PLE (`Per-Layer Embeddings`)** — large per-layer n-gram embedding tables indexed by token ID, streamed directly from NVMe (`store: "disk"`, `0 B` RAM/VRAM allocation).
+- **PLE (`Per-Layer Embeddings`)** — large per-layer n-gram embedding tables indexed by token ID, streamed directly from NVMe (`store: "disk"`, without allocating the full table in RAM/VRAM).
 - **Hyper-Connections (`HC`)** — multi-stream residual architecture (4 parallel residual streams with `STREAM_MIX` and `STREAM_COMBINE`).
 - **MTP (`Multi-Token Prediction`)** — auxiliary draft heads predicting future tokens for speculative decoding.
 - **Trust-span tokenization (`velri_tokenize`)** — distinguishing trusted template markup from untrusted user/tool content so user text can never spoof special control tokens like `<|im_end|>`, `<think>`, or `<tool_call>`.

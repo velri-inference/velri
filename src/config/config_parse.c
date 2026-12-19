@@ -811,6 +811,7 @@ static velri_status parse_config(const char *json_data, size_t json_len, bool re
         {"v-bits", &tmp.kv_v_bits, 1U, 32U, "kv-quantization.v-bits"},
     };
     const u32_obj_field disk_fields[] = {
+        {"prefetch-mib", &tmp.disk_prefetch_mib, 0U, UINT32_MAX, "disk.prefetch-mib"},
         {"io-threads", &tmp.disk_io_threads, 1U, UINT32_MAX, "disk.io-threads"},
     };
 

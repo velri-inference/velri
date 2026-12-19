@@ -65,7 +65,6 @@ typedef struct {
     uint32_t rows_per_token;     /* 1 for token embed; e.g. 16 for PLE */
     uint32_t row_dim;            /* Columns per table row (dim / rows_per_token) */
     uint32_t max_seq_len;        /* Max active rows per step in this plan */
-    uint32_t ple_layer_index;    /* 0-based PLE ordinal for VELRI_DISK_INPUT_ROW_IDS */
 } velri_manifest_disk_input;
 
 typedef struct {
@@ -76,6 +75,7 @@ typedef struct {
 } velri_manifest_ple_input;
 
 typedef struct {
+    uint32_t min_ring_slots; /* Zero if no state wraps before max_ctx. */
     velri_storage_id token_ids_in;
     velri_storage_id logits_out;
 
@@ -193,11 +193,6 @@ velri_status velri_mb_register_disk_input(velri_model_builder *mb, const char *n
                                           uint32_t vocab_size, uint32_t dim,
                                           uint32_t rows_per_token, uint32_t row_dim,
                                           uint32_t max_seq_len);
-velri_status velri_mb_register_disk_input_ex(velri_model_builder *mb, const char *name,
-                                             velri_disk_input_kind kind, velri_tensor input_tensor,
-                                             uint32_t vocab_size, uint32_t dim,
-                                             uint32_t rows_per_token, uint32_t row_dim,
-                                             uint32_t max_seq_len, uint32_t ple_layer_index);
 velri_status velri_mb_register_ple_input(velri_model_builder *mb, uint32_t ple_layer_index,
                                          uint32_t n_heads, uint32_t max_seq_len,
                                          const velri_storage_id *row_ids_in);
@@ -384,6 +379,7 @@ typedef struct {
 typedef struct {
     const char *scope;       /* Optional outer scope (e.g. "ple") */
     const char *table_scope; /* Optional table sub-scope (e.g. "table") */
+    const char *table_name;
     const char *module_name; /* Module prefix inside layer (e.g. "ple") */
     const char *state_prefix;/* Optional state prefix inside layer (nullptr => module_name) */
     uint32_t ple_layer_index;

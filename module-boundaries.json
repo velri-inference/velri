@@ -1,0 +1,20 @@
+{
+  "extensions": [".c", ".h", ".glsl", ".comp"],
+  "exclude_prefixes": ["test_"],
+  "include_dirs": ["src", "include", "velri-lib/include", "velri-lib/src/platform", "velri-lib/src/core",
+                   "velri-lib/src/ops", "velri-lib/src/graph", "velri-lib/src/math",
+                   "velri-lib/src/backend/cpu/include", "velri-lib/src/backend/vulkan/include", "."],
+  "modules": {
+    "apps": {"paths": ["apps"], "allow": ["include/velri/velri.h"]},
+    "json": {"paths": ["src/json"], "allow": ["include/velri"]},
+    "tokenizer": {"paths": ["src/tokenizer"], "allow": ["include/velri", "src/util", "src/json"]},
+    "config": {"paths": ["src/config"], "allow": ["include/velri", "src/util", "src/json", "velri-lib/include"]},
+    "blocks": {"paths": ["src/blocks"], "allow": ["velri-lib/include"]},
+    "models": {"paths": ["src/models"], "allow": ["include/velri", "src/blocks/blocks.h", "src/config/placement_scopes.h", "velri-lib/include"]},
+    "formats": {"paths": ["src/formats"], "allow": ["include/velri", "src/blocks/blocks.h", "src/models/arch_registry.h", "src/util", "src/tokenizer/tokenizer_source.h", "velri-lib/include", "velri-lib/src/backend/cpu/include", "velri-lib/src/backend/vulkan/include"]},
+    "runtime": {"paths": ["src/runtime"], "allow": ["include/velri", "src/util", "src/blocks/blocks.h", "src/config", "src/formats/format.h", "src/models/arch_registry.h", "src/tokenizer/tokenizer_internal.h", "velri-lib/include"]},
+    "lib-core": {"paths": ["velri-lib/include", "velri-lib/src/core", "velri-lib/src/ops", "velri-lib/src/graph", "velri-lib/src/plan", "velri-lib/src/runtime", "velri-lib/src/math", "velri-lib/src/platform"], "allow": []},
+    "cpu": {"paths": ["velri-lib/src/backend/cpu"], "allow": ["velri-lib/include", "velri-lib/src/platform/os.h", "velri-lib/src/math"]},
+    "vulkan": {"paths": ["velri-lib/src/backend/vulkan"], "allow": ["velri-lib/include", "velri-lib/src/platform/os.h", "velri-lib/src/math"]}
+  }
+}

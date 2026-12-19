@@ -74,7 +74,8 @@ static bool validate_attention_common(velri_model_builder *mb, velri_tensor x,
     return true;
 }
 
-static size_t resolve_kv_slots(const velri_attention_spec *spec, size_t max_t, bool *out_ring_kv) {
+static size_t resolve_kv_slots(velri_manifest *manifest, const velri_attention_spec *spec,
+                               size_t max_t, bool *out_ring_kv) {
     *out_ring_kv = false;
     if (spec->kv_cache_capacity > 0U) {
         return (size_t)spec->kv_cache_capacity;
@@ -90,6 +91,9 @@ static size_t resolve_kv_slots(const velri_attention_spec *spec, size_t max_t, b
     size_t aligned = (need <= SIZE_MAX - 15U) ? ((need + 15U) & ~(size_t)15U) : need;
     if (aligned >= (size_t)spec->max_ctx) {
         return (size_t)spec->max_ctx;
+    }
+    if (manifest && (!manifest->min_ring_slots || aligned < manifest->min_ring_slots)) {
+        manifest->min_ring_slots = (uint32_t)aligned;
     }
     *out_ring_kv = true;
     return aligned;
@@ -216,7 +220,7 @@ velri_tensor velri_block_latent_attention(velri_model_builder *mb, velri_tensor 
                                spec->n_kv_heads, spec->head_dim, d_lat, true);
 
     bool ring_kv = false;
-    const size_t kv_slots = resolve_kv_slots(spec, x.dims[0], &ring_kv);
+    const size_t kv_slots = resolve_kv_slots(mb->manifest, spec, x.dims[0], &ring_kv);
     const size_t dim_h[3] = {kv_slots, 1U, d_lat};
     velri_tensor h_cache = alloc_cache_state(mb, prefix, spec->state_prefix, ".h_cache",
                                              spec->kv_cache_scope, VELRI_DTYPE_F32, dim_h);
@@ -658,7 +662,7 @@ velri_tensor velri_blocks_dense_attention_with_input(velri_model_builder *mb,
     }
 
     bool ring_kv = false;
-    const size_t kv_slots = resolve_kv_slots(spec, x.dims[0], &ring_kv);
+    const size_t kv_slots = resolve_kv_slots(mb->manifest, spec, x.dims[0], &ring_kv);
     const size_t dim_kv[3] = {kv_slots, spec->n_kv_heads, spec->head_dim};
     const velri_dtype cache_dtype = spec->f16_kv ? VELRI_DTYPE_F16 : act_dtype;
     velri_tensor k_cache = alloc_cache_state(mb, prefix, spec->state_prefix, ".k_cache",

@@ -3,8 +3,8 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 
-#include "platform/os.h"
-#include "util/errf.h"
+#include "rows.h"
+#include "io_error.h"
 
 #include <limits.h>
 #include <stdatomic.h>
@@ -41,41 +41,32 @@ size_t velri_sys_page_size(void) {
     return ps;
 }
 
-/* Open a regular UTF-8 file read-only (optionally attempting unbuffered overlapped I/O). */
+/* Open a regular UTF-8 file read-only (requiring unbuffered I/O when requested). */
 static velri_sys_io_status win32_open_regular_ro(const char *path, bool direct_io, HANDLE *out_fh,
                                                  bool *out_direct, char *err_msg, size_t err_cap) {
     wchar_t *wpath = utf8_to_wide(path);
     if (!wpath) {
-        velri_set_errf(err_msg, err_cap, "invalid UTF-8 path '%s'", path);
+        velri_io_errf(err_msg, err_cap, "invalid UTF-8 path '%s'", path);
         return VELRI_SYS_IO_ERR_INVALID;
     }
     DWORD attrs = GetFileAttributesW(wpath);
     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
         free(wpath);
-        velri_set_errf(err_msg, err_cap, "'%s' is a directory", path);
+        velri_io_errf(err_msg, err_cap, "'%s' is a directory", path);
         return VELRI_SYS_IO_ERR_IS_DIR;
     }
-    HANDLE fh = INVALID_HANDLE_VALUE;
-    bool used_direct = false;
-    if (direct_io) {
-        fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
-                         nullptr);
-        if (fh != INVALID_HANDLE_VALUE) used_direct = true;
-    }
-    if (fh == INVALID_HANDLE_VALUE) {
-        fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL, nullptr);
-    }
+    DWORD flags = FILE_ATTRIBUTE_NORMAL | (direct_io ? FILE_FLAG_NO_BUFFERING : 0U);
+    HANDLE fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            flags, nullptr);
     DWORD open_err = GetLastError();
     free(wpath);
     if (fh == INVALID_HANDLE_VALUE) {
-        velri_set_errf(err_msg, err_cap, "cannot open '%s' (win32 error %lu)", path,
+        velri_io_errf(err_msg, err_cap, "cannot open '%s' (win32 error %lu)", path,
                        (unsigned long)open_err);
         return VELRI_SYS_IO_ERR_IO;
     }
     *out_fh = fh;
-    if (out_direct) *out_direct = used_direct;
+    if (out_direct) *out_direct = direct_io;
     return VELRI_SYS_IO_OK;
 }
 
@@ -85,7 +76,7 @@ velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size
                                                size_t *out_read, char *err_msg, size_t err_cap) {
     if (out_read) *out_read = 0U;
     if (!path || path[0] == '\0' || (!buf && max_bytes > 0U)) {
-        velri_set_errf(err_msg, err_cap, "invalid arguments");
+        velri_io_errf(err_msg, err_cap, "invalid arguments");
         return VELRI_SYS_IO_ERR_INVALID;
     }
     HANDLE fh = INVALID_HANDLE_VALUE;
@@ -101,7 +92,7 @@ velri_sys_io_status velri_sys_read_file_prefix(const char *path, void *buf, size
         if (!ReadFile(fh, dst + total, chunk, &got, nullptr)) {
             DWORD rerr = GetLastError();
             CloseHandle(fh);
-            velri_set_errf(err_msg, err_cap, "cannot read '%s' (win32 error %lu)", path,
+            velri_io_errf(err_msg, err_cap, "cannot read '%s' (win32 error %lu)", path,
                            (unsigned long)rerr);
             return VELRI_SYS_IO_ERR_IO;
         }
@@ -127,7 +118,7 @@ velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
     if (!out_file) return VELRI_SYS_IO_ERR_INVALID;
     *out_file = nullptr;
     if (!path || path[0] == '\0') {
-        velri_set_errf(err_msg, err_cap, "empty file path");
+        velri_io_errf(err_msg, err_cap, "empty file path");
         return VELRI_SYS_IO_ERR_INVALID;
     }
     HANDLE fh = INVALID_HANDLE_VALUE;
@@ -140,7 +131,7 @@ velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
     if (!GetFileSizeEx(fh, &fsz) || fsz.QuadPart < 0) {
         DWORD serr = GetLastError();
         CloseHandle(fh);
-        velri_set_errf(err_msg, err_cap, "cannot stat '%s' (win32 error %lu)", path,
+        velri_io_errf(err_msg, err_cap, "cannot stat '%s' (win32 error %lu)", path,
                        (unsigned long)serr);
         return VELRI_SYS_IO_ERR_IO;
     }
@@ -148,7 +139,7 @@ velri_sys_io_status velri_sys_file_open_ro(const char *path, bool direct_io,
     velri_sys_file *f = (velri_sys_file *)calloc(1U, sizeof(*f));
     if (!f) {
         CloseHandle(fh);
-        velri_set_errf(err_msg, err_cap, "out of memory allocating file handle");
+        velri_io_errf(err_msg, err_cap, "out of memory allocating file handle");
         return VELRI_SYS_IO_ERR_IO;
     }
     f->handle = fh;
@@ -170,6 +161,11 @@ void velri_sys_file_close(velri_sys_file *file) {
 
 uint64_t velri_sys_file_size(const velri_sys_file *file) { return file ? file->size : 0U; }
 
+size_t velri_sys_file_alignment(const velri_sys_file *file) {
+    (void)file;
+    return velri_sys_page_size();
+}
+
 bool velri_sys_file_is_direct(const velri_sys_file *file) { return file ? file->direct_io : false; }
 
 velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t offset, void *dst,
@@ -183,13 +179,8 @@ velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t of
     if (bytes == 0U || offset >= file->size) {
         return VELRI_SYS_IO_OK;
     }
-    HANDLE ev = nullptr;
-    if (file->direct_io) {
-        ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!ev) {
-            return VELRI_SYS_IO_ERR_IO;
-        }
-    }
+    /* Synchronous handle, explicit OVERLAPPED offset: no shared seek and no
+     * per-read event allocation. Windows serializes reads on this handle. */
     velri_sys_io_status ret = VELRI_SYS_IO_OK;
     size_t total = 0U;
     uint8_t *out = (uint8_t *)dst;
@@ -201,23 +192,10 @@ velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t of
         memset(&ov, 0, sizeof(ov));
         ov.Offset = (DWORD)(cur_off & 0xFFFFFFFFULL);
         ov.OffsetHigh = (DWORD)(cur_off >> 32U);
-        ov.hEvent = ev;
-        if (ev) {
-            ResetEvent(ev);
-        }
         DWORD got = 0U;
         if (!ReadFile(file->handle, out + total, chunk, &got, &ov)) {
             DWORD err = GetLastError();
-            if (ev && err == ERROR_IO_PENDING) {
-                if (!GetOverlappedResult(file->handle, &ov, &got, TRUE)) {
-                    DWORD oerr = GetLastError();
-                    if (oerr == ERROR_HANDLE_EOF) {
-                        break;
-                    }
-                    ret = VELRI_SYS_IO_ERR_IO;
-                    break;
-                }
-            } else if (err == ERROR_HANDLE_EOF) {
+            if (err == ERROR_HANDLE_EOF) {
                 break;
             } else {
                 ret = VELRI_SYS_IO_ERR_IO;
@@ -235,9 +213,6 @@ velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t of
             }
         }
     }
-    if (ev) {
-        CloseHandle(ev);
-    }
     if (ret == VELRI_SYS_IO_OK && out_read) {
         *out_read = total;
     }
@@ -246,7 +221,15 @@ velri_sys_io_status velri_sys_file_pread(const velri_sys_file *file, uint64_t of
 
 /* ---- Read-Only Memory-Mapped Files & Page-Cache Control ---- */
 
+/* PrefetchVirtualMemory is optional on the Windows 7 API baseline. */
+typedef struct {
+    PVOID VirtualAddress;
+    SIZE_T NumberOfBytes;
+} prefetch_range;
+typedef BOOL (WINAPI *prefetch_fn)(HANDLE, ULONG_PTR, prefetch_range *, ULONG);
+
 struct velri_sys_mmap {
+    prefetch_fn prefetch;
     HANDLE file;
     HANDLE mapping;
     const uint8_t *base;
@@ -258,7 +241,7 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     if (!out_map) return VELRI_SYS_MMAP_ERR_INVALID;
     *out_map = nullptr;
     if (!path || path[0] == '\0') {
-        velri_set_errf(err_msg, err_cap, "empty file path");
+        velri_io_errf(err_msg, err_cap, "empty file path");
         return VELRI_SYS_MMAP_ERR_INVALID;
     }
 
@@ -275,18 +258,18 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     if (!GetFileSizeEx(fh, &fsz)) {
         DWORD err = GetLastError();
         CloseHandle(fh);
-        velri_set_errf(err_msg, err_cap, "cannot stat '%s' (win32 error %lu)", path,
+        velri_io_errf(err_msg, err_cap, "cannot stat '%s' (win32 error %lu)", path,
                        (unsigned long)err);
         return VELRI_SYS_MMAP_ERR_IO;
     }
     if (fsz.QuadPart == 0) {
         CloseHandle(fh);
-        velri_set_errf(err_msg, err_cap, "'%s' is empty", path);
+        velri_io_errf(err_msg, err_cap, "'%s' is empty", path);
         return VELRI_SYS_MMAP_ERR_EMPTY;
     }
     if (fsz.QuadPart < 0 || (uint64_t)fsz.QuadPart > (uint64_t)SIZE_MAX) {
         CloseHandle(fh);
-        velri_set_errf(err_msg, err_cap, "file size out of range for '%s'", path);
+        velri_io_errf(err_msg, err_cap, "file size out of range for '%s'", path);
         return VELRI_SYS_MMAP_ERR_TOO_LARGE;
     }
 
@@ -294,7 +277,7 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
     if (!mh) {
         DWORD err = GetLastError();
         CloseHandle(fh);
-        velri_set_errf(err_msg, err_cap, "CreateFileMapping failed for '%s' (win32 error %lu)",
+        velri_io_errf(err_msg, err_cap, "CreateFileMapping failed for '%s' (win32 error %lu)",
                        path, (unsigned long)err);
         return VELRI_SYS_MMAP_ERR_IO;
     }
@@ -304,7 +287,7 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
         DWORD err = GetLastError();
         CloseHandle(mh);
         CloseHandle(fh);
-        velri_set_errf(err_msg, err_cap, "MapViewOfFile failed for '%s' (win32 error %lu)", path,
+        velri_io_errf(err_msg, err_cap, "MapViewOfFile failed for '%s' (win32 error %lu)", path,
                        (unsigned long)err);
         return VELRI_SYS_MMAP_ERR_IO;
     }
@@ -314,11 +297,17 @@ velri_sys_mmap_status velri_sys_mmap_open_ro(const char *path, velri_sys_mmap **
         UnmapViewOfFile(view);
         CloseHandle(mh);
         CloseHandle(fh);
-        velri_set_errf(err_msg, err_cap, "out of memory allocating mmap handle");
+        velri_io_errf(err_msg, err_cap, "out of memory allocating mmap handle");
         return VELRI_SYS_MMAP_ERR_NOMEM;
     }
     m->file = fh;
     m->mapping = mh;
+    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    if (kernel) {
+        FARPROC proc = GetProcAddress(kernel, "PrefetchVirtualMemory");
+        static_assert(sizeof(proc) == sizeof(m->prefetch));
+        memcpy(&m->prefetch, &proc, sizeof(proc));
+    }
     m->base = (const uint8_t *)view;
     m->size = (size_t)fsz.QuadPart;
     *out_map = m;
@@ -356,9 +345,11 @@ void velri_sys_mmap_evict(const velri_sys_mmap *map, size_t offset, size_t bytes
 }
 
 void velri_sys_mmap_prefetch(const velri_sys_mmap *map, size_t offset, size_t bytes) {
-    (void)map;
-    (void)offset;
-    (void)bytes;
+    if (velri_stream_active()) return;
+    if (!map || !map->prefetch || !bytes || offset >= map->size) return;
+    if (bytes > map->size - offset) bytes = map->size - offset;
+    prefetch_range range = {(void *)(map->base + offset), bytes};
+    (void)map->prefetch(GetCurrentProcess(), 1, &range, 0);
 }
 
 bool velri_sys_mkdir(const char *path) {

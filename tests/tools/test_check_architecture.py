@@ -65,6 +65,43 @@ class TestCheckArchitecture(unittest.TestCase):
             arch.check_velri_engine_boundaries(errors, root)
             self.assertEqual(errors, [])
 
+    def test_project_module_boundaries(self) -> None:
+        cases = (
+            ("apps/cli/main.c", "velri/json.h", "app-boundary"),
+            ("apps/cli/main.c", "../../src/runtime/runtime_internal.h", "app-boundary"),
+            ("apps/cli/main.c", "../../velri-lib/include/velri_lib/graph.h", "app-boundary"),
+            ("src/config/a.h", "runtime/runtime_internal.h", "runtime-private"),
+            ("src/models/a.h", "../runtime/runtime_internal.h", "runtime-private"),
+            ("src/formats/alpha/a.h", "formats/beta/b.h", "format-private"),
+            ("src/formats/alpha/a.h", "../beta/b.h", "format-private"),
+            ("src/runtime/eng.c", "formats/beta/b.h", "format-private"),
+            ("velri-lib/src/ops/a.h", "../../../src/models/arch_registry.h", "lib-engine"),
+            ("velri-lib/src/backend/alpha/backend.h", "velri/velri.h", "lib-engine"),
+        )
+        for source, inc, tag in cases:
+            with self.subTest(source=source, inc=inc), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _make_clean_repo(root)
+                _write(root / source, f'#include "{inc}"\n')
+                errors: list[str] = []
+                arch.check_velri_lib_boundaries(errors, root)
+                arch.check_velri_engine_boundaries(errors, root)
+                self.assertTrue(any(f"[{tag}] {source}:" in e for e in errors), errors)
+
+    def test_project_module_contracts_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+            _write(root / "src/formats/alpha/a.h",
+                   '#include "formats/alpha/b.h"\n#include "../format.h"\n')
+            _write(root / "src/runtime/eng.c",
+                   '#include "formats/format.h"\n#include "runtime/runtime_internal.h"\n')
+            _write(root / "velri-lib/src/ops/a.h", '#include "../core/util_internal.h"\n')
+            errors: list[str] = []
+            arch.check_velri_lib_boundaries(errors, root)
+            arch.check_velri_engine_boundaries(errors, root)
+            self.assertEqual(errors, [])
+
     def test_op_kind_allowlist_rejects_17th_op(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -800,6 +837,8 @@ class TestCheckArchitecture(unittest.TestCase):
             arch.check_velri_engine_boundaries(errors, root)
             self.assertEqual(errors, [])
 
+
+class TestRepositoryIntegration(unittest.TestCase):
     def test_real_repo_passes(self) -> None:
         errors: list[str] = []
         arch.check_velri_lib_boundaries(errors, REPO_ROOT)

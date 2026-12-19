@@ -1,6 +1,6 @@
 #include "formats/format.h"
 #include "formats.h"
-#include "platform/os.h"
+#include <velri_lib/io.h>
 #include "util/errf.h"
 
 #include <string.h>

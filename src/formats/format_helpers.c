@@ -1,4 +1,5 @@
 #include "formats/format.h"
+#include <velri_lib/io.h>
 #include "models/arch_registry.h"
 #include "util/errf.h"
 
@@ -66,6 +67,8 @@ velri_rc velri_format_rc_from_status(velri_status st) {
         return VELRI_RC_ERR_NOMEM;
     case VELRI_ERR_CANCELLED:
         return VELRI_RC_ERR_CANCELLED;
+    case VELRI_ERR_IO:
+        return VELRI_RC_ERR_IO;
     case VELRI_ERR_EXEC:
         return VELRI_RC_ERR_EXEC;
     case VELRI_ERR_BUSY:
@@ -589,4 +592,31 @@ velri_rc velri_format_read_hf_desc(const char *config_json, size_t config_len,
 
     *out_desc = d;
     return VELRI_RC_OK;
+}
+
+static velri_rc row_status(velri_sys_io_status st) {
+    if (st == VELRI_SYS_IO_OK) return VELRI_RC_OK;
+    if (st == VELRI_SYS_IO_ERR_INVALID) return VELRI_RC_ERR_INVALID;
+    if (st == VELRI_SYS_IO_ERR_NOMEM) return VELRI_RC_ERR_NOMEM;
+    return VELRI_RC_ERR_IO;
+}
+
+velri_rc velri_format_prepare_table(const velri_format_vtable *vt, const velri_format_reader *rd,
+                                    velri_sys_row_reader *io, const char *name,
+                                    velri_sys_row_table **table, velri_format_disk_table_info *info) {
+    if (!vt || !vt->disk_query_table || !info) return VELRI_RC_ERR_INVALID;
+    velri_sys_row_source src = {0};
+    velri_rc rc = vt->disk_query_table(rd, name, info, &src);
+    if (rc != VELRI_RC_OK) return rc;
+    size_t cols = info->cols;
+    if (cols > SIZE_MAX / sizeof(float)) return VELRI_RC_ERR_INVALID;
+    src.rows = info->num_rows;
+    src.output_bytes = cols * sizeof(float);
+    return row_status(velri_sys_rows_add(io, &src, table));
+}
+
+velri_rc velri_format_read_rows(velri_sys_row_table *table, const int32_t *ids,
+                                size_t count, float *dst, size_t cols) {
+    if (cols > SIZE_MAX / sizeof(float)) return VELRI_RC_ERR_INVALID;
+    return row_status(velri_sys_rows_read(table, ids, count, dst, cols * sizeof(float)));
 }

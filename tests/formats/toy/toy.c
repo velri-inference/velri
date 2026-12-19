@@ -1,7 +1,7 @@
 #include "toy_format.h"
 
 #include "models/arch_registry.h"
-#include "platform/os.h"
+#include <velri_lib/io.h>
 #include "util/bytes.h"
 #include "util/errf.h"
 

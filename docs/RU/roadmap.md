@@ -22,7 +22,7 @@
 
 ### Этапы 11–12 *(Завершено)* — `Qwen4` (`GDN` + `QSA` + `MoE` + `HC` + `PLE`), формат EXL3 и контекст `1M`
 - **20 чистых MatOps + `VELRI_OP_CUSTOM` и 15 семантических регионов:** добавлены `CONV1D`, `DELTA_RULE` (decode + чанковый WY prefill), `TOPK`, `INDEXED_LINEAR`, `AXIS_OP`, групповой `RMSNORM`, разреженные `SDPA`/`MASK`, `STREAM_MIX`, `STREAM_COMBINE`, `RECURRENT_GATE`, `CONV1D_ACT`, `GATED_RMSNORM` и потоковый `O(1)` **`VELRI_REGION_SPARSE_INDEX_TOPK`**.
-- **Многошардовый плагин EXL3 safetensors (`src/formats/exl3/`):** треллис-квантизация `2–8 bpw` (`H256` Hadamard), **24** GLSL 460 SPIR-V Vulkan CoopMat/decode-шейдера, мульти-ISA C23 CPU-кернелы (`base`/`avx2`/`avx512`/`avx512vnni`), упакованный MoE, слитый gated linear, квантизованный кольцевой `embed_tokens`, zero-copy NVMe-стриминг **`store: "disk"`** (`exl3_disk.c`) и обязательный pure-MatOp fallback.
+- **Многошардовый плагин EXL3 safetensors (`src/formats/exl3/`):** треллис-квантизация `2–8 bpw` (`H256` Hadamard), **24** GLSL 460 SPIR-V Vulkan CoopMat/decode-шейдера, мульти-ISA C23 CPU-кернелы (`base`/`avx2`/`avx512`/`avx512vnni`), упакованный MoE, слитый gated linear, квантизованный кольцевой `embed_tokens`, построчное чтение **`store: "disk"`** (`exl3_embeddings.c` + `velri-lib/src/platform/rows.c`) и обязательный pure-MatOp fallback.
 - **Оптимизация VRAM под контекст `1M` и дефолты рантайма:**
   - Потоковый `O(1)` `VELRI_REGION_SPARSE_INDEX_TOPK` (убирает scratch `O(chunk × max_blocks)`; адаптивный Split-K на decode, `0 B` scratch на prefill).
   - F16 KV-кэш по умолчанию (`16/16`) + F16 `idx_k_pool` + автоматическое наследование `indexer.keys` → `kv-cache.store` (крошечный `idx_conv_state` остаётся в VRAM).

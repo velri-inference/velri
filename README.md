@@ -2,7 +2,7 @@
 
 **[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/README.md)** · **[Русский](docs/RU/README.md)** · **[Velri-lib](velri-lib/README.md)** · **License: [MIT](LICENSE)**
 
-**Velri** (`v0.2.0`) is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large dense, hybrid, and Mixture-of-Experts models whose weights exceed GPU VRAM through explicit memory planning, CPU+GPU offloading, and zero-copy NVMe `store: "disk"` streaming. Written in **C23** behind a public **C23 API**, Velri pairs portable multi-ISA **C23 CPU kernels** (x86-64 AVX2, AVX-512 / VNNI / BF16, ARM64, RISC-V 64) with ahead-of-time compiled **GLSL 460 → Vulkan 1.3 / SPIR-V 1.6** compute shaders — with **zero Python, PyTorch, CUDA, LLVM, or shader compiler dependencies at runtime**.
+**Velri** (`v0.2.0`) is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large dense, hybrid, and Mixture-of-Experts models whose weights exceed GPU VRAM through explicit memory planning, CPU+GPU offloading, and direct, unbuffered `store: "disk"` row streaming. Written in **C23** behind a public **C23 API**, Velri pairs portable multi-ISA **C23 CPU kernels** (x86-64 AVX2, AVX-512 / VNNI / BF16, ARM64, RISC-V 64) with ahead-of-time compiled **GLSL 460 → Vulkan 1.3 / SPIR-V 1.6** compute shaders — with **zero Python, PyTorch, CUDA, LLVM, or shader compiler dependencies at runtime**.
 
 ---
 
@@ -67,6 +67,18 @@ Full methodology and SHA-256 artifacts in **[English](docs/performance/decode64/
 
 ---
 
+## Reducing SSD contention during decode
+
+`store: "disk"` uses direct, unbuffered reads. It bypasses the OS page cache, **not the SSD queue**. While a slot with streamed inputs runs, Velri-lib suppresses its own optional prefetch hints across all volumes. It cannot cancel requests already submitted or control other processes.
+
+1. Compare **p50, p95 and p99 time per token** with the SSD idle and under competing I/O. Use the same input IDs, context and KV placement. Measure time waiting for rows separately from GPU time.
+2. If available, put disk-backed tables on a **different physical drive** from bulk transfers. Separate partitions on one SSD still share the device. Otherwise, stagger large transfers or limit competing jobs.
+3. On Linux, consider cgroup v2 `io.max` for background jobs. Where supported, evaluate `io.latency` or `io.cost` and compare `mq-deadline` with the current scheduler. Test one change at a time. Velri does not change host settings.
+
+In our [NVMe contention test (RU)](docs/RU/qsa-decode-profile.md), eight competing readers raised median decode latency from 6.80 to 12.32 ms while Vulkan wait time stayed near 6.2 ms. Raising `ionice` priority alone did not reliably protect reads on that system.
+
+---
+
 ## Current Capabilities
 
 - **`VelriLib::velri` (`v0.7.0`) in [`velri-lib/`](velri-lib/):**
@@ -117,6 +129,18 @@ Run the UNIX CLI and OpenAI-compatible server directly after building:
 
 ---
 
+## Reviewing Velri-lib kernels against GGML
+
+Use [GGML source](https://github.com/ggml-org/llama.cpp/tree/c3df4b7e22a1ac38da663552d19e649dd97ca936/ggml/src) as an independent comparison point to find correctness bugs, missed fast paths and unnecessary work in Velri-lib. GGML is not a runtime dependency or the correctness oracle.
+
+- **Trace actual dispatch.** Record both revisions. Match operation semantics, shapes, strides, precision and hardware features before comparing CPU SIMD loops or Vulkan shaders. Check fallback conditions, memory access, synchronization and fusion boundaries.
+- **Reproduce discrepancies.** Add a small regression case against Velri-lib’s independent reference. Include boundary sizes, tails and ties where applicable. Preserve numerical tolerances, deterministic behavior and zero hot-path allocations.
+- **Measure before adopting.** Benchmark the original and candidate Velri-lib implementations on identical inputs and hardware. Report kernel or graph latency separately from end-to-end prefill and decode. Credit adapted code and retain its license notices.
+
+The [source audit (RU)](docs/RU/ggml-kernel-audit.md) led to a radix-select adaptation that reduced QSA indexer graph time from 233 to 158 µs at 4,096 blocks on an RTX 5070 Ti. The alternative dense Split-KV policy was slower and was not adopted. These are **Velri-lib before/after results**, not a head-to-head benchmark against GGML.
+
+---
+
 ## Documentation
 
 English and Russian pages stay in 1:1 sync with reciprocal links on every page.
@@ -147,5 +171,7 @@ English and Russian pages stay in 1:1 sync with reciprocal links on every page.
 ---
 
 ## License & Citation
+
+The Vulkan sparse indexer adapts radix selection from [GGML](https://github.com/ggml-org/llama.cpp/blob/c3df4b7e22a1ac38da663552d19e649dd97ca936/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp) ([MIT](LICENSE)). Thanks to the GGML authors. Velri does not depend on GGML. See the [kernel comparison (RU)](docs/RU/ggml-kernel-audit.md).
 
 Licensed under the **[MIT License](LICENSE)**. If you reference Velri in code, benchmarks, or papers, see [`CITATION.cff`](CITATION.cff).

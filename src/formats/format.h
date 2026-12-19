@@ -126,13 +126,20 @@ typedef struct {
 typedef velri_rc (*velri_format_chunk_fn)(void *ctx, size_t dst_offset, const void *data,
                                           size_t bytes);
 
-/* Metadata reported by `disk_query_table` / `disk_prepare_table` for eager prepare validation. */
+struct velri_sys_row_reader;
+struct velri_sys_row_source;
+struct velri_sys_row_table;
+/* Logical shape and accounting for eager validation and dry runs. */
 typedef struct {
     uint64_t disk_bytes; /* Physical on-disk bytes for this table (including aux scales/headers) */
     uint32_t num_rows;   /* Logical rows available in the table */
     uint32_t cols;       /* Columns per row (exact when `!cols_padded`, padded upper bound when true) */
     bool cols_padded;    /* True when container stores padded columns without explicit orig_k */
 } velri_format_disk_table_info;
+
+struct velri_sys_mmap;
+typedef void (*velri_format_range_fn)(void *ctx, const struct velri_sys_mmap *map,
+                                      size_t offset, size_t bytes);
 
 typedef struct velri_format_vtable {
     const char *name;
@@ -203,6 +210,10 @@ typedef struct velri_format_vtable {
      * copying a tensor off-host (e.g. into discrete GPU VRAM). Passing `data == nullptr, bytes == 0`
      * evicts the entire tensor payload area of all shards while preserving container metadata. */
     void (*release_host_pages)(const velri_format_reader *reader, const void *data, size_t bytes);
+    /* Optional: enumerate mapped inputs of a binding, including virtual tensors.
+     * Maps belong to the reader. Missing hints never change materialization. */
+    void (*weight_ranges)(const velri_format_reader *reader, const char *name,
+                          velri_format_range_fn emit, void *ctx);
     /* Optional sequential streaming reader (e.g. double-buffered direct I/O) for uploading
      * off-host tensors without faulting container payloads through the OS page cache.
      * `io_threads == 0` selects the format's default worker count.
@@ -216,18 +227,18 @@ typedef struct velri_format_vtable {
      * so weight binding sorts streamed payloads strictly in ascending container order. */
     velri_rc (*stream_order_key)(const velri_format_reader *reader, const char *name,
                                  uint32_t *out_shard, uint64_t *out_offset);
-    /* Optional random-access row reader for `store: "disk"` tables (`0 B` full-table RAM/VRAM). */
-    void *(*disk_open)(const velri_format_reader *reader, uint32_t io_threads, char *err_msg,
-                       size_t err_cap);
+    /* Describe layout and transformation only. source is null for inspect. */
     velri_rc (*disk_query_table)(const velri_format_reader *reader, const char *canonical_name,
-                                 velri_format_disk_table_info *out_info);
-    velri_rc (*disk_prepare_table)(void *disk_ctx, const char *canonical_name,
-                                   void **out_table_handle,
-                                   velri_format_disk_table_info *out_info);
-    velri_rc (*disk_read_rows)(void *disk_ctx, void *table_handle, const int32_t *row_ids,
-                               size_t num_rows, float *out_f32, size_t row_dim);
-    void (*disk_close)(void *disk_ctx);
+                                 velri_format_disk_table_info *info,
+                                 struct velri_sys_row_source *source);
 } velri_format_vtable;
+
+velri_rc velri_format_prepare_table(const velri_format_vtable *vt, const velri_format_reader *rd,
+                                    struct velri_sys_row_reader *io, const char *name,
+                                    struct velri_sys_row_table **table,
+                                    velri_format_disk_table_info *info);
+velri_rc velri_format_read_rows(struct velri_sys_row_table *table, const int32_t *ids,
+                                size_t count, float *dst, size_t cols);
 
 const velri_format_vtable *velri_format_find(const char *name);
 const velri_format_vtable *velri_format_probe(const uint8_t *magic, size_t magic_len);

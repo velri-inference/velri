@@ -93,6 +93,7 @@ typedef struct {
     uint32_t cap_backend_options;
 
     uint32_t disk_io_threads;
+    uint32_t disk_prefetch_mib; /* zero: adaptive */
 
     char server_host[256];
     uint16_t server_port;

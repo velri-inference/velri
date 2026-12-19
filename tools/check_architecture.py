@@ -19,6 +19,7 @@ Enforces the invariants documented in AGENTS.md:
 from __future__ import annotations
 
 import argparse
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -146,6 +147,23 @@ BACKEND_PRIVATE_BASENAMES = frozenset({"vk_internal.h", "cpu_internal.h"})
 
 def include_basename(inc: str) -> str:
     return inc.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def project_include(source: str, inc: str) -> str:
+    """Normalize literal project includes without requiring the target to exist."""
+    path = posixpath.normpath(inc.replace("\\", "/"))
+    if path.startswith("../"):
+        return posixpath.normpath(posixpath.join(posixpath.dirname(source), path))
+    if path.startswith("velri/"):
+        return "include/" + path
+    if path.startswith("velri_lib/"):
+        return "velri-lib/include/" + path
+    if source.startswith("velri-lib/") and path.startswith(("runtime/", "platform/")):
+        return "velri-lib/src/" + path
+    if path.startswith(("platform/", "util/", "blocks/", "runtime/", "config/", "models/",
+                        "formats/", "json/", "tokenizer/")):
+        return "src/" + path
+    return path
 
 
 def collect_core_private_headers(root: Path) -> set[str]:
@@ -391,6 +409,9 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
                         f"`char`-typed parameter in velri-lib public API"
                     )
             for inc in INCLUDE_RE.findall(code):
+                target = project_include(rel(f, root), inc)
+                if target.startswith(("src/", "include/velri/", "apps/")):
+                    errors.append(f"[lib-engine] {rel(f, root)}: includes engine/app header '{inc}'")
                 inc_base = include_basename(inc)
                 if (
                     "backend/" in inc
@@ -476,6 +497,9 @@ def check_velri_lib_boundaries(errors: list[str], root: Path = ROOT) -> None:
         for f in iter_files(bdir, (".c", ".h", ".comp", ".glsl")):
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for inc in INCLUDE_RE.findall(code):
+                target = project_include(rel(f, root), inc)
+                if target.startswith(("src/", "include/velri/", "apps/")):
+                    errors.append(f"[lib-engine] {rel(f, root)}: includes engine/app header '{inc}'")
                 inc_base = include_basename(inc)
                 if inc_base in core_private_headers:
                     errors.append(f"[backend-private-inc] {rel(f, root)}: backend brick includes core-private header '{inc}'")
@@ -536,21 +560,20 @@ OS_LEAK_HEADERS = (
 )
 
 OS_LEAK_PATTERNS = [
-    (re.compile(r"\b_WIN32\b"), "OS macro _WIN32 outside src/platform/"),
-    (re.compile(r"\b__linux__\b"), "OS macro __linux__ outside src/platform/"),
-    (re.compile(r"\b__APPLE__\b"), "OS macro __APPLE__ outside src/platform/"),
+    (re.compile(r"\b_WIN32\b"), "OS macro _WIN32 outside velri-lib/src/platform/"),
+    (re.compile(r"\b__linux__\b"), "OS macro __linux__ outside velri-lib/src/platform/"),
+    (re.compile(r"\b__APPLE__\b"), "OS macro __APPLE__ outside velri-lib/src/platform/"),
 ]
 
 
 def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
     # 1. Public engine header & engine src must not hardcode backend names or private velri-lib internals.
-    #    OS-specific headers and platform macros are restricted strictly to src/platform/.
+    #    OS-specific headers and platform macros are restricted strictly to velri-lib/src/platform/.
     core_private_headers = collect_core_private_headers(root)
     engine_dirs = [root / "include" / "velri", root / "src"]
     for d in engine_dirs:
         for f in iter_files(d, (".c", ".h")):
             rpath = rel(f, root)
-            in_platform = rpath.startswith("src/platform/")
             in_formats = rpath.startswith("src/formats/")
             in_blocks = rpath.startswith("src/blocks/")
             in_tokenizer = rpath.startswith("src/tokenizer/")
@@ -561,9 +584,16 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                     errors.append(f"[engine-leak] {rpath}: {desc}")
             for delim, inc, active_guards in iter_includes_with_guards(raw_text):
                 inc_base = include_basename(inc)
-                is_engine_runtime_hdr = inc == "runtime/runtime_internal.h"
+                target = project_include(rpath, inc)
+                if target.startswith("src/runtime/") and not rpath.startswith("src/runtime/"):
+                    errors.append(f"[runtime-private] {rpath}: includes runtime detail '{inc}'")
+                if target.startswith("src/formats/") and target.count("/") >= 3:
+                    owner = target.split("/", 3)[2]
+                    if not rpath.startswith(f"src/formats/{owner}/"):
+                        errors.append(f"[format-private] {rpath}: includes private format header '{inc}'")
+                is_engine_runtime_hdr = target == "src/runtime/runtime_internal.h"
                 if (
-                    "velri-lib/src/" in inc
+                    target.startswith("velri-lib/src/") or "velri-lib/src/" in inc
                     or inc == "backend.h"
                     or inc_base in BACKEND_PRIVATE_BASENAMES
                     or (inc_base in core_private_headers and not is_engine_runtime_hdr)
@@ -572,8 +602,8 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                 if BACKEND_EXT_HEADER_RE.search(inc) is not None:
                     if not in_formats or (delim, inc) not in active_guards:
                         errors.append(f"[engine-private-inc] {rpath}: includes brick extension header '{inc}'")
-                if not in_platform and inc in OS_LEAK_HEADERS:
-                    errors.append(f"[os-leak] {rpath}: OS header '<{inc}>' must live in src/platform/")
+                if inc in OS_LEAK_HEADERS:
+                    errors.append(f"[os-leak] {rpath}: OS header '<{inc}>' must live in velri-lib/src/platform/")
                 if in_tokenizer:
                     norm_inc = inc.replace("\\", "/")
                     norm_parts = norm_inc.split("/")
@@ -607,13 +637,12 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
                             f"[blocks-boundary] {rpath}: engine blocks may only include own headers, "
                             f"C stdlib, or public velri_lib/* headers (got '{inc}')"
                         )
-            if not in_platform:
-                for pat, desc in OS_LEAK_PATTERNS:
-                    if pat.search(code):
-                        errors.append(f"[os-leak] {rpath}: {desc}")
+            for pat, desc in OS_LEAK_PATTERNS:
+                if pat.search(code):
+                    errors.append(f"[os-leak] {rpath}: {desc}")
 
-    # 2. Expected clean engine module layout: src/{platform,util,json,blocks,config,formats,models,runtime}/.
-    for req_dir in ("platform", "util", "json", "blocks", "config", "formats", "models", "runtime"):
+    # 2. Expected clean engine module layout: src/{util,json,blocks,config,formats,models,runtime}/.
+    for req_dir in ("util", "json", "blocks", "config", "formats", "models", "runtime"):
         p = root / "src" / req_dir
         if not p.is_dir():
             errors.append(f"[engine-layout] {rel(p, root)}: missing canonical engine module directory")
@@ -629,9 +658,8 @@ def check_velri_engine_boundaries(errors: list[str], root: Path = ROOT) -> None:
             code = strip_c_comments(f.read_text(encoding="utf-8"))
             for inc in INCLUDE_RE.findall(code):
                 if (
-                    inc.startswith(
-                        ("velri_lib/", "platform/", "util/", "blocks/", "runtime/", "config/", "models/", "formats/", "json/", "tokenizer/")
-                    )
+                    (target := project_include(rel(f, root), inc)).startswith(("src/", "velri-lib/"))
+                    or (target.startswith("include/velri/") and target != "include/velri/velri.h")
                     or BACKEND_EXT_HEADER_RE.search(inc) is not None
                 ):
                     errors.append(f"[app-boundary] {rel(f, root)}: app includes internal/lib header '{inc}'")
@@ -759,7 +787,7 @@ def main() -> int:
             print(f"  - {e}")
         return 1
 
-    print(f"Architecture check PASSED (scope={args.scope}, 0 violations).")
+    print(f"Structural checks passed (scope={args.scope}). Module responsibilities require review.")
     return 0
 
 
