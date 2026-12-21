@@ -1,8 +1,8 @@
 # Velri — Native C23 LLM Inference Engine (CPU + Vulkan)
 
-**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/README.md)** · **[Русский](docs/RU/README.md)** · **[Velri-lib](velri-lib/README.md)** · **License: [MIT](LICENSE)**
+**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/README.md)** · **[Русский](docs/RU/README.md)** · **[Velri-lib](velri-lib/README.md)** · **License: [MITNC-1.0](LICENSE)**
 
-**Velri** (`v0.2.0`) is an open-source, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large dense, hybrid, and Mixture-of-Experts models whose weights exceed GPU VRAM through explicit memory planning, CPU+GPU offloading, and direct, unbuffered `store: "disk"` row streaming. Written in **C23** behind a public **C23 API**, Velri pairs portable multi-ISA **C23 CPU kernels** (x86-64 AVX2, AVX-512 / VNNI / BF16, ARM64, RISC-V 64) with ahead-of-time compiled **GLSL 460 → Vulkan 1.3 / SPIR-V 1.6** compute shaders — with **zero Python, PyTorch, CUDA, LLVM, or shader compiler dependencies at runtime**.
+**Velri** (`v0.2.0`) is a source-available, native neural-network and LLM inference engine for **Linux, Windows, and Android**, designed to run large dense, hybrid, and Mixture-of-Experts models whose weights exceed GPU VRAM through explicit memory planning, CPU+GPU offloading, and direct, unbuffered `store: "disk"` row streaming. Written in **C23** behind a public **C23 API**, Velri pairs portable multi-ISA **C23 CPU kernels** (x86-64 AVX2, AVX-512 / VNNI / BF16, ARM64, RISC-V 64) with ahead-of-time compiled **GLSL 460 → Vulkan 1.3 / SPIR-V 1.6** compute shaders — with **zero Python, PyTorch, CUDA, LLVM, or shader compiler dependencies at runtime**.
 
 ---
 
@@ -172,6 +172,8 @@ English and Russian pages stay in 1:1 sync with reciprocal links on every page.
 
 ## License & Citation
 
-The Vulkan sparse indexer adapts radix selection from [GGML](https://github.com/ggml-org/llama.cpp/blob/c3df4b7e22a1ac38da663552d19e649dd97ca936/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp) ([MIT](LICENSE)). Thanks to the GGML authors. Velri does not depend on GGML. See the [kernel comparison (RU)](docs/RU/ggml-kernel-audit.md).
+The Vulkan sparse indexer adapts radix selection from [GGML](https://github.com/ggml-org/llama.cpp/blob/c3df4b7e22a1ac38da663552d19e649dd97ca936/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp) ([MIT](velri-lib/LICENSE.ggml)). Thanks to the GGML authors. Velri does not depend on GGML. See the [kernel comparison (RU)](docs/RU/ggml-kernel-audit.md).
 
-Licensed under the **[MIT License](LICENSE)**. If you reference Velri in code, benchmarks, or papers, see [`CITATION.cff`](CITATION.cff).
+Original work is available under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**. This is a source-available license, not OSI-approved open source. Third-party code retains its original licenses.
+
+If you reference Velri in code, benchmarks, or papers, see [`CITATION.cff`](CITATION.cff).
